@@ -1515,8 +1515,9 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
   const botChallenge = isBotChallengeShell(rawHtml, visibleBodyText);
   const lowerHtml = rawHtml.toLowerCase();
   const headEnd = lowerHtml.indexOf("</head>");
-  const metadataInputHtml = headEnd >= 0 ? rawHtml.slice(0, headEnd + "</head>".length) : rawHtml;
-  const { document: doc } = parseHTML(metadataInputHtml);
+  const doc = headEnd >= 0
+    ? parseHTML(rawHtml.slice(0, headEnd + "</head>".length)).document
+    : fullDocument;
   const canonicalUrl = canonicalDocumentUrl(doc, effectiveUrl);
   const jsonLd = extractJsonLdMetadata(doc, effectiveUrl);
   const evidence = new Set<string>();
@@ -3156,14 +3157,10 @@ function findEditorialHeroInDom(
   return null;
 }
 
-function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
-  const { document: scanDoc } = parseHTML(rawHtml);
-  for (const el of Array.from(scanDoc.querySelectorAll(NOISE_CONTAINER_SELECTOR))) {
-    el.remove();
-  }
+function countRawEditorialImages(scanDoc: Document, baseUrl: string): number {
   const seen = new Set<string>();
   for (const img of Array.from(scanDoc.querySelectorAll("img"))) {
-    if (isInsideNoiseAncestor(img)) continue;
+    if (img.closest(NOISE_CONTAINER_SELECTOR) || isInsideNoiseAncestor(img)) continue;
     const resolved = resolveImgElementSrc(img, baseUrl);
     if (!resolved || isNoiseImage(img, resolved)) continue;
     seen.add(figureRenditionKey(resolved) ?? resolved);
@@ -3720,7 +3717,39 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const metaDescription = getMetaContent(origDoc, ["og:description", "description", "twitter:description"]);
   const rawHero = getMetaContent(origDoc, ["og:image", "og:image:secure_url", "twitter:image"]);
   const heroImageUrl = resolveHttpUrl(rawHero, effectiveUrl);
-  const rawImgCount = countRawEditorialImages(rawHtml, effectiveUrl);
+  const rawImgCount = countRawEditorialImages(origDoc, effectiveUrl);
+
+  // Pre-read lightweight untouched-DOM metadata so Tier-1 Defuddle can reuse `origDoc`
+  // without a redundant full `parseHTML(rawHtml)` whenever post-Defuddle author DOM scans are unnecessary.
+  const rawMetaAuthor = getMetaContent(origDoc, ["author", "article:author", "parsely-author", "dc.creator"]);
+  const siteName = getMetaContent(origDoc, ["og:site_name", "application-name"]);
+  const resolvedSiteName = siteName || jsonLd.publisherName || null;
+  const resolvedThemeColor = extractChromaticThemeColor(origDoc);
+  const articleAccessMeta = getMetaContent(origDoc, ["article.access", "article:access"])?.toLowerCase() ?? null;
+  const articleTemplateMeta = getMetaContent(origDoc, ["article.template", "article:template"])?.toLowerCase() ?? null;
+  const publicOnlyDomPaywallSignal = publicOnly
+    ? Boolean(
+        origDoc.querySelector('.paywall, [data-paywall="true"], [itemprop="isAccessibleForFree" i][content="false" i]') ||
+        /(?:subscribe|sign in|register|log in) to (?:continue|keep|finish) reading|subscribers? only|unlock (?:the|this) (?:full )?article/i.test(origDoc.body?.textContent || "")
+      )
+    : false;
+  const authorContext: PublicationAuthorContext = {
+    siteName: siteName || null,
+    publisherName: jsonLd.publisherName || null,
+  };
+  const preDefuddleMetaAuthors =
+    rawMetaAuthor &&
+    !rawMetaAuthor.toLowerCase().startsWith("http://") &&
+    !rawMetaAuthor.toLowerCase().startsWith("https://")
+      ? rawMetaAuthor
+          .split(",")
+          .map((s) => cleanTextWhitespace(s))
+          .filter((s) => Boolean(s) && !/^https?:\/\//i.test(s))
+      : [];
+  const preDefuddleAuthors = jsonLd.authorNames.length > 0 ? jsonLd.authorNames : preDefuddleMetaAuthors;
+  const needsUntouchedOrigDocForAuthors =
+    preDefuddleAuthors.length === 0 ||
+    (!isWeChat && areAllPublicationBoilerplateAuthors(preDefuddleAuthors, effectiveUrl, authorContext));
 
   // Check structural editorial hero image & primary hero video BEFORE Defuddle/Readability strips lead slots/<iframe>
   const domHero = heroImageUrl ? findEditorialHeroInDom(origDoc, heroImageUrl, effectiveUrl) : null;
@@ -3771,8 +3800,9 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   }
 
   if (!articleHtml) {
-    // Tier 1: Defuddle (`defuddle/full`, `useAsync: false`) on a fresh pre-normalized DOM copy
-    const { document: defuddleDoc } = parseHTML(rawHtml);
+    // Tier 1: Defuddle (`defuddle/full`, `useAsync: false`) on a pre-normalized DOM.
+    // Reuse `origDoc` directly whenever post-Defuddle author DOM queries will not inspect `origDoc`.
+    const defuddleDoc = needsUntouchedOrigDocForAuthors ? parseHTML(rawHtml).document : origDoc;
     normalizeLazyImagesAndStripNoise(defuddleDoc, effectiveUrl);
     try {
       const defParsed = new Defuddle(defuddleDoc, {
@@ -3852,28 +3882,13 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     cleanFallbackTitle(effectiveUrl);
 
   // 4. Resolve Authors, Publication Name, First-Party Brand Theme Color & Avatar
-  const rawMetaAuthor = getMetaContent(origDoc, ["author", "article:author", "parsely-author", "dc.creator"]);
-  const siteName = getMetaContent(origDoc, ["og:site_name", "application-name"]);
-  const resolvedSiteName = siteName || jsonLd.publisherName || null;
-  const resolvedThemeColor = extractChromaticThemeColor(origDoc);
-  const authorContext: PublicationAuthorContext = {
-    siteName: siteName || null,
-    publisherName: jsonLd.publisherName || null,
-  };
   let authors: string[] = [];
   let authorProfileUrl: string | null = jsonLd.authorProfileUrl;
 
   if (jsonLd.authorNames.length > 0) {
     authors = jsonLd.authorNames;
-  } else if (
-    rawMetaAuthor &&
-    !rawMetaAuthor.toLowerCase().startsWith("http://") &&
-    !rawMetaAuthor.toLowerCase().startsWith("https://")
-  ) {
-    authors = rawMetaAuthor
-      .split(",")
-      .map((s) => cleanTextWhitespace(s))
-      .filter((s) => Boolean(s) && !/^https?:\/\//i.test(s));
+  } else if (preDefuddleMetaAuthors.length > 0) {
+    authors = preDefuddleMetaAuthors;
   } else if (readabilityByline) {
     const parsedByline = splitOriginAuthors(readabilityByline).filter(
       (name) => !isDefuddleBylineBackedOnlyByExcludedOrProseLink(name, origDoc, effectiveUrl)
@@ -4093,15 +4108,12 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const summary = rawSummary.length > 280 ? `${rawSummary.slice(0, 277).trimEnd()}...` : rawSummary;
 
   const effectiveHeroImage = effectiveHeroImageUrl || promotedLeadCoverUrl || heroVideo?.posterUrl || null;
-  const articleAccessMeta = getMetaContent(origDoc, ["article.access", "article:access"])?.toLowerCase() ?? null;
-  const articleTemplateMeta = getMetaContent(origDoc, ["article.template", "article:template"])?.toLowerCase() ?? null;
   if (publicOnly && (
     jsonLd.isAccessibleForFree === false ||
     /"isAccessibleForFree"\s*:\s*"?false/i.test(rawHtml) ||
     (articleAccessMeta && !["free", "public", "open"].includes(articleAccessMeta)) ||
     /preview|premium|subscriber|metered|paid/.test(articleTemplateMeta || "") ||
-    origDoc.querySelector('.paywall, [data-paywall="true"], [itemprop="isAccessibleForFree" i][content="false" i]') ||
-    /(?:subscribe|sign in|register|log in) to (?:continue|keep|finish) reading|subscribers? only|unlock (?:the|this) (?:full )?article/i.test(origDoc.body?.textContent || "")
+    publicOnlyDomPaywallSignal
   )) throw new Error("restricted_article");
   const initialQualitySignals = computeQualitySignals(rawImgCount, blocks, effectiveHeroImage);
   const accessAssessment = classifyExtractedAccessState({

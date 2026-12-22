@@ -1,0 +1,1054 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+import worker, {
+  computeTranslationCacheKeys,
+  resetClerkJwksCacheForTests,
+  resetDjangoContainerPoolCursorForTests,
+  resetProductAdmissionCacheForTests,
+  selectDjangoContainerInstance,
+  setClerkJwtVerifierForTests,
+  setContainerFetchForTests,
+} from "../index.ts";
+import { verifyClerkJWT } from "../integrations.ts";
+import {
+  isAccountErasureOrRevocationRoute,
+  shouldForwardVerifiedSubjectToDjango,
+} from "../product-access.ts";
+import { handleAuthorAvatarServe } from "../author-registry.ts";
+import { handlePublisherAssetServe } from "../publisher-brand.ts";
+import { extractArticleFromHtml, extractOriginMetadataFromHtml } from "../extract.ts";
+import {
+  NON_PRO_TIER_CACHE_TTL_MS,
+  UserQuotaLedgerCore,
+  UserQuotaLedgerDO,
+  invalidateShortPaidTierCache,
+} from "../user-quota-do.ts";
+import {
+  FOLIO_SUMMARY_PROMPT_VERSION,
+  HN_COMMENT_TRANSLATION_PROMPT_VERSION,
+  HN_DIGEST_PROMPT_VERSION,
+  TRANSLATION_PROMPT_VERSION,
+} from "../prompts";
+import { normalizeAIGatewayModelId } from "../ai/provider.ts";
+import { normalizeCacheText, sha256Hex } from "../r2-cache.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
+
+const PROOF_PATH = "/v1/internal/accounts/product-session";
+
+function createMemoryR2(initialEntries = []) {
+  const objects = new Map(initialEntries);
+  const stats = { getCalls: 0, headCalls: 0, putCalls: 0 };
+  const bucket = {
+    stats,
+    async get(key) {
+      stats.getCalls += 1;
+      const entry = objects.get(key);
+      if (!entry) return null;
+      const bytes = entry.bytes ?? new TextEncoder().encode(entry.text ?? "");
+      return {
+        key,
+        size: bytes.byteLength,
+        httpMetadata: entry.httpMetadata ?? { contentType: "application/json; charset=utf-8" },
+        customMetadata: entry.customMetadata,
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        }),
+        async arrayBuffer() {
+          return bytes.slice().buffer;
+        },
+        async text() {
+          return entry.text ?? new TextDecoder().decode(bytes);
+        },
+        async json() {
+          return JSON.parse(entry.text ?? new TextDecoder().decode(bytes));
+        },
+      };
+    },
+    async head(key) {
+      stats.headCalls += 1;
+      const entry = objects.get(key);
+      if (!entry) return null;
+      const bytes = entry.bytes ?? new TextEncoder().encode(entry.text ?? "");
+      return {
+        key,
+        size: bytes.byteLength,
+        httpMetadata: entry.httpMetadata ?? { contentType: "application/octet-stream" },
+        customMetadata: entry.customMetadata,
+      };
+    },
+    async put(key, value, opts) {
+      stats.putCalls += 1;
+      if (typeof value === "string") {
+        objects.set(key, { text: value, httpMetadata: opts?.httpMetadata, customMetadata: opts?.customMetadata });
+      } else {
+        const bytes = value instanceof Uint8Array ? value.slice() : new Uint8Array(value);
+        objects.set(key, { bytes, httpMetadata: opts?.httpMetadata, customMetadata: opts?.customMetadata });
+      }
+      return { key };
+    },
+    async delete(key) {
+      objects.delete(key);
+    },
+  };
+  return bucket;
+}
+
+function makeSqliteQuotaNamespace(t) {
+  const instances = new Map();
+  return {
+    instances,
+    idFromName(name) {
+      return { toString: () => name };
+    },
+    get(id) {
+      const name = id.toString();
+      if (!instances.has(name)) {
+        const db = new DatabaseSync(":memory:");
+        t.after(() => db.close());
+        const ctx = {
+          blockConcurrencyWhile: (cb) => cb(),
+          storage: {
+            sql: {
+              exec(sql, ...args) {
+                if (!args.length && !sql.trimStart().startsWith("SELECT")) {
+                  return db.exec(sql);
+                }
+                const stmt = db.prepare(sql);
+                if (sql.trimStart().startsWith("SELECT")) {
+                  return { toArray: () => stmt.all(...args) };
+                }
+                return { rowsWritten: stmt.run(...args).changes };
+              },
+            },
+          },
+        };
+        const ledger = new UserQuotaLedgerDO(ctx, {
+          REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: "true",
+          REVENUECAT_DJANGO_READ_ONLY_API_KEY: "rc_v2_test_key",
+        });
+        instances.set(name, { db, ledger });
+      }
+      const { ledger } = instances.get(name);
+      return {
+        fetch: (url, init) =>
+          ledger.fetch(url instanceof Request ? url : new Request(String(url), init)),
+      };
+    },
+  };
+}
+
+describe("P0-1: Edge admission cache, direct proxy preflight skip, header delegation, and container pool", () => {
+  it("caches positive admission receipts across burst requests, coalesces concurrent cold lookups, fails closed on negative/403, and immediately invalidates on erasure", async (t) => {
+    resetProductAdmissionCacheForTests();
+    const owner = "user_perf_owner_1";
+    const deniedUser = "user_perf_denied_1";
+    const assetKey = `${"a".repeat(64)}.png`;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const bucket = createMemoryR2([
+      [`authors/avatars/${assetKey}`, { bytes: pngBytes, httpMetadata: { contentType: "image/png" } }],
+    ]);
+
+    let ownerErased = false;
+    let proofCalls = 0;
+    const forwardedHeaders = [];
+    setClerkJwtVerifierForTests(async (token) => {
+      if (token === owner || token === deniedUser) return { ok: true, sub: token };
+      return { ok: false, reason: "invalid" };
+    });
+    setContainerFetchForTests(async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === PROOF_PATH) {
+        proofCalls += 1;
+        const auth = req.headers.get("Authorization");
+        if (auth === `Bearer ${deniedUser}` || ownerErased) {
+          return new Response(null, { status: 403 });
+        }
+        // Small async delay to test concurrent single-flight coalescing
+        await new Promise((r) => setTimeout(r, 10));
+        return existingOwnerReceipt(req, `Bearer ${owner}`);
+      }
+      forwardedHeaders.push({
+        method: req.method,
+        path,
+        workerSecret: req.headers.get("X-Worker-Secret"),
+        apiUserId: req.headers.get("X-ReaderPod-Api-User-Id"),
+        authorization: req.headers.get("Authorization"),
+      });
+      if (path === "/v1/sync/account/erasure-requests" && req.method === "POST") {
+        ownerErased = true;
+        return Response.json({ job_id: "00000000-0000-4000-8000-000000000001", status: "completed" }, { status: 202 });
+      }
+      return Response.json({ items: [] }, { status: 200 });
+    });
+    t.after(() => {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      resetProductAdmissionCacheForTests();
+    });
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      WORKER_SHARED_SECRET: "worker-secret-p01",
+    };
+
+    // 1. 10 concurrent cold avatar requests coalesce to a SINGLE product-session lookup
+    const burst = await Promise.all(
+      Array.from({ length: 10 }, () =>
+        worker.fetch(
+          new Request(`https://api.getreaderpod.app/v1/authors/avatar/${assetKey}`, {
+            headers: { Authorization: `Bearer ${owner}` },
+          }),
+          env,
+          { waitUntil() {} }
+        )
+      )
+    );
+    for (const resp of burst) {
+      assert.equal(resp.status, 200);
+    }
+    assert.equal(proofCalls, 1, "10 concurrent cold avatar requests must coalesce into 1 product-session call");
+
+    // 2. Subsequent avatar request hits positive admission cache -> 0 additional product-session calls
+    const warmResp = await worker.fetch(
+      new Request(`https://api.getreaderpod.app/v1/authors/avatar/${assetKey}`, {
+        headers: { Authorization: `Bearer ${owner}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(warmResp.status, 200);
+    assert.equal(proofCalls, 1, "Warm positive admission cache must serve with 0 product-session calls");
+
+    // 3. Negative / 403 admission is NEVER cached (each denied attempt fails closed with 401)
+    const denied1 = await worker.fetch(
+      new Request(`https://api.getreaderpod.app/v1/authors/avatar/${assetKey}`, {
+        headers: { Authorization: `Bearer ${deniedUser}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    const denied2 = await worker.fetch(
+      new Request(`https://api.getreaderpod.app/v1/authors/avatar/${assetKey}`, {
+        headers: { Authorization: `Bearer ${deniedUser}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(denied1.status, 401);
+    assert.equal(denied2.status, 401);
+    assert.equal(proofCalls, 3, "Denied/403 admission results must never be cached");
+
+    // 4. Direct Django proxy route skips redundant preflight hop in ordinary mode AND delegates verified subject
+    resetProductAdmissionCacheForTests();
+    const proofBeforeDirect = proofCalls;
+    const itemsResp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/library/items", {
+        headers: { Authorization: `Bearer ${owner}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(itemsResp.status, 200);
+    assert.equal(proofCalls, proofBeforeDirect, "Direct Django proxy route must skip redundant product-session preflight");
+    assert.equal(forwardedHeaders.at(-1).path, "/v1/library/items");
+    assert.equal(forwardedHeaders.at(-1).workerSecret, "worker-secret-p01");
+    assert.equal(forwardedHeaders.at(-1).apiUserId, owner);
+
+    // 5. Re-warm admission cache, then call POST /v1/sync/account/erasure-requests:
+    //    - Strictly NEVER forwards X-ReaderPod-Api-User-Id (direct Clerk JWT required per ADR-0925)
+    //    - Immediately invalidates positive admission cache so next Edge request fails closed (401)
+    assert.equal(
+      (
+        await worker.fetch(
+          new Request(`https://api.getreaderpod.app/v1/authors/avatar/${assetKey}`, {
+            headers: { Authorization: `Bearer ${owner}` },
+          }),
+          env,
+          { waitUntil() {} }
+        )
+      ).status,
+      200
+    );
+    const erasureResp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/sync/account/erasure-requests", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${owner}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ confirmation_phrase: "DELETE MY ACCOUNT" }),
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(erasureResp.status, 202);
+    const erasureForwarded = forwardedHeaders.at(-1);
+    assert.equal(erasureForwarded.path, "/v1/sync/account/erasure-requests");
+    assert.equal(erasureForwarded.apiUserId, null, "Erasure route MUST NEVER forward X-ReaderPod-Api-User-Id");
+    assert.equal(erasureForwarded.workerSecret, null, "Erasure route MUST NOT attach delegated X-Worker-Secret");
+    assert.equal(erasureForwarded.authorization, `Bearer ${owner}`);
+
+    // Next avatar fetch after erasure MUST fail closed immediately (401), never hitting stale cache!
+    const afterErasure = await worker.fetch(
+      new Request(`https://api.getreaderpod.app/v1/authors/avatar/${assetKey}`, {
+        headers: { Authorization: `Bearer ${owner}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(afterErasure.status, 401, "Admission cache must be immediately invalidated upon account erasure");
+  });
+
+  it("distributes interactive Django container requests across primary/replica-1/replica-2 while pinning health and internal probes to primary", () => {
+    resetDjangoContainerPoolCursorForTests();
+    assert.equal(selectDjangoContainerInstance("/v1/health"), "primary");
+    assert.equal(selectDjangoContainerInstance("/v1/health/deep"), "primary");
+    assert.equal(selectDjangoContainerInstance("/v1/internal/release-ready"), "primary");
+    assert.equal(selectDjangoContainerInstance("/v1/discover/catalog/viewport-history"), "primary");
+
+    const interactiveSequence = [
+      selectDjangoContainerInstance("/v1/library/items"),
+      selectDjangoContainerInstance("/v1/sync/pull"),
+      selectDjangoContainerInstance("/v1/library/items"),
+      selectDjangoContainerInstance("/v1/internal/accounts/product-session"),
+    ];
+    assert.deepEqual(interactiveSequence, ["primary", "replica-1", "replica-2", "primary"]);
+
+    // Staging configures max_instances: 1 -> ALWAYS pinned to "primary"
+    const stagingEnv = { READERPOD_ENVIRONMENT: "staging" };
+    assert.deepEqual(
+      [
+        selectDjangoContainerInstance("/v1/library/items", stagingEnv),
+        selectDjangoContainerInstance("/v1/sync/pull", stagingEnv),
+        selectDjangoContainerInstance("/v1/internal/accounts/product-session", stagingEnv),
+      ],
+      ["primary", "primary", "primary"],
+      "Staging (max_instances: 1) must pin all container traffic to primary"
+    );
+
+    // Repeated slashes must be normalized consistently across erasure & delegation guards
+    assert.equal(isAccountErasureOrRevocationRoute("POST", "//v1//sync//account//erasure-requests//"), true);
+    assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//sync//account//erasure-requests//"), false);
+    assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//mcp//"), false);
+    assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//users//session//initialize"), false);
+    assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//library//items"), true);
+  });
+
+  it("enforces full Clerk session/delegation claim parity (sid, sts, act, sub bounds) before admitting, caching, or delegating X-ReaderPod-Api-User-Id", async (t) => {
+    resetClerkJwksCacheForTests();
+    resetProductAdmissionCacheForTests();
+    setClerkJwtVerifierForTests(null);
+
+    const keyPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"]
+    );
+    const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+    const kid = "kid_claim_parity_01";
+    const issuer = "https://clerk.getreaderpod.app";
+    const jwksUrl = `${issuer}/.well-known/jwks.json`;
+    const encodeB64Url = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const signClaims = async (claims) => {
+      const headerB64 = encodeB64Url({ alg: "RS256", typ: "JWT", kid });
+      const payloadB64 = encodeB64Url(claims);
+      const sigBuf = await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        keyPair.privateKey,
+        new TextEncoder().encode(`${headerB64}.${payloadB64}`)
+      );
+      return `${headerB64}.${payloadB64}.${Buffer.from(sigBuf).toString("base64url")}`;
+    };
+
+    t.mock.method(globalThis, "fetch", async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      assert.equal(url, jwksUrl);
+      return Response.json({
+        keys: [{ kty: "RSA", use: "sig", alg: "RS256", kid, n: pubJwk.n, e: pubJwk.e }],
+      });
+    });
+
+    const containerCalls = [];
+    setContainerFetchForTests(async (req) => {
+      containerCalls.push({
+        path: new URL(req.url).pathname,
+        apiUserId: req.headers.get("X-ReaderPod-Api-User-Id"),
+        workerSecret: req.headers.get("X-Worker-Secret"),
+      });
+      if (new URL(req.url).pathname === PROOF_PATH) {
+        return existingOwnerReceipt(req, req.headers.get("Authorization"));
+      }
+      return Response.json({ items: [] }, { status: 200 });
+    });
+    t.after(() => {
+      resetClerkJwksCacheForTests();
+      resetProductAdmissionCacheForTests();
+      setContainerFetchForTests(null);
+    });
+
+    const assetKey = `${"f".repeat(64)}.png`;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const bucket = createMemoryR2([
+      [`authors/avatars/${assetKey}`, { bytes: pngBytes, httpMetadata: { contentType: "image/png" } }],
+    ]);
+    const env = {
+      CLERK_ISSUER: issuer,
+      CLERK_JWKS_URL: jwksUrl,
+      WORKER_SHARED_SECRET: "worker-secret-parity",
+      CONTENT_BUCKET: bucket,
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const base = {
+      sub: "user_claim_parity_1",
+      sid: "sess_claim_parity_1",
+      iss: issuer,
+      exp: nowSec + 300,
+      nbf: nowSec - 10,
+    };
+
+    const invalidCases = [
+      { label: "sts=pending", claims: { ...base, sts: "pending" } },
+      { label: "sts=revoked", claims: { ...base, sts: "revoked" } },
+      { label: "delegated act claim", claims: { ...base, act: { sub: "user_impersonator" } } },
+      { label: "missing sid", claims: { sub: base.sub, iss: base.iss, exp: base.exp, nbf: base.nbf } },
+      { label: "whitespace sid", claims: { ...base, sid: " sess_bad " } },
+      { label: "sub > 128 chars", claims: { ...base, sub: "u".repeat(129) } },
+      { label: "whitespace sub", claims: { ...base, sub: " user_bad " } },
+    ];
+
+    for (const tc of invalidCases) {
+      const badJwt = await signClaims(tc.claims);
+      // Direct Django proxy route: must reject with 401 and make 0 container calls!
+      const proxyResp = await worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/library/items", {
+          headers: { Authorization: `Bearer ${badJwt}` },
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(proxyResp.status, 401, `${tc.label} must fail closed 401 on direct Django proxy`);
+
+      // Edge product route: must reject with 401 and make 0 container/R2 calls!
+      const edgeResp = await worker.fetch(
+        new Request(`https://api.getreaderpod.app/v1/authors/avatar/${assetKey}`, {
+          headers: { Authorization: `Bearer ${badJwt}` },
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(edgeResp.status, 401, `${tc.label} must fail closed 401 on Edge product route`);
+    }
+
+    assert.equal(containerCalls.length, 0, "Invalid Clerk session/actor claims must NEVER reach Django or be delegated");
+
+    // Control: valid active session (sub 1..128, sid 1..128, sts="active", no act) succeeds and delegates cleanly
+    const validJwt = await signClaims({ ...base, sts: "active" });
+    const okResp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/library/items", {
+        headers: { Authorization: `Bearer ${validJwt}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(okResp.status, 200);
+    assert.equal(containerCalls.length, 1);
+    assert.equal(containerCalls[0].path, "/v1/library/items");
+    assert.equal(containerCalls[0].apiUserId, "user_claim_parity_1");
+    assert.equal(containerCalls[0].workerSecret, "worker-secret-parity");
+  });
+});
+
+describe("P0-3: RevenueCat V2 non-Pro DO SQLite tier caching, invalidation, and 0-quota R2 cache hits", () => {
+  it("caches non-Pro V2 verdicts in DO SQLite for 120s, invalidates on refresh=1 / entitlements/sync / verified webhook, and fails closed 503 on RC outage when uncached", async (t) => {
+    invalidateShortPaidTierCache();
+    resetProductAdmissionCacheForTests();
+    const subject = "user_rc_v2_cache_1";
+    const ledger = makeSqliteQuotaNamespace(t);
+    let rcTier = "free";
+    let rcCalls = 0;
+    let webhookAuthorized = false;
+
+    t.mock.method(globalThis, "fetch", async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      assert.equal(url.origin, "https://api.revenuecat.com");
+      rcCalls += 1;
+      if (rcTier === "error") return new Response("unavailable", { status: 503 });
+      if (rcTier === "free") {
+        return Response.json({ object: "list", next_page: null, items: [] });
+      }
+      return Response.json({
+        object: "list",
+        next_page: null,
+        items: [
+          {
+            environment: "production",
+            gives_access: true,
+            status: "active",
+            ends_at: Date.now() + 3600_000,
+            entitlements: { items: [{ lookup_key: rcTier }] },
+          },
+        ],
+      });
+    });
+
+    setClerkJwtVerifierForTests(async (token) =>
+      token === subject ? { ok: true, sub: subject } : { ok: false, reason: "invalid" }
+    );
+    setContainerFetchForTests(async (req) => {
+      const path = new URL(req.url).pathname;
+      if (path === PROOF_PATH) return existingOwnerReceipt(req, `Bearer ${subject}`);
+      if (path === "/v1/sync/billing/webhooks/revenuecat") {
+        return webhookAuthorized
+          ? Response.json({ ok: true }, { status: 200 })
+          : Response.json({ error_code: "invalid_webhook_auth" }, { status: 401 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    });
+    t.after(() => {
+      invalidateShortPaidTierCache();
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+
+    const env = {
+      USER_QUOTA_LEDGER: ledger,
+      REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: "true",
+      REVENUECAT_DJANGO_READ_ONLY_API_KEY: "rc_v2_ro_key",
+      WORKER_SHARED_SECRET: "worker-secret-p03",
+    };
+    const send = (method, path, body, auth = true) =>
+      worker.fetch(
+        new Request(`https://api.getreaderpod.app${path}`, {
+          method,
+          headers: {
+            ...(auth ? { Authorization: `Bearer ${subject}` } : {}),
+            ...(body ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+        { waitUntil() {} }
+      );
+
+    // 1. Cold /v1/quota/me -> calls RC V2 once, caches "free" in DO SQLite (120s)
+    const q1 = await send("GET", "/v1/quota/me");
+    assert.equal(q1.status, 200);
+    assert.equal((await q1.json()).paid_tier, "free");
+    assert.equal(rcCalls, 1);
+
+    // Clear isolate cache ONLY (simulating a different Worker isolate/PoP!) -> DO SQLite cache still hits!
+    invalidateShortPaidTierCache();
+    const q2 = await send("GET", "/v1/quota/me");
+    assert.equal(q2.status, 200);
+    assert.equal((await q2.json()).paid_tier, "free");
+    assert.equal(rcCalls, 1, "Non-Pro verdict must hit DO SQLite tier cache across isolates");
+
+    // 2. Unauthenticated RevenueCat webhook (Django 401) MUST NOT bust DO tier cache
+    webhookAuthorized = false;
+    const badWebhook = await send(
+      "POST",
+      "/v1/sync/billing/webhooks/revenuecat",
+      { event: { app_user_id: subject } },
+      false
+    );
+    assert.equal(badWebhook.status, 401);
+    invalidateShortPaidTierCache();
+    assert.equal((await (await send("GET", "/v1/quota/me")).json()).paid_tier, "free");
+    assert.equal(rcCalls, 1, "Unauthenticated webhook must not invalidate DO tier cache");
+
+    // 3. Verified RevenueCat webhook (Django 200) immediately invalidates DO SQLite tier cache!
+    rcTier = "plus";
+    webhookAuthorized = true;
+    const goodWebhook = await send(
+      "POST",
+      "/v1/sync/billing/webhooks/revenuecat",
+      { event: { app_user_id: subject } },
+      false
+    );
+    assert.equal(goodWebhook.status, 200);
+    const qAfterWebhook = await send("GET", "/v1/quota/me");
+    assert.equal(qAfterWebhook.status, 200);
+    assert.equal((await qAfterWebhook.json()).paid_tier, "plus");
+    assert.equal(rcCalls, 2, "Verified webhook must immediately bust DO SQLite tier cache");
+
+    // 4. POST /v1/sync/entitlements/sync immediately invalidates DO SQLite tier cache -> Pro visible immediately
+    rcTier = "pro";
+    assert.equal((await send("POST", "/v1/sync/entitlements/sync", {})).status, 200);
+    const rcAfterSync = rcCalls;
+    const qAfterSync = await send("GET", "/v1/quota/me");
+    assert.equal(qAfterSync.status, 200);
+    assert.equal((await qAfterSync.json()).effective_tier, "pro");
+    assert.equal(rcCalls, rcAfterSync + 1);
+
+    // 5. GET /v1/quota/me?refresh=1 busts even cached Pro -> sees downgrade / live RC outage (503 fail-closed)
+    const freshSubject = "user_rc_v2_outage_1";
+    setClerkJwtVerifierForTests(async (token) =>
+      token === freshSubject ? { ok: true, sub: freshSubject } : { ok: false, reason: "invalid" }
+    );
+    setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname === PROOF_PATH) return existingOwnerReceipt(req, `Bearer ${freshSubject}`);
+      return Response.json({ ok: true });
+    });
+    rcTier = "error";
+    const outageResp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/quota/me", {
+        headers: { Authorization: `Bearer ${freshSubject}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(outageResp.status, 503);
+    assert.equal((await outageResp.json()).code, "MEMBERSHIP_UNAVAILABLE");
+  });
+
+  it("checks R2 cache BEFORE enforceEdgeUserQuota on translation/summary/HN routes (0 quota charge, 0 RevenueCat calls on HIT; 401 fail-closed when unauthenticated)", async (t) => {
+    invalidateShortPaidTierCache();
+    resetProductAdmissionCacheForTests();
+    const subject = "user_r2_hit_zero_quota";
+    const ledger = makeSqliteQuotaNamespace(t);
+    const model = normalizeAIGatewayModelId(undefined);
+
+    // Seed R2 cache for:
+    // 1. Translation block (shared by /v1/translations/blocks and /v1/translations/blocks/stream)
+    const blockText = "Cloudflare Workers execute JavaScript at the edge.";
+    const { v2Key: translationKey } = await computeTranslationCacheKeys({
+      targetLang: "zh-Hans",
+      text: blockText,
+      contentFormat: "plain",
+      model,
+    });
+
+    // 2. Folio Summary (/v1/ai/coreader/summary and /v1/co-reader/co-reader/summary)
+    const summaryPrompt =
+      "Article Title: Edge Caching\n" +
+      "<article_blocks>\n[b1] Edge caching eliminates redundant origin round trips.\n</article_blocks>\n" +
+      "Task: Produce the structured article brief requested by the system instructions.";
+    const summaryHash = await sha256Hex(
+      JSON.stringify([FOLIO_SUMMARY_PROMPT_VERSION, model, "en", summaryPrompt])
+    );
+    const summaryKey = `cache/summaries/v2/en/${summaryHash}.json`;
+
+    // 3. HN Digest (/v1/hn/digest)
+    const hnId = 424242;
+    const hnDigestKey = `cache/hn/v1/digest-${hnId}-zh-Hans-${HN_DIGEST_PROMPT_VERSION}.json`;
+
+    // 4. HN Translate Comments (/v1/hn/translate-comments)
+    const hnTransKey = `cache/hn/v1/translations-${hnId}-zh-Hans.json`;
+
+    const nowIso = new Date().toISOString();
+    const bucket = createMemoryR2([
+      [
+        translationKey,
+        {
+          text: JSON.stringify({
+            translated_text: "Cloudflare Workers 在边缘节点执行 JavaScript。",
+            target_lang: "zh-Hans",
+            prompt_version: TRANSLATION_PROMPT_VERSION,
+            provider_model: model,
+            content_format: "plain",
+          }),
+        },
+      ],
+      [
+        summaryKey,
+        {
+          text: JSON.stringify({
+            provider_model: model,
+            answer_markdown:
+              "- Edge caching removes redundant work across readers.\n" +
+              "- Latency drops sharply when R2 serves warm hits directly.\n" +
+              "- Quota metering skips zero-cost R2 cache hits cleanly.\n" +
+              "- Authenticated users get immediate cached briefs without billing.",
+            citations: [{ locator_id: "b1" }],
+            cached_at: nowIso,
+          }),
+        },
+      ],
+      [
+        hnDigestKey,
+        {
+          text: JSON.stringify({
+            cached_at: nowIso,
+            digest: {
+              hn_id: hnId,
+              target_lang: "zh-Hans",
+              overview: "社区高度认可边缘缓存架构。",
+              consensus: ["减少冗余网络往返"],
+              debates: [],
+              notable_insights: [],
+              provider_model: model,
+              prompt_version: HN_DIGEST_PROMPT_VERSION,
+              generated_at: nowIso,
+            },
+          }),
+        },
+      ],
+      [
+        hnTransKey,
+        {
+          text: JSON.stringify({
+            hn_id: hnId,
+            target_lang: "zh-Hans",
+            prompt_version: HN_COMMENT_TRANSLATION_PROMPT_VERSION,
+            updated_at: nowIso,
+            translations: { "1001": "这个优化非常扎实。" },
+          }),
+        },
+      ],
+    ]);
+
+    let rcOrAiCalls = 0;
+    t.mock.method(globalThis, "fetch", async () => {
+      rcOrAiCalls += 1;
+      throw new Error("100% R2 cache hits must make ZERO RevenueCat or AI Gateway HTTP calls!");
+    });
+    setClerkJwtVerifierForTests(async (token) =>
+      token === subject ? { ok: true, sub: subject } : { ok: false, reason: "invalid" }
+    );
+    setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname === PROOF_PATH) {
+        return existingOwnerReceipt(req, `Bearer ${subject}`);
+      }
+      throw new Error(`Unexpected container call: ${req.url}`);
+    });
+    t.after(() => {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      USER_QUOTA_LEDGER: ledger,
+      REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: "true",
+      REVENUECAT_DJANGO_READ_ONLY_API_KEY: "rc_v2_ro_key",
+      WORKER_SHARED_SECRET: "worker-secret-r2hit",
+    };
+
+    const routes = [
+      {
+        path: "/v1/translations/blocks",
+        body: { target_lang: "zh-Hans", blocks: [{ locator_id: "b1", text: blockText }] },
+      },
+      {
+        path: "/v1/translations/blocks/stream",
+        body: { target_lang: "zh-Hans", blocks: [{ locator_id: "b1", text: blockText }] },
+      },
+      {
+        path: "/v1/ai/coreader/summary",
+        body: {
+          article_title: "Edge Caching",
+          response_language: "en",
+          blocks: [{ locator_id: "b1", plain_text: "Edge caching eliminates redundant origin round trips." }],
+        },
+      },
+      {
+        path: "/v1/co-reader/co-reader/summary",
+        body: {
+          article_title: "Edge Caching",
+          response_language: "en",
+          blocks: [{ locator_id: "b1", plain_text: "Edge caching eliminates redundant origin round trips." }],
+        },
+      },
+      {
+        path: "/v1/hn/digest",
+        body: { hn_id: hnId, target_lang: "zh-Hans" },
+      },
+      {
+        path: "/v1/hn/translate-comments",
+        body: { hn_id: hnId, target_lang: "zh-Hans", comment_ids: [1001] },
+      },
+    ];
+
+    for (const route of routes) {
+      // Unauthenticated MUST still be rejected fail-closed (401) before touching R2!
+      const getsBeforeUnauth = bucket.stats.getCalls;
+      const unauth = await worker.fetch(
+        new Request(`https://api.getreaderpod.app${route.path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(route.body),
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(unauth.status, 401, `Unauthenticated ${route.path} must fail closed with 401`);
+      assert.equal(bucket.stats.getCalls, getsBeforeUnauth, `Unauthenticated ${route.path} must not read R2`);
+
+      // Authenticated 100% R2 HIT -> 200, X-ReaderPod-Cache: HIT, 0 RevenueCat calls, 0 DO reservations!
+      const resp = await worker.fetch(
+        new Request(`https://api.getreaderpod.app${route.path}`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${subject}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(route.body),
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 200, `${route.path} should return 200 on R2 hit`);
+      assert.equal(resp.headers.get("X-ReaderPod-Cache"), "HIT", `${route.path} must report HIT`);
+      await resp.text();
+    }
+
+    assert.equal(rcOrAiCalls, 0, "100% R2 cache hits across all 6 routes must trigger 0 RevenueCat/AI calls");
+    assert.equal(
+      ledger.instances.size,
+      0,
+      "100% R2 cache hits must not touch or charge the UserQuotaLedgerDO"
+    );
+  });
+});
+
+describe("P2-1 & P2-2: JWT CryptoKey cache, deduped verifyOptionalEdgeAuth, and R2 HEAD / 304", () => {
+  it("caches imported CryptoKey per kid across repeated verifyClerkJWT calls", async (t) => {
+    resetClerkJwksCacheForTests();
+    setClerkJwtVerifierForTests(null);
+
+    const keyPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"]
+    );
+    const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+    const kid = "kid_perf_cache_01";
+    const issuer = "https://clerk.getreaderpod.app";
+    const jwksUrl = `${issuer}/.well-known/jwks.json`;
+
+    const encodeB64Url = (obj) =>
+      Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const headerB64 = encodeB64Url({ alg: "RS256", typ: "JWT", kid });
+    const payloadB64 = encodeB64Url({
+      sub: "user_cryptokey_cache_1",
+      sid: "sess_cryptokey_cache_1",
+      iss: issuer,
+      exp: nowSec + 300,
+      nbf: nowSec - 10,
+    });
+    const sigBuf = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      keyPair.privateKey,
+      new TextEncoder().encode(`${headerB64}.${payloadB64}`)
+    );
+    const jwt = `${headerB64}.${payloadB64}.${Buffer.from(sigBuf).toString("base64url")}`;
+
+    let jwksFetches = 0;
+    t.mock.method(globalThis, "fetch", async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      assert.equal(url, jwksUrl);
+      jwksFetches += 1;
+      return Response.json({
+        keys: [{ kty: "RSA", use: "sig", alg: "RS256", kid, n: pubJwk.n, e: pubJwk.e }],
+      });
+    });
+
+    const originalImportKey = crypto.subtle.importKey.bind(crypto.subtle);
+    let importKeyCalls = 0;
+    t.mock.method(crypto.subtle, "importKey", (...args) => {
+      importKeyCalls += 1;
+      return originalImportKey(...args);
+    });
+
+    t.after(() => resetClerkJwksCacheForTests());
+
+    const env = { CLERK_ISSUER: issuer, CLERK_JWKS_URL: jwksUrl };
+    const r1 = await verifyClerkJWT(jwt, env);
+    const r2 = await verifyClerkJWT(jwt, env);
+    const r3 = await verifyClerkJWT(jwt, env);
+    assert.equal(r1.ok, true);
+    assert.equal(r2.ok, true);
+    assert.equal(r3.ok, true);
+    assert.equal(r1.sub, "user_cryptokey_cache_1");
+    assert.equal(jwksFetches, 1, "JWKS must be fetched once within TTL");
+    assert.equal(importKeyCalls, 1, "crypto.subtle.importKey must be cached per kid and called only once");
+  });
+
+  it("verifies Clerk JWT only once per signed request (dedupes verifyOptionalEdgeAuth)", async (t) => {
+    resetProductAdmissionCacheForTests();
+    const subject = "user_dedup_auth_1";
+    let jwtVerifyCalls = 0;
+    setClerkJwtVerifierForTests(async (token) => {
+      jwtVerifyCalls += 1;
+      return token === subject ? { ok: true, sub: subject } : { ok: false, reason: "invalid" };
+    });
+    setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname === PROOF_PATH) {
+        return existingOwnerReceipt(req, `Bearer ${subject}`);
+      }
+      return Response.json({ items: [] }, { status: 200 });
+    });
+    t.after(() => {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+
+    const env = { WORKER_SHARED_SECRET: "worker-secret-dedup" };
+    const resp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/library", {
+        headers: { Authorization: `Bearer ${subject}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(jwtVerifyCalls, 1, "Signed route must verify Clerk JWT once, never twice");
+  });
+
+  it("uses bucket.head() for HEAD and returns 304 Not Modified for If-None-Match on avatar and publisher assets", async (t) => {
+    resetProductAdmissionCacheForTests();
+    const avatarKey = `${"c".repeat(64)}.png`;
+    const svgKey = `${"d".repeat(64)}.svg`;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"></svg>');
+    const bucket = createMemoryR2([
+      [`authors/avatars/${avatarKey}`, { bytes: pngBytes, httpMetadata: { contentType: "image/png" } }],
+      [`publishers/assets/${svgKey}`, { bytes: svgBytes, httpMetadata: { contentType: "image/svg+xml; charset=utf-8" } }],
+    ]);
+
+    // 1. Author avatar HEAD -> uses bucket.head() (0 bucket.get() calls)
+    const avatarHead = await handleAuthorAvatarServe(
+      new Request(`https://api.getreaderpod.app/v1/authors/avatar/${avatarKey}`, { method: "HEAD" }),
+      avatarKey,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(avatarHead.status, 200);
+    assert.equal(avatarHead.headers.get("ETag"), `"${avatarKey}"`);
+    assert.equal(avatarHead.headers.get("Content-Length"), String(pngBytes.byteLength));
+    assert.equal(bucket.stats.headCalls, 1);
+    assert.equal(bucket.stats.getCalls, 0, "HEAD must use bucket.head(), never bucket.get()");
+
+    // 2. Author avatar GET with matching If-None-Match (exact and weak) -> 304 via bucket.head()
+    const avatar304 = await handleAuthorAvatarServe(
+      new Request(`https://api.getreaderpod.app/v1/authors/avatar/${avatarKey}`, {
+        headers: { "If-None-Match": `W/"${avatarKey}"` },
+      }),
+      avatarKey,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(avatar304.status, 304);
+    assert.equal(avatar304.headers.get("ETag"), `"${avatarKey}"`);
+    assert.equal(await avatar304.text(), "");
+    assert.equal(bucket.stats.headCalls, 2);
+    assert.equal(bucket.stats.getCalls, 0);
+
+    // 3. Publisher SVG HEAD & If-None-Match 304 -> preserves SVG sandbox CSP and uses bucket.head()
+    const pubHead = await handlePublisherAssetServe(
+      new Request(`https://api.getreaderpod.app/v1/publishers/asset/${svgKey}`, { method: "HEAD" }),
+      svgKey,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(pubHead.status, 200);
+    assert.ok(pubHead.headers.get("Content-Security-Policy")?.includes("sandbox"));
+    assert.equal(bucket.stats.headCalls, 3);
+    assert.equal(bucket.stats.getCalls, 0);
+
+    const pub304 = await handlePublisherAssetServe(
+      new Request(`https://api.getreaderpod.app/v1/publishers/asset/${svgKey}`, {
+        headers: { "If-None-Match": `"other", "${svgKey}"` },
+      }),
+      svgKey,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(pub304.status, 304);
+    assert.equal(pub304.headers.get("ETag"), `"${svgKey}"`);
+    assert.ok(pub304.headers.get("Content-Security-Policy")?.includes("sandbox"));
+    assert.equal(bucket.stats.headCalls, 4);
+    assert.equal(bucket.stats.getCalls, 0);
+
+    // 4. Through worker.fetch: 304 on signed artwork route preserves private max-age/immutable Cache-Control!
+    const subject = "user_304_artwork_1";
+    setClerkJwtVerifierForTests(async (tok) =>
+      tok === subject ? { ok: true, sub: subject } : { ok: false, reason: "invalid" }
+    );
+    setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname === PROOF_PATH) return existingOwnerReceipt(req, `Bearer ${subject}`);
+      throw new Error(`Unexpected container call: ${req.url}`);
+    });
+    t.after(() => {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+    const signed304 = await worker.fetch(
+      new Request(`https://api.getreaderpod.app/v1/publishers/asset/${svgKey}`, {
+        headers: {
+          Authorization: `Bearer ${subject}`,
+          "If-None-Match": `"${svgKey}"`,
+        },
+      }),
+      { CONTENT_BUCKET: bucket },
+      { waitUntil() {} }
+    );
+    assert.equal(signed304.status, 304);
+    assert.match(signed304.headers.get("Cache-Control") || "", /^private, max-age=\d+, immutable$/);
+    assert.equal(signed304.headers.get("Vary"), "Authorization");
+
+    // 5. Missing key with If-None-Match still returns 404 (never falsely 304)
+    const missingKey = `${"e".repeat(64)}.png`;
+    const missing304 = await handleAuthorAvatarServe(
+      new Request(`https://api.getreaderpod.app/v1/authors/avatar/${missingKey}`, {
+        headers: { "If-None-Match": `"${missingKey}"` },
+      }),
+      missingKey,
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(missing304.status, 404);
+  });
+});
+
+describe("P1-7: extract.ts DOM reuse preserves exact raw_img_count and extraction output", () => {
+  it("counts editorial images accurately from origDoc without counting noise-container images or mutating metadata", async () => {
+    const html = `<!doctype html>
+      <html lang="en">
+        <head>
+          <title>DOM Reuse Verification Essay</title>
+          <meta name="author" content="Ada Lovelace">
+          <meta property="og:site_name" content="Analytical Notes">
+          <meta name="theme-color" content="#1e40af">
+        </head>
+        <body>
+          <nav><img src="https://example.org/nav-logo.png" width="400" height="300"></nav>
+          <aside><img src="https://example.org/sidebar-ad.jpg" width="600" height="400"></aside>
+          <article>
+            <h1>DOM Reuse Verification Essay</h1>
+            <p>First substantial editorial paragraph discussing how reusing an already-parsed linkedom Document avoids redundant full-HTML parsing passes while maintaining deterministic extraction fidelity across articles.</p>
+            <figure>
+              <img src="https://example.org/editorial-diagram-1.png" width="1200" height="800" alt="Architecture diagram">
+              <figcaption>Figure 1: Single-pass DOM parsing flow.</figcaption>
+            </figure>
+            <p>Second substantial editorial paragraph explaining that image counts, theme colors, author metadata, and canonical Markdown blocks remain identical after removing redundant HTML parses.</p>
+          </article>
+          <footer><img src="https://example.org/footer-badge.png" width="500" height="300"></footer>
+        </body>
+      </html>`;
+
+    const extracted = await extractArticleFromHtml(html, "https://example.org/essays/dom-reuse");
+    assert.equal(extracted.title, "DOM Reuse Verification Essay");
+    assert.deepEqual(extracted.authors, ["Ada Lovelace"]);
+    assert.equal(extracted.site_name, "Analytical Notes");
+    assert.equal(extracted.theme_color, "#1e40af");
+    assert.equal(extracted.quality_signals.raw_img_count, 1, "Noise nav/aside/footer images must be excluded");
+    assert.equal(extracted.quality_signals.extracted_image_count, 1);
+
+    // Also verify extractOriginMetadataFromHtml without </head> tag (single parseHTML path)
+    const headlessHtml = `<html><meta property="og:title" content="Headless Essay"><article><h1>Headless Essay</h1><p>Body prose here for verification.</p></article></html>`;
+    const meta = extractOriginMetadataFromHtml(headlessHtml, "https://example.org/essays/headless");
+    assert.equal(meta.title, "Headless Essay");
+  });
+});

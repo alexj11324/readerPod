@@ -468,6 +468,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     const nowSec = Math.floor(Date.now() / 1000);
     return clerkKeyPair.signJwt({
       sub,
+      sid: "sess_emu_valid_1",
       iss: emulator.baseUrl,
       exp: nowSec + 3600,
       nbf: nowSec - 10,

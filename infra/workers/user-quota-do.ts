@@ -166,6 +166,7 @@ export const CONSERVATIVE_FRONTIER_TTS_SHADOW_RATE_MICROUSD_PER_1M = 15_000_000 
 export const DEFAULT_TRIAL_DAYS = 7 as const;
 export const STALE_RESERVATION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const TIER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const NON_PRO_TIER_CACHE_TTL_MS = 120_000; // 120 seconds DO SQLite cache for V2 free/plus verdicts
 export const SHORT_NON_PRO_TIER_CACHE_TTL_MS = 15_000; // 15 seconds for repeated /v1/quota/me polls
 const SHORT_NON_PRO_TIER_CACHE_MAX_ENTRIES = 2_048;
 
@@ -430,6 +431,7 @@ export interface QuotaLedgerStore {
   insertTrialState(startedAtMs: number, expiresAtMs: number, trialDays: number): void;
   getCachedPaidTier(nowMs: number, environment?: PurchaseEnvironment): PaidSubscriptionTier | null;
   setCachedPaidTier(tier: PaidSubscriptionTier, expiresAtMs: number, environment?: PurchaseEnvironment): void;
+  clearCachedPaidTier?(): void;
   releaseStaleReservations(cutoffMs: number, nowMs: number): void;
   sumActiveUsage(period: string, day: string): { dailyMicroUsd: number; monthlyMicroUsd: number };
   insertReservation(row: {
@@ -831,7 +833,12 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
     const raw = rows[0].paid_tier;
     // Preserve the existing one-row SQLite cache. Old and differently scoped values are
     // cache misses, including if a version without V2 ever reads this row as a rollback.
-    if (environment) return raw === `v2:${environment}:pro` ? "pro" : null;
+    if (environment) {
+      const prefix = `v2:${environment}:`;
+      if (!raw.startsWith(prefix)) return null;
+      const tier = raw.slice(prefix.length);
+      return tier === "pro" || tier === "plus" || tier === "free" ? tier : null;
+    }
     if (raw === "pro" || raw === "plus" || raw === "free") return raw;
     return null;
   }
@@ -842,6 +849,10 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
       environment ? `v2:${environment}:${tier}` : tier,
       expiresAtMs
     );
+  }
+
+  clearCachedPaidTier(): void {
+    this.sql.exec("DELETE FROM tier_cache WHERE id = 1");
   }
 
   releaseStaleReservations(cutoffMs: number, nowMs: number): void {
@@ -1014,11 +1025,17 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           environment?: PurchaseEnvironment;
         };
         const environment = v2Cache ? body.environment : undefined;
-        if (v2Cache && ((environment !== "production" && environment !== "sandbox") || body.paidTier !== "pro")) {
+        const validTier = body.paidTier === "pro" || body.paidTier === "plus" || body.paidTier === "free";
+        if (v2Cache && ((environment !== "production" && environment !== "sandbox") || !validTier)) {
           return this.jsonResponse({ error: "invalid_v2_cache_receipt" }, 400);
         }
         const nowMs = body.nowMs ?? Date.now();
-        this.sqliteStore.setCachedPaidTier(body.paidTier, nowMs + (body.ttlMs ?? TIER_CACHE_TTL_MS), environment);
+        const defaultTtl = body.paidTier === "pro" ? TIER_CACHE_TTL_MS : NON_PRO_TIER_CACHE_TTL_MS;
+        this.sqliteStore.setCachedPaidTier(body.paidTier, nowMs + (body.ttlMs ?? defaultTtl), environment);
+        return this.jsonResponse({ ok: true }, 200);
+      }
+      if (url.pathname === "/tier-cache/delete" || url.pathname === "/tier-cache-v2/delete") {
+        this.sqliteStore.clearCachedPaidTier();
         return this.jsonResponse({ ok: true }, 200);
       }
       return this.jsonResponse({ error: "not_found" }, 404);
@@ -1047,11 +1064,31 @@ export function resolveQuotaStub(
 }
 
 /**
+ * Immediately clears both the in-isolate short cache and the user's DO SQLite tier cache.
+ * Called on `/v1/sync/entitlements/sync`, `/v1/quota/me?refresh=1`, and verified RevenueCat webhooks.
+ */
+export async function invalidateQuotaTierCache(
+  env: QuotaLedgerEnv,
+  userId?: string
+): Promise<void> {
+  const environment = revenueCatPurchaseEnvironment(env);
+  invalidateShortPaidTierCache(userId, userId ? environment : undefined);
+  if (!userId) return;
+  const stub = resolveQuotaStub(env, `user:${userId}`);
+  if (!stub) return;
+  await stub.fetch("https://quota-do.internal/tier-cache-v2/delete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ environment }),
+  }).catch(() => undefined);
+}
+
+/**
  * Resolves a user's authoritative paid tier (`free` | `plus` | `pro`) with zero client spoofing:
  * 1. Trusts `X-ReaderPod-Verified-Tier` ONLY when accompanied by a valid internal worker secret.
- * 2. Checks the 5-minute DO SQLite tier cache.
- * 3. After V2 cutover, only same-environment V2 Pro receipts may be cached. Unknown never
- *    starts a trial or falls back to V1. The rollback reader rejects unknown or opposite-store evidence.
+ * 2. Checks the DO SQLite tier cache (5m for active Pro, 120s for V2 non-Pro free/plus verdicts,
+ *    busted immediately on `/v1/sync/entitlements/sync`, `/v1/quota/me?refresh=1`, and webhooks).
+ * 3. Unknown / live RevenueCat errors are NEVER cached and fail closed (`null` -> 503).
  */
 export async function resolveAuthoritativePaidTier(params: {
   env: QuotaLedgerEnv;
@@ -1061,6 +1098,7 @@ export async function resolveAuthoritativePaidTier(params: {
   revenueCatFetcher?: (url: string, init: RequestInit) => Promise<Response>;
   nowMs?: number;
   allowShortNonProCache?: boolean;
+  forceRefresh?: boolean;
 }): Promise<PaidSubscriptionTier | null> {
   const trusted = (params.trustedWorkerTierHeader || "").trim().toLowerCase();
   if (trusted === "pro" || trusted === "plus" || trusted === "free") {
@@ -1073,28 +1111,45 @@ export async function resolveAuthoritativePaidTier(params: {
 
   const nowMs = params.nowMs ?? Date.now();
   const environment = revenueCatPurchaseEnvironment(params.env);
-  const allowShortCache = params.allowShortNonProCache === true;
+  const forceRefresh = params.forceRefresh === true;
+  const allowShortCache = !forceRefresh && params.allowShortNonProCache === true;
+  const allowDoNonProCache = !forceRefresh && params.allowShortNonProCache !== false;
   if (revenueCatV2Enabled(params.env)) {
     const readKey = params.env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
     if (!readKey) {
       shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
       return null;
     }
-    try {
-      const cached = await params.stub.fetch("https://quota-do.internal/tier-cache-v2/get", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ nowMs, environment }),
-      });
-      if (cached.ok && ((await cached.json()) as { paidTier?: string }).paidTier === "pro") {
-        shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
-        return "pro";
-      }
-    } catch { /* A cache miss does not change authority. */ }
-    if (allowShortCache) {
-      const shortHit = readShortNonProTierCache("v2", environment, params.userId, nowMs);
-      if (shortHit !== null) return shortHit;
-    } else {
+    if (forceRefresh) {
       shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
+      await params.stub.fetch("https://quota-do.internal/tier-cache-v2/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ environment }),
+      }).catch(() => undefined);
+    } else {
+      try {
+        const cached = await params.stub.fetch("https://quota-do.internal/tier-cache-v2/get", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ nowMs, environment }),
+        });
+        if (cached.ok) {
+          const cachedTier = ((await cached.json()) as { paidTier?: string }).paidTier;
+          if (cachedTier === "pro") {
+            shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
+            return "pro";
+          }
+          if ((cachedTier === "plus" || cachedTier === "free") && allowDoNonProCache) {
+            return cachedTier;
+          }
+        }
+      } catch { /* A cache miss does not change authority. */ }
+      if (allowShortCache) {
+        const shortHit = readShortNonProTierCache("v2", environment, params.userId, nowMs);
+        if (shortHit !== null) return shortHit;
+      } else {
+        shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
+      }
     }
     const membership = await verifiedRevenueCatMembership(
       params.userId, readKey, environment, params.revenueCatFetcher,
@@ -1103,9 +1158,6 @@ export async function resolveAuthoritativePaidTier(params: {
       shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
       return null;
     }
-    // Never persist negative or Plus results into the 5-minute DO cache; only cache
-    // non-Pro verdicts in the short 15s poll cache when explicitly opted in (busted on
-    // purchase/entitlement/capability verification calls).
     const expiresAt = membership.expires_at ? Date.parse(membership.expires_at) : 0;
     const cacheForMs = Math.min(TIER_CACHE_TTL_MS, expiresAt - nowMs);
     if (membership.tier === "pro") {
@@ -1117,8 +1169,30 @@ export async function resolveAuthoritativePaidTier(params: {
           body: JSON.stringify({ paidTier: membership.tier, ttlMs: cacheForMs, nowMs, environment }),
         }).catch(() => undefined);
       }
-    } else if (allowShortCache) {
-      writeShortNonProTierCache("v2", environment, params.userId, membership.tier, nowMs);
+    } else if (allowDoNonProCache) {
+      const nonProTtlMs =
+        membership.tier === "plus" && expiresAt > 0
+          ? Math.min(NON_PRO_TIER_CACHE_TTL_MS, expiresAt - nowMs)
+          : NON_PRO_TIER_CACHE_TTL_MS;
+      if (
+        (membership.tier === "free" || membership.status === "active") &&
+        nonProTtlMs > 0
+      ) {
+        await params.stub.fetch("https://quota-do.internal/tier-cache-v2/set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paidTier: membership.tier, ttlMs: nonProTtlMs, nowMs, environment }),
+        }).catch(() => undefined);
+      }
+      if (allowShortCache) {
+        writeShortNonProTierCache("v2", environment, params.userId, membership.tier, nowMs);
+      }
+    } else {
+      await params.stub.fetch("https://quota-do.internal/tier-cache-v2/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ environment }),
+      }).catch(() => undefined);
     }
     return membership.tier;
   }
@@ -1302,7 +1376,6 @@ export async function enforceEdgeUserQuota(params: {
     trustedWorkerTierHeader: params.trustedWorkerTierHeader,
     revenueCatFetcher: params.revenueCatFetcher,
     nowMs: params.nowMs,
-    allowShortNonProCache: false,
   });
 
   const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";
