@@ -642,7 +642,7 @@ struct FeedDetailView: View {
         case .customURL: directoryItem?.authorID
         }
 
-        let matched = store.items.filter { item in
+        let rawMatched = store.items.filter { item in
             AuthorIdentityMatcher.matchesArticle(
                 targetAuthorNames: targetNames,
                 targetDomain: targetDomain,
@@ -659,16 +659,12 @@ struct FeedDetailView: View {
         }
         .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
 
-        let existingURLs = Set(matched.map { FeedURLMatcher.normalize($0.canonicalURL) })
-        let existingTitles = Set(matched.map { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
-        let sortedPreviews = previewEntries.filter { entry in
-            let normLink = FeedURLMatcher.normalize(entry.link)
-            let normTitle = entry.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !normLink.isEmpty && existingURLs.contains(normLink) { return false }
-            if !normTitle.isEmpty && existingTitles.contains(normTitle) { return false }
-            return true
-        }
-        .sorted { ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast) }
+        let matched = FeedURLMatcher.deduplicatedMatchingItems(rawMatched)
+        let sortedPreviews = FeedURLMatcher.deduplicatedPreviewEntries(
+            previewEntries,
+            excluding: matched,
+            targetDomain: targetDomain
+        )
 
         var seenRowIDs = Set<String>()
         let rows: [PreviewEntryRow] = sortedPreviews.enumerated().map { idx, entry in
@@ -688,7 +684,7 @@ struct FeedDetailView: View {
             return feedState.phase == .stale ? String(localized: "Showing cached posts · \(errMsg)") : errMsg
         }
         guard let sub = activeSubscription,
-              sub.status == .error || sub.consecutiveFailures > 0,
+              sub.hasVisibleRefreshIssue,
               let code = sub.lastErrorCode?.trimmingCharacters(in: .whitespacesAndNewlines),
               !code.isEmpty else {
             return nil
