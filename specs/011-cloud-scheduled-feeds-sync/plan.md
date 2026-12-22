@@ -19,17 +19,18 @@ RSS_QUEUE ("readerpod-rss-poll", idempotencyKey = "cron-rss-due-<YYYY-MM-DDTHH:M
   ▼  infra/workflows/rss-ingestion.ts:handleIngestionQueue() -> RSS_INGESTION_WORKFLOW
 RssIngestionWorkflow.run()
   ├─ Step 1: resolve-due-feeds
-  │    GET /v1/internal/feeds/due (via fetchDjangoContainer() — ADR-0930 pool)
+  │    GET /v1/internal/feeds/due (via fetchDjangoWithCapacityFallback() + getDjangoContainerStub()
+  │    in infra/workers/django-container.ts, preserving DJANGO_CONTAINER_STEP_TIMEOUT = "2 minutes")
   │    Returns prioritized batch (<= 100): Pro/Trial before Free, route_kind ("direct"|"rsshub"),
   │    etag, last_modified, has_more / next_cursor (enqueues bounded continuation if has_more=true)
   │
   ├─ Step 2: Partition dueFeeds -> directFeeds[] & rsshubFeeds[]
   │
   ├─ Step 3 (if rsshubFeeds.length > 0): batch-fetch-rsshub-feeds
-  │    SINGLE warm RssHubContainer window (RSSHUB_KEEP_WARM: true, concurrency 4–6):
+  │    SINGLE warm RssHubContainer window (batchEnv = { ...this.env, RSSHUB_KEEP_WARM: true }, concurrency 4–6):
   │    try {
   │      For each rsshub:// feed:
-  │        fetchRawRssHubRoute(parsedRoute, { keepWarm: true, ... })
+  │        fetchRawRssHubRoute(parsedRoute, batchEnv, { keepWarm: true })
   │        -> R2 PUT feeds/rsshub-raw/v1/<sha256>.xml (Django container bridge)
   │        -> R2 PUT feeds/rsshub-cache/v1/<sha256>.json (shared SWR cache for Add Source preview)
   │    } finally {
@@ -114,12 +115,12 @@ Phase 1A can ship immediately with **zero Postgres schema changes** (deriving `r
    - Extend `FeedSubscriptionSchema` with optional additive fields: `feed_source_id`, `site_url`, `route_kind`, `poll_cadence_tier`, `poll_interval_minutes`, `last_polled_at`, `next_poll_at`, `consecutive_failures`.
    - Extend `GET /v1/internal/feeds/due` (`backend/apps/ingestion/internal_api.py`) to prioritize Pro/Trial sources ahead of Free-only sources, exclude feeds with `0` active/error subscriptions, return `route_kind`, `effective_tier`, `has_more`, and `next_cursor` (bounded `MAX_DUE_FEEDS_PER_TICK = 100`).
 4. **Batched `RssHubContainer` Window & Pool Routing (`infra/workflows/rss-ingestion.ts`)**:
-   - Replace hardcoded `getContainer(env.DJANGO_BACKEND, "primary")` in `RssIngestionWorkflow.fetchBackend()` with `fetchDjangoContainer()` (`infra/workers/django-container.ts`) per ADR-0930 Pillar 3.
+   - Replace hardcoded `getContainer(env.DJANGO_BACKEND, "primary")` in `RssIngestionWorkflow.fetchBackend()` with `fetchDjangoWithCapacityFallback()` + `getDjangoContainerStub()` (using `DJANGO_PRIMARY_CONTAINER_INSTANCE` / `DJANGO_INTERACTIVE_POOL` or a workflow-safe pool helper in `infra/workers/django-container.ts`) while preserving `DJANGO_CONTAINER_STEP_TIMEOUT = "2 minutes"` (avoiding the private 12s interactive GET timeout in `infra/workers/index.ts`).
    - Partition `dueFeeds` into `directFeeds` and `rsshubFeeds`.
-   - Execute `rsshubFeeds` in a single `step.do("batch-fetch-rsshub-feeds", ...)` using `{ ...this.env, RSSHUB_KEEP_WARM: true }` with bounded concurrency (`4` in-flight, configurable up to `6`), writing both `feeds/rsshub-raw/v1/<sha256>.xml` and refreshing `feeds/rsshub-cache/v1/<sha256>.json` via `parseCanonicalFeed`, wrapped in:
+   - Execute `rsshubFeeds` in a single `step.do("batch-fetch-rsshub-feeds", ...)` using `const batchEnv = { ...this.env, RSSHUB_KEEP_WARM: true }` with bounded concurrency (`4` in-flight, configurable up to `6`), calling `fetchRawRssHubRoute(parsedRoute, batchEnv, { keepWarm: true })`, writing both `feeds/rsshub-raw/v1/<sha256>.xml` and refreshing `feeds/rsshub-cache/v1/<sha256>.json` via `parseCanonicalFeed`, wrapped in:
      ```ts
      try {
-       // bounded concurrent fetchRawRssHubRoute(..., { keepWarm: true })
+       // bounded concurrent fetchRawRssHubRoute(parsedRoute, batchEnv, { keepWarm: true })
      } finally {
        if (usedRssHubContainer) {
          await stopRssHubContainer(this.env).catch(() => {});
@@ -232,7 +233,8 @@ Once Phase 1B lands, `subscribe_user_to_feed()` for any **warm** `FeedSource` (`
 
 ## 3. Cost & Capacity Analysis
 
-### 3.1 `RssHubContainer` Compute Budget (Cloudflare Containers `basic` Instance)
+### 3.1 `RssHubContainer` Compute Budget (Cloudflare Containers Default `lite` Tier)
+- **Container Configuration (`infra/wrangler.jsonc:48–53`)**: `RssHubContainer` omits `instance_type` (defaulting to Cloudflare Containers' `lite` tier, `max_instances: 2`), whereas only `DjangoBackendContainer` specifies `"instance_type": "basic"`.
 - **Assumptions**: 1,000–10,000 active users; 150 unique subscribed `rsshub://` routes (50 Pro-backed polled every 2h = 12 cycles/day; 100 Free-only polled every 12h = 2 cycles/day); ~20 cold-subscribe `rsshub://` fetches/day; ~10s container cold start; ~1.5s/route at concurrency 4–6; `sleepAfter = "60s"` idle tail eliminated by `stopRssHubContainer()` in `finally`.
 - **Calculation**:
   - Pro-backed batches: `12 cycles/day × (10s cold start + ceil(50 / 5) × 1.5s fetch) = 12 × 25s = 300 s/day`
