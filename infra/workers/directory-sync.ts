@@ -7,7 +7,8 @@
  *
  * Materializes atomic Zone A R2 snapshots:
  * - `feeds/directory-live/v2.json`: ranked multi-language items, live writers, dynamic starter packs, route builders
- * - `feeds/directory-live/v2-domain-index.json`: zero-HTTP domain -> feed URL lookup index (`kagisearch/smallweb` + registries)
+ * - `feeds/directory-live/v2-domain-index.json`: zero-HTTP domain -> feed URL lookup index (Discover authority + curated registries + `kagisearch/smallweb`)
+ * - `feeds/directory-live/v2-search-index.json`: dedicated search-only multi-language open-registry index (title + subtitle + language metadata; never enters `v2.json` charts)
  * - `feeds/directory-live/probe-state.json`: rolling conditional-GET (`If-None-Match` / `If-Modified-Since`) liveness state
  * - `feeds/directory-live/registry-cache.json`: 24h ETag-cached open-licensed directory snapshot
  */
@@ -37,6 +38,7 @@ export const FEED_DIRECTORY_CONTRACT_VERSION = 1 as const;
 export const DIRECTORY_LIVE_SCHEMA_VERSION = 2 as const;
 export const DIRECTORY_LIVE_SNAPSHOT_R2_KEY = "feeds/directory-live/v2.json";
 export const DIRECTORY_DOMAIN_INDEX_R2_KEY = "feeds/directory-live/v2-domain-index.json";
+export const DIRECTORY_SEARCH_INDEX_R2_KEY = "feeds/directory-live/v2-search-index.json";
 export const DIRECTORY_PROBE_STATE_R2_KEY = "feeds/directory-live/probe-state.json";
 export const DIRECTORY_REGISTRY_CACHE_R2_KEY = "feeds/directory-live/registry-cache.json";
 export const DIRECTORY_SYNC_LOCK_R2_KEY = "feeds/directory-live/sync-lock.json";
@@ -299,7 +301,8 @@ const APPLE_STOREFRONT_ACCEPT_LANGUAGE: Readonly<Record<string, string>> = {
 const MAX_SNAPSHOT_ITEMS_PER_LANGUAGE = 200;
 const MAX_SNAPSHOT_TOTAL_ITEMS = 1_200;
 const MAX_SNAPSHOT_WRITERS = 300;
-const MAX_DOMAIN_INDEX_ENTRIES = 20_000;
+export const MAX_DOMAIN_INDEX_ENTRIES = 20_000;
+export const MAX_SEARCH_INDEX_ENTRIES = 10_000;
 const MAX_PROBE_STATE_ENTRIES = 2_000;
 const RSSHUB_LIVE_ROUTES_CAP = 36;
 
@@ -463,6 +466,25 @@ export interface LiveDomainIndexSnapshot {
   schema_version: typeof DIRECTORY_LIVE_SCHEMA_VERSION;
   generated_at: string;
   domains: Record<string, string>;
+}
+
+export interface LiveSearchIndexEntry {
+  id: string;
+  title: string;
+  subtitle: string;
+  feed_url: string;
+  site_url: string;
+  site_domain: string;
+  language: string | null;
+  categories: string[];
+  source_kind: FeedSourceKind;
+  transport: FeedTransportKind;
+}
+
+export interface LiveSearchIndexSnapshot {
+  schema_version: typeof DIRECTORY_LIVE_SCHEMA_VERSION;
+  generated_at: string;
+  items: LiveSearchIndexEntry[];
 }
 
 export interface FeedProbeStateEntry {
@@ -875,6 +897,7 @@ export interface SyncLiveDirectoryOptions {
 export interface SyncLiveDirectoryResult {
   snapshot: LiveDirectorySnapshot;
   domainIndex: LiveDomainIndexSnapshot;
+  searchIndex: LiveSearchIndexSnapshot;
   sourceStats: Record<string, number>;
   probedCount: number;
   droppedDeadCount: number;
@@ -4337,6 +4360,117 @@ export async function readLiveDomainIndex(
   return new Map(Object.entries(parsed.domains));
 }
 
+/**
+ * Builds the dedicated, search-only multi-language open-registry snapshot
+ * (`feeds/directory-live/v2-search-index.json`) from open-licensed registry candidates.
+ *
+ * Strictly separate from user-visible `v2.json` charts (`items` / `writers`), preserving
+ * title + subtitle + language metadata so multi-language keyword search can match curated
+ * open-registry publications without polluting authoritative charts.
+ */
+export function buildSearchIndexSnapshot(
+  candidates: readonly DirectoryCandidate[],
+  nowIso: string
+): LiveSearchIndexSnapshot {
+  const items: LiveSearchIndexEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const cand of candidates) {
+    if (items.length >= MAX_SEARCH_INDEX_ENTRIES) break;
+    const rawFeedUrl = typeof cand.feed_url === "string" ? cand.feed_url.trim() : "";
+    if (!rawFeedUrl || !isSafePublicHttpUrl(rawFeedUrl) || isThirdPartyFeedProxyUrl(rawFeedUrl)) {
+      continue;
+    }
+
+    const title = cleanText(cand.title, 120);
+    if (!title || isDirtyDirectoryTitle(title)) {
+      continue;
+    }
+
+    const feedKey = canonicalFeedKey(rawFeedUrl);
+    if (!feedKey || seen.has(feedKey)) {
+      continue;
+    }
+
+    const extracted = extractDomainAndSite(cand.site_url, rawFeedUrl);
+    const siteDomain = extracted.siteDomain || normalizeDomain(cand.site_domain || "");
+    if (!siteDomain) {
+      continue;
+    }
+    const siteUrl = extracted.siteUrl || `https://${siteDomain}`;
+
+    seen.add(feedKey);
+
+    const subtitle = cleanText(cand.subtitle, 160);
+    const normalizedLang = cand.language ? normalizeLanguageCode(cand.language) : "";
+    const language = normalizedLang && normalizedLang !== "all" ? normalizedLang : null;
+
+    const categories: string[] = [];
+    const seenCats = new Set<string>();
+    if (Array.isArray(cand.categories)) {
+      for (const rawCat of cand.categories) {
+        if (typeof rawCat !== "string") continue;
+        const slug = normalizeCategorySlug(rawCat);
+        if (!slug || slug === "popular" || seenCats.has(slug)) continue;
+        seenCats.add(slug);
+        categories.push(slug);
+      }
+    }
+
+    const sourceKind = normalizeSourceKind(cand.source_kind, "feed");
+
+    items.push({
+      id: makeDeterministicFeedId("reg", rawFeedUrl),
+      title,
+      subtitle,
+      feed_url: rawFeedUrl,
+      site_url: siteUrl,
+      site_domain: siteDomain,
+      language,
+      categories,
+      source_kind: sourceKind,
+      transport: "direct_rss",
+    });
+  }
+
+  return {
+    schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+    generated_at: nowIso,
+    items,
+  };
+}
+
+export async function readLiveSearchIndex(
+  env: DirectorySyncEnv | undefined
+): Promise<LiveSearchIndexEntry[]> {
+  const parsed = await readR2Json<LiveSearchIndexSnapshot>(
+    env?.CONTENT_BUCKET,
+    DIRECTORY_SEARCH_INDEX_R2_KEY
+  );
+  if (
+    !parsed ||
+    parsed.schema_version !== DIRECTORY_LIVE_SCHEMA_VERSION ||
+    !Array.isArray(parsed.items)
+  ) {
+    return [];
+  }
+  return parsed.items.filter(
+    (item): item is LiveSearchIndexEntry =>
+      Boolean(
+        item &&
+          typeof item === "object" &&
+          typeof item.id === "string" &&
+          item.id.length > 0 &&
+          typeof item.title === "string" &&
+          item.title.length > 0 &&
+          typeof item.feed_url === "string" &&
+          item.feed_url.length > 0 &&
+          typeof item.site_domain === "string" &&
+          item.site_domain.length > 0
+      )
+  );
+}
+
 async function refreshOpenRegistries(
   existingCache: DirectoryRegistryCache | null,
   options: {
@@ -4364,8 +4498,11 @@ async function refreshOpenRegistries(
     DIRECTORY_CONFIG.authoritative_sources_manifest.map((entry) => [entry.id, entry])
   );
 
-  // 1. Fetch `kagisearch/smallweb` first so Korean/other parsers can resolve domains against it
+  // 1. Fetch `kagisearch/smallweb` first so Korean/other parsers can resolve domains against it.
+  //    Keep it in `smallwebDomainMap` separately so curated multi-language registries are always
+  //    inserted into `domainIndex` BEFORE `smallweb` fills remaining capacity up to MAX_DOMAIN_INDEX_ENTRIES.
   const smallwebEntry = manifestById.get("kagisearch_smallweb_index");
+  let freshSmallwebMap: Map<string, string> | null = null;
   if (shouldFetchRegistries && smallwebEntry?.url) {
     const prev = nextSources.kagisearch_smallweb_index;
     const res = await fetchTextWithTimeout(smallwebEntry.url, options.timeoutMs, options.fetchImpl, {
@@ -4376,6 +4513,7 @@ async function refreshOpenRegistries(
     });
     if (res.status === 200 && res.text) {
       const parsedMap = parseSmallwebDomainIndex(res.text);
+      freshSmallwebMap = parsedMap;
       const boundedObj: Record<string, string> = {};
       let count = 0;
       for (const [k, v] of parsedMap.entries()) {
@@ -4395,15 +4533,16 @@ async function refreshOpenRegistries(
     }
   }
 
-  const domainIndex = new Map<string, string>(
+  const smallwebDomainMap = new Map<string, string>(
     Object.entries(nextSources.kagisearch_smallweb_index?.domain_index_entries ?? {})
   );
-  sourceStats.kagisearch_smallweb_index = domainIndex.size;
+  const smallwebLookupMap = freshSmallwebMap ?? smallwebDomainMap;
+  sourceStats.kagisearch_smallweb_index = smallwebDomainMap.size;
 
   // 2. Flatten remaining open-licensed MIT/CC0 registries and fetch with bounded concurrency (<= 5)
   const registryIds = [
-    "timqian_chinese_indie_blogs",
     "tidings_rss",
+    "timqian_chinese_indie_blogs",
     "yamadashy_tech_blogs",
     "plenaryapp_awesome_rss",
     "tuan3w_awesome_tech_rss",
@@ -4416,8 +4555,8 @@ async function refreshOpenRegistries(
       | {
           kind: "single";
           id:
-            | "timqian_chinese_indie_blogs"
             | "tidings_rss"
+            | "timqian_chinese_indie_blogs"
             | "yamadashy_tech_blogs"
             | "tuan3w_awesome_tech_rss"
             | "maczniak_korean_techblog";
@@ -4489,7 +4628,7 @@ async function refreshOpenRegistries(
             defaultCategories: ["engineering", "ai-tech"],
           });
         } else if (task.id === "maczniak_korean_techblog") {
-          parsed = parseKoreanTechBlogsMarkdown(res.text, domainIndex);
+          parsed = parseKoreanTechBlogsMarkdown(res.text, smallwebLookupMap);
         }
 
         if (parsed.length > 0) {
@@ -4513,6 +4652,10 @@ async function refreshOpenRegistries(
     }
   }
 
+  // Insert curated multi-language open registries BEFORE `kagisearch/smallweb` so smallweb's
+  // >20,000 English indie blogs never crowd out curated multi-language entries when bounded to
+  // `MAX_DOMAIN_INDEX_ENTRIES`.
+  const domainIndex = new Map<string, string>();
   const allCandidates: DirectoryCandidate[] = [];
   for (const id of registryIds) {
     const list = nextSources[id]?.candidates ?? [];
@@ -4523,6 +4666,11 @@ async function refreshOpenRegistries(
       if (host && cand.transport === "direct_rss" && !domainIndex.has(host)) {
         domainIndex.set(host, cand.feed_url);
       }
+    }
+  }
+  for (const [host, feedUrl] of smallwebDomainMap.entries()) {
+    if (!domainIndex.has(host)) {
+      domainIndex.set(host, feedUrl);
     }
   }
 
@@ -4899,9 +5047,16 @@ async function runFastBootstrapSync(
     }
   }
 
+  const searchIndexSnapshot: LiveSearchIndexSnapshot = {
+    schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+    generated_at: nowIso,
+    items: [],
+  };
+
   return {
     snapshot,
     domainIndex: domainIndexSnapshot,
+    searchIndex: searchIndexSnapshot,
     sourceStats,
     probedCount: 0,
     droppedDeadCount,
@@ -4910,7 +5065,7 @@ async function runFastBootstrapSync(
 
 /**
  * Runs a full, realtime, or fast-bootstrap live authoritative directory sync, materializing
- * atomic R2 snapshots (`v2.json`, `v2-domain-index.json`, `probe-state.json`, `registry-cache.json`).
+ * atomic R2 snapshots (`v2.json`, `v2-domain-index.json`, `v2-search-index.json`, `probe-state.json`, `registry-cache.json`).
  * All outbound HTTP fetches share a 5-slot concurrency pool so Cloudflare Workers' 6-connection
  * cap is never saturated and per-request timers only start after acquiring a slot.
  */
@@ -5079,10 +5234,27 @@ export async function syncLiveFeedDirectory(
     kagi_smallweb_atom: 0,
     rsshub_container_popular: 0,
   };
-  // Open-licensed GitHub registries stay strictly inside `domainIndex` (`v2-domain-index.json`)
-  // and `existingByDomain` metadata lookup — NEVER directly pushed into user-visible `allCandidates`.
+  // Open-licensed GitHub registries stay strictly inside `domainIndex` (`v2-domain-index.json`),
+  // `searchIndex` (`v2-search-index.json`), and `existingByDomain` metadata lookup — NEVER directly
+  // pushed into user-visible `allCandidates` (`v2.json` popular charts).
   const allCandidates: DirectoryCandidate[] = [];
-  const domainIndex = new Map<string, string>(registryRes.domainIndex);
+
+  // Build `domainIndex` with strict priority so `kagisearch/smallweb` never truncates higher-value domains:
+  // 1. Discover DB authority sources & writers
+  // 2. Curated multi-language open registries (ordered first in `registryRes.domainIndex`)
+  // 3. `kagisearch/smallweb` filling remaining capacity up to `MAX_DOMAIN_INDEX_ENTRIES`
+  const domainIndex = new Map<string, string>();
+  for (const s of [...discoverAuthority.sources, ...discoverAuthority.writers]) {
+    const host = normalizeDomain(s.site_domain);
+    if (s.transport === "direct_rss" && host && !domainIndex.has(host)) {
+      domainIndex.set(host, s.feed_url);
+    }
+  }
+  for (const [host, feedUrl] of registryRes.domainIndex.entries()) {
+    if (!domainIndex.has(host)) {
+      domainIndex.set(host, feedUrl);
+    }
+  }
 
   // Add Apple Podcasts live charts
   let appleCount = 0;
@@ -5097,11 +5269,6 @@ export async function syncLiveFeedDirectory(
   // Add Discover DB authority sources & writers
   allCandidates.push(...discoverAuthority.sources, ...discoverAuthority.writers);
   sourceStats.discover_authority = discoverAuthority.sources.length + discoverAuthority.writers.length;
-  for (const s of [...discoverAuthority.sources, ...discoverAuthority.writers]) {
-    if (s.transport === "direct_rss" && s.site_domain && !domainIndex.has(s.site_domain)) {
-      domainIndex.set(s.site_domain, s.feed_url);
-    }
-  }
 
   // Build existing-by-domain lookup (authoritative candidates first, then invisible open-registry metadata)
   // purely to resolve feed URLs & clean titles for domains that actually trend on live charts.
@@ -5286,6 +5453,9 @@ export async function syncLiveFeedDirectory(
     domains: domainsObj,
   };
 
+  // Build dedicated search-only multi-language open-registry snapshot (`v2-search-index.json`)
+  const searchIndexSnapshot = buildSearchIndexSnapshot(registryRes.candidates, nowIso);
+
   // Persist atomically to R2 only when live items were actually built (never cache an empty outage!)
   if (bucket && items.length > 0) {
     const putOpts: R2PutOptions = {
@@ -5294,6 +5464,7 @@ export async function syncLiveFeedDirectory(
     const writes: Promise<unknown>[] = [
       bucket.put(DIRECTORY_LIVE_SNAPSHOT_R2_KEY, JSON.stringify(snapshot), putOpts),
       bucket.put(DIRECTORY_DOMAIN_INDEX_R2_KEY, JSON.stringify(domainIndexSnapshot), putOpts),
+      bucket.put(DIRECTORY_SEARCH_INDEX_R2_KEY, JSON.stringify(searchIndexSnapshot), putOpts),
       bucket.put(DIRECTORY_PROBE_STATE_R2_KEY, JSON.stringify(probeOutcome.probeState), putOpts),
     ];
     if (shouldRefreshRegistries) {
@@ -5307,6 +5478,7 @@ export async function syncLiveFeedDirectory(
   return {
     snapshot,
     domainIndex: domainIndexSnapshot,
+    searchIndex: searchIndexSnapshot,
     sourceStats,
     probedCount: probeOutcome.probedCount,
     droppedDeadCount,

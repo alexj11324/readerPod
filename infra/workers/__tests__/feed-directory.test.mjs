@@ -8,6 +8,7 @@ import {
   DIRECTORY_LIVE_SCHEMA_VERSION,
   DIRECTORY_LIVE_SNAPSHOT_R2_KEY,
   DIRECTORY_REALTIME_REFRESH_MS,
+  DIRECTORY_SEARCH_INDEX_R2_KEY,
   DIRECTORY_SYNC_LOCK_R2_KEY,
   DIRECTORY_SYNC_LOCK_TTL_MS,
   FAST_BOOTSTRAP_BUDGET_MS,
@@ -389,12 +390,20 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     assert.ok(enBody.items.every((i) => i.language === "en"), "Single-language EN request must NEVER leak non-EN items");
     assert.equal(enBody.items.some((i) => /^https?:\/\//i.test(i.title)), false, "Raw URL title must never be served");
     assert.equal(enBody.items[0].id, "en-hn-1");
-    assert.equal(enBody.items[0].source_badge, "HN Top");
+    assert.ok(
+      enBody.items.every((i) => i.source_badge === null),
+      "Public GET /v1/feeds/directory must set source_badge: null on every item (never leaking HN Top, Lobsters, Discover Verified, etc.)"
+    );
     assert.equal(enBody.items[0].recent_posts_7d, 4);
     assert.equal(enBody.items[0].subscriber_count, 14);
     assert.equal(enBody.items[1].subscriber_count, null);
     assert.ok(Array.isArray(enBody.writers) && enBody.writers.length === 1);
     assert.ok(enBody.writers.every((w) => w.language === "en"), "EN writers must strictly contain EN only");
+    assert.ok(
+      enBody.writers.every((w) => w.source_badge === null),
+      "Public GET /v1/feeds/directory must set source_badge: null on every writer"
+    );
+    assert.equal(enBody.writers[0].recent_posts_7d, 4);
     assert.deepEqual(enBody.starter_packs, [], "Starter Packs are retired and must always return [] for D6 wire compatibility");
     assert.ok(STARTER_PACK_ACCENT_TOKENS.length > 0);
 
@@ -407,9 +416,12 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     const zhBody = await zhResp.json();
     assert.equal(zhBody.items.length, 3);
     assert.ok(zhBody.items.every((i) => i.language === "zh-Hans"));
+    assert.ok(zhBody.items.every((i) => i.source_badge === null), "zh-Hans items must strip internal source_badge");
+    assert.equal(zhBody.items[0].recent_posts_7d, 3);
     assert.equal(zhBody.items.some((i) => i.id === "zh-unranked-dump" || i.id === "zh-rsshub-1"), false);
     assert.equal(zhBody.items[0].icon_url, "https://cdn.zhsys-pub.example/avatar.png");
     assert.ok(zhBody.writers.every((w) => w.language === "zh-Hans"));
+    assert.ok(zhBody.writers.every((w) => w.source_badge === null), "zh-Hans writers must strip internal source_badge");
     assert.equal(zhBody.writers[0].id, "zh-eng-1");
     assert.deepEqual(zhBody.starter_packs, []);
 
@@ -430,6 +442,8 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     const jaAiBody = await jaAiResp.json();
     assert.equal(jaAiBody.items.length, 1);
     assert.equal(jaAiBody.items[0].id, "ja-hatena-1");
+    assert.equal(jaAiBody.items[0].source_badge, null, "JA items must never leak Hatena IT badge");
+    assert.equal(jaAiBody.items[0].recent_posts_7d, 12);
 
     // 3. Explicit legacy alias category=trending matches category=popular identically
     assert.equal(normalizeCategorySlug("trending"), "popular");
@@ -491,7 +505,7 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     const body = await resp.json();
     assert.equal(body.items.length, 1);
     assert.equal(body.items[0].title, "Cold Bootstrap Podcast");
-    assert.equal(body.items[0].source_badge, "Apple Podcasts #1");
+    assert.equal(body.items[0].source_badge, null, "Cold bootstrap responses must also strip internal source_badge");
     assert.ok(waitUntilPromises.length >= 1, "Cold bootstrap must persist R2 snapshot via ctx.waitUntil");
     await Promise.all(waitUntilPromises);
     assert.ok(bucket.store.has(DIRECTORY_LIVE_SNAPSHOT_R2_KEY));
@@ -688,6 +702,7 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     const refreshBody = await refreshResp.json();
     assert.equal(refreshBody.ok, true);
     assert.equal(refreshBody.item_count, 1);
+    assert.equal(refreshBody.search_index_count, 0);
 
     // Fair ranking verification: Apple Podcasts #1 gets featured_rank 1 (NOT old 6 + chartRank = 7!)
     const pods = await fetchAppleTopPodcasts({}, ["us"], async (input) => {
@@ -735,11 +750,30 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
         "cached-site.example.org": "https://cached-site.example.org/feed.xml",
       },
     };
+    const searchIndexFixture = {
+      schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+      generated_at: "2026-12-20T00:00:00.000Z",
+      items: [
+        {
+          id: "reg-cached-site",
+          title: "Cached Site Weekly",
+          subtitle: "Curated registry metadata",
+          feed_url: "https://cached-site.example.org/feed.xml",
+          site_url: "https://cached-site.example.org",
+          site_domain: "cached-site.example.org",
+          language: "en",
+          categories: ["engineering"],
+          source_kind: "feed",
+          transport: "direct_rss",
+        },
+      ],
+    };
 
     const getCounts = new Map();
     const baseBucket = createMemoryR2([
       [DIRECTORY_LIVE_SNAPSHOT_R2_KEY, snapshot],
       [DIRECTORY_DOMAIN_INDEX_R2_KEY, domainIndexFixture],
+      [DIRECTORY_SEARCH_INDEX_R2_KEY, searchIndexFixture],
     ]);
     const trackedBucket = {
       store: baseBucket.store,
@@ -787,6 +821,7 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     assert.equal(res1.status, 200);
     assert.equal(getCounts.get(DIRECTORY_LIVE_SNAPSHOT_R2_KEY), 1, "resolve must reuse L1 cached v2.json");
     assert.equal(getCounts.get(DIRECTORY_DOMAIN_INDEX_R2_KEY), 1);
+    assert.equal(getCounts.get(DIRECTORY_SEARCH_INDEX_R2_KEY), 1);
 
     const res2 = await handleFeedResolvePost(
       new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
@@ -799,6 +834,7 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     );
     assert.equal(res2.status, 200);
     assert.equal(getCounts.get(DIRECTORY_DOMAIN_INDEX_R2_KEY), 1, "2nd resolve within 90s must hit L1 domain index cache");
+    assert.equal(getCounts.get(DIRECTORY_SEARCH_INDEX_R2_KEY), 1, "2nd resolve within 90s must hit L1 search index cache");
 
     // After 90s TTL expiry, next request re-reads R2 cleanly
     const r3 = await handleFeedDirectoryGet(
@@ -1173,6 +1209,401 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     );
     assert.equal(streamCancelled, true, "Oversized upstream stream must be cancelled at 1 MiB cap");
     assert.ok(chunksPulled <= 12, `Must stop reading near 1 MiB cap, pulled ${chunksPulled} chunks`);
+  });
+
+  it("POST /v1/feeds/resolve integrates multi-language v2-search-index.json + RSSHub Radar keyword search while bounding & deduplicating candidates", async () => {
+    const snapshot = makeLiveSnapshotFixture();
+    const searchIndexFixture = {
+      schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+      generated_at: "2026-12-22T00:00:00.000Z",
+      items: [
+        {
+          id: "reg-sspai-main",
+          title: "少数派",
+          subtitle: "高效工作，品质生活",
+          feed_url: "https://sspai.com/feed",
+          site_url: "https://sspai.com",
+          site_domain: "sspai.com",
+          language: "zh-Hans",
+          categories: ["ai-tech", "design"],
+          source_kind: "feed",
+          transport: "direct_rss",
+        },
+        {
+          id: "reg-sspai-note",
+          title: "数字效率周刊",
+          subtitle: "每周精选来自少数派与社区的工具技巧",
+          feed_url: "https://eff-weekly.example.org/rss.xml",
+          site_url: "https://eff-weekly.example.org",
+          site_domain: "eff-weekly.example.org",
+          language: "zh-Hans",
+          categories: ["ai-tech"],
+          source_kind: "feed",
+          transport: "direct_rss",
+        },
+        {
+          id: "reg-dirty-title",
+          title: "https://sspai.com/dirty-feed",
+          subtitle: "Dirty raw URL title must be skipped",
+          feed_url: "https://sspai.com/dirty-feed",
+          site_url: "https://sspai.com",
+          site_domain: "sspai.com",
+          language: "zh-Hans",
+          categories: [],
+          source_kind: "feed",
+          transport: "direct_rss",
+        },
+        {
+          id: "reg-unsafe-ssrf",
+          title: "少数派内部测试",
+          subtitle: "Loopback feed must be skipped",
+          feed_url: "http://127.0.0.1:9000/sspai.xml",
+          site_url: "http://127.0.0.1:9000",
+          site_domain: "127.0.0.1",
+          language: "zh-Hans",
+          categories: [],
+          source_kind: "feed",
+          transport: "direct_rss",
+        },
+        {
+          id: "reg-multi-token-en",
+          title: "Distributed Systems Digest",
+          subtitle: "Weekly essays on storage and consensus",
+          feed_url: "https://dist-digest.example.org/atom.xml",
+          site_url: "https://dist-digest.example.org",
+          site_domain: "dist-digest.example.org",
+          language: "en",
+          categories: ["engineering"],
+          source_kind: "feed",
+          transport: "direct_rss",
+        },
+        {
+          id: "reg-multi-token-fr",
+          title: "Distributed Systems Digest",
+          subtitle: "Notes francophones sur les systèmes distribués",
+          feed_url: "https://dist-digest.example.fr/atom.xml",
+          site_url: "https://dist-digest.example.fr",
+          site_domain: "dist-digest.example.fr",
+          language: "fr",
+          categories: ["engineering"],
+          source_kind: "feed",
+          transport: "direct_rss",
+        },
+      ],
+    };
+    const domainIndexFixture = {
+      schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+      generated_at: "2026-12-22T00:00:00.000Z",
+      domains: {
+        "sspai.com": "https://sspai.com/feed",
+        "sspai-mirror.example.org": "https://sspai-mirror.example.org/feed.xml",
+      },
+    };
+    const radarCacheFixture = {
+      base_url: RSSHUB_CONTAINER_CACHE_SOURCE,
+      cached_at: Date.now(),
+      rules: {
+        "sspai.com": {
+          _name: "少数派",
+          ".": [
+            { title: "首页", source: ["/"], target: "/sspai/index" },
+            { title: "Matrix", source: ["/matrix"], target: "/sspai/matrix" },
+            { title: "作者动态", source: ["/u/:id/updates"], target: "/sspai/author/:id" },
+          ],
+        },
+      },
+    };
+
+    const bucket = createMemoryR2([
+      [DIRECTORY_LIVE_SNAPSHOT_R2_KEY, snapshot],
+      [DIRECTORY_SEARCH_INDEX_R2_KEY, searchIndexFixture],
+      [DIRECTORY_DOMAIN_INDEX_R2_KEY, domainIndexFixture],
+      [RADAR_CACHE_R2_KEY, radarCacheFixture],
+    ]);
+    const fakeContainer = {
+      idFromName: () => ({}),
+      get: () => ({ fetch: async () => new Response("unused", { status: 404 }) }),
+    };
+
+    // 1. CJK keyword "少数派" with RSSHub enabled -> returns searchIndex match + static Radar routes, excludes parameterized /sspai/author/:id
+    const cjkResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "少数派", langs: ["zh-Hans"] }),
+      }),
+      { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: fakeContainer }
+    );
+    assert.equal(cjkResp.status, 200);
+    const cjkData = await cjkResp.json();
+    assert.equal(cjkData.query_kind, "keyword");
+    assert.equal(cjkData.candidates[0]?.feed_url, "https://sspai.com/feed");
+    assert.equal(cjkData.candidates[0]?.title, "少数派");
+    assert.equal(cjkData.candidates[0]?.discovered_via, "directory_registry");
+    assert.ok(
+      cjkData.candidates.some(
+        (c) => c.feed_url === "rsshub://sspai/index" && c.discovered_via === "rsshub_radar"
+      ),
+      "Must include static Radar route rsshub://sspai/index"
+    );
+    assert.ok(
+      cjkData.candidates.some(
+        (c) => c.feed_url === "rsshub://sspai/matrix" && c.discovered_via === "rsshub_radar"
+      ),
+      "Must include static Radar route rsshub://sspai/matrix"
+    );
+    assert.equal(
+      cjkData.candidates.some((c) => c.feed_url.includes("/author/")),
+      false,
+      "Parameterized Radar route /sspai/author/:id must be excluded"
+    );
+    assert.equal(
+      cjkData.candidates.some((c) => c.id === "reg-dirty-title" || c.id === "reg-unsafe-ssrf"),
+      false,
+      "Dirty titles and unsafe loopback URLs must be skipped"
+    );
+
+    // 2. Latin keyword "sspai" with RSSHub enabled -> returns https://sspai.com/feed with real title "少数派" (NOT bare domain) + static Radar routes
+    const latinResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "sspai", langs: ["en"] }),
+      }),
+      { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: fakeContainer }
+    );
+    assert.equal(latinResp.status, 200);
+    const latinData = await latinResp.json();
+    assert.equal(latinData.query_kind, "keyword");
+    const sspaiMatches = latinData.candidates.filter((c) => c.feed_url === "https://sspai.com/feed");
+    assert.equal(sspaiMatches.length, 1, "Canonical feed URL must be deduplicated across searchIndex and domainIndex");
+    assert.equal(sspaiMatches[0].title, "少数派", "Must return clean title '少数派' rather than bare domain 'sspai.com'");
+    assert.equal(sspaiMatches[0].discovered_via, "directory_registry");
+    assert.ok(
+      latinData.candidates.some(
+        (c) => c.feed_url === "rsshub://sspai/index" && c.discovered_via === "rsshub_radar"
+      )
+    );
+    assert.ok(
+      latinData.candidates.some(
+        (c) => c.feed_url === "rsshub://sspai/matrix" && c.discovered_via === "rsshub_radar"
+      )
+    );
+    assert.ok(
+      latinData.candidates.some(
+        (c) => c.feed_url === "https://sspai-mirror.example.org/feed.xml" && c.discovered_via === "domain_index"
+      ),
+      "Distinct domainIndex fallback entry must still be returned"
+    );
+
+    // 3. URL/domain lookup "sspai.com" hits v2-search-index.json BEFORE v2-domain-index.json for clean title & subtitle
+    const domainResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "sspai.com" }),
+      }),
+      { CONTENT_BUCKET: bucket },
+      { fetchImpl: async () => new Response("Not Found", { status: 404 }) }
+    );
+    assert.equal(domainResp.status, 200);
+    const domainData = await domainResp.json();
+    assert.equal(domainData.query_kind, "url");
+    assert.equal(domainData.candidates[0]?.feed_url, "https://sspai.com/feed");
+    assert.equal(domainData.candidates[0]?.title, "少数派");
+    assert.equal(domainData.candidates[0]?.subtitle, "高效工作，品质生活");
+    assert.equal(domainData.candidates[0]?.discovered_via, "directory_registry");
+    assert.equal(
+      domainData.candidates.filter((c) => c.feed_url === "https://sspai.com/feed").length,
+      1,
+      "URL lookup must not emit duplicate bare-domain candidate from domainIndex"
+    );
+
+    // 4. When rsshubEnabled is false (no RSSHUB_BASE_URL & no RSSHUB_CONTAINER), "少数派" skips Radar cleanly and still returns https://sspai.com/feed
+    const noRssHubResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "少数派", langs: ["zh-Hans"] }),
+      }),
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(noRssHubResp.status, 200);
+    const noRssHubData = await noRssHubResp.json();
+    assert.ok(
+      noRssHubData.candidates.some(
+        (c) =>
+          c.feed_url === "https://sspai.com/feed" &&
+          c.title === "少数派" &&
+          c.discovered_via === "directory_registry"
+      )
+    );
+    assert.equal(
+      noRssHubData.candidates.some((c) => c.discovered_via === "rsshub_radar"),
+      false,
+      "Radar rules must be skipped when RSSHub transport is disabled"
+    );
+
+    // 5. Multi-token whitespace query ranks preferred language ahead of other languages
+    const multiTokResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "distributed consensus", langs: ["en"] }),
+      }),
+      { CONTENT_BUCKET: bucket }
+    );
+    const multiTokData = await multiTokResp.json();
+    assert.equal(multiTokData.candidates[0]?.id, "reg-multi-token-en");
+
+    const langPrefResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "Distributed Systems Digest", langs: ["fr", "en"] }),
+      }),
+      { CONTENT_BUCKET: bucket }
+    );
+    const langPrefData = await langPrefResp.json();
+    assert.deepEqual(
+      langPrefData.candidates.map((c) => c.id),
+      ["reg-multi-token-fr", "reg-multi-token-en"]
+    );
+
+    // 6. Total keyword candidates remain strictly bounded at <= 30 even with large searchIndex + Radar + domainIndex
+    const largeSearchIndex = {
+      schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+      generated_at: "2026-12-22T00:00:00.000Z",
+      items: Array.from({ length: 45 }, (_, idx) => ({
+        id: `reg-bulk-${idx}`,
+        title: `少数派 Bulk ${idx}`,
+        subtitle: "Bulk entry",
+        feed_url: `https://bulk-${idx}.example.org/feed.xml`,
+        site_url: `https://bulk-${idx}.example.org`,
+        site_domain: `bulk-${idx}.example.org`,
+        language: "zh-Hans",
+        categories: ["ai-tech"],
+        source_kind: "feed",
+        transport: "direct_rss",
+      })),
+    };
+    const bulkBucket = createMemoryR2([
+      [DIRECTORY_LIVE_SNAPSHOT_R2_KEY, snapshot],
+      [DIRECTORY_SEARCH_INDEX_R2_KEY, largeSearchIndex],
+      [DIRECTORY_DOMAIN_INDEX_R2_KEY, domainIndexFixture],
+      [RADAR_CACHE_R2_KEY, radarCacheFixture],
+    ]);
+    const boundedResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "少数派", langs: ["zh-Hans"] }),
+      }),
+      { CONTENT_BUCKET: bulkBucket, RSSHUB_CONTAINER: fakeContainer }
+    );
+    const boundedData = await boundedResp.json();
+    assert.equal(boundedData.candidates.length, 30, "Keyword candidates must stay bounded at <= 30");
+    assert.ok(
+      boundedData.candidates.some((c) => c.feed_url === "rsshub://sspai/index"),
+      "High-volume searchIndex matches must not starve static Radar routes"
+    );
+  });
+
+  it("POST /v1/feeds/directory/refresh populates v2-search-index.json in R2, reports search_index_count, and keeps unranked registries out of GET /v1/feeds/directory", async () => {
+    const bucket = createMemoryR2();
+    const mockFetch = async (input) => {
+      const u = String(input);
+      if (u.includes("rss.applemarketingtools.com/api/v2/us/podcasts/top/50/podcasts.json")) {
+        return Response.json({
+          feed: {
+            results: [
+              {
+                id: "515",
+                name: "Refresh Chart Podcast",
+                artistName: "Host",
+                url: "https://podcasts.apple.com/us/podcast/refresh/id515",
+              },
+            ],
+          },
+        });
+      }
+      if (u.includes("itunes.apple.com/lookup") && u.includes("country=us")) {
+        return Response.json({
+          results: [
+            {
+              collectionId: 515,
+              collectionName: "Refresh Chart Podcast",
+              artistName: "Host",
+              feedUrl: "https://feeds.example.org/refresh-chart.xml",
+            },
+          ],
+        });
+      }
+      if (u.includes("timqian/chinese-independent-blogs")) {
+        return new Response(
+          "Introduction, Address, RSS feed, tags\n少数派, https://sspai.com, https://sspai.com/feed, Tech\n",
+          { status: 200, headers: { "Content-Type": "text/csv; charset=utf-8" } }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const refreshResp = await handleFeedDirectoryRefreshPost(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "full", probe_batch_size: 0 }),
+      }),
+      { CONTENT_BUCKET: bucket },
+      { fetchImpl: mockFetch, now: new Date("2026-12-22T02:00:00.000Z") }
+    );
+    assert.equal(refreshResp.status, 200);
+    const refreshBody = await refreshResp.json();
+    assert.equal(refreshBody.ok, true);
+    assert.ok(refreshBody.item_count >= 1);
+    assert.equal(refreshBody.search_index_count, 1);
+    assert.ok(bucket.store.has(DIRECTORY_SEARCH_INDEX_R2_KEY), "refresh must persist v2-search-index.json in R2");
+
+    const storedSearchIndex = JSON.parse(bucket.store.get(DIRECTORY_SEARCH_INDEX_R2_KEY));
+    assert.equal(storedSearchIndex.items.length, 1);
+    assert.equal(storedSearchIndex.items[0].title, "少数派");
+    assert.equal(storedSearchIndex.items[0].feed_url, "https://sspai.com/feed");
+
+    // GET /v1/feeds/directory excludes unranked registry item AND hides internal source_badge
+    const dirResp = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory"),
+      { CONTENT_BUCKET: bucket },
+      { now: new Date("2026-12-22T02:00:10.000Z") }
+    );
+    assert.equal(dirResp.status, 200);
+    const dirBody = await dirResp.json();
+    assert.equal(
+      dirBody.items.some((i) => i.feed_url === "https://sspai.com/feed"),
+      false,
+      "Unranked registry entry must stay excluded from GET /v1/feeds/directory items"
+    );
+    assert.equal(
+      dirBody.writers.some((w) => w.feed_url === "https://sspai.com/feed"),
+      false,
+      "Unranked registry entry must stay excluded from GET /v1/feeds/directory writers"
+    );
+    assert.ok(dirBody.items.every((i) => i.source_badge === null));
+
+    // POST /v1/feeds/resolve immediately serves it from the warm L1 searchIndex cache
+    const resolveResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "少数派", langs: ["zh-Hans"] }),
+      }),
+      { CONTENT_BUCKET: bucket },
+      { now: new Date("2026-12-22T02:00:10.000Z") }
+    );
+    assert.equal(resolveResp.status, 200);
+    const resolveBody = await resolveResp.json();
+    assert.equal(resolveBody.candidates[0]?.feed_url, "https://sspai.com/feed");
+    assert.equal(resolveBody.candidates[0]?.title, "少数派");
+    assert.equal(resolveBody.candidates[0]?.discovered_via, "directory_registry");
   });
 });
 
