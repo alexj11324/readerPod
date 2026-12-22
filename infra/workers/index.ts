@@ -3218,7 +3218,7 @@ export async function computeTranslationCacheKeys(params: {
       : await computeTranslationContextDigest(params.articleTitle, params.articleContext);
 
   const v2Hash = await sha256Hex(
-    `${contentFormat}|${promptVersion}|${model}|${params.targetLang}|${contextDigest}|${normalizedText}`
+    `${contentFormat}|${promptVersion}|${model}|${params.targetLang}|none|${normalizedText}`
   );
   const v1Hash = await sha256Hex(`${params.targetLang}\n${normalizedText}`);
 
@@ -3380,21 +3380,30 @@ function persistVerifiedBlockToR2(params: {
 }): Promise<void> | null {
   const { bucket, ctx, r2Key, translatedText, targetLang, contentFormat, providerModel } = params;
   if (!bucket || !r2Key) return null;
-  return scheduleR2Write(
-    ctx,
-    bucket.put(
-      r2Key,
-      JSON.stringify({
-        translated_text: translatedText,
-        target_lang: targetLang,
-        content_format: contentFormat,
-        prompt_version: TRANSLATION_PROMPT_VERSION,
-        provider_model: providerModel,
-        cached_at: new Date().toISOString(),
-      }),
-      { httpMetadata: { contentType: "application/json; charset=utf-8" } }
-    )
-  );
+  const payload = JSON.stringify({
+    translated_text: translatedText,
+    target_lang: targetLang,
+    content_format: contentFormat,
+    prompt_version: TRANSLATION_PROMPT_VERSION,
+    provider_model: providerModel,
+    cached_at: new Date().toISOString(),
+  });
+  const options = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
+  const writePromise = (async (): Promise<void> => {
+    try {
+      await bucket.put(r2Key, payload, options);
+    } catch {
+      try {
+        await bucket.put(r2Key, payload, options);
+      } catch {
+        // Best-effort cache write; never fail a validated user translation response.
+      }
+    }
+  })();
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(writePromise);
+  }
+  return writePromise;
 }
 
 interface TranslationCachePlan {
@@ -3870,6 +3879,7 @@ export async function handleLiveBlockTranslationStream(
         }
       };
 
+      const pendingR2Writes: Promise<unknown>[] = [];
       try {
         let cacheHits = 0;
         const verified = plan.verified;
@@ -3980,7 +3990,6 @@ export async function handleLiveBlockTranslationStream(
         );
 
         const cacheMisses = pendingMissBlocks.length;
-        const pendingR2Writes: Promise<unknown>[] = [];
 
         const commitAndPersistBlock = (
           block: TranslationBlockInput,
@@ -4201,7 +4210,7 @@ export async function handleLiveBlockTranslationStream(
           );
 
           if (pendingR2Writes.length > 0) {
-            await Promise.all(pendingR2Writes);
+            await Promise.allSettled(pendingR2Writes);
           }
         }
 
@@ -4237,6 +4246,9 @@ export async function handleLiveBlockTranslationStream(
       } finally {
         if (closed && !upstreamAbort.signal.aborted) {
           upstreamAbort.abort();
+        }
+        if (pendingR2Writes.length > 0) {
+          await Promise.allSettled(pendingR2Writes);
         }
         finalizeStreamQuota(false, 0);
         releaseRemainingOwnedInFlight(plan.ownedInFlight);
@@ -4374,7 +4386,7 @@ export async function handleLiveBlockTranslation(
     let cacheHits = plan.r2HitLocators.length;
     const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
     let retriedCount = 0;
-
+    const pendingR2Writes: Promise<unknown>[] = [];
     try {
       // Wait for any single-flight coalesced blocks first (0 duplicate LLM calls!)
       if (plan.coalescedWaiters.length > 0) {
@@ -4409,7 +4421,6 @@ export async function handleLiveBlockTranslation(
       }
 
       const cacheMisses = pendingMissBlocks.length;
-      const pendingR2Writes: Promise<unknown>[] = [];
 
       // Enforce user quota ONLY when there are actual cache misses (0 quota & 0 RC calls on 100% cache hit).
       if (quotaContext && cacheMisses > 0) {
@@ -4534,7 +4545,7 @@ export async function handleLiveBlockTranslation(
         );
 
         if (pendingR2Writes.length > 0) {
-          await Promise.all(pendingR2Writes);
+          await Promise.allSettled(pendingR2Writes);
         }
       }
 
@@ -4579,6 +4590,9 @@ export async function handleLiveBlockTranslation(
         }
       );
     } finally {
+      if (pendingR2Writes.length > 0) {
+        await Promise.allSettled(pendingR2Writes);
+      }
       releaseRemainingOwnedInFlight(plan.ownedInFlight);
     }
   } catch (err) {
