@@ -14,8 +14,10 @@
  *   hardcoded static publication lists or unranked blog dumps.
  * - Strict content-language isolation: `GET /v1/feeds/directory?langs=...` returns ONLY items
  *   and writers matching the requested `langs` (with `starter_packs: []`).
- * - `POST /v1/feeds/resolve` resolves `rsshub://`, URLs/domains (live R2 snapshot + zero-HTTP
- *   `v2-domain-index.json` + protocol routes + Radar rules + direct HTTP probe), and keywords.
+ * - `POST /v1/feeds/resolve` resolves `rsshub://`, URLs/domains (live R2 snapshot + multi-language
+ *   `v2-search-index.json` + zero-HTTP `v2-domain-index.json` + protocol routes + Radar rules +
+ *   direct HTTP probe), and keywords (live snapshot + `v2-search-index.json` + static Radar rules
+ *   + `v2-domain-index.json`).
  */
 
 import {
@@ -35,6 +37,7 @@ import {
   DIRECTORY_REALTIME_REFRESH_MS,
   DIRECTORY_REGISTRY_CACHE_R2_KEY,
   DIRECTORY_REGISTRY_REFRESH_MS,
+  DIRECTORY_SEARCH_INDEX_R2_KEY,
   DIRECTORY_SYNC_LOCK_R2_KEY,
   DIRECTORY_SYNC_LOCK_TTL_MS,
   DISCOVER_AUTHORITY_TIMEOUT_MS,
@@ -69,6 +72,7 @@ import {
   parseLanguageFilter,
   readLiveDirectorySnapshot,
   readLiveDomainIndex,
+  readLiveSearchIndex,
   releaseDirectorySyncLock,
   sanitizeSafeHttpsIconUrl,
   syncLiveFeedDirectory,
@@ -87,12 +91,15 @@ import {
   type FetchLike,
   type FilterDirectoryItemsOptions,
   type LiveDirectorySnapshot,
+  type LiveSearchIndexEntry,
+  type LiveSearchIndexSnapshot,
   type LocalizedTextMap,
   type PlatformRouteBuilderDTO,
   type StarterPackRecipeConfig,
 } from "./directory-sync";
 import { discoverAlternateFeedUrlsFromHtml, resolveSafeRequestId } from "./feed-fetch";
 import { isSafePublicHttpUrl, parseCanonicalFeed, stripHtmlToPlainText } from "./feed-parser";
+import { searchRssHubRadarRules } from "./radar-search";
 import {
   READERPOD_FEED_UA,
   isRssHubUrl,
@@ -112,6 +119,7 @@ export {
   DIRECTORY_REALTIME_REFRESH_MS,
   DIRECTORY_REGISTRY_CACHE_R2_KEY,
   DIRECTORY_REGISTRY_REFRESH_MS,
+  DIRECTORY_SEARCH_INDEX_R2_KEY,
   DIRECTORY_SYNC_LOCK_R2_KEY,
   DIRECTORY_SYNC_LOCK_TTL_MS,
   DISCOVER_AUTHORITY_TIMEOUT_MS,
@@ -150,6 +158,8 @@ export {
   type FetchLike,
   type FilterDirectoryItemsOptions,
   type LiveDirectorySnapshot,
+  type LiveSearchIndexEntry,
+  type LiveSearchIndexSnapshot,
   type LocalizedTextMap,
   type PlatformRouteBuilderDTO,
   type StarterPackRecipeConfig,
@@ -185,10 +195,13 @@ const DEFAULT_DIRECTORY_LIMIT = 60;
 const MAX_DIRECTORY_LIMIT = 200;
 const RESOLVE_FETCH_TIMEOUT_MS = 8_000;
 const RESOLVE_MAX_HTML_BYTES = 1024 * 1024;
+const MAX_KEYWORD_CANDIDATES = 30;
+const MAX_RADAR_KEYWORD_CANDIDATES = 10;
 
 interface IsolateDirectoryCacheState {
   snapshot?: { value: LiveDirectorySnapshot; cachedAtMs: number };
   domainIndex?: { value: Map<string, string>; cachedAtMs: number };
+  searchIndex?: { value: LiveSearchIndexEntry[]; cachedAtMs: number };
   inFlightSwr: Promise<void> | null;
 }
 
@@ -276,6 +289,17 @@ function writeDomainIndexToIsolateCache(
   state.domainIndex = { value: domainIndex, cachedAtMs: nowMs };
 }
 
+function writeSearchIndexToIsolateCache(
+  env: FeedDirectoryEnv | undefined,
+  items: LiveSearchIndexEntry[],
+  nowMs: number
+): void {
+  if (items.length === 0) return;
+  const state = getIsolateCacheState(env);
+  if (!state) return;
+  state.searchIndex = { value: items, cachedAtMs: nowMs };
+}
+
 async function readCachedLiveDirectorySnapshot(
   env: FeedDirectoryEnv | undefined,
   nowMs: number
@@ -302,6 +326,21 @@ async function readCachedLiveDomainIndex(
   const fresh = await readLiveDomainIndex(env);
   if (fresh.size > 0 && state) {
     state.domainIndex = { value: fresh, cachedAtMs: nowMs };
+  }
+  return fresh;
+}
+
+async function readCachedLiveSearchIndex(
+  env: FeedDirectoryEnv | undefined,
+  nowMs: number
+): Promise<LiveSearchIndexEntry[]> {
+  const state = getIsolateCacheState(env);
+  if (state?.searchIndex && isCacheFresh(state.searchIndex.cachedAtMs, nowMs)) {
+    return state.searchIndex.value;
+  }
+  const fresh = await readLiveSearchIndex(env);
+  if (fresh.length > 0 && state) {
+    state.searchIndex = { value: fresh, cachedAtMs: nowMs };
   }
   return fresh;
 }
@@ -609,6 +648,7 @@ function scheduleBackgroundSwrRefresh(
           new Map(Object.entries(result.domainIndex.domains)),
           refreshedMs
         );
+        writeSearchIndexToIsolateCache(env, result.searchIndex.items, refreshedMs);
       }
     } catch (err) {
       console.warn(
@@ -736,6 +776,17 @@ export async function handleFeedDirectoryGet(
     queryLower
   );
 
+  // Strip internal ingestion/chart provenance badges from public responses while preserving
+  // D6 wire compatibility (`source_badge: null`) and user-facing metrics (`recent_posts_7d`).
+  const publicItems = filteredItems.map((item) => ({
+    ...item,
+    source_badge: null,
+  }));
+  const publicWriters = filteredWriters.map((writer) => ({
+    ...writer,
+    source_badge: null,
+  }));
+
   const payload: FeedDirectoryResponseDTO = {
     contract_version: FEED_DIRECTORY_CONTRACT_VERSION,
     capabilities: {
@@ -743,8 +794,8 @@ export async function handleFeedDirectoryGet(
     },
     available_languages: computeAvailableLanguages(allSnapshotItems),
     available_categories: computeAvailableCategories(langScopedForCategories),
-    items: filteredItems,
-    writers: filteredWriters,
+    items: publicItems,
+    writers: publicWriters,
     route_builders: builders,
     starter_packs: [],
     generated_at: snapshot.generated_at,
@@ -804,6 +855,7 @@ export async function handleFeedDirectoryRefreshPost(
       new Map(Object.entries(result.domainIndex.domains)),
       refreshedMs
     );
+    writeSearchIndexToIsolateCache(env, result.searchIndex.items, refreshedMs);
   }
 
   return Response.json(
@@ -815,6 +867,7 @@ export async function handleFeedDirectoryRefreshPost(
       writer_count: result.snapshot.writers.length,
       starter_pack_count: result.snapshot.starter_packs.length,
       domain_index_count: Object.keys(result.domainIndex.domains).length,
+      search_index_count: result.searchIndex.items.length,
       probed_count: result.probedCount,
       dropped_dead_count: result.droppedDeadCount,
       languages: computeAvailableLanguages(result.snapshot.items),
@@ -936,9 +989,170 @@ function directoryItemToCandidate(
   };
 }
 
+function searchIndexEntryToCandidate(
+  entry: LiveSearchIndexEntry,
+  discoveredVia: string
+): FeedResolveCandidateDTO {
+  const normalizedDomain = normalizeDomain(entry.site_domain);
+  const safeSiteUrl =
+    entry.site_url && isSafePublicHttpUrl(entry.site_url)
+      ? entry.site_url
+      : normalizedDomain
+        ? `https://${normalizedDomain}`
+        : "";
+  const subtitle =
+    typeof entry.subtitle === "string" && entry.subtitle.trim()
+      ? entry.subtitle.trim()
+      : entry.feed_url;
+  return {
+    id: entry.id,
+    title: entry.title,
+    subtitle,
+    feed_url: entry.feed_url,
+    fallback_feed_url: null,
+    site_url: safeSiteUrl,
+    site_domain: normalizedDomain || entry.site_domain,
+    language: entry.language ?? null,
+    categories: Array.isArray(entry.categories) ? entry.categories : [],
+    source_kind: entry.source_kind ?? "feed",
+    transport: entry.transport ?? "direct_rss",
+    discovered_via: discoveredVia,
+  };
+}
+
+function scoreSearchIndexToken(
+  token: string,
+  titleLower: string,
+  subtitleLower: string,
+  domainLower: string,
+  domainStem: string,
+  feedUrlLower: string
+): number {
+  if (titleLower === token) return 4_500;
+  if (domainLower === token || domainStem === token) return 4_200;
+  if (titleLower.startsWith(token)) return 3_400;
+  if (domainLower.startsWith(token) || domainStem.startsWith(token)) return 3_200;
+  if (titleLower.includes(token)) return 2_400;
+  if (domainLower.includes(token)) return 2_100;
+  if (subtitleLower.includes(token)) return 1_400;
+  if (feedUrlLower.includes(token)) return 1_000;
+  return 0;
+}
+
+function searchLiveSearchIndex(
+  entries: readonly LiveSearchIndexEntry[],
+  rawInput: string,
+  langs: string[] | null,
+  limit: number
+): LiveSearchIndexEntry[] {
+  const normalizedQuery = rawInput.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!normalizedQuery || limit <= 0) return [];
+  const tokens = normalizedQuery.split(" ").filter(Boolean);
+  if (tokens.length === 0) return [];
+
+  const preferredLangOrder =
+    langs && langs.length > 0
+      ? new Map(langs.map((code, idx) => [normalizeLanguageCode(code).toLowerCase(), idx]))
+      : null;
+
+  interface ScoredSearchIndexEntry {
+    entry: LiveSearchIndexEntry;
+    score: number;
+    langOrder: number;
+  }
+
+  const scored: ScoredSearchIndexEntry[] = [];
+  for (const entry of entries) {
+    if (!entry || isDirtyDirectoryTitle(entry.title) || !isSafePublicHttpUrl(entry.feed_url)) {
+      continue;
+    }
+    const titleLower = entry.title.trim().toLowerCase();
+    const subtitleLower = (typeof entry.subtitle === "string" ? entry.subtitle : "").trim().toLowerCase();
+    const domainLower = normalizeDomain(entry.site_domain);
+    const domainStem = domainLower.split(".")[0] ?? "";
+    const feedUrlLower = entry.feed_url.toLowerCase();
+
+    let allMatch = true;
+    for (const token of tokens) {
+      if (
+        !titleLower.includes(token) &&
+        !subtitleLower.includes(token) &&
+        !domainLower.includes(token) &&
+        !feedUrlLower.includes(token)
+      ) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (!allMatch) continue;
+
+    let matchScore = 0;
+    if (titleLower === normalizedQuery) {
+      matchScore = 10_000;
+    } else if (domainLower === normalizedQuery || domainStem === normalizedQuery) {
+      matchScore = 9_000;
+    } else if (titleLower.startsWith(normalizedQuery)) {
+      matchScore = 7_500;
+    } else if (domainLower.startsWith(normalizedQuery) || domainStem.startsWith(normalizedQuery)) {
+      matchScore = 7_000;
+    } else if (titleLower.includes(normalizedQuery)) {
+      matchScore = 5_000;
+    } else if (domainLower.includes(normalizedQuery)) {
+      matchScore = 4_500;
+    } else if (subtitleLower.includes(normalizedQuery)) {
+      matchScore = 3_000;
+    } else if (feedUrlLower.includes(normalizedQuery)) {
+      matchScore = 2_000;
+    } else if (tokens.length > 1) {
+      let total = 0;
+      for (const token of tokens) {
+        total += scoreSearchIndexToken(
+          token,
+          titleLower,
+          subtitleLower,
+          domainLower,
+          domainStem,
+          feedUrlLower
+        );
+      }
+      matchScore = Math.round(total / tokens.length);
+    }
+
+    if (matchScore <= 0) continue;
+
+    let langBonus = 0;
+    let langOrder = Number.MAX_SAFE_INTEGER;
+    if (preferredLangOrder && entry.language) {
+      const entryLang = normalizeLanguageCode(entry.language).toLowerCase();
+      const idx = preferredLangOrder.get(entryLang);
+      if (idx !== undefined) {
+        langBonus = 1_500;
+        langOrder = idx;
+      }
+    }
+
+    scored.push({
+      entry,
+      score: matchScore + langBonus,
+      langOrder,
+    });
+  }
+
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      a.langOrder - b.langOrder ||
+      a.entry.title.length - b.entry.title.length ||
+      a.entry.id.localeCompare(b.entry.id)
+  );
+
+  return scored.slice(0, limit).map((item) => item.entry);
+}
+
 /**
  * `POST /v1/feeds/resolve` — Unified auto-classifying feed resolver (`rsshub://` | URL | keyword).
- * Searches strictly the live R2 snapshot (`v2.json`) and zero-HTTP `v2-domain-index.json`
+ * Searches the live R2 snapshot (`v2.json`), multi-language open-registry search index
+ * (`v2-search-index.json`), R2-cached Radar rules, and zero-HTTP `v2-domain-index.json`
  * (NEVER static hardcoded catalogs).
  */
 export async function handleFeedResolvePost(
@@ -982,9 +1196,10 @@ export async function handleFeedResolvePost(
   };
 
   const nowMs = (options?.now ?? new Date()).getTime();
-  const [liveSnapshot, domainIndex] = await Promise.all([
+  const [liveSnapshot, domainIndex, searchIndex] = await Promise.all([
     readCachedLiveDirectorySnapshot(env, nowMs),
     readCachedLiveDomainIndex(env, nowMs),
+    readCachedLiveSearchIndex(env, nowMs),
   ]);
 
   const liveSearchPool: FeedDirectoryItemDTO[] = [];
@@ -1075,12 +1290,23 @@ export async function handleFeedResolvePost(
     // 2a. Live R2 directory matches for the same domain
     for (const item of liveSearchPool) {
       const itemDomain = normalizeDomain(item.site_domain);
-      if (itemDomain === targetDomain || targetDomain.endsWith(`.${itemDomain}`)) {
+      if (itemDomain && (itemDomain === targetDomain || targetDomain.endsWith(`.${itemDomain}`))) {
         pushCandidate(directoryItemToCandidate(item, "directory_live"));
       }
     }
 
-    // 2b. Fast zero-HTTP lookup from `v2-domain-index.json` (`kagisearch/smallweb` + open registries)
+    // 2b. Dedicated multi-language search index (`v2-search-index.json`) for clean titles & subtitles
+    for (const entry of searchIndex) {
+      if (!entry || isDirtyDirectoryTitle(entry.title) || !isSafePublicHttpUrl(entry.feed_url)) {
+        continue;
+      }
+      const itemDomain = normalizeDomain(entry.site_domain);
+      if (itemDomain && (itemDomain === targetDomain || targetDomain.endsWith(`.${itemDomain}`))) {
+        pushCandidate(searchIndexEntryToCandidate(entry, "directory_registry"));
+      }
+    }
+
+    // 2c. Fast zero-HTTP lookup from `v2-domain-index.json` (`kagisearch/smallweb` + open registries)
     const indexedFeedUrl = lookupDomainInIndex(domainIndex, targetDomain);
     if (indexedFeedUrl && isSafePublicHttpUrl(indexedFeedUrl)) {
       pushCandidate({
@@ -1228,9 +1454,12 @@ export async function handleFeedResolvePost(
     });
   }
 
-  // 3. Keyword search across live R2 snapshot (`items` + `writers`) + `v2-domain-index.json` + platform route builders
+  // 3. Keyword search across live R2 snapshot (`items` + `writers`) + multi-language search index
+  //    (`v2-search-index.json`) + static RSSHub Radar rules + `v2-domain-index.json` + route builders
   const queryLower = rawInput.toLowerCase();
   const langSet = langs ? new Set(langs.map((l) => l.toLowerCase())) : null;
+
+  // 3a. Live authoritative directory matches (`discovered_via: "directory_live"`)
   const matchedAll = liveSearchPool.filter((item) => matchesSearchQuery(item, queryLower));
 
   const preferredLangMatches = langSet
@@ -1246,17 +1475,68 @@ export async function handleFeedResolvePost(
       )
     : [];
 
-  for (const item of [...preferredLangMatches, ...otherLangMatches].slice(0, 30)) {
+  for (const item of [...preferredLangMatches, ...otherLangMatches]) {
+    if (candidates.length >= MAX_KEYWORD_CANDIDATES) break;
     pushCandidate(directoryItemToCandidate(item, "directory_live"));
   }
 
-  // Also match domain index entries when keyword has >= 3 chars (bounded scan)
-  if (queryLower.length >= 3 && candidates.length < 30 && domainIndex.size > 0) {
+  // Load R2-cached Radar static keyword matches when RSSHub transport is enabled
+  let radarKeywordCandidates: FeedResolveCandidateDTO[] = [];
+  if (rsshubEnabled && candidates.length < MAX_KEYWORD_CANDIDATES) {
+    try {
+      const rules = await loadRssHubRadarRules(env);
+      if (rules) {
+        radarKeywordCandidates = searchRssHubRadarRules(rules, rawInput, {
+          limit: MAX_RADAR_KEYWORD_CANDIDATES,
+        }).filter((candidate) => {
+          const key = canonicalFeedKey(candidate.feed_url);
+          return Boolean(key && !seenFeedUrls.has(key));
+        });
+      }
+    } catch {
+      // Non-fatal: continue with registry + domain index results
+    }
+  }
+
+  // 3b. Multi-language search index (`v2-search-index.json`, `discovered_via: "directory_registry"`)
+  if (candidates.length < MAX_KEYWORD_CANDIDATES && searchIndex.length > 0) {
+    const reservedForRadar = Math.min(radarKeywordCandidates.length, MAX_RADAR_KEYWORD_CANDIDATES);
+    const registryBudget = Math.max(0, MAX_KEYWORD_CANDIDATES - candidates.length - reservedForRadar);
+    const matchedRegistryEntries = searchLiveSearchIndex(
+      searchIndex,
+      rawInput,
+      langs,
+      MAX_KEYWORD_CANDIDATES
+    );
+    let addedFromRegistry = 0;
+    for (const entry of matchedRegistryEntries) {
+      if (candidates.length >= MAX_KEYWORD_CANDIDATES || addedFromRegistry >= registryBudget) {
+        break;
+      }
+      const beforeCount = candidates.length;
+      pushCandidate(searchIndexEntryToCandidate(entry, "directory_registry"));
+      if (candidates.length > beforeCount) {
+        addedFromRegistry += 1;
+      }
+    }
+  }
+
+  // 3c. Static RSSHub Radar routes (`discovered_via: "rsshub_radar"`)
+  if (radarKeywordCandidates.length > 0 && candidates.length < MAX_KEYWORD_CANDIDATES) {
+    for (const radarCandidate of radarKeywordCandidates) {
+      if (candidates.length >= MAX_KEYWORD_CANDIDATES) break;
+      pushCandidate(radarCandidate);
+    }
+  }
+
+  // 3d. Domain index substring fallback (`v2-domain-index.json`, `discovered_via: "domain_index"`)
+  if (queryLower.length >= 3 && candidates.length < MAX_KEYWORD_CANDIDATES && domainIndex.size > 0) {
     let addedFromIndex = 0;
     for (const [host, feedUrl] of domainIndex.entries()) {
-      if (candidates.length >= 30 || addedFromIndex >= 10) break;
+      if (candidates.length >= MAX_KEYWORD_CANDIDATES || addedFromIndex >= 10) break;
       if (!host.includes(queryLower)) continue;
       if (!isSafePublicHttpUrl(feedUrl)) continue;
+      const beforeCount = candidates.length;
       pushCandidate({
         id: `domain-idx-${host.replace(/[^a-z0-9]+/gi, "-")}`,
         title: host,
@@ -1271,7 +1551,9 @@ export async function handleFeedResolvePost(
         transport: "direct_rss",
         discovered_via: "domain_index",
       });
-      addedFromIndex += 1;
+      if (candidates.length > beforeCount) {
+        addedFromIndex += 1;
+      }
     }
   }
 
