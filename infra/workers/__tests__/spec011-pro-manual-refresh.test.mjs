@@ -16,7 +16,9 @@ import {
 } from "../product-access.ts";
 import {
   DEFAULT_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS,
+  EXISTING_TRIAL_STATUS_PATH,
   FEED_REFRESH_COOLDOWN_ACQUIRE_PATH,
+  FEED_REFRESH_COOLDOWN_RELEASE_PATH,
   MAX_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS,
   MIN_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS,
   UserQuotaLedgerDO,
@@ -110,13 +112,26 @@ function createSqliteQuotaNamespace(t, options = {}) {
         async fetch(input, init) {
           const req = input instanceof Request ? input : new Request(input, init);
           const url = new URL(req.url);
-          requests.push({ name, pathname: url.pathname });
+          const rawBody = req.method === "POST" ? await req.text() : undefined;
+          let parsedBody;
+          if (rawBody !== undefined) {
+            try {
+              parsedBody = JSON.parse(rawBody);
+            } catch {
+              parsedBody = undefined;
+            }
+          }
+          requests.push({ name, pathname: url.pathname, body: parsedBody });
+          const forwardReq =
+            rawBody !== undefined
+              ? new Request(req.url, { method: req.method, headers: req.headers, body: rawBody })
+              : req;
           if (typeof options.intercept === "function") {
-            const intercepted = await options.intercept(name, url.pathname, req);
+            const intercepted = await options.intercept(name, url.pathname, forwardReq);
             if (intercepted) return intercepted;
           }
           const { doInstance } = getInstance(name);
-          return doInstance.fetch(req);
+          return doInstance.fetch(forwardReq);
         },
       };
     },
@@ -356,13 +371,42 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
     );
   });
 
-  it("fails closed with 404 FEATURE_DISABLED and ZERO DO/Django/queue calls when flag is disabled (default false)", async (t) => {
+  it("fails closed with 401 for unauth (/v1 and //v1) and held accounts even when flag is disabled, and returns 404 FEATURE_DISABLED for admitted owners with 0 DO/subscriptions/queue calls", async (t) => {
     const { baseEnv, doHarness, djangoCalls, queueMessages, rcCalls, sendRefresh } =
       setupPhase4Fixture(t);
 
-    // 1. Default omitted env var -> disabled
     const envDefault = { ...baseEnv };
     delete envDefault.PRO_MANUAL_FEED_REFRESH_ENABLED;
+    const envFalse = { ...baseEnv, PRO_MANUAL_FEED_REFRESH_ENABLED: "false" };
+
+    // 1. Unauthenticated /v1/... with flag disabled -> 401 fail-closed (0 Django/DO/RC/queue calls)
+    const unauthDefault = await sendRefresh(SUB_A_SHARED, null, envDefault);
+    assert.equal(unauthDefault.status, 401);
+    assert.equal(unauthDefault.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(unauthDefault.headers.get("Vary"), "Authorization");
+
+    // 2. Unauthenticated //v1/... (double leading slash) with flag disabled -> 401 fail-closed (never Ploy, never 404)
+    const doubleSlashUnauth = await worker.fetch(
+      new Request(`https://api.getreaderpod.app//v1/feeds/subscriptions/${SUB_A_SHARED}/refresh`, {
+        method: "POST",
+      }),
+      envDefault,
+      { waitUntil() {} }
+    );
+    assert.equal(doubleSlashUnauth.status, 401);
+    assert.equal(doubleSlashUnauth.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(doubleSlashUnauth.headers.get("Vary"), "Authorization");
+    assert.equal(djangoCalls.length, 0);
+
+    // 3. Held account with flag disabled -> 401 via checkExistingProductOwner (0 subscriptions/DO/RC/queue calls)
+    const heldDisabled = await sendRefresh(SUB_A_SHARED, HELD_USER, envFalse);
+    assert.equal(heldDisabled.status, 401);
+    assert.deepEqual(
+      djangoCalls.map((c) => c.pathname),
+      [OWNER_SESSION_PATH]
+    );
+
+    // 4. Admitted active owner with default omitted flag -> 404 FEATURE_DISABLED
     const respDefault = await sendRefresh(SUB_A_SHARED, PRO_USER_A, envDefault);
     assert.equal(respDefault.status, 404);
     assert.equal(respDefault.headers.get("Cache-Control"), "private, no-store");
@@ -372,11 +416,8 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
       message: "Manual source refresh is currently disabled.",
     });
 
-    // 2. Explicit "false" -> disabled
-    const respFalse = await sendRefresh(SUB_A_SHARED, PRO_USER_A, {
-      ...baseEnv,
-      PRO_MANUAL_FEED_REFRESH_ENABLED: "false",
-    });
+    // 5. Admitted active owner with explicit "false" -> 404 FEATURE_DISABLED
+    const respFalse = await sendRefresh(SUB_A_SHARED, PRO_USER_A, envFalse);
     assert.equal(respFalse.status, 404);
     assert.deepEqual(await respFalse.json(), {
       code: "FEATURE_DISABLED",
@@ -384,7 +425,11 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
     });
 
     assert.equal(doHarness.requests.length, 0, "Disabled flag must make 0 DO calls");
-    assert.equal(djangoCalls.length, 0, "Disabled flag must make 0 Django calls");
+    assert.equal(
+      djangoCalls.some((c) => c.pathname !== OWNER_SESSION_PATH),
+      false,
+      "Disabled flag must never query Django subscriptions or feature routes"
+    );
     assert.equal(queueMessages.length, 0, "Disabled flag must enqueue 0 RSS_QUEUE messages");
     assert.equal(rcCalls.length, 0, "Disabled flag must make 0 RevenueCat calls");
   });
@@ -526,7 +571,14 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
     assert.ok(queueMessages[0].message.idempotencyKey.startsWith(`manual-refresh-${FEED_SOURCE_SHARED}-`));
     assert.equal(queueMessages[0].opts?.contentType, "json");
 
-    // Verify feed-scoped DO key & SQLite row + transactionSync usage
+    // Verify feed-scoped DO key, single-DO clock ownership (production omits now_ms), & SQLite row + transactionSync usage
+    const acquireReq = doHarness.requests.find((r) => r.pathname === FEED_REFRESH_COOLDOWN_ACQUIRE_PATH);
+    assert.ok(acquireReq, "Expected cooldown acquire request");
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(acquireReq.body, "now_ms"),
+      false,
+      "Production worker requests must omit now_ms so the single global DO owns wall-clock Date.now()"
+    );
     const gateKey = `feed-refresh-gate:${FEED_SOURCE_SHARED}`;
     assert.ok(doHarness.instances.has(gateKey), "Cooldown must use global feed-refresh-gate:<feed_source_id> DO");
     assert.ok(doHarness.getTxCount() >= 1, "Cooldown acquire must run inside SQLite transactionSync");
@@ -678,30 +730,161 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
       );
     }
 
-    // 5. RSS_QUEUE.send throws -> 503 fail-closed
+    // 5. Transient RSS_QUEUE.send failure -> 503 + atomic compare-and-delete rollback so immediate retry succeeds with 202!
     {
-      const { baseEnv, sendRefresh } = setupPhase4Fixture(t);
-      const envBrokenQueue = {
+      const t0 = Date.UTC(2026, 11, 22, 16, 0, 0);
+      t.mock.timers.enable({ apis: ["Date"], now: t0 });
+      let failOnce = true;
+      let releaseBodyCancelled = false;
+      const sent = [];
+      const { baseEnv, doHarness, sendRefresh } = setupPhase4Fixture(t, {
+        doOptions: {
+          async intercept(name, pathname, req) {
+            if (pathname === FEED_REFRESH_COOLDOWN_RELEASE_PATH) {
+              const innerResp = await doHarness.getInstance(name).doInstance.fetch(req);
+              const payloadText = await innerResp.text();
+              const trackedBody = new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode(payloadText));
+                  controller.close();
+                },
+                cancel() {
+                  releaseBodyCancelled = true;
+                },
+              });
+              return new Response(trackedBody, { status: innerResp.status, headers: innerResp.headers });
+            }
+          },
+        },
+      });
+      const envFlakyQueue = {
         ...baseEnv,
         RSS_QUEUE: {
-          async send() {
-            throw new Error("Queue unavailable");
+          async send(msg) {
+            if (failOnce) {
+              failOnce = false;
+              throw new Error("Transient queue outage");
+            }
+            sent.push(msg);
           },
         },
       };
-      const resp = await sendRefresh(SUB_A_SHARED, PRO_USER_A, envBrokenQueue);
-      assert.equal(resp.status, 503);
-      assert.equal((await resp.json()).code, "SERVICE_UNAVAILABLE");
+
+      const failedResp = await sendRefresh(SUB_A_SHARED, PRO_USER_A, envFlakyQueue);
+      assert.equal(failedResp.status, 503);
+      assert.equal((await failedResp.json()).code, "SERVICE_UNAVAILABLE");
+      assert.equal(sent.length, 0);
+      assert.equal(releaseBodyCancelled, true, "Release response stream must be cancelled to prevent workerd leaks");
+      const gateDb = doHarness.getInstance(`feed-refresh-gate:${FEED_SOURCE_SHARED}`).db;
+      assert.equal(
+        gateDb
+          .prepare("SELECT COUNT(*) AS cnt FROM source_refresh_cooldown WHERE feed_source_id = ?")
+          .get(FEED_SOURCE_SHARED).cnt,
+        0,
+        "Cooldown row must be atomically rolled back after transient RSS_QUEUE.send failure"
+      );
+
+      // Immediate retry (same timestamp, 0ms elapsed) succeeds with 202!
+      const retryResp = await sendRefresh(SUB_A_SHARED, PRO_USER_A, envFlakyQueue);
+      assert.equal(retryResp.status, 202);
+      assert.equal((await retryResp.json()).status, "queued");
+      assert.equal(sent.length, 1);
     }
   });
 
-  it("validates direct UserQuotaLedgerDO /feed-refresh-cooldown/acquire SQLite contract and rejects malformed inputs", async (t) => {
-    const doHarness = createSqliteQuotaNamespace(t);
-    const stub = doHarness.namespace.get(
-      doHarness.namespace.idFromName(buildFeedRefreshGateKey(FEED_SOURCE_SHARED))
-    );
+  it("cancels unconsumed response streams on all error branches (statusResp, subsResp 401/500, cooldownResp 500)", async (t) => {
+    const makeTrackedErrorResponse = (status, bodyText) => {
+      let cancelled = false;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(bodyText));
+          controller.close();
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return {
+        response: new Response(stream, { status, headers: { "Content-Type": "application/json" } }),
+        wasCancelled: () => cancelled,
+      };
+    };
 
-    // Invalid empty fields -> 400
+    // 1. statusResp non-OK (500) -> cancelled
+    {
+      const tracked = makeTrackedErrorResponse(500, '{"error":"status_boom"}');
+      const { sendRefresh } = setupPhase4Fixture(t, {
+        doOptions: {
+          intercept(_name, pathname) {
+            if (pathname === EXISTING_TRIAL_STATUS_PATH) return tracked.response;
+          },
+        },
+      });
+      const resp = await sendRefresh(SUB_A_SHARED, FREE_USER);
+      assert.equal(resp.status, 503);
+      assert.equal(tracked.wasCancelled(), true, "statusResp body must be cancelled on non-OK");
+    }
+
+    // 2. subsResp 401 -> cancelled
+    {
+      const tracked = makeTrackedErrorResponse(401, '{"code":"unauthorized"}');
+      const { baseEnv } = setupPhase4Fixture(t);
+      const resp = await handleFeedSubscriptionManualRefresh(
+        new Request(`https://api.getreaderpod.app/v1/feeds/subscriptions/${SUB_A_SHARED}/refresh`, {
+          method: "POST",
+        }),
+        SUB_A_SHARED,
+        baseEnv,
+        {
+          userId: PRO_USER_A,
+          forwardToDjango: async () => tracked.response,
+        }
+      );
+      assert.equal(resp.status, 401);
+      assert.equal(tracked.wasCancelled(), true, "subsResp body must be cancelled on 401/403");
+    }
+
+    // 3. subsResp 500 -> cancelled
+    {
+      const tracked = makeTrackedErrorResponse(500, '{"code":"server_error"}');
+      const { baseEnv } = setupPhase4Fixture(t);
+      const resp = await handleFeedSubscriptionManualRefresh(
+        new Request(`https://api.getreaderpod.app/v1/feeds/subscriptions/${SUB_A_SHARED}/refresh`, {
+          method: "POST",
+        }),
+        SUB_A_SHARED,
+        baseEnv,
+        {
+          userId: PRO_USER_A,
+          forwardToDjango: async () => tracked.response,
+        }
+      );
+      assert.equal(resp.status, 503);
+      assert.equal(tracked.wasCancelled(), true, "subsResp body must be cancelled on 5xx");
+    }
+
+    // 4. cooldownResp 500 -> cancelled
+    {
+      const tracked = makeTrackedErrorResponse(500, '{"error":"do_500"}');
+      const { sendRefresh } = setupPhase4Fixture(t, {
+        doOptions: {
+          intercept(_name, pathname) {
+            if (pathname === FEED_REFRESH_COOLDOWN_ACQUIRE_PATH) return tracked.response;
+          },
+        },
+      });
+      const resp = await sendRefresh(SUB_A_SHARED, PRO_USER_A);
+      assert.equal(resp.status, 503);
+      assert.equal(tracked.wasCancelled(), true, "cooldownResp body must be cancelled on non-200/429");
+    }
+  });
+
+  it("caps backward clock skew in UserQuotaLedgerDO (never wedging a source) and enforces compare-and-delete release + auth-before-flag ordering", async (t) => {
+    const doHarness = createSqliteQuotaNamespace(t);
+    const gateKey = buildFeedRefreshGateKey(FEED_SOURCE_SHARED);
+    const stub = doHarness.namespace.get(doHarness.namespace.idFromName(gateKey));
+
+    // 1. Invalid empty fields -> 400
     const badReq = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_ACQUIRE_PATH}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -709,8 +892,92 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
     });
     assert.equal(badReq.status, 400);
 
-    // Direct handler call with disabled flag -> 404 FEATURE_DISABLED
-    const directDisabled = await handleFeedSubscriptionManualRefresh(
+    // 2. Backward clock skew: persisted row is 1 hour in the future relative to now_ms.
+    // Must cap retry_after_seconds <= 900, next_allowed_at <= now_ms + 900_000, and unlock after 900s!
+    const t0 = Date.UTC(2026, 11, 22, 18, 0, 0);
+    const futureRowMs = t0 + 3_600_000;
+    const firstFuture = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_ACQUIRE_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        feed_source_id: FEED_SOURCE_SHARED,
+        user_id: PRO_USER_A,
+        cooldown_seconds: 900,
+        now_ms: futureRowMs,
+      }),
+    });
+    assert.equal(firstFuture.status, 200);
+
+    const skewedResp = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_ACQUIRE_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        feed_source_id: FEED_SOURCE_SHARED,
+        user_id: PRO_USER_B,
+        cooldown_seconds: 900,
+        now_ms: t0,
+      }),
+    });
+    assert.equal(skewedResp.status, 429);
+    assert.equal(skewedResp.headers.get("Retry-After"), "900");
+    const skewedBody = await skewedResp.json();
+    assert.equal(skewedBody.allowed, false);
+    assert.equal(skewedBody.retry_after_seconds, 900);
+    assert.equal(skewedBody.next_allowed_at, new Date(t0 + 900_000).toISOString());
+
+    // 15 minutes after t0, source unlocks cleanly (never wedged for 1 hour!)
+    const recoveredResp = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_ACQUIRE_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        feed_source_id: FEED_SOURCE_SHARED,
+        user_id: PRO_USER_B,
+        cooldown_seconds: 900,
+        now_ms: t0 + 900_000,
+      }),
+    });
+    assert.equal(recoveredResp.status, 200);
+    const recoveredBody = await recoveredResp.json();
+    assert.equal(recoveredBody.allowed, true);
+    assert.equal(recoveredBody.triggered_at_ms, t0 + 900_000);
+
+    // 3. Compare-and-delete release refuses mismatched user_id or timestamp, and deletes exact match
+    const wrongUserRelease = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_RELEASE_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        feed_source_id: FEED_SOURCE_SHARED,
+        user_id: PRO_USER_A,
+        last_triggered_at_ms: t0 + 900_000,
+      }),
+    });
+    assert.equal(wrongUserRelease.status, 200);
+    assert.deepEqual(await wrongUserRelease.json(), { released: false });
+
+    const exactRelease = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_RELEASE_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        feed_source_id: FEED_SOURCE_SHARED,
+        user_id: PRO_USER_B,
+        last_triggered_at_ms: t0 + 900_000,
+      }),
+    });
+    assert.equal(exactRelease.status, 200);
+    assert.deepEqual(await exactRelease.json(), { released: true });
+
+    // 4. Direct handler call enforces auth (!userId -> 401) BEFORE disabled flag (404)
+    const directNoUserDisabled = await handleFeedSubscriptionManualRefresh(
+      new Request(`https://api.getreaderpod.app/v1/feeds/subscriptions/${SUB_A_SHARED}/refresh`, {
+        method: "POST",
+      }),
+      SUB_A_SHARED,
+      {},
+      {}
+    );
+    assert.equal(directNoUserDisabled.status, 401);
+
+    const directAuthedDisabled = await handleFeedSubscriptionManualRefresh(
       new Request(`https://api.getreaderpod.app/v1/feeds/subscriptions/${SUB_A_SHARED}/refresh`, {
         method: "POST",
       }),
@@ -718,8 +985,8 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
       {},
       { userId: PRO_USER_A }
     );
-    assert.equal(directDisabled.status, 404);
-    assert.deepEqual(await directDisabled.json(), {
+    assert.equal(directAuthedDisabled.status, 404);
+    assert.deepEqual(await directAuthedDisabled.json(), {
       code: "FEATURE_DISABLED",
       message: "Manual source refresh is currently disabled.",
     });

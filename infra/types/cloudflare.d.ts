@@ -144,6 +144,7 @@ interface DurableObjectNamespace<_T = unknown> {
 interface SqlStorageCursor<T = Record<string, unknown>> {
   toArray(): T[];
   one(): T;
+  readonly rowsWritten?: number;
 }
 
 interface SqlStorage {
