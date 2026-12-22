@@ -30,6 +30,7 @@ import {
   RADAR_CACHE_R2_KEY,
   RSSHUB_CONTAINER_CACHE_SOURCE,
 } from "../author-rsshub.ts";
+import { INDEPENDENT_BLOGS_CATALOG } from "../independent-blogs.ts";
 
 function createMemoryR2(entries = []) {
   const store = new Map(entries);
@@ -1561,11 +1562,12 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     const refreshBody = await refreshResp.json();
     assert.equal(refreshBody.ok, true);
     assert.ok(refreshBody.item_count >= 1);
-    assert.equal(refreshBody.search_index_count, 1);
+    const expectedSearchIndexCount = 1 + INDEPENDENT_BLOGS_CATALOG.blogs.length;
+    assert.equal(refreshBody.search_index_count, expectedSearchIndexCount);
     assert.ok(bucket.store.has(DIRECTORY_SEARCH_INDEX_R2_KEY), "refresh must persist v2-search-index.json in R2");
 
     const storedSearchIndex = JSON.parse(bucket.store.get(DIRECTORY_SEARCH_INDEX_R2_KEY));
-    assert.equal(storedSearchIndex.items.length, 1);
+    assert.equal(storedSearchIndex.items.length, expectedSearchIndexCount);
     assert.equal(storedSearchIndex.items[0].title, "少数派");
     assert.equal(storedSearchIndex.items[0].feed_url, "https://sspai.com/feed");
 

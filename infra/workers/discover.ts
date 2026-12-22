@@ -23,6 +23,7 @@ import {
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
+import { INDEPENDENT_DISCOVER_SOURCES } from "./independent-blogs";
 import type { PublisherObserver } from "./publisher-observations";
 import { ROOT as DAILY_READING_ROOT } from "./reading-store";
 import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
@@ -194,6 +195,7 @@ export interface DiscoverSourceDef {
   domain: string;
   feedUrl: string;
   topics: string[];
+  language?: string;
   defaultAuthor?: string;
   kind: "publisher" | "author" | "newsletter" | "podcast" | "curator";
   qualityWeight: number;
@@ -2665,6 +2667,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
   },
   ...PUBLISHER_FEEDS,
   ...PUBLICATION_INDEXES,
+  ...INDEPENDENT_DISCOVER_SOURCES,
 ];
 
 // Lifecycle is exact-feed data from the current directory, not a domain
@@ -3708,7 +3711,7 @@ function feedArticles(
       source_name: resolvedSourceName,
       source_domain: resolvedDomain,
       cover_image_url: coverImageUrl,
-      detected_language: "en",
+      detected_language: source.language || "en",
       topics,
       reading_time_minutes: wordCount > 0 ? Math.max(1, Math.ceil(wordCount / 225)) : 0,
       word_count: wordCount,

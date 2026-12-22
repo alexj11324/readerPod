@@ -25,6 +25,11 @@ import {
   stripHtmlToPlainText,
   stripUnsafeXmlDeclarations,
 } from "./feed-parser";
+import {
+  INDEPENDENT_BLOGS_CATALOG,
+  INDEPENDENT_BLOGS_PROVENANCE,
+  mapIndependentBlogTopicsToDirectoryCategories,
+} from "./independent-blogs";
 import { fetchFromRssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import {
   READERPOD_FEED_UA,
@@ -225,18 +230,49 @@ const MULTI_TENANT_PLATFORM_HOSTS = new Set([
   "vercel.app",
   "pages.dev",
   "bearblog.dev",
+  "buttondown.com",
+  "buttondown.email",
+  "world.hey.com",
+  "quaily.com",
+  "persumi.com",
+  "devblogs.microsoft.com",
+  "blogs.msdn.microsoft.com",
+  "chiark.greenend.org.uk",
+  "utcc.utoronto.ca",
   "micro.blog",
   "ghost.io",
+  "hashnode.dev",
+  "dev.to",
+  "notion.site",
+  "cnblogs.com",
+  "csdn.net",
+  "juejin.cn",
+  "zhihu.com",
+  "jianshu.com",
+  "mp.weixin.qq.com",
   "feedburner.com",
   "feeds.feedburner.com",
+  "feeds2.feedburner.com",
+  "feedpress.me",
+  "feedblitz.com",
+  "feeds.feedblitz.com",
+  "feeds.a.dj.com",
+  "feeds.content.dowjones.io",
   "feeds.simplecast.com",
   "feeds.transistor.fm",
   "feeds.megaphone.fm",
+  "feeds.fireside.fm",
+  "feeds.redcircle.com",
+  "feeds.acast.com",
+  "rss.acast.com",
+  "rss.art19.com",
   "anchor.fm",
+  "audioboom.com",
   "omnycontent.com",
   "libsyn.com",
   "buzzsprout.com",
   "podbean.com",
+  "feed.podbean.com",
   "ximalaya.com",
   "xyzfm.space",
 ]);
@@ -269,6 +305,7 @@ const THIRD_PARTY_PROXY_HOST_PATTERNS: readonly RegExp[] = [
   /(?:^|\.)wechat2rss\./i,
   /(?:^|\.)wewe-rss\./i,
   /(?:^|\.)werss\./i,
+  /(?:^|\.)rss\.qiaomu\.ai$/i,
   /(?:^|\.)feedx\.net$/i,
   /^rss\.lilydjwg\.me$/i,
   /(?:^|\.)feed43\.com$/i,
@@ -1152,6 +1189,32 @@ export function isMultiTenantPlatformHost(rawHost: string): boolean {
   return MULTI_TENANT_PLATFORM_HOSTS.has(apex);
 }
 
+/**
+ * Returns true when `rawHost` is a shared multi-tenant platform root or generic feed-CDN host
+ * (e.g. `buttondown.com`, `bearblog.dev`, `substack.com`, `feeds.feedburner.com`).
+ * Distinct tenant subdomains (e.g. `alice.github.io`, `addyo.substack.com`) return false and
+ * remain eligible for exact-host `v2-domain-index.json` lookup.
+ */
+export function isSharedRootDomainIndexHost(rawHost: string): boolean {
+  const host = normalizeDomain(rawHost);
+  if (!host) return true;
+  return MULTI_TENANT_PLATFORM_HOSTS.has(host);
+}
+
+/**
+ * Returns true when a feed or site URL points to a user-scoped path (`/~user/`, `/u/user/`,
+ * `/users/user/`, `/@user/`) on a shared host, so one user's feed never hijacks the host's
+ * root `v2-domain-index.json` entry.
+ */
+export function isUserScopedPathUrl(rawUrl: string): boolean {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    return /(?:^|\/)(?:~[^/]+|u\/[^/]+|users\/[^/]+|@[^/]+)(?:\/|$)/i.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 export function canonicalFeedKey(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return "";
@@ -1953,7 +2016,7 @@ export function parseSmallwebDomainIndex(txt: string): Map<string, string> {
       continue;
     }
     const host = normalizeDomain(parsed.hostname);
-    if (!host || !host.includes(".")) continue;
+    if (!host || !host.includes(".") || isSharedRootDomainIndexHost(host) || isUserScopedPathUrl(trimmed)) continue;
     if (!index.has(host)) {
       index.set(host, trimmed);
     }
@@ -4280,7 +4343,9 @@ async function resolveTrendSignalsToCandidates(
         const safeAlt = alternates.find((u) => isSafePublicHttpUrl(u) && !isThirdPartyFeedProxyUrl(u));
         if (!safeAlt) return null;
 
-        domainIndex.set(sig.domain, safeAlt);
+        if (!isSharedRootDomainIndexHost(sig.domain) && !isUserScopedPathUrl(safeAlt)) {
+          domainIndex.set(sig.domain, safeAlt);
+        }
         const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(resp.text.slice(0, 32_768));
         const rawPageTitle = titleMatch?.[1] ? cleanText(titleMatch[1], 120) : "";
         const title = rawPageTitle && !isDirtyDirectoryTitle(rawPageTitle) ? rawPageTitle : sig.domain;
@@ -4438,6 +4503,39 @@ export function buildSearchIndexSnapshot(
     generated_at: nowIso,
     items,
   };
+}
+
+export function buildIndependentBlogDirectoryCandidates(): DirectoryCandidate[] {
+  const out: DirectoryCandidate[] = [];
+  for (const blog of INDEPENDENT_BLOGS_CATALOG.blogs) {
+    if (!isSafePublicHttpUrl(blog.feed_url) || isThirdPartyFeedProxyUrl(blog.feed_url)) {
+      continue;
+    }
+    const title = cleanText(blog.name, 120);
+    if (!title || isDirtyDirectoryTitle(title)) {
+      continue;
+    }
+    const domain = normalizeDomain(blog.domain);
+    if (!domain) continue;
+    const siteUrl = isSafePublicHttpUrl(blog.site_url) ? blog.site_url : `https://${domain}`;
+    out.push({
+      title,
+      subtitle: cleanText(blog.subtitle, 160),
+      feed_url: blog.feed_url,
+      fallback_feed_url: null,
+      site_url: siteUrl,
+      site_domain: domain,
+      language: normalizeLanguageCode(blog.language) || "en",
+      categories: mapIndependentBlogTopicsToDirectoryCategories(blog.topics),
+      source_kind: "writer",
+      transport: "direct_rss",
+      provenance: INDEPENDENT_BLOGS_PROVENANCE,
+      last_published_at: blog.last_published_at,
+      verified_at: INDEPENDENT_BLOGS_CATALOG.validated_at,
+      is_writer_entry: true,
+    });
+  }
+  return out;
 }
 
 export async function readLiveSearchIndex(
@@ -4652,9 +4750,9 @@ async function refreshOpenRegistries(
     }
   }
 
-  // Insert curated multi-language open registries BEFORE `kagisearch/smallweb` so smallweb's
-  // >20,000 English indie blogs never crowd out curated multi-language entries when bounded to
-  // `MAX_DOMAIN_INDEX_ENTRIES`.
+  // Insert curated multi-language open registries and live-validated independent blogs BEFORE
+  // `kagisearch/smallweb` so smallweb's >20,000 English indie blogs never crowd out curated
+  // multi-language entries when bounded to `MAX_DOMAIN_INDEX_ENTRIES`.
   const domainIndex = new Map<string, string>();
   const allCandidates: DirectoryCandidate[] = [];
   for (const id of registryIds) {
@@ -4663,13 +4761,36 @@ async function refreshOpenRegistries(
     for (const cand of list) {
       allCandidates.push(cand);
       const host = normalizeDomain(cand.site_domain);
-      if (host && cand.transport === "direct_rss" && !domainIndex.has(host)) {
+      if (
+        host &&
+        cand.transport === "direct_rss" &&
+        !isSharedRootDomainIndexHost(host) &&
+        !isUserScopedPathUrl(cand.feed_url) &&
+        !isUserScopedPathUrl(cand.site_url) &&
+        !domainIndex.has(host)
+      ) {
         domainIndex.set(host, cand.feed_url);
       }
     }
   }
+  const independentBlogCandidates = buildIndependentBlogDirectoryCandidates();
+  sourceStats.live_validated_independent_blogs = independentBlogCandidates.length;
+  for (const cand of independentBlogCandidates) {
+    allCandidates.push(cand);
+    const host = normalizeDomain(cand.site_domain);
+    if (
+      host &&
+      cand.transport === "direct_rss" &&
+      !isSharedRootDomainIndexHost(host) &&
+      !isUserScopedPathUrl(cand.feed_url) &&
+      !isUserScopedPathUrl(cand.site_url) &&
+      !domainIndex.has(host)
+    ) {
+      domainIndex.set(host, cand.feed_url);
+    }
+  }
   for (const [host, feedUrl] of smallwebDomainMap.entries()) {
-    if (!domainIndex.has(host)) {
+    if (!isSharedRootDomainIndexHost(host) && !isUserScopedPathUrl(feedUrl) && !domainIndex.has(host)) {
       domainIndex.set(host, feedUrl);
     }
   }
@@ -5246,12 +5367,19 @@ export async function syncLiveFeedDirectory(
   const domainIndex = new Map<string, string>();
   for (const s of [...discoverAuthority.sources, ...discoverAuthority.writers]) {
     const host = normalizeDomain(s.site_domain);
-    if (s.transport === "direct_rss" && host && !domainIndex.has(host)) {
+    if (
+      s.transport === "direct_rss" &&
+      host &&
+      !isSharedRootDomainIndexHost(host) &&
+      !isUserScopedPathUrl(s.feed_url) &&
+      !isUserScopedPathUrl(s.site_url) &&
+      !domainIndex.has(host)
+    ) {
       domainIndex.set(host, s.feed_url);
     }
   }
   for (const [host, feedUrl] of registryRes.domainIndex.entries()) {
-    if (!domainIndex.has(host)) {
+    if (!isSharedRootDomainIndexHost(host) && !isUserScopedPathUrl(feedUrl) && !domainIndex.has(host)) {
       domainIndex.set(host, feedUrl);
     }
   }
