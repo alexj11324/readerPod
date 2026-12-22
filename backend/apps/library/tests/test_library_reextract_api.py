@@ -11,6 +11,7 @@ from django.test import Client
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.accounts.models import UserProfile
+from apps.discovery.models import CatalogItem, DiscoverySource
 from apps.extraction.markdown_content import (
     CONTENT_FORMAT_MARKDOWN_V1,
     parse_markdown_to_canonical_document,
@@ -52,10 +53,22 @@ def auth_client(monkeypatch, users):
     return Client()
 
 
-def _headers(token: str, *, worker_secret: str | None = WORKER_SECRET) -> dict[str, str]:
-    hdrs = {"HTTP_AUTHORIZATION": f"Bearer {token}"}
+def _headers(
+    token: str | None = "tok-alice",
+    *,
+    worker_secret: str | None = WORKER_SECRET,
+    manual_reextract: str | None = "1",
+    api_user_id: str | None = None,
+) -> dict[str, str]:
+    hdrs: dict[str, str] = {}
+    if token is not None:
+        hdrs["HTTP_AUTHORIZATION"] = f"Bearer {token}"
     if worker_secret is not None:
         hdrs["HTTP_X_WORKER_SECRET"] = worker_secret
+    if manual_reextract is not None:
+        hdrs["HTTP_X_READERPOD_MANUAL_REEXTRACT"] = manual_reextract
+    if api_user_id is not None:
+        hdrs["HTTP_X_READERPOD_API_USER_ID"] = api_user_id
     return hdrs
 
 
@@ -334,6 +347,48 @@ def test_reextract_rejects_untrusted_callers_and_fails_closed_without_secret(
 
 
 @pytest.mark.django_db
+def test_reextract_requires_manual_reextract_attestation_even_with_pat_and_worker_secret(
+    auth_client, users
+):
+    """A Personal API Token forwarded with X-Worker-Secret + X-ReaderPod-Api-User-Id cannot invoke reextract without X-ReaderPod-Manual-Reextract: 1."""
+    article, item = _seed_v1_article(users["alice"])
+    old_key = article.r2_markdown_key
+    payload = json.dumps({"preextracted_content": _build_clean_preextracted_payload()})
+
+    missing_attestation = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract",
+        data=payload,
+        content_type="application/json",
+        **_headers(
+            token=None,
+            worker_secret=WORKER_SECRET,
+            manual_reextract=None,
+            api_user_id=users["alice"].clerk_user_id,
+        ),
+    )
+    assert missing_attestation.status_code == 403
+    assert missing_attestation.json()["code"] == "reextract_forbidden"
+
+    wrong_attestation = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract",
+        data=payload,
+        content_type="application/json",
+        **_headers(
+            token=None,
+            worker_secret=WORKER_SECRET,
+            manual_reextract="0",
+            api_user_id=users["alice"].clerk_user_id,
+        ),
+    )
+    assert wrong_attestation.status_code == 403
+    assert wrong_attestation.json()["code"] == "reextract_forbidden"
+
+    article.refresh_from_db()
+    assert article.content_version == 1
+    assert article.r2_markdown_key == old_key
+
+
+@pytest.mark.django_db
 def test_reextract_enforces_cross_tenant_isolation(auth_client, users):
     article, alice_item = _seed_v1_article(users["alice"])
     old_key = article.r2_markdown_key
@@ -370,6 +425,8 @@ def test_reextract_enforces_cross_tenant_isolation(auth_client, users):
         ({"source_type": CanonicalArticle.SourceType.YOUTUBE}, "reextract_not_eligible"),
         ({"source_type": CanonicalArticle.SourceType.WECHAT}, "reextract_not_eligible"),
         ({"url": "gmail://thread/abc123"}, "reextract_not_eligible"),
+        ({"access_state": CanonicalArticle.AccessState.AUTHORIZED_FULL}, "reextract_not_eligible"),
+        ({"access_state": CanonicalArticle.AccessState.PAYWALL_PREVIEW}, "reextract_withheld"),
         ({"url": "https://www.ft.com/content/12345"}, "reextract_withheld"),
         ({"url": "https://www.wsj.com/articles/paywalled-123"}, "reextract_withheld"),
     ],
@@ -412,6 +469,94 @@ def test_reextract_rejects_admin_blocklisted_domain(auth_client, users, monkeypa
     assert resp.json()["code"] == "reextract_withheld"
     article.refresh_from_db()
     assert article.content_version == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("canonical_url", "expected_code", "blocklist"),
+    [
+        ("https://www.ft.com/content/redirected-999", "reextract_withheld", None),
+        ("https://www.wsj.com/articles/redirected-999", "reextract_withheld", None),
+        (
+            "https://blocked-redirect.example.org/story",
+            "reextract_withheld",
+            "blocked-redirect.example.org",
+        ),
+        ("http://127.0.0.1/internal", "reextract_not_eligible", None),
+        ("file:///etc/passwd", "reextract_not_eligible", None),
+    ],
+)
+def test_reextract_validates_preextracted_canonical_url_against_ssrf_and_paywall_policy(
+    auth_client, users, monkeypatch, canonical_url, expected_code, blocklist
+):
+    if blocklist:
+        monkeypatch.setenv("EXTRACTION_DOMAIN_BLOCKLIST", blocklist)
+    article, item = _seed_v1_article(users["alice"])
+    old_key = article.r2_markdown_key
+
+    preextracted = _build_clean_preextracted_payload()
+    preextracted["canonical_url"] = canonical_url
+
+    resp = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract",
+        data=json.dumps({"preextracted_content": preextracted}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert resp.status_code == 422
+    assert resp.json()["code"] == expected_code
+
+    article.refresh_from_db()
+    assert article.content_version == 1
+    assert article.r2_markdown_key == old_key
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("rights_state", "source_withdrawn"),
+    [
+        (CatalogItem.RightsState.WITHDRAWN, False),
+        (CatalogItem.RightsState.ACCESS_RESTRICTED, False),
+        (CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL, True),
+    ],
+)
+def test_reextract_rejects_withdrawn_or_restricted_catalog_item_or_source(
+    auth_client, users, rights_state, source_withdrawn
+):
+    article, item = _seed_v1_article(
+        users["alice"],
+        url=f"https://catalog-journal.example.org/story/{rights_state}-{source_withdrawn}",
+    )
+    old_key = article.r2_markdown_key
+    source = DiscoverySource.objects.create(
+        name="Catalog Journal",
+        feed_url=f"https://catalog-journal.example.org/feed-{rights_state}-{source_withdrawn}.xml",
+        site_domain="catalog-journal.example.org",
+        is_withdrawn=source_withdrawn,
+    )
+    CatalogItem.objects.create(
+        article=article,
+        source=source,
+        canonical_url=article.canonical_url,
+        url_hash=article.url_hash,
+        title=article.title,
+        source_name="Catalog Journal",
+        source_domain=article.source_domain,
+        rights_state=rights_state,
+    )
+
+    resp = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract",
+        data=json.dumps({"preextracted_content": _build_clean_preextracted_payload()}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert resp.status_code == 422
+    assert resp.json()["code"] == "reextract_withheld"
+
+    article.refresh_from_db()
+    assert article.content_version == 1
+    assert article.r2_markdown_key == old_key
 
 
 @pytest.mark.django_db
@@ -537,8 +682,36 @@ def test_reextract_rolls_back_db_when_r2_write_fails(auth_client, users, monkeyp
     # Existing v1 edition remains readable via GET /content
     get_resp = auth_client.get(
         f"/v1/library/items/{item.id}/content",
-        **_headers("tok-alice", worker_secret=None),
+        **_headers("tok-alice", worker_secret=None, manual_reextract=None),
     )
     assert get_resp.status_code == 200
     assert get_resp.json()["content_version"] == 1
     assert "Corrupted legacy BS4 snippet." in get_resp.json()["markdown_body"]
+
+
+@pytest.mark.django_db
+def test_reextract_rolls_back_when_library_item_deleted_during_r2_write(
+    auth_client, users, monkeypatch
+):
+    """LibraryItem is not held locked across R2 writes; concurrent deletion rolls back the article bump."""
+    article, item = _seed_v1_article(users["alice"])
+    old_key = article.r2_markdown_key
+    original_write = article_content_repo.write_article_content
+
+    def write_while_item_deleted(*args, **kwargs):
+        result = original_write(*args, **kwargs)
+        LibraryItem.objects.filter(id=item.id).delete()
+        return result
+
+    monkeypatch.setattr(article_content_repo, "write_article_content", write_while_item_deleted)
+
+    resp = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract",
+        data=json.dumps({"preextracted_content": _build_clean_preextracted_payload()}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert resp.status_code == 404
+    article.refresh_from_db()
+    assert article.content_version == 1
+    assert article.r2_markdown_key == old_key

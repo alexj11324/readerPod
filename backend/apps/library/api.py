@@ -20,6 +20,7 @@ from pydantic import Field
 from apps.accounts.auth import ExistingClerkBearerAuth, _extract_header, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
 from apps.discovery.metadata_policy import discover_owner_paywall_held
+from apps.discovery.models import CatalogItem
 from apps.extraction.locators import (
     ALLOWED_BLOCK_TYPES,
     LOCATOR_ANY_RE,
@@ -323,6 +324,18 @@ def _has_verified_worker_secret(request: Any) -> bool:
         return False
     provided_secret = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
     return bool(provided_secret) and hmac.compare_digest(provided_secret, expected_secret)
+
+
+def _has_manual_reextract_attestation(request: Any) -> bool:
+    """Require BOTH verified Worker secret and explicit Edge manual-reextract attestation (fail closed)."""
+    if not _has_verified_worker_secret(request):
+        return False
+    purpose = _extract_header(
+        request,
+        "X-ReaderPod-Manual-Reextract",
+        "HTTP_X_READERPOD_MANUAL_REEXTRACT",
+    )
+    return purpose == "1"
 
 
 def _is_reuse_provider(provider_used: str, reuse_provider: str) -> bool:
@@ -1566,6 +1579,7 @@ def _check_reextract_eligibility(item: LibraryItem, article: CanonicalArticle) -
     if (
         article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC
         or article.owner_user_id is not None
+        or article.access_state == CanonicalArticle.AccessState.AUTHORIZED_FULL
         or item.saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
         or item.client_saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
         or article.source_type not in _REEXTRACT_ELIGIBLE_SOURCE_TYPES
@@ -1573,6 +1587,11 @@ def _check_reextract_eligibility(item: LibraryItem, article: CanonicalArticle) -
         return (
             "reextract_not_eligible",
             "This library item is not eligible for public web re-extraction.",
+        )
+    if article.access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW:
+        return (
+            "reextract_withheld",
+            "This article is classified as paywalled and cannot be overwritten via public re-extraction.",
         )
     try:
         validate_safe_public_url(article.canonical_url, resolve_dns=False)
@@ -1591,6 +1610,24 @@ def _check_reextract_eligibility(item: LibraryItem, article: CanonicalArticle) -
         return (
             "reextract_withheld",
             "This publication is excluded from public re-extraction.",
+        )
+
+    if (
+        CatalogItem.objects.filter(article_id=article.id)
+        .filter(
+            Q(
+                rights_state__in=(
+                    CatalogItem.RightsState.WITHDRAWN,
+                    CatalogItem.RightsState.ACCESS_RESTRICTED,
+                )
+            )
+            | Q(source__is_withdrawn=True)
+        )
+        .exists()
+    ):
+        return (
+            "reextract_withheld",
+            "This publication or article has been withdrawn or access-restricted.",
         )
     return None
 
@@ -1614,7 +1651,7 @@ def reextract_library_item(
 ):
     """Persist an explicit user-initiated Edge re-extraction as a new immutable R2 + PG edition."""
     user = _get_current_user(request)
-    if not _has_verified_worker_secret(request):
+    if not _has_manual_reextract_attestation(request):
         return Status(
             403,
             ErrorResponseSchema(
@@ -1667,6 +1704,29 @@ def reextract_library_item(
                 message="Only full public extracted content may replace a stored edition.",
             ),
         )
+
+    if preextracted.canonical_url is not None and preextracted.canonical_url.strip():
+        try:
+            safe_preextracted_url = validate_safe_public_url(
+                preextracted.canonical_url.strip(), resolve_dns=False
+            )
+        except UnsafeURLError:
+            return Status(
+                422,
+                ErrorResponseSchema(
+                    code="reextract_not_eligible",
+                    message="Re-extracted canonical URL is not a safe public HTTP(S) URL.",
+                ),
+            )
+        resolved_policy = evaluate_extraction_policy(safe_preextracted_url)
+        if not resolved_policy.should_scrape or discover_owner_paywall_held(safe_preextracted_url):
+            return Status(
+                422,
+                ErrorResponseSchema(
+                    code="reextract_withheld",
+                    message="Re-extracted publication is excluded from public re-extraction.",
+                ),
+            )
 
     use_markdown = (
         preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
@@ -1733,18 +1793,13 @@ def reextract_library_item(
             .filter(id=article.id)
             .first()
         )
-        locked_item = (
-            LibraryItem.objects.select_for_update()
-            .filter(id=item.id, user=user)
-            .first()
-        )
-        if locked_article is None or locked_item is None:
+        if locked_article is None:
             return Status(
                 404, ErrorResponseSchema(code="not_found", message="Library item not found.")
             )
-        locked_item.article = locked_article
+        item.article = locked_article
 
-        locked_error = _check_reextract_eligibility(locked_item, locked_article)
+        locked_error = _check_reextract_eligibility(item, locked_article)
         if locked_error is not None:
             return Status(422, ErrorResponseSchema(code=locked_error[0], message=locked_error[1]))
 
@@ -1831,6 +1886,29 @@ def reextract_library_item(
             ]
         )
 
+        locked_item = (
+            LibraryItem.objects.select_for_update()
+            .filter(id=item.id, user=user, article_id=locked_article.id)
+            .first()
+        )
+        if locked_item is None:
+            transaction.set_rollback(True)
+            return Status(
+                404, ErrorResponseSchema(code="not_found", message="Library item not found.")
+            )
+        locked_item.article = locked_article
+        if (
+            locked_item.saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
+            or locked_item.client_saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
+        ):
+            transaction.set_rollback(True)
+            return Status(
+                422,
+                ErrorResponseSchema(
+                    code="reextract_not_eligible",
+                    message="This library item is not eligible for public web re-extraction.",
+                ),
+            )
         locked_item.import_status = LibraryItem.ImportStatus.READY
         locked_item.save(update_fields=["import_status"])
 

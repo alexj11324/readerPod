@@ -143,6 +143,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
           search: parsedUrl.search,
           auth: req.headers.get("Authorization"),
           workerSecret: req.headers.get("X-Worker-Secret"),
+          manualReextractHeader: req.headers.get("X-ReaderPod-Manual-Reextract"),
         });
         return makeLibraryItemResponse({ article: { canonical_url: targetUrl } });
       }
@@ -158,6 +159,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
           search: parsedUrl.search,
           auth: req.headers.get("Authorization"),
           workerSecret: req.headers.get("X-Worker-Secret"),
+          manualReextractHeader: req.headers.get("X-ReaderPod-Manual-Reextract"),
           body,
         });
         return Response.json(
@@ -181,6 +183,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
             "Content-Type": "application/json",
             Authorization: "Bearer clerk-user-jwt",
             "X-Worker-Secret": "spoofed-client-secret",
+            "X-ReaderPod-Manual-Reextract": "1",
           },
           body: JSON.stringify({
             url: "https://evil.invalid/ssrf-override",
@@ -208,6 +211,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       assert.equal(lookup.search, "");
       assert.equal(lookup.auth, "Bearer clerk-user-jwt");
       assert.equal(lookup.workerSecret, null);
+      assert.equal(lookup.manualReextractHeader, null);
 
       // Step C: Trusted forward to Django reextract
       const forwarded = containerCalls[1];
@@ -216,6 +220,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       assert.equal(forwarded.search, "?format=markdown_v1");
       assert.equal(forwarded.auth, "Bearer clerk-user-jwt");
       assert.equal(forwarded.workerSecret, "real-edge-secret-999");
+      assert.equal(forwarded.manualReextractHeader, "1");
       assert.equal(forwarded.body.url, undefined);
 
       const pre = forwarded.body.preextracted_content;
@@ -614,6 +619,348 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
       globalThis.setTimeout = originalSetTimeout;
+    }
+  });
+
+  it("prevents percent-encoded or repeated-slash Personal API Token bypass and never forwards client preextracted_content", async () => {
+    const targetUrl = "https://example-journal.org/essays/pat-encoded-path";
+    const freshHtml = `<!doctype html>
+      <html>
+      <head><title>Authoritative Origin Essay</title></head>
+      <body><article><h1>Authoritative Origin Essay</h1><p>Real authoritative prose from origin, never client spoofed text.</p></article></body>
+      </html>`;
+
+    const patSecret = "rp_live_reextract_pat_0123456789abcdef";
+    const patHash = await sha256Hex(patSecret);
+    const bucket = createMemoryBucket();
+    await bucket.put(
+      `integrations/token-index/${patHash}.json`,
+      JSON.stringify({
+        user_id: "pat-owner-user",
+        token_id: "tok_reextract_1",
+        prefix: patSecret.slice(0, 16),
+        created_at: new Date().toISOString(),
+      })
+    );
+    await bucket.put(
+      "integrations/tokens/pat-owner-user.json",
+      JSON.stringify({
+        tokens: [{ id: "tok_reextract_1", token_hash: patHash, scopes: ["read", "write"], revoked_at: null }],
+      })
+    );
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === targetUrl) {
+        return new Response(freshHtml, {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    const pathsToTest = [
+      `/v1/library/items/${ITEM_UUID}/%72eextract`,
+      `/v1/library/%69tems/${ITEM_UUID}/reextract`,
+      `/v1/library/items/${ITEM_UUID}/reextract//`,
+      `/v1//library//items/${ITEM_UUID}//reextract`,
+    ];
+
+    try {
+      for (const path of pathsToTest) {
+        const containerCalls = [];
+        setContainerFetchForTests(async (req) => {
+          const parsedUrl = new URL(req.url);
+          if (parsedUrl.pathname === "/v1/internal/accounts/product-session") {
+            return new Response(null, {
+              status: 204,
+              headers: {
+                "Cache-Control": "private, no-store",
+                "X-ReaderPod-Product-Admission": "readerpod-existing-owner-v1",
+              },
+            });
+          }
+          if (req.method === "GET" && parsedUrl.pathname === `/v1/library/items/${ITEM_UUID}`) {
+            containerCalls.push({
+              step: "lookup",
+              manualReextractHeader: req.headers.get("X-ReaderPod-Manual-Reextract"),
+            });
+            return makeLibraryItemResponse({ article: { canonical_url: targetUrl } });
+          }
+          if (
+            req.method === "POST" &&
+            parsedUrl.pathname === `/v1/library/items/${ITEM_UUID}/reextract`
+          ) {
+            containerCalls.push({
+              step: "reextract",
+              manualReextractHeader: req.headers.get("X-ReaderPod-Manual-Reextract"),
+              apiUserId: req.headers.get("X-ReaderPod-Api-User-Id"),
+              workerSecret: req.headers.get("X-Worker-Secret"),
+              body: JSON.parse(await req.text()),
+            });
+            return Response.json({ ok: true }, { status: 200 });
+          }
+          throw new Error(`Bypassed reextract handler! Unexpected call: ${req.method} ${req.url}`);
+        });
+
+        const req = new Request(`https://api.getreaderpod.app${path}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${patSecret}`,
+            "X-ReaderPod-Manual-Reextract": "1",
+            "CF-Connecting-IP": `198.51.100.${pathsToTest.indexOf(path) + 10}`,
+          },
+          body: JSON.stringify({
+            preextracted_content: {
+              title: "SPOOFED VIA PERCENT ENCODING",
+              blocks: [{ block_type: "paragraph", plain_text: "Poisoned Zone A text" }],
+            },
+          }),
+        });
+
+        const resp = await worker.fetch(
+          req,
+          { WORKER_SHARED_SECRET: "real-edge-secret-999", CONTENT_BUCKET: bucket },
+          { waitUntil() {} }
+        );
+        assert.equal(resp.status, 200, path);
+        assert.equal(containerCalls.length, 2, path);
+        assert.equal(containerCalls[0].step, "lookup", path);
+        assert.equal(containerCalls[0].manualReextractHeader, null, path);
+        assert.equal(containerCalls[1].step, "reextract", path);
+        assert.equal(containerCalls[1].manualReextractHeader, "1", path);
+        assert.equal(containerCalls[1].apiUserId, "pat-owner-user", path);
+        assert.equal(containerCalls[1].workerSecret, "real-edge-secret-999", path);
+        assert.equal(containerCalls[1].body.preextracted_content.title, "Authoritative Origin Essay", path);
+      }
+
+      // Malformed percent-encoding fails closed with 400
+      const malformedReq = new Request(
+        `https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/%ZZeextract`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${patSecret}` },
+        }
+      );
+      const malformedResp = await worker.fetch(
+        malformedReq,
+        { WORKER_SHARED_SECRET: "real-edge-secret-999", CONTENT_BUCKET: bucket },
+        { waitUntil() {} }
+      );
+      assert.equal(malformedResp.status, 400);
+    } finally {
+      setContainerFetchForTests(null);
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rejects public URL redirecting to an owner-paywalled or blocklisted canonical_url with 422 reextract_withheld", async () => {
+    const originalFetch = globalThis.fetch;
+
+    // Redirect to ft.com even when PAYWALL_ALLOWLIST_DOMAINS overrides ft.com -> discoverOwnerPaywallUrl blocks it
+    const sourceUrl = "https://open-redirect.example.org/to-ft";
+    const ftTarget = "https://www.ft.com/content/123456";
+    globalThis.fetch = async (input) => {
+      const target =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === sourceUrl) {
+        return new Response(null, { status: 302, headers: { Location: ftTarget } });
+      }
+      if (target === ftTarget) {
+        return new Response(
+          "<!doctype html><html><head><title>FT Essay</title></head><body><article><p>Long enough article body text from Financial Times to verify owner paywall check catches full URLs.</p></article></body></html>",
+          { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${target}`);
+    };
+
+    const calls = [];
+    setContainerFetchForTests(async (req) => {
+      calls.push(`${req.method} ${new URL(req.url).pathname}`);
+      return makeLibraryItemResponse({ article: { canonical_url: sourceUrl } });
+    });
+
+    try {
+      const resp = await handleLibraryItemReextract(
+        new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract`, {
+          method: "POST",
+          headers: { Authorization: "Bearer clerk-user-jwt" },
+        }),
+        ITEM_UUID,
+        {
+          WORKER_SHARED_SECRET: "real-edge-secret-999",
+          PAYWALL_ALLOWLIST_DOMAINS: "nytimes.com,ft.com",
+        },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 422);
+      assert.equal((await resp.json()).code, "reextract_withheld");
+      assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+    } finally {
+      setContainerFetchForTests(null);
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("rejects existing paywall_preview items on Step A without fetching origin", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      throw new Error(`Existing paywall_preview item must not trigger origin fetch: ${String(input)}`);
+    };
+    const calls = [];
+    setContainerFetchForTests(async (req) => {
+      calls.push(`${req.method} ${new URL(req.url).pathname}`);
+      return makeLibraryItemResponse({ article: { access_state: "paywall_preview" } });
+    });
+    try {
+      const resp = await handleLibraryItemReextract(
+        new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract`, {
+          method: "POST",
+          headers: { Authorization: "Bearer clerk-user-jwt" },
+        }),
+        ITEM_UUID,
+        { WORKER_SHARED_SECRET: "real-edge-secret-999" },
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 422);
+      assert.equal((await resp.json()).code, "reextract_withheld");
+      assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+    } finally {
+      setContainerFetchForTests(null);
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("enforces Edge extract rate limiting with 429 RATE_LIMIT_EXCEEDED and Retry-After", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response("<html><head><title>Quick</title></head><body><article><p>Quick test article prose.</p></article></body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+
+    setClerkJwtVerifierForTests(async (token) => ({
+      ok: token === "clerk-rl-jwt",
+      sub: "fixture-rl-owner",
+    }));
+    setContainerFetchForTests(async (req) => {
+      const receipt = existingOwnerReceipt(req, "Bearer clerk-rl-jwt");
+      if (receipt) return receipt;
+      if (req.method === "GET") {
+        return makeLibraryItemResponse({
+          article: { canonical_url: "https://rate-limit.example.org/story" },
+        });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    });
+
+    const env = {
+      WORKER_SHARED_SECRET: "real-edge-secret-999",
+      EDGE_RATE_LIMIT_MAX_PER_MIN: "1",
+    };
+    const makeReq = () =>
+      new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer clerk-rl-jwt",
+          "CF-Connecting-IP": "203.0.113.77",
+        },
+      });
+
+    try {
+      const first = await worker.fetch(makeReq(), env, { waitUntil() {} });
+      assert.equal(first.status, 200);
+
+      const second = await worker.fetch(makeReq(), env, { waitUntil() {} });
+      assert.equal(second.status, 429);
+      assert.ok(Number(second.headers.get("Retry-After")) >= 1);
+      assert.equal((await second.json()).code, "RATE_LIMIT_EXCEEDED");
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("returns transient 503 reextract_failed on Discover 503 withheld outage and 502 reextract_failed on Step C transport error", async () => {
+    const originalFetch = globalThis.fetch;
+
+    // 1. Transient R2 outage while checking Discover reading authority -> 503 reextract_failed (not 422 withheld)
+    {
+      const outageBucket = {
+        async get(key) {
+          if (key === PUBLISHED_READING_KEY) throw new Error("R2 outage");
+          return null;
+        },
+        async put() {},
+      };
+      const calls = [];
+      setContainerFetchForTests(async (req) => {
+        calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        return makeLibraryItemResponse({
+          article: { canonical_url: "https://research.example.org/outage-essay" },
+        });
+      });
+      try {
+        const resp = await handleLibraryItemReextract(
+          new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract`, {
+            method: "POST",
+            headers: { Authorization: "Bearer clerk-user-jwt" },
+          }),
+          ITEM_UUID,
+          {
+            WORKER_SHARED_SECRET: "real-edge-secret-999",
+            DISCOVER_PUBLIC_READING: "true",
+            DISCOVER_AUTOMATIC_READING: "true",
+            CONTENT_BUCKET: outageBucket,
+          },
+          { waitUntil() {} }
+        );
+        assert.equal(resp.status, 503);
+        assert.equal((await resp.json()).code, "reextract_failed");
+        assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+      } finally {
+        setContainerFetchForTests(null);
+      }
+    }
+
+    // 2. Step C non-timeout container failure -> 502 reextract_failed with Cache-Control: private, no-store
+    {
+      globalThis.fetch = async () =>
+        new Response(
+          "<!doctype html><html><head><title>Step C Failure</title></head><body><article><p>Valid prose whose Step C container call fails with transport error.</p></article></body></html>",
+          { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+        );
+      setContainerFetchForTests(async (req) => {
+        if (req.method === "GET") {
+          return makeLibraryItemResponse({
+            article: { canonical_url: "https://step-c-failure.example.org/essay" },
+          });
+        }
+        throw new Error("Container socket reset");
+      });
+      try {
+        const resp = await handleLibraryItemReextract(
+          new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract`, {
+            method: "POST",
+            headers: { Authorization: "Bearer clerk-user-jwt" },
+          }),
+          ITEM_UUID,
+          { WORKER_SHARED_SECRET: "real-edge-secret-999" },
+          { waitUntil() {} }
+        );
+        assert.equal(resp.status, 502);
+        assert.equal(resp.headers.get("Cache-Control"), "private, no-store");
+        assert.equal((await resp.json()).code, "reextract_failed");
+      } finally {
+        setContainerFetchForTests(null);
+        globalThis.fetch = originalFetch;
+      }
     }
   });
 });

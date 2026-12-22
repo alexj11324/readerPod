@@ -56,8 +56,14 @@ import {
   handlePublisherBrandGet,
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
-import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse, withheldReading } from "./extract";
-import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
+import {
+  evaluatePaywallPolicy,
+  handleWebExtract,
+  isBlocklistedDomain,
+  type WebExtractResponse,
+  withheldReading,
+} from "./extract";
+import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import { isPrivateOrBlockedHost } from "./url-resolver";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import { maybeRunScheduledDirectorySync } from "./directory-sync";
@@ -744,6 +750,7 @@ export function buildContainerForwardRequest(
     workerSecret?: string;
     attachWorkerSecret?: boolean;
     existingReadableImport?: true;
+    manualReextract?: true;
     membership?: MembershipSnapshot;
     discoverProjection?: "personalized" | "completed";
     discoverWindow?: string;
@@ -763,6 +770,7 @@ export function buildContainerForwardRequest(
     if (
       normalized === READING_VERIFY_TRACE ||
       normalized === "x-readerpod-import-replay" ||
+      normalized === "x-readerpod-manual-reextract" ||
       normalized === "x-readerpod-api-user-id" ||
       normalized === "x-worker-secret" ||
       normalized === DJANGO_MEMBERSHIP_HEADER.toLowerCase() ||
@@ -783,6 +791,7 @@ export function buildContainerForwardRequest(
   headers.delete("X-ReaderPod-Discover-Viewport-Accepts");
   headers.delete(DISCOVER_POLICY);
   if (options.existingReadableImport) headers.set("X-ReaderPod-Import-Replay", "1");
+  if (options.manualReextract) headers.set("X-ReaderPod-Manual-Reextract", "1");
   if (options.discoverProjection) {
     // A completion-only lookup needs neither the caller's URL query nor reader ID.
     if (options.discoverProjection === "completed") targetUrl.search = "";
@@ -948,7 +957,7 @@ const PREEXTRACTED_NON_TEXT_BLOCK_TYPES = new Set([
 const EDGE_IMPORT_PREEXTRACT_TIMEOUT_MS = 8_000;
 const EDGE_MANUAL_REEXTRACT_TIMEOUT_MS = 20_000;
 const LIBRARY_ITEM_REEXTRACT_PATH_RE =
-  /^\/v1\/library\/items\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/reextract\/?$/i;
+  /^\/v1\/library\/items\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/reextract$/i;
 
 function inferPreextractedLanguage(blocks: Array<{ plain_text?: string }>, title?: string): string {
   const sample = blocks
@@ -1355,6 +1364,16 @@ export async function handleLibraryItemReextract(
     );
   }
 
+  if (existingAccessState === "paywall_preview") {
+    return Response.json(
+      {
+        code: "reextract_withheld",
+        message: "This article is already classified as paywalled and cannot be overwritten via public re-extraction.",
+      },
+      { status: 422, headers: privateHeaders }
+    );
+  }
+
   if (discoverOwnerPaywallHeld(parsedCanonicalUrl.hostname)) {
     return Response.json(
       {
@@ -1368,6 +1387,7 @@ export async function handleLibraryItemReextract(
   // Step B: Edge Defuddle/FxTwitter extraction with force_refresh: true (bounded timeout).
   let extractResp: Response | null = null;
   let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
   try {
     const extractReq = new Request("https://internal.readerpod.local/v1/extract", {
       method: "POST",
@@ -1379,10 +1399,13 @@ export async function handleLibraryItemReextract(
       }),
     });
     const timeoutPromise = new Promise<null>((resolve) => {
-      timeoutHandle = setTimeout(() => resolve(null), EDGE_MANUAL_REEXTRACT_TIMEOUT_MS);
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        resolve(null);
+      }, EDGE_MANUAL_REEXTRACT_TIMEOUT_MS);
     });
     extractResp = await Promise.race<Response | null>([
-      handleWebExtract(extractReq, env, ctx),
+      handleWebExtract(extractReq, env, ctx, undefined, () => timedOut),
       timeoutPromise,
     ]);
   } catch {
@@ -1400,7 +1423,26 @@ export async function handleLibraryItemReextract(
     );
   }
 
-  if (extractResp.headers.get("X-Discover-Reading") === "withheld" || extractResp.status === 451) {
+  if (extractResp.headers.get("X-Discover-Reading") === "withheld") {
+    if (extractResp.status === 503) {
+      return Response.json(
+        {
+          code: "reextract_failed",
+          message: "Reading authority is temporarily unavailable; please retry.",
+        },
+        { status: 503, headers: privateHeaders }
+      );
+    }
+    return Response.json(
+      {
+        code: "reextract_withheld",
+        message: "This article is withheld or excluded from public re-extraction.",
+      },
+      { status: 422, headers: privateHeaders }
+    );
+  }
+
+  if (extractResp.status === 451) {
     return Response.json(
       {
         code: "reextract_withheld",
@@ -1427,14 +1469,50 @@ export async function handleLibraryItemReextract(
     );
   }
 
+  const extractedCanonicalRaw =
+    typeof extracted.canonical_url === "string" ? extracted.canonical_url.trim() : "";
+  if (extractedCanonicalRaw) {
+    let parsedExtractedCanonical: URL | null = null;
+    try {
+      parsedExtractedCanonical = new URL(extractedCanonicalRaw);
+    } catch {
+      parsedExtractedCanonical = null;
+    }
+    if (
+      parsedExtractedCanonical === null ||
+      (parsedExtractedCanonical.protocol !== "http:" &&
+        parsedExtractedCanonical.protocol !== "https:") ||
+      isPrivateOrBlockedHost(parsedExtractedCanonical.hostname)
+    ) {
+      return Response.json(
+        {
+          code: "reextract_not_eligible",
+          message: "Re-extracted target resolved to an invalid or restricted URL.",
+        },
+        { status: 422, headers: privateHeaders }
+      );
+    }
+    const resolvedPolicy = evaluatePaywallPolicy(parsedExtractedCanonical.hostname, env);
+    if (
+      discoverOwnerPaywallUrl(parsedExtractedCanonical.toString()) ||
+      resolvedPolicy.decision === "blocklisted" ||
+      resolvedPolicy.decision === "paywall_handoff"
+    ) {
+      return Response.json(
+        {
+          code: "reextract_withheld",
+          message: "This publication is excluded from public re-extraction.",
+        },
+        { status: 422, headers: privateHeaders }
+      );
+    }
+  }
+
   if (
     extracted.access_state === "paywall_preview" ||
     extracted.access_state === "paywall_direct" ||
     extracted.paywall_policy === "allowlist_handoff" ||
-    extracted.paywall_policy === "domain_blocklisted" ||
-    (typeof extracted.canonical_url === "string" &&
-      extracted.canonical_url.trim() !== "" &&
-      discoverOwnerPaywallHeld(extracted.canonical_url))
+    extracted.paywall_policy === "domain_blocklisted"
   ) {
     return Response.json(
       {
@@ -1481,6 +1559,7 @@ export async function handleLibraryItemReextract(
         verifiedApiUserId,
         workerSecret,
         attachWorkerSecret: true,
+        manualReextract: true,
         bodyOverride: JSON.stringify({ preextracted_content: preextractedContent }),
       })
     );
@@ -1491,7 +1570,10 @@ export async function handleLibraryItemReextract(
         { status: 504, headers: privateHeaders }
       );
     }
-    throw error;
+    return Response.json(
+      { code: "reextract_failed", message: "Failed to persist re-extracted article content." },
+      { status: 502, headers: privateHeaders }
+    );
   }
 }
 
@@ -6286,9 +6368,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     ) {
       return handleLibraryImportWithEdgeSSOT(request, env, ctx, verifiedApiUserId);
     }
+    const normalizedEndpointPath = endpointPath.replace(/\/{2,}/g, "/");
     const reextractMatch =
-      request.method === "POST" ? LIBRARY_ITEM_REEXTRACT_PATH_RE.exec(url.pathname) : null;
+      request.method === "POST"
+        ? LIBRARY_ITEM_REEXTRACT_PATH_RE.exec(normalizedEndpointPath)
+        : null;
     if (reextractMatch) {
+      const limited = checkEdgeRateLimit(request, env, "extract");
+      if (limited) return limited;
       return handleLibraryItemReextract(request, reextractMatch[1], env, ctx, verifiedApiUserId);
     }
     if (
