@@ -144,3 +144,20 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
 - **Critical Failure Paths**: Gmail OAuth revocation, third-party API terms/rate-limit changes, encrypted/DRM EPUBs or malformed PDFs.
 - **Measurable Success Criteria**:
   - Each extended source ships with its own license/ToS verification record and fallback path before enabling.
+
+---
+
+### `009-mcp-oauth-and-pat-retirement` — OAuth 2.1–Only MCP Server & Personal API Token / CLI Retirement
+- **Priority**: P0 (Security, Auth Architecture & Contract Hardening)
+- **Status**: Phase 1 Design Ready (`specs/009-mcp-oauth-and-pat-retirement/`, [ADR-0925](../docs/adr/ADR-0925-mcp-oauth-only-and-pat-retirement.md), Issue `#925`)
+- **Dependencies**: [ADR 0003](../docs/adr/0003-ios-local-storage-auth-and-observability.md), [ADR-0307](../docs/adr/ADR-0307-signed-in-product-access.md), [ADR-0564](../docs/adr/ADR-0564-separate-deploy-from-high-risk-exposure.md), separate owner-approved Clerk Production Change ID (`ins_3NUJH1sR5gQUqisOOfy2nduLlPG`)
+- **Core User Stories**:
+  1. Completely retire Personal API Tokens (`rp_live_*` / `rp_pat_*`), `/v1/integrations/tokens*`, and CLI cURL access (`GET /v1/library`, `ReaderPodLinks.libraryCommand`, `ProfileAPIAndCLISettingsView.swift`), failing closed with zero active PAT auth paths and zero R2 token lookups while preserving shipped iOS 1.0.0 in-app account deletion compatibility.
+  2. Serve `https://getreaderpod.app/v1/mcp` over **OAuth 2.1 ONLY** backed by Clerk Production (`https://clerk.getreaderpod.app`), implementing RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/v1/mcp`), `WWW-Authenticate: Bearer resource_metadata="..."` challenges on `401`, strict RS256 `iss` + `aud` validation, audience isolation, and ADR-0307 existing-owner admission while keeping all 7 MCP tools and 3 MCP resources intact.
+  3. Replace iOS `Settings → Connections → API Access` with a minimal, zero-token `Connect AI Agents (MCP)` screen providing the endpoint URL and OAuth-only setup instructions for Claude Code, Cursor, and Antigravity across all 7 required locales.
+- **Explicit Non-Goals**: Mutating live Clerk/Cloudflare/PlanetScale settings without a separate approved Change ID; building a custom OAuth server; auto-provisioning user accounts via MCP; altering non-PAT third-party integrations (Gmail, Readwise).
+- **Critical Failure Paths**: Missing/invalid `CLERK_ISSUER` (fail closed `503`), missing/mismatched `aud` or `iss`, expired/unsigned JWTs, retired `rp_live_*`/`rp_pat_*` replay (including with `X-Worker-Secret`), unprovisioned/erased owners, MCP-audience token replay on non-MCP `/v1/*` routes, shipped iOS 1.0.0 account deletion hitting `GET /v1/integrations/tokens`.
+- **Measurable Success Criteria**:
+  - Zero active PAT code paths or R2 token lookups across Edge, Django, and iOS; all static tokens fail closed (`401`).
+  - All 7 MCP tools and 3 resources pass hermetic OAuth 2.1 tests and (post–Change ID) live synthetic OAuth 2.1 PKCE verification.
+  - `Connect AI Agents (MCP)` passes iOS unit/TSan/localization/architecture guards and independent Simulator visual & accessibility review.

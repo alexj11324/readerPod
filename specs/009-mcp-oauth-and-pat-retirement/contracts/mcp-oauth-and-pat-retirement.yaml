@@ -1,0 +1,443 @@
+openapi: 3.1.0
+info:
+  title: ReaderPod MCP OAuth 2.1 & PAT Retirement Contract
+  version: 2.0.0
+  description: >
+    Contract specification for Spec 009: RFC 9728 Protected Resource Metadata,
+    OAuth 2.1-only Streamable HTTP MCP endpoint (/v1/mcp), and fail-closed
+    retirement of Personal API Token (/v1/integrations/tokens*) and CLI (/v1/library) endpoints.
+servers:
+  - url: https://getreaderpod.app
+    description: Production ReaderPod Cloudflare Edge Gateway
+
+paths:
+  /.well-known/oauth-protected-resource:
+    get:
+      summary: RFC 9728 Protected Resource Metadata (root fallback)
+      operationId: getOAuthProtectedResourceRoot
+      security: []
+      responses:
+        "200":
+          description: Protected Resource Metadata for ReaderPod MCP Server
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "public, max-age=300"
+            Access-Control-Allow-Origin:
+              schema:
+                type: string
+                const: "*"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthProtectedResourceMetadata"
+        "503":
+          description: Authorization server issuer is not configured on this gateway
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /.well-known/oauth-protected-resource/v1/mcp:
+    get:
+      summary: RFC 9728 Protected Resource Metadata (path-scoped for /v1/mcp)
+      operationId: getOAuthProtectedResourceMcp
+      security: []
+      responses:
+        "200":
+          description: Protected Resource Metadata for https://getreaderpod.app/v1/mcp
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "public, max-age=300"
+            Access-Control-Allow-Origin:
+              schema:
+                type: string
+                const: "*"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OAuthProtectedResourceMetadata"
+        "503":
+          description: Authorization server issuer is not configured on this gateway
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+
+  /v1/mcp:
+    get:
+      summary: Authenticated Streamable HTTP MCP discovery metadata (OAuth 2.1 only)
+      operationId: getMcpInfo
+      security:
+        - clerkOAuth2Mcp: []
+      responses:
+        "200":
+          description: Server capabilities and supported MCP protocol versions
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "private, no-store"
+            Vary:
+              schema:
+                type: string
+                const: "Authorization"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpDiscoveryResponse"
+        "401":
+          $ref: "#/components/responses/McpOAuthUnauthorized"
+        "503":
+          description: Existing-owner admission authority unavailable
+    post:
+      summary: Streamable HTTP JSON-RPC 2.0 MCP endpoint (OAuth 2.1 only)
+      operationId: postMcpJsonRpc
+      security:
+        - clerkOAuth2Mcp: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/JsonRpcRequest"
+      responses:
+        "200":
+          description: JSON-RPC 2.0 response (initialize, ping, tools/list, tools/call, resources/list, resources/read)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "private, no-store"
+            Vary:
+              schema:
+                type: string
+                const: "Authorization"
+        "202":
+          description: Accepted notification (e.g., notifications/initialized)
+        "400":
+          description: JSON-RPC parse error (-32700) or invalid request (-32600)
+        "401":
+          $ref: "#/components/responses/McpOAuthUnauthorized"
+        "413":
+          description: Payload exceeds 256 KB limit
+        "429":
+          description: Edge rate limit exceeded
+        "503":
+          description: Existing-owner admission authority unavailable
+    delete:
+      summary: Terminate stateless MCP session (OAuth 2.1 only)
+      operationId: deleteMcpSession
+      security:
+        - clerkOAuth2Mcp: []
+      responses:
+        "204":
+          description: Session acknowledged closed
+        "401":
+          $ref: "#/components/responses/McpOAuthUnauthorized"
+
+  /v1/integrations/tokens:
+    get:
+      summary: Retired Personal API Token list endpoint (404 for shipped iOS 1.0.0 deletion compatibility)
+      deprecated: true
+      operationId: retiredListApiTokens
+      security:
+        - clerkSessionBearer: []
+      responses:
+        "401":
+          $ref: "#/components/responses/BearerUnauthorized"
+        "404":
+          description: >
+            Personal API tokens are retired. Returns 404 (not 410) specifically so
+            shipped iOS 1.0.0 LiveServicesManager.deleteCurrentAccount() proceeds cleanly
+            to account erasure without failing on token listing. Zero R2 reads performed.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "private, no-store"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetiredEndpointError"
+    post:
+      summary: Retired Personal API Token creation endpoint
+      deprecated: true
+      operationId: retiredCreateApiToken
+      security:
+        - clerkSessionBearer: []
+      responses:
+        "401":
+          $ref: "#/components/responses/BearerUnauthorized"
+        "410":
+          description: Personal API token minting is permanently retired (zero R2 I/O)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "private, no-store"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetiredEndpointError"
+
+  /v1/integrations/tokens/{token_id}:
+    delete:
+      summary: Retired Personal API Token revocation endpoint
+      deprecated: true
+      operationId: retiredRevokeApiToken
+      parameters:
+        - name: token_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - clerkSessionBearer: []
+      responses:
+        "401":
+          $ref: "#/components/responses/BearerUnauthorized"
+        "410":
+          description: Personal API token management is permanently retired (zero R2 I/O)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "private, no-store"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetiredEndpointError"
+
+  /v1/library:
+    get:
+      summary: Retired CLI convenience alias (use /v1/library/items for native app or /v1/mcp via OAuth 2.1)
+      deprecated: true
+      operationId: retiredCliLibraryAlias
+      security:
+        - clerkSessionBearer: []
+      responses:
+        "401":
+          $ref: "#/components/responses/BearerUnauthorized"
+        "410":
+          description: CLI library alias permanently retired (zero Django forwarding)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: "private, no-store"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetiredEndpointError"
+
+components:
+  securitySchemes:
+    clerkOAuth2Mcp:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        Clerk Production OAuth 2.1 RS256 access token (iss=https://clerk.getreaderpod.app,
+        aud=https://getreaderpod.app/v1/mcp, PKCE required). Static PATs (rp_live_*, rp_pat_*)
+        and non-MCP-audience session JWTs are rejected with 401.
+    clerkSessionBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        Native iOS Clerk session RS256 JWT (interactive sid required). MCP-audience OAuth
+        tokens and static PATs are rejected with 401.
+
+  responses:
+    McpOAuthUnauthorized:
+      description: Missing, invalid, expired, wrong-audience, wrong-issuer, or retired PAT credential
+      headers:
+        WWW-Authenticate:
+          required: true
+          schema:
+            type: string
+            example: 'Bearer resource_metadata="https://getreaderpod.app/.well-known/oauth-protected-resource/v1/mcp"'
+        Cache-Control:
+          required: true
+          schema:
+            type: string
+            const: "private, no-store"
+        Vary:
+          required: true
+          schema:
+            type: string
+            const: "Authorization"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    BearerUnauthorized:
+      description: Missing or invalid Bearer authentication
+      headers:
+        WWW-Authenticate:
+          required: true
+          schema:
+            type: string
+            example: "Bearer"
+        Cache-Control:
+          required: true
+          schema:
+            type: string
+            const: "private, no-store"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+
+  schemas:
+    OAuthProtectedResourceMetadata:
+      type: object
+      additionalProperties: false
+      required:
+        - resource
+        - authorization_servers
+        - bearer_methods_supported
+        - scopes_supported
+        - resource_name
+        - resource_documentation
+      properties:
+        resource:
+          type: string
+          format: uri
+          example: "https://getreaderpod.app/v1/mcp"
+        authorization_servers:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            format: uri
+          example:
+            - "https://clerk.getreaderpod.app"
+        bearer_methods_supported:
+          type: array
+          items:
+            type: string
+            enum: ["header"]
+          example:
+            - "header"
+        scopes_supported:
+          type: array
+          items:
+            type: string
+          example:
+            - "openid"
+            - "profile"
+            - "email"
+        resource_name:
+          type: string
+          example: "ReaderPod MCP Server"
+        resource_documentation:
+          type: string
+          format: uri
+          example: "https://getreaderpod.app/support"
+
+    McpDiscoveryResponse:
+      type: object
+      required:
+        - ok
+        - transport
+        - endpoint
+        - protocol_versions
+        - serverInfo
+        - capabilities
+      properties:
+        ok:
+          type: boolean
+          const: true
+        transport:
+          type: string
+          const: "streamable-http"
+        endpoint:
+          type: string
+          const: "/v1/mcp"
+        protocol_versions:
+          type: array
+          items:
+            type: string
+          example:
+            - "2025-06-18"
+            - "2025-03-26"
+            - "2024-11-05"
+        serverInfo:
+          type: object
+          required: [name, version]
+          properties:
+            name:
+              type: string
+              const: "readerpod"
+            version:
+              type: string
+        capabilities:
+          type: object
+          required: [tools, resources]
+          properties:
+            tools:
+              type: object
+            resources:
+              type: object
+
+    JsonRpcRequest:
+      type: object
+      required: [jsonrpc, method]
+      properties:
+        jsonrpc:
+          type: string
+          const: "2.0"
+        id:
+          oneOf:
+            - type: string
+            - type: number
+            - type: "null"
+        method:
+          type: string
+          enum:
+            - initialize
+            - notifications/initialized
+            - ping
+            - tools/list
+            - tools/call
+            - resources/list
+            - resources/read
+        params:
+          type: object
+
+    ErrorEnvelope:
+      type: object
+      required: [code, message]
+      properties:
+        ok:
+          type: boolean
+          const: false
+        code:
+          type: string
+        message:
+          type: string
+
+    RetiredEndpointError:
+      type: object
+      required: [ok, code, error_code, message]
+      properties:
+        ok:
+          type: boolean
+          const: false
+        code:
+          type: string
+          enum:
+            - API_TOKENS_RETIRED
+            - CLI_API_RETIRED
+        error_code:
+          type: string
+          enum:
+            - API_TOKENS_RETIRED
+            - CLI_API_RETIRED
+        message:
+          type: string
