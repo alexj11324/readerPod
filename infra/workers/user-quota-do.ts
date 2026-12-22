@@ -63,6 +63,67 @@ export interface QuotaLedgerEnv extends RevenueCatMembershipEnv {
   REVENUECAT_SECRET_API_KEY?: string;
   WORKER_SHARED_SECRET?: string;
   INTERNAL_WORKER_SECRET?: string;
+  PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS?: string;
+}
+
+export const FEED_REFRESH_COOLDOWN_ACQUIRE_PATH = "/feed-refresh-cooldown/acquire" as const;
+export const FEED_REFRESH_COOLDOWN_RELEASE_PATH = "/feed-refresh-cooldown/release" as const;
+export const DEFAULT_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS = 900 as const; // 15 minutes
+export const MIN_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS = 60 as const;
+export const MAX_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS = 86_400 as const;
+
+export interface SourceRefreshCooldownAcquireRequest {
+  readonly feed_source_id: string;
+  readonly user_id: string;
+  readonly cooldown_seconds?: number;
+  readonly now_ms?: number;
+}
+
+export interface SourceRefreshCooldownReleaseRequest {
+  readonly feed_source_id: string;
+  readonly user_id: string;
+  readonly last_triggered_at_ms: number;
+}
+
+export type SourceRefreshCooldownAcquireResult =
+  | {
+      readonly allowed: true;
+      readonly next_allowed_at: string;
+      readonly triggered_at_ms: number;
+    }
+  | {
+      readonly allowed: false;
+      readonly retry_after_seconds: number;
+      readonly next_allowed_at: string;
+    };
+
+export function resolveProManualFeedRefreshCooldownSeconds(
+  env?: Pick<QuotaLedgerEnv, "PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS">
+): number {
+  const raw = (env?.PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS || "").trim();
+  if (!raw) return DEFAULT_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    return DEFAULT_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS;
+  }
+  return Math.min(
+    MAX_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS,
+    Math.max(MIN_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS, parsed)
+  );
+}
+
+export function buildFeedRefreshGateKey(feedSourceId: string): string {
+  return `feed-refresh-gate:${feedSourceId.trim()}`;
+}
+
+export function resolveFeedRefreshGateStub(
+  env: QuotaLedgerEnv,
+  feedSourceId: string
+): DurableObjectStub | null {
+  const normalized = feedSourceId.trim();
+  if (!env.USER_QUOTA_LEDGER || !normalized) return null;
+  const id = env.USER_QUOTA_LEDGER.idFromName(buildFeedRefreshGateKey(normalized));
+  return env.USER_QUOTA_LEDGER.get(id);
 }
 
 export const REQUIRED_QUOTA_CLOUDFLARE_SECRETS = ["REVENUECAT_SECRET_API_KEY"] as const;
@@ -797,6 +858,11 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
         ON quota_reservations(period, status);
       CREATE INDEX IF NOT EXISTS idx_quota_res_day_status
         ON quota_reservations(day, status);
+      CREATE TABLE IF NOT EXISTS source_refresh_cooldown (
+        feed_source_id TEXT PRIMARY KEY,
+        last_triggered_at_ms INTEGER NOT NULL,
+        triggered_by_user_id TEXT NOT NULL
+      );
     `);
   }
 
@@ -944,6 +1010,97 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
     );
     return true;
   }
+
+  acquireSourceRefreshCooldown(params: {
+    feedSourceId: string;
+    userId: string;
+    cooldownSeconds: number;
+    nowMs: number;
+  }): SourceRefreshCooldownAcquireResult {
+    const cooldownMs = params.cooldownSeconds * 1000;
+    const rows = this.sql
+      .exec<{ last_triggered_at_ms: number; triggered_by_user_id: string }>(
+        "SELECT last_triggered_at_ms, triggered_by_user_id FROM source_refresh_cooldown WHERE feed_source_id = ?",
+        params.feedSourceId
+      )
+      .toArray();
+    if (rows.length > 0) {
+      const lastTriggeredAtMs = Number(rows[0].last_triggered_at_ms);
+      if (Number.isFinite(lastTriggeredAtMs) && params.nowMs - lastTriggeredAtMs < cooldownMs) {
+        if (params.nowMs < lastTriggeredAtMs) {
+          // Backward clock jump or future-skewed row: cap retry_after_seconds/next_allowed_at
+          // to cooldownSeconds and re-anchor last_triggered_at_ms to nowMs so a future timestamp
+          // can never wedge this source beyond one cooldown window.
+          this.sql.exec(
+            "UPDATE source_refresh_cooldown SET last_triggered_at_ms = ? WHERE feed_source_id = ?",
+            params.nowMs,
+            params.feedSourceId
+          );
+          const boundedNextAllowedAtMs = params.nowMs + cooldownMs;
+          return {
+            allowed: false,
+            retry_after_seconds: params.cooldownSeconds,
+            next_allowed_at: new Date(boundedNextAllowedAtMs).toISOString(),
+          };
+        }
+        const nextAllowedAtMs = lastTriggeredAtMs + cooldownMs;
+        const retryAfterSeconds = Math.min(
+          params.cooldownSeconds,
+          Math.max(1, Math.ceil((nextAllowedAtMs - params.nowMs) / 1000))
+        );
+        return {
+          allowed: false,
+          retry_after_seconds: retryAfterSeconds,
+          next_allowed_at: new Date(nextAllowedAtMs).toISOString(),
+        };
+      }
+    }
+    this.sql.exec(
+      `INSERT INTO source_refresh_cooldown (feed_source_id, last_triggered_at_ms, triggered_by_user_id)
+       VALUES (?, ?, ?)
+       ON CONFLICT(feed_source_id) DO UPDATE SET
+         last_triggered_at_ms = excluded.last_triggered_at_ms,
+         triggered_by_user_id = excluded.triggered_by_user_id`,
+      params.feedSourceId,
+      params.nowMs,
+      params.userId
+    );
+    return {
+      allowed: true,
+      next_allowed_at: new Date(params.nowMs + cooldownMs).toISOString(),
+      triggered_at_ms: params.nowMs,
+    };
+  }
+
+  releaseSourceRefreshCooldown(params: {
+    feedSourceId: string;
+    userId: string;
+    lastTriggeredAtMs: number;
+  }): boolean {
+    const rows = this.sql
+      .exec<{ last_triggered_at_ms: number; triggered_by_user_id: string }>(
+        "SELECT last_triggered_at_ms, triggered_by_user_id FROM source_refresh_cooldown WHERE feed_source_id = ?",
+        params.feedSourceId
+      )
+      .toArray();
+    if (
+      !rows.length ||
+      Number(rows[0].last_triggered_at_ms) !== params.lastTriggeredAtMs ||
+      rows[0].triggered_by_user_id !== params.userId
+    ) {
+      return false;
+    }
+    this.sql.exec(
+      `DELETE FROM source_refresh_cooldown
+       WHERE feed_source_id = ?
+         AND last_triggered_at_ms = ?
+         AND triggered_by_user_id = ?`,
+      params.feedSourceId,
+      params.lastTriggeredAtMs,
+      params.userId
+    );
+    return true;
+  }
 }
 
 /**
@@ -1037,6 +1194,118 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
       if (url.pathname === "/tier-cache/delete" || url.pathname === "/tier-cache-v2/delete") {
         this.sqliteStore.clearCachedPaidTier();
         return this.jsonResponse({ ok: true }, 200);
+      }
+      if (url.pathname === FEED_REFRESH_COOLDOWN_ACQUIRE_PATH) {
+        const rawBody: unknown = await request.json();
+        if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+          return this.jsonResponse(
+            { error: "invalid_cooldown_request", message: "JSON object payload is required." },
+            400
+          );
+        }
+        const body = rawBody as Partial<SourceRefreshCooldownAcquireRequest>;
+        const feedSourceId =
+          typeof body.feed_source_id === "string" ? body.feed_source_id.trim() : "";
+        const userId = typeof body.user_id === "string" ? body.user_id.trim() : "";
+        if (!feedSourceId || !userId) {
+          return this.jsonResponse(
+            { error: "invalid_cooldown_request", message: "feed_source_id and user_id are required." },
+            400
+          );
+        }
+        const rawCooldown = body.cooldown_seconds;
+        let cooldownSeconds: number = DEFAULT_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS;
+        if (rawCooldown !== undefined) {
+          if (typeof rawCooldown !== "number" || !Number.isFinite(rawCooldown) || rawCooldown <= 0) {
+            return this.jsonResponse(
+              { error: "invalid_cooldown_seconds", message: "cooldown_seconds must be a positive number." },
+              400
+            );
+          }
+          cooldownSeconds = Math.min(
+            MAX_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS,
+            Math.max(1, Math.floor(rawCooldown))
+          );
+        }
+        const rawNowMs = body.now_ms;
+        let nowMs: number;
+        if (rawNowMs === undefined) {
+          nowMs = Date.now();
+        } else if (typeof rawNowMs !== "number" || !Number.isFinite(rawNowMs) || rawNowMs <= 0) {
+          return this.jsonResponse(
+            { error: "invalid_now_ms", message: "now_ms must be a positive timestamp." },
+            400
+          );
+        } else {
+          nowMs = Math.floor(rawNowMs);
+        }
+
+        const runAtomic = <T>(fn: () => T): T =>
+          typeof this.ctx.storage.transactionSync === "function"
+            ? this.ctx.storage.transactionSync(fn)
+            : fn();
+        const result = runAtomic(() =>
+          this.sqliteStore.acquireSourceRefreshCooldown({
+            feedSourceId,
+            userId,
+            cooldownSeconds,
+            nowMs,
+          })
+        );
+        if (!result.allowed) {
+          const headers: Record<string, string> = {
+            "Cache-Control": "no-store",
+            "Retry-After": String(result.retry_after_seconds),
+          };
+          const degradedReason = getQuotaDegradedReason(this.env);
+          if (degradedReason) {
+            headers[QUOTA_DEGRADED_HEADER] = degradedReason;
+          }
+          return Response.json(result, { status: 429, headers });
+        }
+        return this.jsonResponse(result, 200);
+      }
+      if (url.pathname === FEED_REFRESH_COOLDOWN_RELEASE_PATH) {
+        const rawBody: unknown = await request.json();
+        if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+          return this.jsonResponse(
+            { error: "invalid_release_request", message: "JSON object payload is required." },
+            400
+          );
+        }
+        const body = rawBody as Partial<SourceRefreshCooldownReleaseRequest>;
+        const feedSourceId =
+          typeof body.feed_source_id === "string" ? body.feed_source_id.trim() : "";
+        const userId = typeof body.user_id === "string" ? body.user_id.trim() : "";
+        const rawLastTriggeredAtMs = body.last_triggered_at_ms;
+        if (
+          !feedSourceId ||
+          !userId ||
+          typeof rawLastTriggeredAtMs !== "number" ||
+          !Number.isFinite(rawLastTriggeredAtMs) ||
+          rawLastTriggeredAtMs <= 0
+        ) {
+          return this.jsonResponse(
+            {
+              error: "invalid_release_request",
+              message: "feed_source_id, user_id, and positive last_triggered_at_ms are required.",
+            },
+            400
+          );
+        }
+        const lastTriggeredAtMs = Math.floor(rawLastTriggeredAtMs);
+        const runAtomic = <T>(fn: () => T): T =>
+          typeof this.ctx.storage.transactionSync === "function"
+            ? this.ctx.storage.transactionSync(fn)
+            : fn();
+        const released = runAtomic(() =>
+          this.sqliteStore.releaseSourceRefreshCooldown({
+            feedSourceId,
+            userId,
+            lastTriggeredAtMs,
+          })
+        );
+        return this.jsonResponse({ released }, 200);
       }
       return this.jsonResponse({ error: "not_found" }, 404);
     } catch (err) {

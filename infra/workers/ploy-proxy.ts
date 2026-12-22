@@ -8,13 +8,14 @@ export const PUBLIC_SITE_ORIGIN = "https://getreaderpod.app";
 const PLOY_PROXY_TIMEOUT_MS = 8_000;
 
 export function isBackendReservedPath(pathname: string): boolean {
+  const collapsed = pathname.replace(/\/{2,}/g, "/");
   return (
-    pathname === "/health" ||
-    pathname === "/v1" ||
-    pathname.startsWith("/v1/") ||
-    pathname === "/admin" ||
-    pathname.startsWith("/admin/") ||
-    pathname.startsWith("/.well-known/")
+    collapsed === "/health" ||
+    collapsed === "/v1" ||
+    collapsed.startsWith("/v1/") ||
+    collapsed === "/admin" ||
+    collapsed.startsWith("/admin/") ||
+    collapsed.startsWith("/.well-known/")
   );
 }
 

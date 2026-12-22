@@ -228,17 +228,23 @@ import {
 import {
   enforceEdgeUserQuota,
   EXISTING_TRIAL_STATUS_PATH,
+  FEED_REFRESH_COOLDOWN_ACQUIRE_PATH,
+  FEED_REFRESH_COOLDOWN_RELEASE_PATH,
   invalidateQuotaTierCache,
   invalidateShortPaidTierCache,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
+  resolveFeedRefreshGateStub,
+  resolveProManualFeedRefreshCooldownSeconds,
   quotaMembershipUnavailable,
   resolveQuotaStub,
   UserQuotaLedgerDO,
   utf8ByteLength,
   type EdgeQuotaGateHandle,
+  type PaidSubscriptionTier,
   type QuotaLedgerEnv,
   type QuotaStatusResponse,
+  type SourceRefreshCooldownAcquireResult,
 } from "./user-quota-do";
 import {
   hasMarkdownTranslationSyntax,
@@ -375,6 +381,7 @@ export interface Env
   DISCOVER_VIEWPORT_OWNER_MODE?: string;
   EDGE_REQUIRE_AUTH?: string;
   EDGE_RATE_LIMIT_MAX_PER_MIN?: string;
+  PRO_MANUAL_FEED_REFRESH_ENABLED?: string;
   GOOGLE_DISCOVERY_ENGINE_PROJECT_ID?: string;
   GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN?: string;
   GOOGLE_RANKING_API_KEY?: string;
@@ -1742,6 +1749,457 @@ export async function handleFeedSubscriptionPostWithRssHubAssist(
     statusText: djangoResp.statusText,
     headers,
   });
+}
+
+export const FEED_SUBSCRIPTION_REFRESH_PATH_RE =
+  /^\/v1\/feeds\/subscriptions\/([^/]+)\/refresh$/i;
+
+export function isProManualFeedRefreshEnabled(
+  env: Pick<Env, "PRO_MANUAL_FEED_REFRESH_ENABLED">
+): boolean {
+  const raw = (env.PRO_MANUAL_FEED_REFRESH_ENABLED || "").trim().toLowerCase();
+  return raw === "true" || raw === "1";
+}
+
+interface HandleFeedSubscriptionManualRefreshOptions {
+  userId?: string;
+  delegatedDjangoSubject?: string;
+  workerSecret?: string;
+  forwardToDjango?: (request: Request) => Promise<Response>;
+  nowMs?: number;
+}
+
+interface DjangoFeedSubscriptionRow {
+  id?: unknown;
+  feed_url?: unknown;
+  feed_source_id?: unknown;
+}
+
+/**
+ * Spec 011 Phase 4 (FR-007 / T021): Pro single-source manual feed refresh with
+ * shared per-source 15-minute cooldown in `UserQuotaLedgerDO` (`feed-refresh-gate:<feed_source_id>`).
+ *
+ * Fail-closed invariants:
+ * - Gated behind ADR-0564 flag `pro_manual_feed_refresh_enabled` (`PRO_MANUAL_FEED_REFRESH_ENABLED`,
+ *   safe default `false` -> 404 `FEATURE_DISABLED` with 0 DO/Django/queue calls).
+ * - Requires verified Clerk/API user subject + active Pro/Plus/Trial entitlement
+ *   (`402 TIER_REQUIRED` for Free, `503` if membership/DO check fails).
+ * - Verifies caller owns `subscription_id` via Django `GET /v1/feeds/subscriptions` (`404` if not owned).
+ * - Acquires atomic per-source cooldown in `feed-refresh-gate:<feed_source_id>` (`429 RATE_LIMITED` +
+ *   `Retry-After` within cooldown, `503` on DO outage/missing binding, `0` queue messages).
+ * - Enqueues `{ kind: "poll_feed", feedId, feedUrl, triggeredAt, idempotencyKey }` onto `RSS_QUEUE`
+ *   (`503` if `RSS_QUEUE` unavailable) and returns `202 Accepted`.
+ */
+async function cancelResponseBodySafely(response: Response): Promise<void> {
+  try {
+    await response.body?.cancel();
+  } catch {
+    // Ignore stream cancellation errors on already-closed bodies.
+  }
+}
+
+async function readJsonResponseSafely<T>(response: Response): Promise<T | null> {
+  try {
+    const raw = await response.text();
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function handleFeedSubscriptionManualRefresh(
+  request: Request,
+  subscriptionId: string,
+  env: Env,
+  options: HandleFeedSubscriptionManualRefreshOptions = {}
+): Promise<Response> {
+  const privateHeaders = {
+    "Cache-Control": "private, no-store",
+    Vary: "Authorization",
+  };
+
+  const userId = options.userId?.trim();
+  if (!userId) {
+    return Response.json(
+      {
+        code: "sign_in_required",
+        message: "Authentication is required to refresh a feed.",
+      },
+      { status: 401, headers: { ...privateHeaders, "WWW-Authenticate": "Bearer" } }
+    );
+  }
+
+  if (!isProManualFeedRefreshEnabled(env)) {
+    return Response.json(
+      {
+        code: "FEATURE_DISABLED",
+        message: "Manual source refresh is currently disabled.",
+      },
+      { status: 404, headers: privateHeaders }
+    );
+  }
+
+  const normalizedSubscriptionId = subscriptionId.trim();
+  if (!normalizedSubscriptionId || !/^[A-Za-z0-9._-]{1,128}$/.test(normalizedSubscriptionId)) {
+    return Response.json(
+      {
+        code: "NOT_FOUND",
+        message: "Feed subscription not found.",
+      },
+      { status: 404, headers: privateHeaders }
+    );
+  }
+
+  const explicitNowMs = options.nowMs;
+  const fallbackNowMs = explicitNowMs ?? Date.now();
+
+  // 1. Fail-closed active Pro/Plus/Trial entitlement verification.
+  const userQuotaStub = resolveQuotaStub(env, `user:${userId}`);
+  if (!userQuotaStub) {
+    return quotaMembershipUnavailable(env);
+  }
+
+  let paidTier: PaidSubscriptionTier | null;
+  try {
+    paidTier = await resolveAuthoritativePaidTier({
+      env,
+      stub: userQuotaStub,
+      userId,
+      nowMs: explicitNowMs,
+      allowShortNonProCache: false,
+    });
+  } catch {
+    return quotaMembershipUnavailable(env);
+  }
+
+  let effectiveTier: "pro" | "plus" | "trial" | "free";
+  if (paidTier === "pro" || paidTier === "plus") {
+    effectiveTier = paidTier;
+  } else {
+    // Use EXISTING_TRIAL_STATUS_PATH so checking eligibility NEVER silently starts a new trial
+    // for a Free user, while still honoring any existing active server-authoritative trial.
+    let statusResp: Response;
+    try {
+      statusResp = await userQuotaStub.fetch(`https://quota-do.internal${EXISTING_TRIAL_STATUS_PATH}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          paidTier: null,
+          isAuthenticated: true,
+          ...(explicitNowMs !== undefined ? { nowMs: explicitNowMs } : {}),
+        }),
+      });
+    } catch {
+      return quotaMembershipUnavailable(env);
+    }
+    if (!statusResp.ok) {
+      await cancelResponseBodySafely(statusResp);
+      return quotaMembershipUnavailable(env);
+    }
+    const snap = await readJsonResponseSafely<QuotaStatusResponse>(statusResp);
+    if (!snap || typeof snap.trialActive !== "boolean") {
+      return quotaMembershipUnavailable(env);
+    }
+    if (snap.trialActive) {
+      effectiveTier = "trial";
+    } else if (paidTier === null) {
+      return quotaMembershipUnavailable(env);
+    } else {
+      effectiveTier = "free";
+    }
+  }
+
+  if (effectiveTier === "free") {
+    return Response.json(
+      {
+        code: "TIER_REQUIRED",
+        message: "Manual source refresh requires an active ReaderPod Pro, Plus, or Trial plan.",
+        required_tier: "pro",
+        current_tier: "free",
+        tier: "free",
+      },
+      {
+        status: 402,
+        headers: {
+          ...privateHeaders,
+          "X-ReaderPod-Tier": "free",
+        },
+      }
+    );
+  }
+
+  // 2. Verify subscription ownership via Django (never trust client-supplied feed_source_id/feed_url).
+  const workerSecret = options.workerSecret ?? getConfiguredWorkerSecret(env);
+  const forward =
+    options.forwardToDjango ?? ((forwarded: Request) => fetchDjangoContainer(env, forwarded));
+
+  let subsResp: Response;
+  try {
+    subsResp = await forward(
+      buildContainerForwardRequest(request, {
+        method: "GET",
+        pathname: "/v1/feeds/subscriptions",
+        clearSearch: true,
+        verifiedApiUserId: options.delegatedDjangoSubject,
+        workerSecret,
+      })
+    );
+  } catch (error) {
+    if (isUpstreamTimeoutError(error)) {
+      return Response.json(
+        {
+          code: "upstream_timeout",
+          message: "Backend request timed out. Please try again.",
+        },
+        { status: 504, headers: privateHeaders }
+      );
+    }
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Failed to verify feed subscription ownership.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  if (subsResp.status === 401 || subsResp.status === 403) {
+    await cancelResponseBodySafely(subsResp);
+    invalidateProductAdmissionCache(userId);
+    return Response.json(
+      {
+        code: "sign_in_required",
+        message: "Authentication is required to refresh a feed.",
+      },
+      { status: 401, headers: { ...privateHeaders, "WWW-Authenticate": "Bearer" } }
+    );
+  }
+
+  if (!subsResp.ok) {
+    await cancelResponseBodySafely(subsResp);
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Unable to verify feed subscription ownership right now.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  const parsedSubs = await readJsonResponseSafely<unknown>(subsResp);
+  const subscriptionsPayload =
+    parsedSubs && typeof parsedSubs === "object" && !Array.isArray(parsedSubs)
+      ? (parsedSubs as { subscriptions?: unknown })
+      : null;
+
+  if (!subscriptionsPayload || !Array.isArray(subscriptionsPayload.subscriptions)) {
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Authoritative feed subscription payload was malformed.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  const targetIdLower = normalizedSubscriptionId.toLowerCase();
+  const matched = (subscriptionsPayload.subscriptions as DjangoFeedSubscriptionRow[]).find(
+    (row) => typeof row?.id === "string" && row.id.trim().toLowerCase() === targetIdLower
+  );
+
+  if (!matched || typeof matched.id !== "string") {
+    return Response.json(
+      {
+        code: "NOT_FOUND",
+        message: "Feed subscription not found.",
+      },
+      { status: 404, headers: privateHeaders }
+    );
+  }
+
+  const matchedSubscriptionId = matched.id.trim();
+  const feedSourceId =
+    typeof matched.feed_source_id === "string" ? matched.feed_source_id.trim() : "";
+  const feedUrl = typeof matched.feed_url === "string" ? matched.feed_url.trim() : "";
+
+  if (!feedSourceId || !feedUrl) {
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Canonical feed source metadata is unavailable for manual refresh.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  // 3. Fail closed if RSS_QUEUE is unbound BEFORE mutating the shared cooldown ledger.
+  if (!env.RSS_QUEUE) {
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Feed refresh queue is unavailable.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  // 4. Acquire atomic shared per-source cooldown via feed-scoped UserQuotaLedgerDO.
+  // Omit `now_ms` in production so the single global DO owns wall-clock `Date.now()`.
+  const feedGateStub = resolveFeedRefreshGateStub(env, feedSourceId);
+  if (!feedGateStub) {
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Manual refresh cooldown service is unavailable.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  const cooldownSeconds = resolveProManualFeedRefreshCooldownSeconds(env);
+  let cooldownResp: Response;
+  try {
+    cooldownResp = await feedGateStub.fetch(
+      `https://quota-do.internal${FEED_REFRESH_COOLDOWN_ACQUIRE_PATH}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          feed_source_id: feedSourceId,
+          user_id: userId,
+          cooldown_seconds: cooldownSeconds,
+          ...(explicitNowMs !== undefined ? { now_ms: explicitNowMs } : {}),
+        }),
+      }
+    );
+  } catch {
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Manual refresh cooldown service is unavailable.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  if (cooldownResp.status === 429) {
+    const denied = await readJsonResponseSafely<
+      Partial<Extract<SourceRefreshCooldownAcquireResult, { allowed: false }>>
+    >(cooldownResp);
+    const retryAfterSeconds =
+      typeof denied?.retry_after_seconds === "number" &&
+      Number.isFinite(denied.retry_after_seconds) &&
+      denied.retry_after_seconds > 0
+        ? Math.min(cooldownSeconds, Math.max(1, Math.ceil(denied.retry_after_seconds)))
+        : cooldownSeconds;
+    const nextAllowedAt =
+      typeof denied?.next_allowed_at === "string" && denied.next_allowed_at.trim()
+        ? denied.next_allowed_at.trim()
+        : new Date(fallbackNowMs + retryAfterSeconds * 1000).toISOString();
+    return Response.json(
+      {
+        code: "RATE_LIMITED",
+        message: "This source was refreshed recently. Please try again after the cooldown window.",
+        retry_after_seconds: retryAfterSeconds,
+        next_allowed_at: nextAllowedAt,
+      },
+      {
+        status: 429,
+        headers: {
+          ...privateHeaders,
+          "Retry-After": String(retryAfterSeconds),
+        },
+      }
+    );
+  }
+
+  if (cooldownResp.status !== 200) {
+    await cancelResponseBodySafely(cooldownResp);
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Manual refresh cooldown service is unavailable.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  const acquired = await readJsonResponseSafely<
+    Partial<Extract<SourceRefreshCooldownAcquireResult, { allowed: true }>>
+  >(cooldownResp);
+
+  if (!acquired || acquired.allowed !== true || typeof acquired.next_allowed_at !== "string") {
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Manual refresh cooldown response was malformed.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  const authoritativeTriggeredAtMs =
+    typeof acquired.triggered_at_ms === "number" &&
+    Number.isFinite(acquired.triggered_at_ms) &&
+    acquired.triggered_at_ms > 0
+      ? Math.floor(acquired.triggered_at_ms)
+      : fallbackNowMs;
+
+  // 5. Enqueue single-source poll_feed job onto RSS_QUEUE and return 202 Accepted.
+  // On transient queue send failure, roll back the acquired cooldown row atomically
+  // via compare-and-delete so subscribers are not wedged for 15 minutes with 0 queued polls.
+  const triggeredIso = new Date(authoritativeTriggeredAtMs).toISOString();
+  const queueMessage: RssPollQueueMessage = {
+    kind: "poll_feed",
+    feedId: feedSourceId,
+    feedUrl,
+    triggeredAt: triggeredIso,
+    idempotencyKey: `manual-refresh-${feedSourceId}-${Math.floor(authoritativeTriggeredAtMs / 1000)}`,
+  };
+  try {
+    await env.RSS_QUEUE.send(queueMessage, { contentType: "json" });
+  } catch {
+    if (
+      typeof acquired.triggered_at_ms === "number" &&
+      Number.isFinite(acquired.triggered_at_ms) &&
+      acquired.triggered_at_ms > 0
+    ) {
+      try {
+        const releaseResp = await feedGateStub.fetch(
+          `https://quota-do.internal${FEED_REFRESH_COOLDOWN_RELEASE_PATH}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              feed_source_id: feedSourceId,
+              user_id: userId,
+              last_triggered_at_ms: Math.floor(acquired.triggered_at_ms),
+            }),
+          }
+        );
+        await cancelResponseBodySafely(releaseResp);
+      } catch {
+        // Best-effort rollback; always fail closed with 503 on queue failure.
+      }
+    }
+    return Response.json(
+      {
+        code: "SERVICE_UNAVAILABLE",
+        message: "Unable to queue manual feed refresh right now.",
+      },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  return Response.json(
+    {
+      status: "queued",
+      subscription_id: matchedSubscriptionId,
+      feed_source_id: feedSourceId,
+      next_allowed_at: acquired.next_allowed_at,
+    },
+    { status: 202, headers: privateHeaders }
+  );
 }
 
 export async function handleLibraryImportWithEdgeSSOT(
@@ -6436,8 +6894,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         this.handleFetch(request, effectiveEnv, ctx, observation)
       );
       let productPath = "";
-      try { productPath = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, ""); }
-      catch { /* Malformed paths have already been rejected. */ }
+      try {
+        productPath = decodeURIComponent(new URL(request.url).pathname)
+          .replace(/\/{2,}/g, "/")
+          .replace(/\/+$/, "");
+      } catch { /* Malformed paths have already been rejected. */ }
       if (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) {
         response = hideSignedProductFromSharedCaches(response, productPath);
       }
@@ -6464,8 +6925,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     // This Django service route is reached through the internal adapter only.
     let endpointPath: string;
-    try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
-    catch { return Response.json({code: "invalid_path"}, {status: 400}); }
+    try {
+      endpointPath = decodeURIComponent(url.pathname)
+        .replace(/\/{2,}/g, "/")
+        .replace(/\/+$/, "");
+    } catch { return Response.json({code: "invalid_path"}, {status: 400}); }
     if (
       endpointPath === "/v1/internal/release-ready" ||
       endpointPath === OWNER_SESSION_PATH ||
@@ -6521,7 +6985,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
 
     let verifiedApiUserId: string | undefined;
     let verifiedApiTokenScopes: string[] | undefined;
-    if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
+    if (endpointPath.startsWith("/v1/") && extractPersonalApiToken(request)) {
       const verified = await verifyPersonalApiToken(request, env);
       if (!verified.ok || !verified.userId) {
         return Response.json(
@@ -6567,6 +7031,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
 
     let productSubject: string | undefined;
+    const manualFeedRefreshMatch =
+      request.method === "POST" && endpointPath.startsWith("/v1/")
+        ? FEED_SUBSCRIPTION_REFRESH_PATH_RE.exec(endpointPath)
+        : null;
     const retiredIntegrationPath = RETIRED_EXPORT.test(endpointPath) ||
       endpointPath === "/v1/integrations/kindle/send" || endpointPath === "/v1/integrations/sync/notion" ||
       endpointPath === "/v1/integrations/sync/notion/import";
@@ -7814,6 +8282,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         workerSecret,
         membership,
       }));
+    }
+
+    if (manualFeedRefreshMatch) {
+      return handleFeedSubscriptionManualRefresh(request, manualFeedRefreshMatch[1], env, {
+        userId: productSubject,
+        delegatedDjangoSubject,
+        workerSecret: configuredWorkerSecret,
+        forwardToDjango: forwardWithTimeoutResponse,
+      });
     }
 
     if (

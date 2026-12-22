@@ -127,6 +127,8 @@ export function shouldForwardVerifiedSubjectToDjango(path: string): boolean {
 
 const LIBRARY_REEXTRACT_ROUTE_RE =
   /^\/v1\/library\/items\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/reextract$/i;
+const FEED_SUBSCRIPTION_REFRESH_ROUTE_RE =
+  /^\/v1\/feeds\/subscriptions\/[^/]+\/refresh$/i;
 
 /**
  * Returns true ONLY for signed product routes that forward directly to Django without
@@ -142,6 +144,7 @@ export function isDirectDjangoProxyRoute(method: string, path: string): boolean 
   }
   if (normalized === "/v1/library/imports" && upper === "POST") return false;
   if (normalized === "/v1/feeds/subscriptions" && upper === "POST") return false;
+  if (upper === "POST" && FEED_SUBSCRIPTION_REFRESH_ROUTE_RE.test(normalized)) return false;
   if (upper === "POST" && LIBRARY_REEXTRACT_ROUTE_RE.test(normalized)) return false;
   if (
     normalized === "/v1/quota/me" ||
@@ -187,14 +190,15 @@ export function isDirectDjangoProxyRoute(method: string, path: string): boolean 
 }
 
 export function isSignedProductRoute(method: string, path: string): boolean {
-  if (path !== "/v1" && !path.startsWith("/v1/")) return false;
-  if (PRIVATE_SERVICE_PREFIXES.some(prefix => path.startsWith(prefix))) return false;
+  const normalized = normalizeProductPath(path);
+  if (normalized !== "/v1" && !normalized.startsWith("/v1/")) return false;
+  if (PRIVATE_SERVICE_PREFIXES.some(prefix => normalized.startsWith(prefix))) return false;
   if ((method === "GET" || method === "HEAD") &&
-      (path === "/v1/health" || path === "/v1/health/deep")) return false;
-  if (method === "GET" && (path === "/v1/integrations/gmail/callback" ||
-      path === "/v1/authors/cold-start/catalog-candidates" || path === "/v1/authors/cold-start/run" ||
-      ERASURE_RECEIPT.test(path))) return false;
-  return !(method === "POST" && SERVICE_WRITES.has(path));
+      (normalized === "/v1/health" || normalized === "/v1/health/deep")) return false;
+  if (method === "GET" && (normalized === "/v1/integrations/gmail/callback" ||
+      normalized === "/v1/authors/cold-start/catalog-candidates" || normalized === "/v1/authors/cold-start/run" ||
+      ERASURE_RECEIPT.test(normalized))) return false;
+  return !(method === "POST" && SERVICE_WRITES.has(normalized));
 }
 
 export function isRetiredCatalogRefresh(path: string, url: URL): boolean {
