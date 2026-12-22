@@ -1941,12 +1941,19 @@ export interface ClerkJwtVerificationResult {
   ok: boolean;
   sub?: string;
   iss?: string;
+  sid?: string;
+  activeSession?: boolean;
   reason?: string;
+}
+
+export interface ClerkJwtVerificationOptions {
+  requireActiveSession?: boolean;
 }
 
 export type ClerkJwtVerifierHook = (
   token: string,
-  env: IntegrationsEnv
+  env: IntegrationsEnv,
+  options?: ClerkJwtVerificationOptions
 ) => Promise<ClerkJwtVerificationResult>;
 
 interface ClerkJwkRecord {
@@ -1959,7 +1966,10 @@ interface ClerkJwkRecord {
 }
 
 const CLERK_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
-const clerkJwksCache = new Map<string, { keys: ClerkJwkRecord[]; fetchedAt: number; missRefreshed?: boolean }>();
+const clerkJwksCache = new Map<
+  string,
+  { keys: ClerkJwkRecord[]; fetchedAt: number; missRefreshed?: boolean; importedKeys: Map<string, CryptoKey> }
+>();
 let clerkJwtVerifierOverride: ClerkJwtVerifierHook | null = null;
 
 export function setClerkJwtVerifierForTests(verifier: ClerkJwtVerifierHook | null): void {
@@ -2042,7 +2052,12 @@ async function fetchClerkJwksKeys(
       );
     });
     if (rsaKeys.length > 0) {
-      clerkJwksCache.set(jwksUrl, { keys: rsaKeys, fetchedAt: now, missRefreshed: bypassCache });
+      clerkJwksCache.set(jwksUrl, {
+        keys: rsaKeys,
+        fetchedAt: now,
+        missRefreshed: bypassCache,
+        importedKeys: new Map<string, CryptoKey>(),
+      });
     }
     return { keys: rsaKeys, fromCache: false, missRefreshed: bypassCache };
   } catch {
@@ -2052,10 +2067,11 @@ async function fetchClerkJwksKeys(
 
 export async function verifyClerkJWT(
   token: string,
-  env: Pick<IntegrationsEnv, "CLERK_JWKS_URL" | "CLERK_ISSUER">
+  env: Pick<IntegrationsEnv, "CLERK_JWKS_URL" | "CLERK_ISSUER">,
+  options?: ClerkJwtVerificationOptions
 ): Promise<ClerkJwtVerificationResult> {
   if (clerkJwtVerifierOverride) {
-    return clerkJwtVerifierOverride(token, env);
+    return clerkJwtVerifierOverride(token, env, options);
   }
 
   const trimmed = token.trim();
@@ -2066,7 +2082,7 @@ export async function verifyClerkJWT(
 
   const [headerB64, payloadB64, sigB64] = parts;
   let header: { alg?: unknown; kid?: unknown };
-  let payload: { sub?: unknown; iss?: unknown; exp?: unknown; nbf?: unknown };
+  let payload: { sub?: unknown; iss?: unknown; exp?: unknown; nbf?: unknown; sid?: unknown; sts?: unknown; act?: unknown };
   try {
     header = JSON.parse(base64UrlToUtf8(headerB64)) as { alg?: unknown; kid?: unknown };
     payload = JSON.parse(base64UrlToUtf8(payloadB64)) as {
@@ -2074,6 +2090,9 @@ export async function verifyClerkJWT(
       iss?: unknown;
       exp?: unknown;
       nbf?: unknown;
+      sid?: unknown;
+      sts?: unknown;
+      act?: unknown;
     };
   } catch {
     return { ok: false, reason: "invalid_jwt_json" };
@@ -2086,9 +2105,41 @@ export async function verifyClerkJWT(
     return { ok: false, reason: "invalid_payload" };
   }
 
-  const sub = typeof payload.sub === "string" ? payload.sub.trim() : "";
-  if (!sub) {
-    return { ok: false, reason: "missing_sub" };
+  // Enforce strict parity with Django's `_clerk_identity()` (`backend/apps/accounts/auth.py`):
+  // - `sub`: string, 1..128 chars, no leading/trailing whitespace
+  // - `sts`: undefined | null | "active" (reject "pending", "revoked", etc.)
+  // - `act`: undefined | null (reject delegated/impersonated actor tokens)
+  // - `sid`: string, 1..128 chars, no leading/trailing whitespace (required when `requireActiveSession`)
+  if (
+    typeof payload.sub !== "string" ||
+    payload.sub.length < 1 ||
+    payload.sub.length > 128 ||
+    payload.sub.trim() !== payload.sub
+  ) {
+    return { ok: false, reason: payload.sub ? "invalid_sub" : "missing_sub" };
+  }
+  const sub = payload.sub;
+
+  if (payload.sts !== undefined && payload.sts !== null && payload.sts !== "active") {
+    return { ok: false, reason: "inactive_session" };
+  }
+  if (payload.act !== undefined && payload.act !== null) {
+    return { ok: false, reason: "delegated_actor_not_allowed" };
+  }
+  let validSid: string | undefined;
+  if (payload.sid !== undefined) {
+    if (
+      typeof payload.sid !== "string" ||
+      payload.sid.length < 1 ||
+      payload.sid.length > 128 ||
+      payload.sid.trim() !== payload.sid
+    ) {
+      return { ok: false, reason: "invalid_sid" };
+    }
+    validSid = payload.sid;
+  }
+  if (options?.requireActiveSession === true && !validSid) {
+    return { ok: false, reason: "missing_sid" };
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -2143,15 +2194,21 @@ export async function verifyClerkJWT(
   }
 
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const jwksCacheEntry = clerkJwksCache.get(jwksUrl);
   for (const jwk of candidateKeys.slice(0, 10)) {
     try {
-      const cryptoKey = await crypto.subtle.importKey(
-        "jwk",
-        { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256", ext: true },
-        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-        false,
-        ["verify"]
-      );
+      const keyCacheId = `${jwk.kid ?? ""}|${jwk.n ?? ""}|${jwk.e ?? ""}`;
+      let cryptoKey = jwksCacheEntry?.importedKeys.get(keyCacheId);
+      if (!cryptoKey) {
+        cryptoKey = await crypto.subtle.importKey(
+          "jwk",
+          { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256", ext: true },
+          { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+          false,
+          ["verify"]
+        );
+        jwksCacheEntry?.importedKeys.set(keyCacheId, cryptoKey);
+      }
       const valid = await crypto.subtle.verify(
         "RSASSA-PKCS1-v1_5",
         cryptoKey,
@@ -2159,7 +2216,13 @@ export async function verifyClerkJWT(
         signingInput
       );
       if (valid) {
-        return { ok: true, sub, iss: tokenIssuer || undefined };
+        return {
+          ok: true,
+          sub,
+          iss: tokenIssuer || undefined,
+          sid: validSid,
+          activeSession: Boolean(validSid),
+        };
       }
     } catch {
       // Try next candidate JWK on malformed key
@@ -2294,7 +2357,7 @@ export async function resolveAuthenticatedTokenOwner(
       return { ok: true, userKey: sanitizeUserKey(verified.userId), source: "personal_api_token" };
     }
 
-    const verifiedJwt = await verifyClerkJWT(token, env);
+    const verifiedJwt = await verifyClerkJWT(token, env, { requireActiveSession: true });
     if (!verifiedJwt.ok || !verifiedJwt.sub) {
       const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
       const message =
