@@ -1456,10 +1456,95 @@ public final class LiveTranslationCache {
     private static let maxCachedArticles = 100
     public nonisolated static let defaultPersistenceDebounce: Duration = .milliseconds(1500)
     public nonisolated static let titleDeferralAnchorThreshold = 3
+    public nonisolated static let defaultSSETimeoutInterval: TimeInterval = 25
+    public nonisolated static let defaultJSONFallbackTimeoutInterval: TimeInterval = 20
+    public nonisolated static let defaultFirstBlockStallTimeout: Duration = .seconds(15)
     private nonisolated static let maxArticleContextChars = 2000
     private nonisolated static let noTranslationNeededSentinel = "NO_TRANSLATION_NEEDED"
     private nonisolated static let maxRateLimitRetriesPerBatch = 2
     fileprivate nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
+
+    protocol NetworkTransport: Sendable {
+        func streamSSE(
+            for request: URLRequest,
+            onResponse: @Sendable (URLResponse) async throws -> Bool,
+            onEvent: @Sendable (SSEEvent) async throws -> Bool
+        ) async throws
+        func fetchData(for request: URLRequest) async throws -> (Data, URLResponse)
+        func bearerToken() async -> String?
+    }
+
+    private struct DefaultNetworkTransport: NetworkTransport {
+        func streamSSE(
+            for request: URLRequest,
+            onResponse: @Sendable (URLResponse) async throws -> Bool,
+            onEvent: @Sendable (SSEEvent) async throws -> Bool
+        ) async throws {
+            let (bytes, response) = try await ResilientHTTPClient.shared.bytes(for: request)
+            guard try await onResponse(response) else { return }
+            var parser = SSEEventParser()
+            var finished = false
+            for try await byte in bytes {
+                if Task.isCancelled {
+                    finished = true
+                    break
+                }
+                if let sseEvent = parser.feed(byte) {
+                    if try await onEvent(sseEvent) {
+                        finished = true
+                        break
+                    }
+                }
+            }
+            if !finished && !Task.isCancelled {
+                for sseEvent in parser.finish() {
+                    if try await onEvent(sseEvent) {
+                        break
+                    }
+                }
+            }
+        }
+
+        func fetchData(for request: URLRequest) async throws -> (Data, URLResponse) {
+            try await ResilientHTTPClient.shared.data(for: request)
+        }
+
+        func bearerToken() async -> String? {
+            try? await ClerkAuthTokenProvider().bearerToken()
+        }
+    }
+
+    private final class ActiveCycleState {
+        let workerToken: UUID
+        let cycleToken: UUID
+        var revealBuffer: TranslationOrderedRevealBuffer
+        var cycleTask: Task<Void, Never>?
+        var isCancelledForPivot: Bool = false
+        var didModifyAny: Bool = false
+        var anyBatchFailed: Bool = false
+
+        init(workerToken: UUID, cycleToken: UUID, batches: [[String]]) {
+            self.workerToken = workerToken
+            self.cycleToken = cycleToken
+            self.revealBuffer = TranslationOrderedRevealBuffer(batches: batches)
+        }
+    }
+
+    private enum StreamStallError: Error {
+        case firstBlockTimedOut
+    }
+
+    private enum SSEAttemptOutcome: Sendable {
+        case streamCompleted(rateLimitRetryAfter: TimeInterval?)
+        case watchdogDisarmed
+    }
+
+    private struct SSEAttemptState: Sendable {
+        var receivedBlocks: Int = 0
+        var didModify: Bool = false
+        var timedOut: Bool = false
+        var rateLimitRetryAfter: TimeInterval?
+    }
 
     fileprivate struct ArticleTranslationBucket: Codable, Sendable {
         var lastAccessedAt: Date
@@ -1597,6 +1682,9 @@ public final class LiveTranslationCache {
         let targetLanguage: SupportedLanguage
         let flightKey: String
         let workerToken: UUID
+        let cycleToken: UUID
+        let transport: any NetworkTransport
+        let firstBlockStallTimeout: Duration
     }
 
     private struct BatchStreamResult: Sendable {
@@ -1615,12 +1703,15 @@ public final class LiveTranslationCache {
     @ObservationIgnored private var pendingRequestByFlightKey: [String: PendingTranslationRequest] = [:]
     @ObservationIgnored private var activeTasksByFlightKey: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var activeTaskTokensByFlightKey: [String: UUID] = [:]
+    @ObservationIgnored private var activeCycleByFlightKey: [String: ActiveCycleState] = [:]
     @ObservationIgnored private var streamingKeysByFlightKey: [String: Set<String>] = [:]
     @ObservationIgnored private var articleBuckets: [String: ArticleTranslationBucket] = [:]
     @ObservationIgnored private var hasDirtyPersistence: Bool = false
     @ObservationIgnored private var persistenceGeneration: UInt64 = 0
     @ObservationIgnored private let cacheFileURL: URL
     @ObservationIgnored private let persistenceActor: TranslationDiskPersistenceActor
+    @ObservationIgnored private let networkTransport: any NetworkTransport
+    @ObservationIgnored private let firstBlockStallTimeout: Duration
 
     private static var defaultCacheFileURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
@@ -1645,13 +1736,31 @@ public final class LiveTranslationCache {
         return (cleaned, didModify)
     }
 
-    public init(
+    public convenience init(
         cacheFileURL: URL? = nil,
         persistenceDebounce: Duration = LiveTranslationCache.defaultPersistenceDebounce,
         migrateLegacyUserDefaults: Bool = true
     ) {
+        self.init(
+            cacheFileURL: cacheFileURL,
+            persistenceDebounce: persistenceDebounce,
+            migrateLegacyUserDefaults: migrateLegacyUserDefaults,
+            networkTransport: DefaultNetworkTransport(),
+            firstBlockStallTimeout: Self.defaultFirstBlockStallTimeout
+        )
+    }
+
+    init(
+        cacheFileURL: URL? = nil,
+        persistenceDebounce: Duration = LiveTranslationCache.defaultPersistenceDebounce,
+        migrateLegacyUserDefaults: Bool = true,
+        networkTransport: any NetworkTransport,
+        firstBlockStallTimeout: Duration = LiveTranslationCache.defaultFirstBlockStallTimeout
+    ) {
         let fileURL = cacheFileURL ?? Self.defaultCacheFileURL
         self.cacheFileURL = fileURL
+        self.networkTransport = networkTransport
+        self.firstBlockStallTimeout = firstBlockStallTimeout
         self.persistenceActor = TranslationDiskPersistenceActor(
             fileURL: fileURL,
             debounceDuration: persistenceDebounce
@@ -1863,6 +1972,7 @@ public final class LiveTranslationCache {
             matchingKeys = allKeys.filter { $0.hasSuffix(suffix) }
         }
         for key in matchingKeys {
+            activeCycleByFlightKey.removeValue(forKey: key)?.cycleTask?.cancel()
             activeTasksByFlightKey.removeValue(forKey: key)?.cancel()
             activeTaskTokensByFlightKey.removeValue(forKey: key)
             activeRequestByFlightKey.removeValue(forKey: key)
@@ -1878,6 +1988,10 @@ public final class LiveTranslationCache {
     }
 
     public func clearAll() {
+        for cycle in activeCycleByFlightKey.values {
+            cycle.cycleTask?.cancel()
+        }
+        activeCycleByFlightKey = [:]
         for task in activeTasksByFlightKey.values {
             task.cancel()
         }
@@ -1972,6 +2086,12 @@ public final class LiveTranslationCache {
         if let existingTask = activeTasksByFlightKey[flightKey] {
             if pendingRequestByFlightKey[flightKey] != nil || activeRequestByFlightKey[flightKey] != request {
                 pendingRequestByFlightKey[flightKey] = request
+                maybePreemptActiveCycleForScrollPivot(
+                    flightKey: flightKey,
+                    articleID: articleID,
+                    request: request,
+                    targetLanguage: targetLanguage
+                )
             }
             await existingTask.value
             return
@@ -2002,6 +2122,7 @@ public final class LiveTranslationCache {
             guard let self else { return }
             defer {
                 if self.activeTaskTokensByFlightKey[flightKey] == workerToken {
+                    self.activeCycleByFlightKey.removeValue(forKey: flightKey)?.cycleTask?.cancel()
                     self.inFlightArticleKeys.remove(flightKey)
                     self.activeRequestByFlightKey.removeValue(forKey: flightKey)
                     self.activeTasksByFlightKey.removeValue(forKey: flightKey)
@@ -2024,10 +2145,175 @@ public final class LiveTranslationCache {
                 if Task.isCancelled || self.activeTaskTokensByFlightKey[flightKey] != workerToken { break }
                 currentRequest = self.pendingRequestByFlightKey.removeValue(forKey: flightKey)
             }
+
+            if !Task.isCancelled,
+               self.activeTaskTokensByFlightKey[flightKey] == workerToken,
+               self.hasDirtyPersistence {
+                self.pruneBucketsIfNeeded()
+                await self.flushPendingPersistence()
+            }
         }
         activeTaskTokensByFlightKey[flightKey] = workerToken
         activeTasksByFlightKey[flightKey] = workerTask
         await workerTask.value
+    }
+
+    private func maybePreemptActiveCycleForScrollPivot(
+        flightKey: String,
+        articleID: String,
+        request: PendingTranslationRequest,
+        targetLanguage: SupportedLanguage
+    ) {
+        guard let activeCycle = activeCycleByFlightKey[flightKey],
+              !activeCycle.isCancelledForPivot,
+              activeTaskTokensByFlightKey[flightKey] == activeCycle.workerToken else {
+            return
+        }
+        let newPlan = buildExecutionPlan(
+            articleID: articleID,
+            request: request,
+            targetLanguage: targetLanguage
+        )
+        guard newPlan.viewportPlan.hasVisibleUntranslated,
+              let firstUntranslatedVisibleID = newPlan.viewportPlan.locatorIDsToTranslate.first else {
+            return
+        }
+        if activeCycle.revealBuffer.frontierBatchLocatorIDs.contains(firstUntranslatedVisibleID) {
+            // The user's top visible untranslated block is still inside the currently executing
+            // frontier batch — let the in-flight stream finish cleanly without thrashing.
+            return
+        }
+
+        // User scrolled away from a slow/stalled off-screen frontier batch onto brand-new
+        // untranslated text:
+        // 1. Flush any ahead-of-frontier buffered prefetch blocks at or below the new anchorIndex
+        //    so already-translated prefetched blocks appear immediately with zero above-viewport CLS.
+        let allowedLocators = Set(request.blocks[newPlan.anchorIndex...].map(\.locatorID))
+        let reusablePairs = activeCycle.revealBuffer.drainBufferedTranslations(
+            matchingAllowedLocators: allowedLocators
+        )
+        if !reusablePairs.isEmpty {
+            let committed = commitBatchPairs(
+                reusablePairs.map { ($0.locatorID, $0.text) },
+                targetLanguage: targetLanguage,
+                flightKey: flightKey,
+                workerToken: activeCycle.workerToken,
+                schedulePersistence: true
+            )
+            if committed {
+                activeCycle.didModifyAny = true
+            }
+        }
+
+        // 2. Cancel ONLY this stale viewport cycle's HTTP tasks so the worker exits immediately
+        //    and pivots straight into pendingRequestByFlightKey for the visible screen.
+        activeCycle.isCancelledForPivot = true
+        clearStreamingKeys(for: flightKey)
+        activeCycle.cycleTask?.cancel()
+    }
+
+    private func applyOrderedStreamingDelta(
+        batchIndex: Int,
+        locatorID: String,
+        rawText: String,
+        targetLanguage: SupportedLanguage,
+        flightKey: String,
+        workerToken: UUID,
+        cycleToken: UUID
+    ) {
+        guard !Task.isCancelled,
+              activeTaskTokensByFlightKey[flightKey] == workerToken,
+              let cycle = activeCycleByFlightKey[flightKey],
+              cycle.cycleToken == cycleToken,
+              !cycle.isCancelledForPivot,
+              cycle.revealBuffer.canEmitStreamingDelta(batchIndex: batchIndex, locatorID: locatorID) else {
+            return
+        }
+        applyStreamingDelta(
+            locatorID: locatorID,
+            rawText: rawText,
+            targetLanguage: targetLanguage,
+            flightKey: flightKey,
+            workerToken: workerToken
+        )
+    }
+
+    private func recordOrderedRevealedBlock(
+        batchIndex: Int,
+        locatorID: String,
+        rawText: String,
+        targetLanguage: SupportedLanguage,
+        flightKey: String,
+        workerToken: UUID,
+        cycleToken: UUID
+    ) -> Bool {
+        guard !Task.isCancelled,
+              activeTaskTokensByFlightKey[flightKey] == workerToken,
+              let cycle = activeCycleByFlightKey[flightKey],
+              cycle.cycleToken == cycleToken,
+              !cycle.isCancelledForPivot else {
+            return false
+        }
+        let readyPairs = cycle.revealBuffer.receiveBlock(
+            batchIndex: batchIndex,
+            locatorID: locatorID,
+            text: rawText
+        )
+        guard !readyPairs.isEmpty else { return false }
+        let committed = commitBatchPairs(
+            readyPairs.map { ($0.locatorID, $0.text) },
+            targetLanguage: targetLanguage,
+            flightKey: flightKey,
+            workerToken: workerToken,
+            schedulePersistence: true
+        )
+        if committed {
+            cycle.didModifyAny = true
+        }
+        return committed
+    }
+
+    private func finishOrderedBatch(
+        batchIndex: Int,
+        targetLanguage: SupportedLanguage,
+        flightKey: String,
+        workerToken: UUID,
+        cycleToken: UUID
+    ) -> Bool {
+        guard !Task.isCancelled,
+              activeTaskTokensByFlightKey[flightKey] == workerToken,
+              let cycle = activeCycleByFlightKey[flightKey],
+              cycle.cycleToken == cycleToken,
+              !cycle.isCancelledForPivot else {
+            return false
+        }
+        let flushedPairs = cycle.revealBuffer.finishBatch(batchIndex: batchIndex)
+        guard !flushedPairs.isEmpty else { return false }
+        let committed = commitBatchPairs(
+            flushedPairs.map { ($0.locatorID, $0.text) },
+            targetLanguage: targetLanguage,
+            flightKey: flightKey,
+            workerToken: workerToken,
+            schedulePersistence: true
+        )
+        if committed {
+            cycle.didModifyAny = true
+        }
+        return committed
+    }
+
+    private func pruneBucketsIfNeeded() {
+        let pruned = Self.pruneBuckets(articleBuckets)
+        if pruned.count != articleBuckets.count {
+            let nextFlat = Self.flattenBuckets(pruned)
+            let evictedKeys = Set(translations.keys).subtracting(nextFlat.keys)
+            articleBuckets = pruned
+            translations = nextFlat
+            hasDirtyPersistence = true
+            for evictedKey in evictedKeys {
+                syncSlot(forKey: evictedKey)
+            }
+        }
     }
 
     private func applyStreamingDelta(
@@ -2050,9 +2336,13 @@ public final class LiveTranslationCache {
         for locatorIDs: [String],
         targetLanguage: SupportedLanguage,
         flightKey: String,
-        workerToken: UUID
+        workerToken: UUID,
+        cycleToken: UUID
     ) {
-        guard activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+        guard activeTaskTokensByFlightKey[flightKey] == workerToken,
+              let cycle = activeCycleByFlightKey[flightKey],
+              cycle.cycleToken == cycleToken,
+              !cycle.isCancelledForPivot else { return }
         guard !locatorIDs.isEmpty else { return }
         for locatorID in locatorIDs {
             let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
@@ -2232,7 +2522,7 @@ public final class LiveTranslationCache {
         if Task.isCancelled { return ([], false, nil) }
         var req = URLRequest(url: config.fallbackURL)
         req.httpMethod = "POST"
-        req.timeoutInterval = 30
+        req.timeoutInterval = Self.defaultJSONFallbackTimeoutInterval
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let bearerToken = config.bearerToken, !bearerToken.isEmpty {
@@ -2254,7 +2544,7 @@ public final class LiveTranslationCache {
         req.httpBody = bodyData
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: req)
+            let (data, response) = try await config.transport.fetchData(for: req)
             guard let http = response as? HTTPURLResponse else {
                 return ([], !Task.isCancelled, nil)
             }
@@ -2301,7 +2591,7 @@ public final class LiveTranslationCache {
         }
         var req = URLRequest(url: config.streamURL)
         req.httpMethod = "POST"
-        req.timeoutInterval = 45
+        req.timeoutInterval = Self.defaultSSETimeoutInterval
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         if let bearerToken = config.bearerToken, !bearerToken.isEmpty {
@@ -2325,15 +2615,18 @@ public final class LiveTranslationCache {
         req.httpBody = bodyData
 
         let batchLocatorIDs = batch.map(\.locator_id)
-        var receivedBlocks = 0
-        var didModify = false
-        let decoder = JSONDecoder()
+        let attemptState = OSAllocatedUnfairLock<SSEAttemptState>(initialState: SSEAttemptState())
+        let capturedRequest = req
 
+        @Sendable
         func processEvent(_ sseEvent: SSEEvent) async throws -> Bool {
+            if attemptState.withLock({ $0.timedOut }) {
+                throw StreamStallError.firstBlockTimedOut
+            }
             let trimmedData = sseEvent.data.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedData.isEmpty, trimmedData != "[DONE]",
                   let data = trimmedData.data(using: .utf8),
-                  let event = try? decoder.decode(EdgeStreamEventDTO.self, from: data) else {
+                  let event = try? JSONDecoder().decode(EdgeStreamEventDTO.self, from: data) else {
                 return false
             }
             let eventType = event.type ?? sseEvent.event
@@ -2341,7 +2634,7 @@ public final class LiveTranslationCache {
                 return true
             }
             if eventType == "error" {
-                if receivedBlocks == 0 {
+                if attemptState.withLock({ $0.receivedBlocks }) == 0 {
                     throw ResilientHTTPClientError.invalidHTTPResponse
                 }
                 return true
@@ -2352,12 +2645,14 @@ public final class LiveTranslationCache {
                !text.isEmpty,
                text != Self.noTranslationNeededSentinel,
                !text.hasPrefix(fallbackPrefix) {
-                await applyStreamingDelta(
+                await self.applyOrderedStreamingDelta(
+                    batchIndex: batchIndex,
                     locatorID: locatorID,
                     rawText: text,
                     targetLanguage: config.targetLanguage,
                     flightKey: config.flightKey,
-                    workerToken: config.workerToken
+                    workerToken: config.workerToken,
+                    cycleToken: config.cycleToken
                 )
             } else if eventType == "block",
                       let locatorID = event.locator_id,
@@ -2373,91 +2668,136 @@ public final class LiveTranslationCache {
                 } else {
                     resolvedText = rawText
                 }
-                receivedBlocks += 1
-                let committed = await commitBatchPairs(
-                    [(locatorID, resolvedText)],
+                let alreadyTimedOut = attemptState.withLock { state -> Bool in
+                    if state.timedOut { return true }
+                    state.receivedBlocks += 1
+                    return false
+                }
+                if alreadyTimedOut {
+                    throw StreamStallError.firstBlockTimedOut
+                }
+                let committed = await self.recordOrderedRevealedBlock(
+                    batchIndex: batchIndex,
+                    locatorID: locatorID,
+                    rawText: resolvedText,
                     targetLanguage: config.targetLanguage,
                     flightKey: config.flightKey,
                     workerToken: config.workerToken,
-                    schedulePersistence: true
+                    cycleToken: config.cycleToken
                 )
-                if committed { didModify = true }
+                if committed {
+                    attemptState.withLock { $0.didModify = true }
+                }
             }
             return false
         }
 
         let result: BatchStreamResult
         do {
-            let (bytes, response) = try await ResilientHTTPClient.shared.bytes(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                throw ResilientHTTPClientError.invalidHTTPResponse
+            let rateLimitRetryAfter: TimeInterval? = try await withThrowingTaskGroup(of: SSEAttemptOutcome.self) { group in
+                group.addTask {
+                    try await config.transport.streamSSE(
+                        for: capturedRequest,
+                        onResponse: { response in
+                            guard let http = response as? HTTPURLResponse else {
+                                throw ResilientHTTPClientError.invalidHTTPResponse
+                            }
+                            if http.statusCode == 429 {
+                                let delay = Self.resolveRateLimitDelay(from: http)
+                                attemptState.withLock { $0.rateLimitRetryAfter = delay }
+                                return false
+                            }
+                            guard (200...299).contains(http.statusCode) else {
+                                throw ResilientHTTPClientError.invalidHTTPResponse
+                            }
+                            return true
+                        },
+                        onEvent: { sseEvent in
+                            try await processEvent(sseEvent)
+                        }
+                    )
+                    let retryAfter = attemptState.withLock { $0.rateLimitRetryAfter }
+                    return .streamCompleted(rateLimitRetryAfter: retryAfter)
+                }
+
+                group.addTask {
+                    try await Task.sleep(for: config.firstBlockStallTimeout)
+                    let didStall = attemptState.withLock { state -> Bool in
+                        if state.receivedBlocks > 0 || state.rateLimitRetryAfter != nil {
+                            return false
+                        }
+                        state.timedOut = true
+                        return true
+                    }
+                    if didStall {
+                        throw StreamStallError.firstBlockTimedOut
+                    }
+                    return .watchdogDisarmed
+                }
+
+                while let outcome = try await group.next() {
+                    switch outcome {
+                    case .streamCompleted(let delay):
+                        group.cancelAll()
+                        return delay
+                    case .watchdogDisarmed:
+                        continue
+                    }
+                }
+                return nil
             }
-            if http.statusCode == 429 {
-                let delay = Self.resolveRateLimitDelay(from: http)
+
+            let snapshot = attemptState.withLock { $0 }
+            if let rateLimitRetryAfter {
                 await clearStreamingKeys(
                     for: batchLocatorIDs,
                     targetLanguage: config.targetLanguage,
                     flightKey: config.flightKey,
-                    workerToken: config.workerToken
+                    workerToken: config.workerToken,
+                    cycleToken: config.cycleToken
                 )
                 return BatchStreamResult(
                     batchIndex: batchIndex,
                     failed: false,
-                    didModify: didModify,
-                    rateLimitRetryAfter: delay
+                    didModify: snapshot.didModify,
+                    rateLimitRetryAfter: rateLimitRetryAfter
                 )
-            }
-            guard (200...299).contains(http.statusCode) else {
-                throw ResilientHTTPClientError.invalidHTTPResponse
-            }
-            var parser = SSEEventParser()
-            var finishedStream = false
-            for try await byte in bytes {
-                if Task.isCancelled {
-                    finishedStream = true
-                    break
-                }
-                if let sseEvent = parser.feed(byte) {
-                    if try await processEvent(sseEvent) {
-                        finishedStream = true
-                        break
-                    }
-                }
-            }
-            if !finishedStream && !Task.isCancelled {
-                for sseEvent in parser.finish() {
-                    if try await processEvent(sseEvent) {
-                        break
-                    }
-                }
             }
             result = BatchStreamResult(
                 batchIndex: batchIndex,
-                failed: !Task.isCancelled && !batch.isEmpty && receivedBlocks == 0,
-                didModify: didModify,
+                failed: !Task.isCancelled && !batch.isEmpty && snapshot.receivedBlocks == 0,
+                didModify: snapshot.didModify,
                 rateLimitRetryAfter: nil
             )
         } catch is CancellationError {
-            result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: didModify, rateLimitRetryAfter: nil)
+            let snapshot = attemptState.withLock { $0 }
+            result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
         } catch let urlError as URLError where urlError.code == .cancelled {
-            result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: didModify, rateLimitRetryAfter: nil)
+            let snapshot = attemptState.withLock { $0 }
+            result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
         } catch {
+            let snapshot = attemptState.withLock { $0 }
             if Task.isCancelled {
-                result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: didModify, rateLimitRetryAfter: nil)
-            } else if receivedBlocks > 0 {
-                result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: didModify, rateLimitRetryAfter: nil)
+                result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
+            } else if snapshot.receivedBlocks > 0 {
+                result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
             } else {
-                // Transparent fallback to non-streaming JSON endpoint if SSE route is temporarily unreachable
+                // Transparent fallback to non-streaming JSON endpoint if SSE route stalls or is temporarily unreachable
                 let fallback = await translateBatchJSONFallback(batch, config: config)
+                var didModify = snapshot.didModify
                 if !Task.isCancelled && !fallback.pairs.isEmpty {
-                    let committed = await commitBatchPairs(
-                        fallback.pairs,
-                        targetLanguage: config.targetLanguage,
-                        flightKey: config.flightKey,
-                        workerToken: config.workerToken,
-                        schedulePersistence: true
-                    )
-                    if committed { didModify = true }
+                    for (locatorID, translatedText) in fallback.pairs {
+                        let committed = await recordOrderedRevealedBlock(
+                            batchIndex: batchIndex,
+                            locatorID: locatorID,
+                            rawText: translatedText,
+                            targetLanguage: config.targetLanguage,
+                            flightKey: config.flightKey,
+                            workerToken: config.workerToken,
+                            cycleToken: config.cycleToken
+                        )
+                        if committed { didModify = true }
+                    }
                 }
                 result = BatchStreamResult(
                     batchIndex: batchIndex,
@@ -2472,7 +2812,8 @@ public final class LiveTranslationCache {
             for: batchLocatorIDs,
             targetLanguage: config.targetLanguage,
             flightKey: config.flightKey,
-            workerToken: config.workerToken
+            workerToken: config.workerToken,
+            cycleToken: config.cycleToken
         )
         return result
     }
@@ -2500,13 +2841,6 @@ public final class LiveTranslationCache {
         // Canonical Markdown article context (up to 2,000 chars) for cross-batch terminology consistency.
         let articleContext = buildArticleContext(articleID: articleID, blocks: blocks)
 
-        let streamURL = LiveServicesManager.apiBaseURL
-            .appending(path: "translations/blocks/stream")
-        let fallbackURL = LiveServicesManager.apiBaseURL
-            .appending(path: "translations/blocks")
-        let bearerToken = try? await ClerkAuthTokenProvider().bearerToken()
-        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
-
         // Read Frog small-batch sizing (`<=4` paragraphs, `<=1000` chars per batch) so first-paragraph
         // SSE streaming renders in ~1.5-3s instead of stalling 10-20s on giant monolithic JSON batches.
         // When opened/scrolled deep in the article (`anchorIndex > 3`), defer off-screen masthead title
@@ -2518,81 +2852,153 @@ public final class LiveTranslationCache {
             trimmedTitle: plan.trimmedTitle,
             anchorIndex: plan.anchorIndex
         )
+        guard !batches.isEmpty else { return }
 
-        let config = BatchStreamConfig(
-            streamURL: streamURL,
-            fallbackURL: fallbackURL,
-            bearerToken: bearerToken,
-            articleID: articleID,
-            articleTitle: request.articleTitle,
-            articleContext: articleContext,
-            targetLanguage: targetLanguage,
-            flightKey: flightKey,
-            workerToken: workerToken
+        let streamURL = LiveServicesManager.apiBaseURL
+            .appending(path: "translations/blocks/stream")
+        let fallbackURL = LiveServicesManager.apiBaseURL
+            .appending(path: "translations/blocks")
+
+        let cycleToken = UUID()
+        let activeCycle = ActiveCycleState(
+            workerToken: workerToken,
+            cycleToken: cycleToken,
+            batches: batches.map { $0.map(\.locator_id) }
         )
+        activeCycleByFlightKey[flightKey] = activeCycle
 
-        var didModifyAny = false
-        var anyBatchFailed = false
+        let transport = self.networkTransport
+        let stallTimeout = self.firstBlockStallTimeout
 
-        // Bounded concurrency (`maxConcurrent = 2`) with HTTP 429 pause-and-retry that preserves
-        // queued batches instead of mass-failing the entire viewport cycle.
-        let maxConcurrentBatches = 2
-        var pendingBatchIndices = Array(batches.indices)
-        var rateLimitRetriesByBatch: [Int: Int] = [:]
-        var dispatchedCount = 0
-
-        await withTaskGroup(of: BatchStreamResult.self) { group in
-            @MainActor
-            func enqueueNext() {
-                guard !pendingBatchIndices.isEmpty,
-                      !Task.isCancelled,
-                      activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
-                let hasPendingPivot = pendingRequestByFlightKey[flightKey] != nil
-                if dispatchedCount > 0 && hasPendingPivot { return }
-                let batchIndex = pendingBatchIndices.removeFirst()
-                dispatchedCount += 1
-                let batch = batches[batchIndex]
-                group.addTask { [self] in
-                    await self.streamSingleBatch(batchIndex: batchIndex, batch: batch, config: config)
-                }
+        let cycleTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let bearerToken = await transport.bearerToken()
+            guard !Task.isCancelled,
+                  self.activeTaskTokensByFlightKey[flightKey] == workerToken,
+                  self.activeCycleByFlightKey[flightKey]?.cycleToken == cycleToken,
+                  !activeCycle.isCancelledForPivot else {
+                return
             }
 
-            for _ in 0..<min(maxConcurrentBatches, batches.count) {
-                enqueueNext()
-            }
+            let config = BatchStreamConfig(
+                streamURL: streamURL,
+                fallbackURL: fallbackURL,
+                bearerToken: bearerToken,
+                articleID: articleID,
+                articleTitle: request.articleTitle,
+                articleContext: articleContext,
+                targetLanguage: targetLanguage,
+                flightKey: flightKey,
+                workerToken: workerToken,
+                cycleToken: cycleToken,
+                transport: transport,
+                firstBlockStallTimeout: stallTimeout
+            )
 
-            while let result = await group.next() {
-                if Task.isCancelled || activeTaskTokensByFlightKey[flightKey] != workerToken {
-                    group.cancelAll()
-                    break
+            // Bounded concurrency (`maxConcurrent = 2`) with ordered top-down reveal across concurrent
+            // batches and HTTP 429 pause-and-retry that preserves queued batches.
+            let maxConcurrentBatches = 2
+            var pendingBatchIndices = Array(batches.indices)
+            var rateLimitRetriesByBatch: [Int: Int] = [:]
+            var dispatchedCount = 0
+
+            await withTaskGroup(of: BatchStreamResult.self) { group in
+                @MainActor
+                func enqueueNext() {
+                    guard !pendingBatchIndices.isEmpty,
+                          !Task.isCancelled,
+                          self.activeTaskTokensByFlightKey[flightKey] == workerToken,
+                          !activeCycle.isCancelledForPivot else { return }
+                    let hasPendingPivot = self.pendingRequestByFlightKey[flightKey] != nil
+                    if dispatchedCount > 0 && hasPendingPivot { return }
+                    let batchIndex = pendingBatchIndices.removeFirst()
+                    dispatchedCount += 1
+                    let batch = batches[batchIndex]
+                    group.addTask { [self] in
+                        await self.streamSingleBatch(batchIndex: batchIndex, batch: batch, config: config)
+                    }
                 }
-                if result.didModify { didModifyAny = true }
-                if let retryDelay = result.rateLimitRetryAfter {
-                    let attempts = rateLimitRetriesByBatch[result.batchIndex, default: 0] + 1
-                    rateLimitRetriesByBatch[result.batchIndex] = attempts
-                    if attempts <= Self.maxRateLimitRetriesPerBatch {
-                        pendingBatchIndices.insert(result.batchIndex, at: 0)
-                        try? await Task.sleep(for: .seconds(retryDelay))
-                        if Task.isCancelled || activeTaskTokensByFlightKey[flightKey] != workerToken {
-                            group.cancelAll()
-                            break
+
+                for _ in 0..<min(maxConcurrentBatches, batches.count) {
+                    enqueueNext()
+                }
+
+                while let result = await group.next() {
+                    if Task.isCancelled
+                        || self.activeTaskTokensByFlightKey[flightKey] != workerToken
+                        || activeCycle.isCancelledForPivot {
+                        group.cancelAll()
+                        break
+                    }
+                    if result.didModify { activeCycle.didModifyAny = true }
+                    if let retryDelay = result.rateLimitRetryAfter {
+                        let attempts = rateLimitRetriesByBatch[result.batchIndex, default: 0] + 1
+                        rateLimitRetriesByBatch[result.batchIndex] = attempts
+                        if attempts <= Self.maxRateLimitRetriesPerBatch && self.pendingRequestByFlightKey[flightKey] == nil {
+                            pendingBatchIndices.insert(result.batchIndex, at: 0)
+                            try? await Task.sleep(for: .seconds(retryDelay))
+                            if Task.isCancelled
+                                || self.activeTaskTokensByFlightKey[flightKey] != workerToken
+                                || activeCycle.isCancelledForPivot {
+                                group.cancelAll()
+                                break
+                            }
+                            if self.pendingRequestByFlightKey[flightKey] != nil {
+                                _ = self.finishOrderedBatch(
+                                    batchIndex: result.batchIndex,
+                                    targetLanguage: targetLanguage,
+                                    flightKey: flightKey,
+                                    workerToken: workerToken,
+                                    cycleToken: cycleToken
+                                )
+                            }
+                        } else {
+                            if attempts > Self.maxRateLimitRetriesPerBatch {
+                                activeCycle.anyBatchFailed = true
+                            }
+                            _ = self.finishOrderedBatch(
+                                batchIndex: result.batchIndex,
+                                targetLanguage: targetLanguage,
+                                flightKey: flightKey,
+                                workerToken: workerToken,
+                                cycleToken: cycleToken
+                            )
                         }
                     } else {
-                        anyBatchFailed = true
+                        if result.failed {
+                            activeCycle.anyBatchFailed = true
+                        }
+                        _ = self.finishOrderedBatch(
+                            batchIndex: result.batchIndex,
+                            targetLanguage: targetLanguage,
+                            flightKey: flightKey,
+                            workerToken: workerToken,
+                            cycleToken: cycleToken
+                        )
                     }
-                } else if result.failed {
-                    anyBatchFailed = true
-                }
-                if pendingRequestByFlightKey[flightKey] == nil {
-                    enqueueNext()
+                    if self.pendingRequestByFlightKey[flightKey] == nil {
+                        enqueueNext()
+                    }
                 }
             }
         }
 
+        activeCycle.cycleTask = cycleTask
+        await withTaskCancellationHandler {
+            await cycleTask.value
+        } onCancel: {
+            cycleTask.cancel()
+        }
+
+        if activeCycleByFlightKey[flightKey]?.cycleToken == cycleToken {
+            activeCycleByFlightKey.removeValue(forKey: flightKey)
+        }
+
+        let wasCancelledForPivot = activeCycle.isCancelledForPivot
         let isCurrentWorker = !Task.isCancelled && activeTaskTokensByFlightKey[flightKey] == workerToken
-        if isCurrentWorker {
+        if isCurrentWorker && !wasCancelledForPivot {
             clearStreamingKeys(for: flightKey)
-            if anyBatchFailed {
+            if activeCycle.anyBatchFailed {
                 if !failedArticleKeys.contains(flightKey) {
                     failedArticleKeys.insert(flightKey)
                 }
@@ -2601,18 +3007,8 @@ public final class LiveTranslationCache {
             }
         }
 
-        if didModifyAny {
-            let pruned = Self.pruneBuckets(articleBuckets)
-            if pruned.count != articleBuckets.count {
-                let nextFlat = Self.flattenBuckets(pruned)
-                let evictedKeys = Set(translations.keys).subtracting(nextFlat.keys)
-                articleBuckets = pruned
-                translations = nextFlat
-                hasDirtyPersistence = true
-                for evictedKey in evictedKeys {
-                    syncSlot(forKey: evictedKey)
-                }
-            }
+        if activeCycle.didModifyAny && !wasCancelledForPivot {
+            pruneBucketsIfNeeded()
             await flushPendingPersistence()
         }
     }

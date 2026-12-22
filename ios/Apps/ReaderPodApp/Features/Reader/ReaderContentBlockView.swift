@@ -939,12 +939,16 @@ final class ReaderScrollMetrics {
     func hasVisibleUntranslatedProse(
         blocks: [ContentBlock],
         targetLanguage: SupportedLanguage,
-        fallbackLocatorID: String?
+        fallbackLocatorID: String?,
+        cache: LiveTranslationCache = .shared
     ) -> Bool {
-        let descriptors = LiveTranslationCache.shared.viewportDescriptors(
-            for: blocks,
-            targetLanguage: targetLanguage
-        )
+        let descriptors = blocks.map { block in
+            TranslationViewportBlockDescriptor(
+                locatorID: block.locatorID,
+                isTranslatable: LiveTranslationCache.isTranslatableBlock(block),
+                isTranslated: false
+            )
+        }
         let anchorIdx = TranslationViewportPlanner.firstVisibleAnchorIndex(
             blocks: descriptors,
             frames: blockFrames,
@@ -952,12 +956,18 @@ final class ReaderScrollMetrics {
             isScrolledPastTop: scrollOffsetY >= 48,
             fallbackLocatorID: fallbackLocatorID
         )
-        return TranslationViewportPlanner.hasVisibleUntranslatedProse(
+        let visibleIndices = TranslationViewportPlanner.visibleTranslatableIndices(
             blocks: descriptors,
             frames: blockFrames,
             viewportHeight: Double(viewportHeight),
             anchorIndex: anchorIdx
         )
+        return visibleIndices.contains { idx in
+            let block = blocks[idx]
+            let isTranslated = cache.committedTranslatedText(for: block, targetLanguage: targetLanguage) != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+            return !isTranslated
+        }
     }
 }
 

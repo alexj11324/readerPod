@@ -322,6 +322,35 @@ public enum TranslationViewportPlanner {
         return blocks.firstIndex(where: \.isTranslatable) ?? 0
     }
 
+    /// Returns the indices of currently visible translatable blocks (falling back to the first 3
+    /// translatable blocks at or after `anchorIndex` before frames are populated).
+    public static func visibleTranslatableIndices(
+        blocks: [TranslationViewportBlockDescriptor],
+        frames: [String: ReaderBlockVerticalFrame],
+        viewportHeight: Double,
+        anchorIndex: Int
+    ) -> [Int] {
+        guard !blocks.isEmpty else { return [] }
+        if viewportHeight > 0, !frames.isEmpty {
+            let visibleIndices = blocks.indices.filter { idx in
+                let block = blocks[idx]
+                guard block.isTranslatable, let frame = frames[block.locatorID] else { return false }
+                return isFrameVisible(frame, viewportHeight: viewportHeight)
+            }
+            if !visibleIndices.isEmpty {
+                return visibleIndices
+            }
+        }
+        let start = min(max(0, anchorIndex), blocks.count - 1)
+        var fallback: [Int] = []
+        fallback.reserveCapacity(3)
+        for idx in start..<blocks.count where blocks[idx].isTranslatable {
+            fallback.append(idx)
+            if fallback.count == 3 { break }
+        }
+        return fallback
+    }
+
     /// Returns `true` when at least one currently visible translatable block still lacks a translation.
     /// Drives the toolbar buffering spinner strictly from on-screen blocks rather than off-screen lookahead.
     public static func hasVisibleUntranslatedProse(
@@ -330,19 +359,12 @@ public enum TranslationViewportPlanner {
         viewportHeight: Double,
         anchorIndex: Int
     ) -> Bool {
-        guard !blocks.isEmpty else { return false }
-        if viewportHeight > 0, !frames.isEmpty {
-            let visibleTranslatable = blocks.filter { block in
-                guard block.isTranslatable, let frame = frames[block.locatorID] else { return false }
-                return isFrameVisible(frame, viewportHeight: viewportHeight)
-            }
-            if !visibleTranslatable.isEmpty {
-                return visibleTranslatable.contains { !$0.isTranslated }
-            }
-        }
-        let start = min(max(0, anchorIndex), blocks.count - 1)
-        let fallbackVisible = blocks[start...].filter(\.isTranslatable).prefix(3)
-        return fallbackVisible.contains { !$0.isTranslated }
+        visibleTranslatableIndices(
+            blocks: blocks,
+            frames: frames,
+            viewportHeight: viewportHeight,
+            anchorIndex: anchorIndex
+        ).contains { !blocks[$0].isTranslated }
     }
 
     /// Deterministic content-addressed cache key for article titles so updating a title
@@ -403,6 +425,215 @@ public enum TranslationViewportPlanner {
             locatorIDsToTranslate: targetIDs,
             hasVisibleUntranslated: hasVisibleUntranslated
         )
+    }
+}
+
+// MARK: - Ordered Top-Down Translation Reveal Coordinator
+
+/// A single finalized `(locatorID, text)` translation pair ready to commit to UI slots.
+public struct RevealedTranslationPair: Equatable, Sendable {
+    public let locatorID: String
+    public let text: String
+
+    public init(locatorID: String, text: String) {
+        self.locatorID = locatorID
+        self.text = text
+    }
+}
+
+/// Pure, `Sendable` top-down reveal state machine across concurrent translation batches and
+/// out-of-order SSE block events within a single batch.
+///
+/// Invariants:
+/// 1. Only the frontier batch (`batchIndex == frontierBatchIndex`) reveals blocks immediately
+///    and emits streaming deltas (strictly for the next unrevealed block in that batch).
+/// 2. Within a batch, out-of-order blocks (e.g. `b2` before `b0`) buffer until earlier blocks
+///    arrive or the batch finishes, then flush strictly top-down.
+/// 3. Ahead-of-frontier batches (`batchIndex > frontierBatchIndex`) buffer all received pairs
+///    so parallel prefetching stays warm and flushes instantaneously (`0 ms`) once earlier batches
+///    complete — even if an earlier batch fails partially or completely (non-deadlock).
+/// 4. On a preemptive scroll pivot past a stalled frontier batch, `drainBufferedTranslations`
+///    reuses buffered prefetch pairs at or below the new anchor in strict top-down order without
+///    revealing above-viewport blocks (zero CLS).
+public struct TranslationOrderedRevealBuffer: Sendable {
+    private struct BatchState: Sendable {
+        let expectedOrder: [String]
+        let indexByLocator: [String: Int]
+        let expectedSet: Set<String>
+        var nextExpectedBlockIndex: Int = 0
+        var receivedByLocator: [String: String] = [:]
+        var overflowPairs: [RevealedTranslationPair] = []
+        var isFinished: Bool = false
+
+        init(expectedOrder: [String]) {
+            self.expectedOrder = expectedOrder
+            var map: [String: Int] = [:]
+            map.reserveCapacity(expectedOrder.count)
+            for (idx, id) in expectedOrder.enumerated() where map[id] == nil {
+                map[id] = idx
+            }
+            self.indexByLocator = map
+            self.expectedSet = Set(expectedOrder)
+            self.isFinished = expectedOrder.isEmpty
+        }
+    }
+
+    private var batchStates: [BatchState]
+    private var nextRevealBatchIndex: Int = 0
+
+    public init(batches: [[String]]) {
+        self.batchStates = batches.map { BatchState(expectedOrder: $0) }
+        while nextRevealBatchIndex < batchStates.count && batchStates[nextRevealBatchIndex].isFinished {
+            nextRevealBatchIndex += 1
+        }
+    }
+
+    /// Index of the earliest batch that has not yet finished revealing.
+    public var frontierBatchIndex: Int {
+        nextRevealBatchIndex
+    }
+
+    /// Locator IDs belonging to the currently active frontier batch, or empty once all batches finish.
+    public var frontierBatchLocatorIDs: Set<String> {
+        guard batchStates.indices.contains(nextRevealBatchIndex) else { return [] }
+        return batchStates[nextRevealBatchIndex].expectedSet
+    }
+
+    /// Returns `true` only when `batchIndex` is the active frontier batch and `locatorID` is the
+    /// next unrevealed block in that batch, preventing out-of-order streaming delta flashes.
+    public func canEmitStreamingDelta(batchIndex: Int, locatorID: String) -> Bool {
+        guard batchIndex == nextRevealBatchIndex,
+              batchStates.indices.contains(batchIndex),
+              !batchStates[batchIndex].isFinished else {
+            return false
+        }
+        let state = batchStates[batchIndex]
+        guard state.nextExpectedBlockIndex < state.expectedOrder.count else {
+            return false
+        }
+        return state.expectedOrder[state.nextExpectedBlockIndex] == locatorID
+    }
+
+    /// Records a finalized translation block for `batchIndex` and returns any pairs now eligible
+    /// for immediate top-down UI reveal.
+    public mutating func receiveBlock(
+        batchIndex: Int,
+        locatorID: String,
+        text: String
+    ) -> [RevealedTranslationPair] {
+        guard batchStates.indices.contains(batchIndex),
+              !batchStates[batchIndex].isFinished else {
+            return []
+        }
+
+        if let expectedIndex = batchStates[batchIndex].indexByLocator[locatorID] {
+            if expectedIndex >= batchStates[batchIndex].nextExpectedBlockIndex {
+                batchStates[batchIndex].receivedByLocator[locatorID] = text
+            }
+        } else {
+            batchStates[batchIndex].overflowPairs.append(
+                RevealedTranslationPair(locatorID: locatorID, text: text)
+            )
+        }
+
+        guard batchIndex == nextRevealBatchIndex else {
+            return []
+        }
+        return drainFrontier()
+    }
+
+    /// Marks `batchIndex` settled (success, partial, or failure/timeout) and flushes any newly
+    /// unblocked blocks in this batch and any subsequent already-buffered batches strictly top-down.
+    public mutating func finishBatch(batchIndex: Int) -> [RevealedTranslationPair] {
+        guard batchStates.indices.contains(batchIndex),
+              !batchStates[batchIndex].isFinished else {
+            return []
+        }
+        batchStates[batchIndex].isFinished = true
+        guard batchIndex == nextRevealBatchIndex else {
+            return []
+        }
+        return drainFrontier()
+    }
+
+    /// Flushes contiguous buffered translations whose locators are in `allowedLocators` (i.e. at or
+    /// below a new scroll anchor) in strict top-down order so scrolled-to prefetched blocks appear
+    /// immediately on pivot without causing above-viewport CLS or out-of-order gaps.
+    public mutating func drainBufferedTranslations(
+        matchingAllowedLocators allowedLocators: Set<String>
+    ) -> [RevealedTranslationPair] {
+        guard !allowedLocators.isEmpty else { return [] }
+        var emitted: [RevealedTranslationPair] = []
+        outer: for batchIndex in nextRevealBatchIndex..<batchStates.count {
+            var state = batchStates[batchIndex]
+            for idx in state.nextExpectedBlockIndex..<state.expectedOrder.count {
+                let locatorID = state.expectedOrder[idx]
+                guard allowedLocators.contains(locatorID) else { continue }
+                guard let text = state.receivedByLocator.removeValue(forKey: locatorID) else {
+                    batchStates[batchIndex] = state
+                    break outer
+                }
+                emitted.append(RevealedTranslationPair(locatorID: locatorID, text: text))
+            }
+            if !state.overflowPairs.isEmpty {
+                var remainingOverflow: [RevealedTranslationPair] = []
+                for pair in state.overflowPairs {
+                    if allowedLocators.contains(pair.locatorID) {
+                        emitted.append(pair)
+                    } else {
+                        remainingOverflow.append(pair)
+                    }
+                }
+                state.overflowPairs = remainingOverflow
+            }
+            batchStates[batchIndex] = state
+        }
+        return emitted
+    }
+
+    private mutating func drainFrontier() -> [RevealedTranslationPair] {
+        var emitted: [RevealedTranslationPair] = []
+        while nextRevealBatchIndex < batchStates.count {
+            var state = batchStates[nextRevealBatchIndex]
+            while state.nextExpectedBlockIndex < state.expectedOrder.count {
+                let expectedID = state.expectedOrder[state.nextExpectedBlockIndex]
+                if let text = state.receivedByLocator.removeValue(forKey: expectedID) {
+                    emitted.append(RevealedTranslationPair(locatorID: expectedID, text: text))
+                    state.nextExpectedBlockIndex += 1
+                } else if state.isFinished {
+                    // Batch settled with a missing/failed block: skip so subsequent blocks
+                    // and ahead-of-frontier batches never deadlock.
+                    state.nextExpectedBlockIndex += 1
+                } else {
+                    break
+                }
+            }
+
+            if state.isFinished {
+                if !state.overflowPairs.isEmpty {
+                    emitted.append(contentsOf: state.overflowPairs)
+                    state.overflowPairs.removeAll()
+                }
+                batchStates[nextRevealBatchIndex] = state
+                nextRevealBatchIndex += 1
+                continue
+            }
+
+            if state.nextExpectedBlockIndex >= state.expectedOrder.count {
+                if !state.overflowPairs.isEmpty {
+                    emitted.append(contentsOf: state.overflowPairs)
+                    state.overflowPairs.removeAll()
+                }
+                state.isFinished = true
+                batchStates[nextRevealBatchIndex] = state
+                nextRevealBatchIndex += 1
+                continue
+            }
+
+            batchStates[nextRevealBatchIndex] = state
+            break
+        }
+        return emitted
     }
 }
 
