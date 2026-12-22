@@ -139,10 +139,18 @@ struct ToastSwipeDismissPhysicsTests {
         #expect(!state.hasTriggeredDismiss)
         #expect(state.canAcceptDrag)
 
-        // Late completion callback from Toast A must NOT dismiss Toast B
+        // Late completion callback from Toast A must NOT dismiss Toast B or corrupt Toast B's active drag
+        let beganReplacementDrag = state.beginDrag()
+        #expect(beganReplacementDrag)
+        #expect(state.isDragging)
         let staleOutcome = state.consumeDismissCompletion(capturedGeneration: genA!)
         #expect(!staleOutcome.shouldInvokeDismiss)
         #expect(!staleOutcome.shouldNotifyDragEnded)
+        #expect(state.isDragging)
+        // Because Toast B's isDragging stayed intact, gesture cancellation recovery still works cleanly
+        let cancelledReplacement = state.handleGestureCancelled()
+        #expect(cancelledReplacement)
+        #expect(!state.isDragging)
 
         // Mid-exit disappear -> reappear must also invalidate stale completion and restore interactivity
         let beganB = state.beginDrag()

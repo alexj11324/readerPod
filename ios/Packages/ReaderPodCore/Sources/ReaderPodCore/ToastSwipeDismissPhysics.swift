@@ -134,12 +134,12 @@ public struct ToastSwipeLifecycleState: Equatable, Sendable {
 
     /// Evaluates whether an exit animation's completion callback is still valid for the active toast.
     public mutating func consumeDismissCompletion(capturedGeneration: UInt64) -> (shouldInvokeDismiss: Bool, shouldNotifyDragEnded: Bool) {
+        guard capturedGeneration == generation, !isDisappeared, hasTriggeredDismiss else {
+            return (false, false)
+        }
         let shouldNotifyDragEnded = isDragging
         if isDragging {
             isDragging = false
-        }
-        guard capturedGeneration == generation, !isDisappeared, hasTriggeredDismiss else {
-            return (false, shouldNotifyDragEnded)
         }
         return (true, shouldNotifyDragEnded)
     }
