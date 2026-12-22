@@ -2347,7 +2347,7 @@ public final class ReaderPodAppStore {
     /// Maximum publication-date separation allowed for `(domain, title)` deduplication when canonical
     /// URLs differ (matches `InboxNewsletterDeduplicator`'s 7-day window) so recurring series titles
     /// published weeks apart (e.g. `"每日科技早报"`, `"Weekly Roundup"`) are never dropped or deleted.
-    public nonisolated static let titleDedupMaxWindowSeconds: TimeInterval = 7 * 24 * 60 * 60
+    public nonisolated static let titleDedupMaxWindowSeconds: TimeInterval = FeedSubscriptionArticleMatcher.titleMatchMaxWindowSeconds
 
     public nonisolated static func areDatesWithinTitleDedupWindow(
         lhsPublishedAt: Date?,
@@ -2355,11 +2355,12 @@ public final class ReaderPodAppStore {
         rhsPublishedAt: Date?,
         rhsFallbackDate: Date? = nil
     ) -> Bool {
-        guard let lhs = lhsPublishedAt ?? lhsFallbackDate,
-              let rhs = rhsPublishedAt ?? rhsFallbackDate else {
-            return false
-        }
-        return abs(lhs.timeIntervalSince(rhs)) <= titleDedupMaxWindowSeconds
+        FeedSubscriptionArticleMatcher.areDatesWithinTitleWindow(
+            lhsPublishedAt: lhsPublishedAt,
+            lhsFallbackDate: lhsFallbackDate,
+            rhsPublishedAt: rhsPublishedAt,
+            rhsFallbackDate: rhsFallbackDate
+        )
     }
 
     /// Returns `true` for Zone C authorized content, private email newsletters, and user-imported
@@ -2381,29 +2382,11 @@ public final class ReaderPodAppStore {
         domain: String,
         sourceType: SourceType
     ) -> String? {
-        let collapsed = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-        let containsCJK = collapsed.unicodeScalars.contains { scalar in
-            (0x4E00...0x9FFF).contains(scalar.value)
-                || (0x3400...0x4DBF).contains(scalar.value)
-                || (0x3040...0x30FF).contains(scalar.value)
-                || (0xAC00...0xD7AF).contains(scalar.value)
-        }
-        let minLength = containsCJK ? 6 : 10
-        guard collapsed.count >= minLength else { return nil }
-        if collapsed.hasPrefix("id"), collapsed.dropFirst(2).allSatisfy(\.isNumber) {
-            return nil
-        }
-        if sourceType == .podcast {
-            return "podcast::\(collapsed)"
-        }
-        let normDomain = AuthorDirectory.normalizedDomain(from: domain)
-        guard !normDomain.isEmpty else { return nil }
-        return "\(normDomain)::\(collapsed)"
+        FeedSubscriptionArticleMatcher.normalizedTitleKey(
+            title: raw,
+            domain: domain,
+            sourceType: sourceType
+        )
     }
 
     @MainActor
@@ -2590,6 +2573,12 @@ public final class ReaderPodAppStore {
             || urlLower.contains("mail.google.com")
             || urlLower.contains("accounts.google.com")
             || urlLower.hasPrefix("readerpod-mail://")
+            || FeedSubscriptionArticleMatcher.isEmailNewsletterItem(
+                itemID: item.id,
+                articleID: item.articleID,
+                sourceDomain: item.sourceDomain,
+                canonicalURL: item.canonicalURL
+            )
     }
 
     /// Identifies items previously poisoned by scraping an unauthenticated Gmail login wall.
@@ -4686,9 +4675,18 @@ public final class ReaderPodAppStore {
             subscriptions[idx].status = .active
             subscriptions[idx].consecutiveFailures = 0
             subscriptions[idx].lastErrorCode = nil
-            let domain = subscriptions[idx].siteDomain.lowercased()
-            subscriptions[idx].unreadInboxCount = items.filter {
-                $0.state == .inbox && $0.sourceDomain.lowercased().contains(domain)
+            let subTarget = FeedSubscriptionMatchTarget(subscription: subscriptions[idx])
+            let liveIndex = LiveFeedMembershipIndex(
+                previewEntries: parsed.entries,
+                fallbackDomain: subscriptions[idx].siteDomain
+            )
+            subscriptions[idx].unreadInboxCount = items.filter { item in
+                item.state == .inbox
+                    && FeedSubscriptionArticleMatcher.matches(
+                        article: FeedMatchArticleCandidate(item: item),
+                        target: subTarget,
+                        liveEntries: liveIndex
+                    )
             }.count
         }
         return insertedCount

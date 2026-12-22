@@ -496,22 +496,16 @@ struct FeedDetailView: View {
     @State private var activeReaderItem: LibraryItemViewModel? = nil
     @State private var derivedSnapshot: DerivedFeedSnapshot? = nil
 
-    private struct PreviewEntryRow: Identifiable, Equatable {
-        let id: String
-        let index: Int
-        let entry: RSSFeedEntry
-    }
-
     private struct DerivedFeedKey: Equatable {
         let feedURL: String
+        let title: String
         let itemsDigest: Int
         let previewDigest: Int
     }
 
     private struct DerivedFeedSnapshot {
         let key: DerivedFeedKey
-        let matchingItems: [LibraryItemViewModel]
-        let filteredPreviewEntries: [PreviewEntryRow]
+        let unifiedRows: [FeedDetailArticleRow]
     }
 
     init(
@@ -607,17 +601,32 @@ struct FeedDetailView: View {
         for item in store.items {
             ih.combine(item.id)
             ih.combine(item.state.rawValue)
-            ih.combine(item.progressRatio >= 0.95)
+            ih.combine(item.progressRatio)
             ih.combine(item.importStatus)
             ih.combine(item.bodyCompleteness.rawValue)
             ih.combine(item.contentVersion)
             ih.combine(item.isFavorite)
+            ih.combine(item.title)
+            ih.combine(item.authors)
+            ih.combine(item.blocks.count)
+            ih.combine(item.discoveryCoverURL?.absoluteString)
             ih.combine(item.publishedAt?.timeIntervalSinceReferenceDate)
         }
         var ph = Hasher()
         ph.combine(previewEntries.count)
-        for entry in previewEntries { ph.combine(entry.link); ph.combine(entry.title) }
-        return DerivedFeedKey(feedURL: effectiveFeedURL, itemsDigest: ih.finalize(), previewDigest: ph.finalize())
+        for entry in previewEntries {
+            ph.combine(entry.link)
+            ph.combine(entry.title)
+            ph.combine(entry.author)
+            ph.combine(entry.coverImageURL)
+            ph.combine(entry.publishedAt?.timeIntervalSinceReferenceDate)
+        }
+        return DerivedFeedKey(
+            feedURL: effectiveFeedURL,
+            title: effectiveTitle,
+            itemsDigest: ih.finalize(),
+            previewDigest: ph.finalize()
+        )
     }
 
     private var resolvedDerivedSnapshot: DerivedFeedSnapshot {
@@ -634,49 +643,60 @@ struct FeedDetailView: View {
         derivedSnapshot = computeDerivedSnapshot(for: key)
     }
 
-    /// Computes matched library items and deduplicated preview rows in a single pass using canonical author_id / domain isolation (zero slug-substring false positives).
-    private func computeDerivedSnapshot(for key: DerivedFeedKey) -> DerivedFeedSnapshot {
-        let targetDomain = FeedURLMatcher.normalizeDomain(target.domain)
-        let targetTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isMultiAuthor = FeedURLMatcher.isMultiAuthorSource(domain: target.domain, feedURL: target.feedURL, title: targetTitle)
-        let targetNames: Set<String> = targetTitle.isEmpty ? [] : [targetTitle]
-        let knownDomains: Set<String> = targetDomain.isEmpty ? [] : [targetDomain]
-        let targetAuthorID: String? = switch target {
-        case .subscription(let sub): sub.authorID
-        case .customURL: directoryItem?.authorID
-        }
-
-        let rawMatched = store.items.filter { item in
-            AuthorIdentityMatcher.matchesArticle(
-                targetAuthorNames: targetNames,
-                targetDomain: targetDomain,
-                isMultiAuthorHost: isMultiAuthor,
-                itemAuthors: item.authors,
-                itemAuthorsDisplay: item.authorsDisplay,
-                itemDomain: item.sourceDomain,
-                itemCanonicalURL: item.canonicalURL,
-                targetAuthorID: targetAuthorID,
-                itemAuthorID: item.authorID,
-                knownTargetDomains: knownDomains,
-                requireDomainScopeWhenIDMissing: !knownDomains.isEmpty
+    private var resolvedMatchTarget: FeedSubscriptionMatchTarget {
+        switch target {
+        case .subscription(let sub):
+            return FeedSubscriptionMatchTarget(
+                sourceKind: sub.sourceKind,
+                feedURL: effectiveFeedURL,
+                siteDomain: sub.siteDomain,
+                title: effectiveTitle,
+                authorID: sub.authorID
+            )
+        case .customURL(let domain, _):
+            if let directoryItem {
+                let kind = directoryItem.resolvedFollowedSourceKind
+                return FeedSubscriptionMatchTarget(
+                    sourceKind: kind,
+                    feedURL: effectiveFeedURL,
+                    siteDomain: directoryItem.siteDomain,
+                    title: effectiveTitle,
+                    authorID: kind == .writer ? directoryItem.canonicalAuthorID : directoryItem.authorID
+                )
+            }
+            if let sub = activeSubscription {
+                return FeedSubscriptionMatchTarget(
+                    sourceKind: sub.sourceKind,
+                    feedURL: effectiveFeedURL,
+                    siteDomain: sub.siteDomain.isEmpty ? domain : sub.siteDomain,
+                    title: effectiveTitle,
+                    authorID: sub.authorID
+                )
+            }
+            let inferredKind = AuthorIdentityMatcher.inferSourceKind(
+                feedURL: effectiveFeedURL,
+                siteDomain: domain,
+                title: effectiveTitle
+            )
+            return FeedSubscriptionMatchTarget(
+                sourceKind: inferredKind,
+                feedURL: effectiveFeedURL,
+                siteDomain: domain,
+                title: effectiveTitle
             )
         }
-        .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
+    }
 
-        let matched = FeedURLMatcher.deduplicatedMatchingItems(rawMatched)
-        let sortedPreviews = FeedURLMatcher.deduplicatedPreviewEntries(
-            previewEntries,
-            excluding: matched,
-            targetDomain: targetDomain
+    /// Computes a single unified, chronologically sorted article list via `FeedSubscriptionArticleMatcher`
+    /// and `FeedDetailArticleListBuilder` (hydrating live entries with library items and eliminating
+    /// split inverted-chronology sections).
+    private func computeDerivedSnapshot(for key: DerivedFeedKey) -> DerivedFeedSnapshot {
+        let built = FeedDetailArticleListBuilder.build(
+            target: resolvedMatchTarget,
+            libraryItems: store.items,
+            previewEntries: previewEntries
         )
-
-        var seenRowIDs = Set<String>()
-        let rows: [PreviewEntryRow] = sortedPreviews.enumerated().map { idx, entry in
-            let baseID = entry.link.isEmpty ? "preview-\(target.domain)-\(entry.title)-\(idx)" : entry.link
-            let uniqueID = seenRowIDs.insert(baseID).inserted ? baseID : "\(baseID)#\(idx)"
-            return PreviewEntryRow(id: uniqueID, index: idx, entry: entry)
-        }
-        return DerivedFeedSnapshot(key: key, matchingItems: matched, filteredPreviewEntries: rows)
+        return DerivedFeedSnapshot(key: key, unifiedRows: built.rows)
     }
 
     /// Single source of truth for feed status errors — never contradicts a fresh successful load.
@@ -730,8 +750,7 @@ struct FeedDetailView: View {
 
     var body: some View {
         let snapshot = resolvedDerivedSnapshot
-        let matchedItems = snapshot.matchingItems
-        let visiblePreviews = snapshot.filteredPreviewEntries
+        let unifiedRows = snapshot.unifiedRows
 
         ZStack(alignment: .bottom) {
             ScrollView(.vertical) {
@@ -845,81 +864,58 @@ struct FeedDetailView: View {
                         .padding(.horizontal, 16)
                     }
 
-                    if !matchedItems.isEmpty {
+                    if !unifiedRows.isEmpty {
                         VStack(alignment: .leading, spacing: 14) {
-                            Text("Recent Articles").font(.system(size: 16, weight: .semibold)).foregroundStyle(.secondary).padding(.top, 12)
+                            HStack(spacing: 8) {
+                                Text("Recent Articles")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                if isLoadingPreview {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                            }
+                            .padding(.top, 12)
 
                             LazyVStack(spacing: 14) {
-                                ForEach(matchedItems) { item in
-                                    let highlightCount = store.annotationCount(for: item.id)
-                                    Button { openLibraryItem(item) } label: {
-                                        LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: highlightCount)
-                                            .contentShape(Rectangle())
+                                ForEach(unifiedRows) { row in
+                                    switch row {
+                                    case .libraryItem(let item, _):
+                                        let highlightCount = store.annotationCount(for: item.id)
+                                        Button { openLibraryItem(item) } label: {
+                                            LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: highlightCount)
+                                                .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    case .previewEntry(_, let index, let entry, _):
+                                        FeedDetailPreviewEntryRow(
+                                            entry: entry,
+                                            targetDomain: target.domain,
+                                            effectiveTitle: effectiveTitle,
+                                            effectiveFeedURL: effectiveFeedURL,
+                                            sourceKind: resolvedMatchTarget.sourceKind,
+                                            authorID: resolvedMatchTarget.authorID,
+                                            directoryIconURL: directoryItem?.resolvedIconURL,
+                                            metadataLine: previewMetadataLine(for: entry),
+                                            isSaved: isPreviewEntrySaved(entry, index: index),
+                                            onOpen: { openPreviewEntry(entry, index: index) },
+                                            onToggleSave: { quickSavePreviewEntry(entry, index: index) }
+                                        )
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 16)
-                    }
-
-                    if isLoadingPreview && visiblePreviews.isEmpty {
+                    } else if isLoadingPreview {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("Loading latest feed entries…").font(.subheadline).foregroundStyle(.secondary)
                         }
                         .padding(.vertical, 16)
-                    } else if !visiblePreviews.isEmpty {
-                        VStack(alignment: .leading, spacing: 14) {
-                            Text(matchedItems.isEmpty ? "Latest from Feed" : "More from Feed")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.top, 12)
-
-                            LazyVStack(spacing: 14) {
-                                ForEach(visiblePreviews) { row in
-                                    let entry = row.entry
-                                    let isSaved = isPreviewEntrySaved(entry, index: row.index)
-                                    HStack(alignment: .top, spacing: 8) {
-                                        Button { openPreviewEntry(entry, index: row.index) } label: {
-                                            HStack(alignment: .top, spacing: 12) {
-                                                SourceFaviconView(
-                                                    domain: target.domain, fallbackTitle: target.title, artworkURL: directoryItem?.resolvedIconURL,
-                                                    size: 40, cornerRadius: 10, isCircular: false, preferSiteIconOnly: directoryItem?.resolvedIconURL == nil
-                                                )
-                                                VStack(alignment: .leading, spacing: 4) {
-                                                    Text(entry.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
-                                                    if !entry.summary.isEmpty {
-                                                        Text(entry.summary).font(.footnote).foregroundStyle(.secondary).lineLimit(2).multilineTextAlignment(.leading)
-                                                    }
-                                                    Text(previewMetadataLine(for: entry)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                                }
-                                                .frame(maxWidth: .infinity, alignment: .leading)
-                                            }
-                                            .padding(.vertical, 2)
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-
-                                        Button { quickSavePreviewEntry(entry, index: row.index) } label: {
-                                            Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(isSaved ? .primary : .secondary)
-                                                .frame(minWidth: 44, minHeight: 44)
-                                                .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel(isSaved ? "Remove \(entry.title) from Queue" : "Save \(entry.title) to Queue")
-                                    }
-                                }
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16)
-                    } else if matchedItems.isEmpty && unifiedFeedError == nil {
+                    } else if unifiedFeedError == nil {
                         VStack(spacing: 12) {
-                            Text("No articles from \(target.title) in your library yet.").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                            Text("No articles from \(effectiveTitle) in your library yet.").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                             Text("New posts from this feed will appear in your Feeds when they publish.").font(.subheadline).foregroundStyle(.secondary)
                         }
                         .multilineTextAlignment(.center)

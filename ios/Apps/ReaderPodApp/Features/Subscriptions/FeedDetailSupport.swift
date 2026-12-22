@@ -188,6 +188,453 @@ enum FeedURLMatcher {
     }
 }
 
+// MARK: - FeedSubscriptionArticleMatcher App Bridges & Unified FeedDetail List Builder
+
+extension FeedMatchArticleCandidate {
+    init(item: LibraryItemViewModel) {
+        self.init(
+            canonicalURL: item.canonicalURL,
+            sourceDomain: item.sourceDomain,
+            title: item.title,
+            authors: item.authors,
+            authorsDisplay: item.authorsDisplay,
+            authorID: item.authorID,
+            sourceType: item.sourceType,
+            publishedAt: item.publishedAt,
+            savedAt: item.savedAt,
+            isEmailNewsletter: ReaderPodAppStore.isEmailNewsletterItem(item),
+            isLocalFileImport: item.savedVia == .fileImport
+        )
+    }
+}
+
+extension FeedSubscriptionMatchTarget {
+    init(subscription: FeedSubscriptionItem) {
+        self.init(
+            sourceKind: subscription.sourceKind,
+            feedURL: subscription.feedURL,
+            siteDomain: subscription.siteDomain,
+            title: subscription.title,
+            authorID: subscription.authorID
+        )
+    }
+}
+
+extension LiveFeedMembershipIndex {
+    init(previewEntries: [RSSFeedEntry], fallbackDomain: String) {
+        self.init(
+            entries: previewEntries.map {
+                LiveFeedEntryDescriptor(link: $0.link, title: $0.title, publishedAt: $0.publishedAt)
+            },
+            fallbackDomain: fallbackDomain,
+            sourceType: .web
+        )
+    }
+}
+
+enum FeedDetailArticleRow: Identifiable, Equatable {
+    case libraryItem(LibraryItemViewModel, sortDate: Date)
+    case previewEntry(id: String, index: Int, entry: RSSFeedEntry, sortDate: Date)
+
+    var id: String {
+        switch self {
+        case .libraryItem(let item, _):
+            return "library:\(item.id)"
+        case .previewEntry(let id, _, _, _):
+            return "preview:\(id)"
+        }
+    }
+
+    var sortDate: Date {
+        switch self {
+        case .libraryItem(_, let sortDate), .previewEntry(_, _, _, let sortDate):
+            return sortDate
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .libraryItem(let item, _):
+            return item.title
+        case .previewEntry(_, _, let entry, _):
+            return entry.title
+        }
+    }
+
+    var hydratedLibraryItem: LibraryItemViewModel? {
+        switch self {
+        case .libraryItem(let item, _):
+            return item
+        case .previewEntry:
+            return nil
+        }
+    }
+
+    var previewFeedEntry: RSSFeedEntry? {
+        switch self {
+        case .libraryItem:
+            return nil
+        case .previewEntry(_, _, let entry, _):
+            return entry
+        }
+    }
+}
+
+struct FeedDetailArticleListResult: Equatable {
+    let rows: [FeedDetailArticleRow]
+    let matchedLibraryItems: [LibraryItemViewModel]
+}
+
+enum FeedDetailArticleListBuilder {
+    /// Builds a single unified, chronologically sorted (`newest-first`) article list for `FeedDetailView`.
+    ///
+    /// - Offline / loading (`previewEntries.isEmpty`): immediately returns matched library items from
+    ///   `FeedSubscriptionArticleMatcher` sorted newest-first so there is zero blank flash.
+    /// - Loaded `rsshub://` routes: treats live `previewEntries` as authoritative for that route,
+    ///   hydrating each entry with its matching `LibraryItemViewModel` if present in the library
+    ///   without dumping unrelated domain items on top.
+    /// - Loaded standard HTTP(S) feeds: merges hydrated live entries + remaining matched library items
+    ///   into ONE deduplicated, newest-first list so brand-new live posts always appear at the top.
+    static func build(
+        target: FeedSubscriptionMatchTarget,
+        libraryItems: [LibraryItemViewModel],
+        previewEntries: [RSSFeedEntry]
+    ) -> FeedDetailArticleListResult {
+        let targetDomain = FeedSubscriptionArticleMatcher.resolvedTargetDomain(for: target)
+        let liveIndex = LiveFeedMembershipIndex(
+            previewEntries: previewEntries,
+            fallbackDomain: targetDomain
+        )
+
+        let rawMatched = libraryItems.filter { item in
+            FeedSubscriptionArticleMatcher.matches(
+                article: FeedMatchArticleCandidate(item: item),
+                target: target,
+                liveEntries: liveIndex
+            )
+        }
+        .sorted { ($0.publishedAt ?? $0.savedAt) > ($1.publishedAt ?? $1.savedAt) }
+
+        let matched = FeedURLMatcher.deduplicatedMatchingItems(rawMatched)
+
+        guard !previewEntries.isEmpty else {
+            let offlineRows = matched.map { item in
+                FeedDetailArticleRow.libraryItem(item, sortDate: item.publishedAt ?? item.savedAt)
+            }
+            return FeedDetailArticleListResult(rows: offlineRows, matchedLibraryItems: matched)
+        }
+
+        // Index matched library items for O(1) hydration by canonical URL key or 7-day-window title key.
+        var libraryIndicesByURL: [String: [Int]] = [:]
+        var libraryIndicesByTitle: [String: [Int]] = [:]
+        for (idx, item) in matched.enumerated() {
+            let urlKey = CanonicalURLNormalizer.normalizedKey(item.canonicalURL)
+            if !urlKey.isEmpty {
+                libraryIndicesByURL[urlKey, default: []].append(idx)
+            }
+            if !ReaderPodAppStore.isProtectedPrivateOrAuthorizedItem(item),
+               let titleKey = FeedSubscriptionArticleMatcher.normalizedTitleKey(
+                   title: item.title,
+                   domain: item.sourceDomain.isEmpty ? item.canonicalURL : item.sourceDomain,
+                   sourceType: item.sourceType
+               ) {
+                libraryIndicesByTitle[titleKey, default: []].append(idx)
+            }
+        }
+
+        let indexedPreviews = previewEntries.enumerated().sorted { lhs, rhs in
+            let ld = lhs.element.publishedAt ?? .distantPast
+            let rd = rhs.element.publishedAt ?? .distantPast
+            if ld != rd { return ld > rd }
+            return lhs.offset < rhs.offset
+        }
+
+        var consumedLibraryIndices: Set<Int> = []
+        var seenPreviewURLs: Set<String> = []
+        var seenPreviewTitleDates: [String: [Date]] = [:]
+        var seenRowIDs: Set<String> = []
+
+        struct RankedRow {
+            let row: FeedDetailArticleRow
+            let isLiveEntry: Bool
+            let originalOrder: Int
+        }
+
+        var rankedRows: [RankedRow] = []
+        rankedRows.reserveCapacity(indexedPreviews.count + matched.count)
+
+        for (origIdx, entry) in indexedPreviews {
+            let normLink = CanonicalURLNormalizer.normalizedKey(entry.link)
+            if !normLink.isEmpty && seenPreviewURLs.contains(normLink) {
+                continue
+            }
+
+            let entryHostDomain = AuthorIdentityMatcher.normalizedDomain(from: entry.link)
+            let entryDomain = entryHostDomain.isEmpty ? targetDomain : entryHostDomain
+            let normTitleKey = FeedSubscriptionArticleMatcher.normalizedTitleKey(
+                title: entry.title,
+                domain: entryDomain,
+                sourceType: .web
+            )
+            if let normTitleKey,
+               let entryDate = entry.publishedAt,
+               let priorDates = seenPreviewTitleDates[normTitleKey],
+               priorDates.contains(where: {
+                   FeedSubscriptionArticleMatcher.areDatesWithinTitleWindow(
+                       lhsPublishedAt: entryDate,
+                       rhsPublishedAt: $0
+                   )
+               }) {
+                continue
+            }
+
+            if !normLink.isEmpty {
+                seenPreviewURLs.insert(normLink)
+            }
+            if let normTitleKey, let entryDate = entry.publishedAt {
+                seenPreviewTitleDates[normTitleKey, default: []].append(entryDate)
+            }
+
+            let matchedLibIdx: Int? = {
+                if !normLink.isEmpty,
+                   let idx = libraryIndicesByURL[normLink]?.first(where: { !consumedLibraryIndices.contains($0) }) {
+                    return idx
+                }
+                if let normTitleKey,
+                   let entryDate = entry.publishedAt,
+                   let idx = libraryIndicesByTitle[normTitleKey]?.first(where: { candidateIdx in
+                       guard !consumedLibraryIndices.contains(candidateIdx) else { return false }
+                       let item = matched[candidateIdx]
+                       return FeedSubscriptionArticleMatcher.areDatesWithinTitleWindow(
+                           lhsPublishedAt: entryDate,
+                           rhsPublishedAt: item.publishedAt,
+                           rhsFallbackDate: item.savedAt
+                       )
+                   }) {
+                    return idx
+                }
+                return nil
+            }()
+
+            if let libIdx = matchedLibIdx {
+                consumedLibraryIndices.insert(libIdx)
+                let item = matched[libIdx]
+                let sortDate = entry.publishedAt ?? item.publishedAt ?? item.savedAt
+                rankedRows.append(
+                    RankedRow(
+                        row: .libraryItem(item, sortDate: sortDate),
+                        isLiveEntry: true,
+                        originalOrder: rankedRows.count
+                    )
+                )
+            } else {
+                let baseID = entry.link.isEmpty ? "preview-\(targetDomain)-\(entry.title)-\(origIdx)" : entry.link
+                let uniqueID = seenRowIDs.insert(baseID).inserted ? baseID : "\(baseID)#\(origIdx)"
+                rankedRows.append(
+                    RankedRow(
+                        row: .previewEntry(
+                            id: uniqueID,
+                            index: origIdx,
+                            entry: entry,
+                            sortDate: entry.publishedAt ?? .distantPast
+                        ),
+                        isLiveEntry: true,
+                        originalOrder: rankedRows.count
+                    )
+                )
+            }
+        }
+
+        // For `rsshub://` routes, live previewEntries define authoritative route membership.
+        // For standard HTTP(S) feeds, merge remaining matched library items chronologically.
+        if !FeedURLValidator.isRssHubScheme(target.feedURL) {
+            for (idx, item) in matched.enumerated() where !consumedLibraryIndices.contains(idx) {
+                rankedRows.append(
+                    RankedRow(
+                        row: .libraryItem(item, sortDate: item.publishedAt ?? item.savedAt),
+                        isLiveEntry: false,
+                        originalOrder: rankedRows.count
+                    )
+                )
+            }
+        }
+
+        rankedRows.sort { lhs, rhs in
+            if lhs.row.sortDate != rhs.row.sortDate {
+                return lhs.row.sortDate > rhs.row.sortDate
+            }
+            if lhs.isLiveEntry != rhs.isLiveEntry {
+                return lhs.isLiveEntry
+            }
+            return lhs.originalOrder < rhs.originalOrder
+        }
+
+        return FeedDetailArticleListResult(
+            rows: rankedRows.map(\.row),
+            matchedLibraryItems: matched
+        )
+    }
+
+    /// Resolves the best article thumbnail URL for a live preview row (`coverImageURL`, then first
+    /// `cover` or `image` block `mediaRef`), rejecting non-HTTP(S) and wrapper app-icon URLs.
+    static func resolvedPreviewThumbnailURL(for entry: RSSFeedEntry) -> URL? {
+        if let rawCover = entry.coverImageURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let url = validHTTPURL(from: rawCover),
+           !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
+            return url
+        }
+        for block in entry.blocks where block.blockType == "cover" || block.blockType == "image" {
+            if let rawRef = block.mediaRef?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let url = validHTTPURL(from: rawRef),
+               !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    /// Derives the D9-compliant origin `Referer` URL for loading a preview entry's thumbnail image.
+    static func previewImageRefererURL(for entry: RSSFeedEntry, fallbackFeedURL: String) -> URL? {
+        if let articleReferer = ImageRefererPolicy.originReferer(forArticleURLString: entry.link) {
+            return articleReferer
+        }
+        if let rssHubOrigin = FeedURLValidator.upstreamSiteURL(forRssHubRoute: fallbackFeedURL) {
+            return ImageRefererPolicy.originReferer(forArticleURL: rssHubOrigin)
+        }
+        return ImageRefererPolicy.originReferer(forArticleURLString: fallbackFeedURL)
+    }
+
+    private static func validHTTPURL(from raw: String) -> URL? {
+        guard !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false else {
+            return nil
+        }
+        return url
+    }
+}
+
+/// Rich live feed preview row displaying article cover/inline artwork with D9 hotlink Referer
+/// and 4-Class Image Separation fallback when cover artwork is unavailable.
+struct FeedDetailPreviewEntryRow: View {
+    let entry: RSSFeedEntry
+    let targetDomain: String
+    let effectiveTitle: String
+    let effectiveFeedURL: String
+    let sourceKind: FollowedSourceKind
+    let authorID: String?
+    let directoryIconURL: URL?
+    let metadataLine: String
+    let isSaved: Bool
+    let onOpen: () -> Void
+    let onToggleSave: () -> Void
+
+    private var resolvedDomain: String {
+        let entryHostDomain = AuthorIdentityMatcher.normalizedDomain(from: entry.link)
+        return entryHostDomain.isEmpty ? targetDomain : entryHostDomain
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Button(action: onOpen) {
+                HStack(alignment: .top, spacing: 12) {
+                    leadingArtwork
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.title)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        if !entry.summary.isEmpty {
+                            Text(entry.summary)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+                        Text(metadataLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onToggleSave) {
+                Image(systemName: isSaved ? "bookmark.fill" : "bookmark")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isSaved ? .primary : .secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isSaved ? "Remove \(entry.title) from Queue" : "Save \(entry.title) to Queue")
+        }
+    }
+
+    @ViewBuilder
+    private var leadingArtwork: some View {
+        if let thumbURL = FeedDetailArticleListBuilder.resolvedPreviewThumbnailURL(for: entry) {
+            SourceFaviconView(
+                domain: resolvedDomain,
+                fallbackTitle: effectiveTitle,
+                artworkURL: thumbURL,
+                artworkRefererURL: FeedDetailArticleListBuilder.previewImageRefererURL(
+                    for: entry,
+                    fallbackFeedURL: effectiveFeedURL
+                ),
+                size: 40,
+                cornerRadius: 10,
+                isCircular: false,
+                preferSiteIconOnly: false
+            )
+            .padding(.top, 2)
+        } else {
+            switch sourceKind {
+            case .writer:
+                AuthorPortraitAvatarView(
+                    authorName: effectiveTitle,
+                    domain: resolvedDomain,
+                    avatarURL: directoryIconURL,
+                    authorID: authorID,
+                    allowPersonalSiteIconFallback: true,
+                    feedURL: effectiveFeedURL,
+                    size: 40,
+                    cornerRadius: 20,
+                    isCircular: true
+                )
+                .padding(.top, 2)
+            case .newsletter:
+                NewsletterSenderBadgeView(
+                    senderName: effectiveTitle,
+                    domain: resolvedDomain,
+                    iconURL: directoryIconURL,
+                    size: 40,
+                    cornerRadius: 10
+                )
+                .padding(.top, 2)
+            case .feed:
+                SourceFaviconView(
+                    domain: resolvedDomain,
+                    fallbackTitle: effectiveTitle,
+                    artworkURL: directoryIconURL,
+                    size: 40,
+                    cornerRadius: 10,
+                    isCircular: false,
+                    preferSiteIconOnly: directoryIconURL == nil
+                )
+                .padding(.top, 2)
+            }
+        }
+    }
+}
+
 // MARK: - Dynamic Writer Group Drill-Down List
 
 struct WriterCategoryListView: View {
