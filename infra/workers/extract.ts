@@ -2025,11 +2025,21 @@ const NOISE_CONTAINER_SELECTOR = [
   ".js_underline_content",
 ].join(",");
 
+const COMMENT_WIDGET_CLASS_ID_RE =
+  /(?:^|[\s_-])(comments?[-_]{0,2}(?:section|list|area|box|wrap(?:per)?|container|thread|feed|brief|item|card|footer|header|dialog|modal|form|reply|replies|more|count|panel|drawer|preview)|emoji[-_]{1,2}reactions?(?:[-_]{1,2}(?:list|item|bar|box|wrap(?:per)?|btn))?|reactions?[-_]{1,2}(?:list|bar|box|wrap(?:per)?|container|panel|buttons?)|disqus[-_]{0,2}thread)(?:$|[\s_-])/i;
+
 const NOISE_CLASS_ID_RE =
-  /(?:^|[\s_-])(author[-_]?bio|author[-_]?card|author[-_]?box|author[-_]?info|writer[-_]?bio|about[-_]?author|byline[-_]?card|qrcode|qr[-_]?code|share[-_]?(?:bar|box|buttons?|links?)|social[-_]?(?:share|links?|bar)|related[-_]?(?:posts?|articles?|stories|links?)|recommended[-_]?(?:posts?|articles?)|more[-_]?stories|read[-_]?next|newsletter[-_]?(?:signup|box|form|cta)|subscribe[-_]?(?:box|form|banner|cta)|comments?[-_]?(?:section|list|area)|footer[-_]?widget|sidebar|promo[-_]?box|ad[-_]?slot|advertisement)(?:$|[\s_-])/i;
+  /(?:^|[\s_-])(author[-_]{0,2}bio|author[-_]{0,2}card|author[-_]{0,2}box|author[-_]{0,2}info|writer[-_]{0,2}bio|about[-_]{0,2}author|byline[-_]{0,2}card|qrcode|qr[-_]{0,2}code|share[-_]{0,2}(?:bar|box|buttons?|links?)|social[-_]{0,2}(?:share|links?|bar)|related[-_]{0,2}(?:posts?|articles?|stories|links?)|recommended[-_]{0,2}(?:posts?|articles?)|more[-_]{0,2}stories|read[-_]{0,2}next|newsletter[-_]{0,2}(?:signup|box|form|cta)|subscribe[-_]{0,2}(?:box|form|banner|cta)|comments?[-_]{0,2}(?:section|list|area|box|wrap(?:per)?|container|thread|feed|brief|item|card|footer|header|dialog|modal|form|reply|replies|more|count|panel|drawer|preview)|emoji[-_]{1,2}reactions?(?:[-_]{1,2}(?:list|item|bar|box|wrap(?:per)?|btn))?|reactions?[-_]{1,2}(?:list|bar|box|wrap(?:per)?|container|panel|buttons?)|disqus[-_]{0,2}thread|footer[-_]{0,2}widget|sidebar|promo[-_]{0,2}box|ad[-_]{0,2}slot|advertisement)(?:$|[\s_-])/i;
 
 const NOISE_IMAGE_ATTR_RE =
   /(作者头像|头像|二维码|avatar|head[-_]?img|profile[-_]?pic|author[-_]?photo|author[-_]?img|qrcode|qr[-_]?code|emoji|emoticon|favicon|site[-_]?logo|brand[-_]?logo|badge|spacer|pixel|tracking|1x1|blank\.gif)/i;
+
+const AVATAR_WRAPPER_CLASS_ID_RE =
+  /(?:^|[\s_-])(avatars?|user[-_]{0,2}(?:avatar|portrait|pic|photo|icon)|author[-_]{0,2}(?:avatar|portrait|pic|photo|icon)|profile[-_]{0,2}(?:avatar|portrait|pic|photo|icon)|comment(?:er)?[-_]{0,2}(?:author|avatar|portrait|pic|icon)|head[-_]{0,2}img|emojis?|emoticons?|emoji[-_]{1,2}reaction)(?:$|[\s_-])/i;
+
+const COMPACT_PORTRAIT_WRAPPER_RE = /(?:^|[\s_-])portraits?(?:$|[\s_-])/i;
+const PORTRAIT_AVATAR_HINT_RE =
+  /(?:^|[\s_-])(link|author|user|member|comment|icon|mini|small|thumb|circle|round|badge|byline)(?:$|[\s_-])/i;
 
 // Human-written alt/title/caption text should only be rejected for unambiguous UI chrome labels,
 // never for editorial subjects like "Google Pixel 9" or "Eye tracking heatmap".
@@ -2037,7 +2047,7 @@ const NOISE_IMAGE_ALT_RE =
   /(作者头像|头像|二维码|\b(?:author[-_ ]?avatar|head[-_ ]?img|profile[-_ ]?pic(?:ture)?|author[-_ ]?photo|author[-_ ]?img|favicon|site[-_ ]?logo|brand[-_ ]?logo|spacer|tracking[-_ ]?pixel|1x1|blank\.gif)\b)/i;
 
 const NOISE_IMAGE_URL_RE =
-  /(\.svg(?:[?#]|$)|\.ico(?:[?#]|$)|wx_fmt=svg|\/avatar\/|\/avatars\/|gravatar\.com\/avatar|qrcode|qr_code|\/emoji\/|\/emojis\/|pixel\.gif|spacer\.gif|blank\.gif|1x1\.|doubleclick\.net|google-analytics\.com|facebook\.com\/tr)/i;
+  /(\.svg(?:[?#]|$)|\.ico(?:[?#]|$)|wx_fmt=svg|\/avatar\/|\/avatars\/|[-_/](?:avatar[-_]?placeholder|default[-_]?avatar|avatar[-_]?default|user[-_]?avatar|author[-_]?avatar|profile[-_]?avatar)(?:[-_./?#]|$)|gravatar\.com\/avatar|qrcode|qr_code|\/emoji\/|\/emojis\/|pixel\.gif|spacer\.gif|blank\.gif|1x1\.|doubleclick\.net|google-analytics\.com|facebook\.com\/tr)/i;
 
 const NOISE_PARAGRAPH_PATTERNS: RegExp[] = [
   /^(share|tweet|pin|email|print|copy link|subscribe|sign up|log in|sign in|read more|continue reading)\.?$/i,
@@ -2811,19 +2821,42 @@ function resolveImgElementSrc(img: Element, baseUrl: string): string | null {
   return resolveHttpUrl(img.getAttribute("src"), baseUrl);
 }
 
-function normalizedEditorialAssetStem(urlString: string): string {
+function samePublisherMediaHost(hostA: string, hostB: string): boolean {
+  if (!hostA || !hostB) return false;
+  if (hostA === hostB) return true;
+  const apexA = registrableHostForAuthorLink(hostA);
+  const apexB = registrableHostForAuthorLink(hostB);
+  if (!apexA || apexA !== apexB) return false;
+  return !isSharedHostingApexHost(apexA);
+}
+
+function normalizedEditorialAssetParts(urlString: string): {
+  host: string;
+  pathStem: string;
+  hasImageExtension: boolean;
+  hasQueryAssetSelector: boolean;
+} | null {
   try {
     const u = new URL(urlString);
     const host = u.hostname.toLowerCase().replace(/^www\./, "");
     const parts = u.pathname.replace(/\/+$/, "").split("/").filter(Boolean);
-    if (parts.length === 0) return host;
-    const filename = parts[parts.length - 1]
+    if (parts.length === 0) return null;
+    const rawLast = parts[parts.length - 1];
+    const hasImageExtension = /\.(?:avif|gif|jpe?g|png|webp)$/i.test(rawLast);
+    const hasQueryAssetSelector = ["asset", "id", "src", "url"].some((key) => u.searchParams.has(key));
+    const filename = rawLast
       .replace(/\.[a-z0-9]{2,5}$/i, "")
       .replace(/[-_](facebookjumbo|superjumbo|articlelarge|jumbo|mediumthreebytwo\d*|square\d*|thumb\w*|master\d*|video\w*|og|social|card|hero|large|medium|small|w\d+)$/i, "");
+    if (!filename) return null;
     const dir = parts.slice(0, -1).join("/");
-    return `${host}/${dir}/${filename}`.toLowerCase();
+    return {
+      host,
+      pathStem: (dir ? `${dir}/${filename}` : filename).toLowerCase(),
+      hasImageExtension,
+      hasQueryAssetSelector,
+    };
   } catch {
-    return urlString.trim().toLowerCase();
+    return null;
   }
 }
 
@@ -2858,13 +2891,27 @@ function imagesMatchEditorialAsset(urlA: string, urlB: string): boolean {
   if (keyA.split("?")[0] === keyB.split("?")[0]) return false;
   // Filename heuristics would collapse unrelated files behind the same optimizer.
   if (keyA.includes("?url=") || keyB.includes("?url=")) return false;
-  const stemA = normalizedEditorialAssetStem(urlA);
-  const stemB = normalizedEditorialAssetStem(urlB);
-  if (stemA.length > 0 && stemA === stemB) return true;
-  // Same-host CDN crop variants sharing an opaque content hash or UUID (e.g. /img/media/<sha1>/<crop>/master/...)
+  const partsA = normalizedEditorialAssetParts(urlA);
+  const partsB = normalizedEditorialAssetParts(urlB);
+  if (partsA && partsB && partsA.pathStem === partsB.pathStem) {
+    if (partsA.host === partsB.host) return true;
+    // Sibling publisher CDN subdomains serving the exact same file path (e.g. og:image on public
+    // feed CDN vs in-body hotlink-protected CDN) represent the same editorial image asset.
+    if (
+      samePublisherMediaHost(partsA.host, partsB.host) &&
+      partsA.hasImageExtension &&
+      partsB.hasImageExtension &&
+      !partsA.hasQueryAssetSelector &&
+      !partsB.hasQueryAssetSelector &&
+      (partsA.pathStem.includes("/") || partsA.pathStem.length >= 12)
+    ) {
+      return true;
+    }
+  }
+  // Same-publisher CDN crop variants sharing an opaque content hash or UUID (e.g. /img/media/<sha1>/<crop>/master/...)
   const idA = extractOpaqueMediaId(urlA);
   const idB = extractOpaqueMediaId(urlB);
-  return Boolean(idA && idB && idA.host === idB.host && idA.mediaId === idB.mediaId);
+  return Boolean(idA && idB && samePublisherMediaHost(idA.host, idB.host) && idA.mediaId === idB.mediaId);
 }
 
 const SOCIAL_SHARE_CARD_URL_RE =
@@ -2887,8 +2934,110 @@ function hasSocialOverlayWatermark(urlString: string): boolean {
   }
 }
 
+function hasCroppedThumbnailTransform(urlString: string): boolean {
+  return /(?:^|[/?&_-])(?:thumbnail|crop)\/!?\d+x\d+/i.test(urlString);
+}
+
+function choosePreferredHeroUrl(domUrl: string, ogHeroUrl: string): string {
+  if (!domUrl) return ogHeroUrl;
+  if (hasSocialOverlayWatermark(ogHeroUrl) || isLikelySocialShareCardUrl(ogHeroUrl)) {
+    return domUrl;
+  }
+  try {
+    const domHost = new URL(domUrl).hostname.toLowerCase().replace(/^www\./, "");
+    const ogHost = new URL(ogHeroUrl).hostname.toLowerCase().replace(/^www\./, "");
+    // When og:image lives on a sibling public subdomain while the in-DOM <img> sits on another
+    // subdomain (often hotlink-Referer gated or banner-cropped), prefer the clean uncropped og:image.
+    if (
+      domHost !== ogHost &&
+      samePublisherMediaHost(domHost, ogHost) &&
+      !hasTinyThumbnailUrlHint(ogHeroUrl) &&
+      (!hasCroppedThumbnailTransform(ogHeroUrl) || hasCroppedThumbnailTransform(domUrl))
+    ) {
+      return ogHeroUrl;
+    }
+  } catch {
+    // Fall through to DOM URL
+  }
+  return domUrl;
+}
+
+function hasTinyInlineStyleDimension(styleAttr: string | null | undefined, maxPx = 48): boolean {
+  if (!styleAttr) return false;
+  const re = /(?:^|;)\s*(?:--size|(?:max-)?width|(?:max-)?height)\s*:\s*(\d+(?:\.\d+)?)\s*px\b/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(styleAttr)) !== null) {
+    const px = Number.parseFloat(match[1]);
+    if (Number.isFinite(px) && px > 0 && px <= maxPx) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasTinyThumbnailUrlHint(urlString: string): boolean {
+  const pathCropMatch = /(?:thumbnail|crop|resize)\/!?(\d+)x(\d+)(?:[a-z]?)(?:[/?&#_-]|$)/i.exec(urlString);
+  if (pathCropMatch) {
+    const w = Number.parseInt(pathCropMatch[1], 10);
+    const h = Number.parseInt(pathCropMatch[2], 10);
+    if (w > 0 && w <= 48 && h > 0 && h <= 48) {
+      return true;
+    }
+  }
+  try {
+    const u = new URL(urlString);
+    const wParam = u.searchParams.get("w") || u.searchParams.get("width");
+    const hParam = u.searchParams.get("h") || u.searchParams.get("height");
+    if (wParam && hParam && /^\d+$/.test(wParam) && /^\d+$/.test(hParam)) {
+      const w = Number.parseInt(wParam, 10);
+      const h = Number.parseInt(hParam, 10);
+      if (w > 0 && w <= 48 && h > 0 && h <= 48) {
+        return true;
+      }
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+  return false;
+}
+
+function isInsideTinyAvatarOrIconWrapper(img: Element, hasLargeExplicitDimension: boolean): boolean {
+  let cur: Element | null = img.parentElement;
+  for (let depth = 0; cur && depth < 3; depth += 1, cur = cur.parentElement) {
+    const tag = cur.tagName.toLowerCase();
+    if (tag === "article" || tag === "main" || tag === "body" || tag === "html") {
+      break;
+    }
+    const textLen = (cur.textContent || "").trim().length;
+    if (tag !== "figure" && textLen <= 80 && hasTinyInlineStyleDimension(cur.getAttribute("style"), 48)) {
+      return true;
+    }
+    // Never strip editorial <figure> portraits or images with explicit large editorial dimensions (>128px)
+    // based purely on wrapper class heuristics.
+    if (hasLargeExplicitDimension || tag === "figure" || Boolean(cur.querySelector("figcaption"))) {
+      continue;
+    }
+    const classAndId = `${cur.getAttribute("class") || ""} ${cur.getAttribute("id") || ""}`.trim();
+    if (!classAndId || textLen > 80) continue;
+    if (AVATAR_WRAPPER_CLASS_ID_RE.test(classAndId)) {
+      return true;
+    }
+    if (
+      textLen <= 40 &&
+      COMPACT_PORTRAIT_WRAPPER_RE.test(classAndId) &&
+      (hasTinyInlineStyleDimension(cur.getAttribute("style"), 64) ||
+        Boolean(img.closest("a")) ||
+        PORTRAIT_AVATAR_HINT_RE.test(classAndId))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isNoiseImage(img: Element, resolvedUrl: string): boolean {
   if (NOISE_IMAGE_URL_RE.test(resolvedUrl)) return true;
+  if (hasTinyThumbnailUrlHint(resolvedUrl)) return true;
 
   const alt = img.getAttribute("alt") || "";
   const cls = img.getAttribute("class") || "";
@@ -2896,15 +3045,39 @@ function isNoiseImage(img: Element, resolvedUrl: string): boolean {
   const title = img.getAttribute("title") || "";
   if (NOISE_IMAGE_ATTR_RE.test(`${cls} ${id}`)) return true;
   if (NOISE_IMAGE_ALT_RE.test(`${alt} ${title}`)) return true;
+  if (hasTinyInlineStyleDimension(img.getAttribute("style"), 48)) return true;
 
   const wAttr = img.getAttribute("width") || img.getAttribute("data-w");
   const hAttr = img.getAttribute("height") || img.getAttribute("data-h");
   const w = wAttr ? Number.parseInt(wAttr, 10) : Number.NaN;
   const h = hAttr ? Number.parseInt(hAttr, 10) : Number.NaN;
-  if ((!Number.isNaN(w) && w > 0 && w < 48) || (!Number.isNaN(h) && h > 0 && h < 48)) {
+  if ((!Number.isNaN(w) && w > 0 && w <= 48) || (!Number.isNaN(h) && h > 0 && h <= 48)) {
+    return true;
+  }
+  const hasLargeExplicitDimension =
+    (!Number.isNaN(w) && w > 128) || (!Number.isNaN(h) && h > 128);
+
+  if (isInsideTinyAvatarOrIconWrapper(img, hasLargeExplicitDimension)) {
     return true;
   }
 
+  return false;
+}
+
+function containsPrimaryArticleStructure(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (tag === "article" || tag === "main" || (el.getAttribute("role") || "").toLowerCase() === "main") {
+    return true;
+  }
+  if (el.querySelector("main, [role='main'], h1")) {
+    return true;
+  }
+  for (const nestedArticle of Array.from(el.querySelectorAll("article"))) {
+    const nestedClassId = `${nestedArticle.getAttribute("class") || ""} ${nestedArticle.getAttribute("id") || ""}`.trim();
+    if (!/(?:^|[\s_-])comments?(?:$|[\s_-])/i.test(nestedClassId)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -2929,10 +3102,15 @@ function isInsideNoiseAncestor(el: Element): boolean {
       return true;
     }
     const classAndId = `${cur.getAttribute("class") || ""} ${cur.getAttribute("id") || ""}`.trim();
-    if (classAndId && NOISE_CLASS_ID_RE.test(classAndId)) {
-      const textLen = (cur.textContent || "").trim().length;
-      if (textLen < 1200 && cur.id !== "js_content") {
+    if (classAndId && cur.id !== "js_content" && !containsPrimaryArticleStructure(cur)) {
+      if (COMMENT_WIDGET_CLASS_ID_RE.test(classAndId)) {
         return true;
+      }
+      if (NOISE_CLASS_ID_RE.test(classAndId)) {
+        const textLen = (cur.textContent || "").trim().length;
+        if (textLen < 1200) {
+          return true;
+        }
       }
     }
     cur = cur.parentElement;
@@ -2945,7 +3123,8 @@ function isInsideNoiseAncestor(el: Element): boolean {
  * Proves that `heroUrl` (from og:image / twitter:image) is an actual visible editorial photograph
  * rendered inside the document's non-noise DOM — even on CSS-in-JS / Tailwind / React sites whose
  * lead `<figure>` sits outside Readability's extracted body container.
- * Also prefers the clean un-watermarked DOM image URL over social-share overlay variants.
+ * Also prefers the clean un-watermarked DOM image URL over social-share overlay variants,
+ * while retaining clean public og:image URLs when matched across sibling publisher CDN subdomains.
  */
 function findEditorialHeroInDom(
   doc: Document,
@@ -2967,7 +3146,7 @@ function findEditorialHeroInDom(
       const figure = img.closest("figure");
       const figcaption = figure?.querySelector("figcaption");
       const caption = figcaption?.textContent ? cleanTextWhitespace(figcaption.textContent) : "";
-      const preferredUrl = hasSocialOverlayWatermark(heroUrl) ? primaryUrl : primaryUrl || heroUrl;
+      const preferredUrl = choosePreferredHeroUrl(primaryUrl, heroUrl);
       return {
         mediaUrl: preferredUrl,
         caption,
@@ -2984,6 +3163,7 @@ function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
   }
   const seen = new Set<string>();
   for (const img of Array.from(scanDoc.querySelectorAll("img"))) {
+    if (isInsideNoiseAncestor(img)) continue;
     const resolved = resolveImgElementSrc(img, baseUrl);
     if (!resolved || isNoiseImage(img, resolved)) continue;
     seen.add(figureRenditionKey(resolved) ?? resolved);
@@ -3068,15 +3248,22 @@ function normalizeLazyImagesAndStripNoise(root: Document | Element, baseUrl: str
     el.remove();
   }
 
-  // 3. Remove author-bio, qrcode, related-posts, and share widgets by class/id
+  // 3. Remove author-bio, qrcode, related-posts, inline comments/reactions, and share widgets by class/id
   const candidates = Array.from(root.querySelectorAll("div, section, aside, ul, ol, p, figure"));
   for (const el of candidates) {
+    if (el.id === "js_content" || el.closest("pre, code") || containsPrimaryArticleStructure(el)) {
+      continue;
+    }
     const classAndId = `${el.getAttribute("class") || ""} ${el.getAttribute("id") || ""}`.trim();
     if (!classAndId) continue;
+    if (COMMENT_WIDGET_CLASS_ID_RE.test(classAndId)) {
+      el.remove();
+      continue;
+    }
     if (NOISE_CLASS_ID_RE.test(classAndId)) {
       // Never accidentally delete the main article body container itself
       const textLen = (el.textContent || "").trim().length;
-      if (textLen < 1200 && el.id !== "js_content") {
+      if (textLen < 1200) {
         el.remove();
       }
     }
@@ -3784,14 +3971,15 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
 
     if (firstIsMatchingHero) {
       const lead = parsedBlocks.shift()!;
-      promotedLeadCoverUrl = lead.media_ref;
+      const coverMediaRef = domHero?.mediaUrl || lead.media_ref;
+      promotedLeadCoverUrl = coverMediaRef;
       // Prefer real <figcaption> from the untouched DOM over screen-reader <img alt> prose
       const coverCaption = domHero?.caption || lead.plain_text || "";
       finalRawBlocks.push({
         block_type: "cover",
         level: null,
         plain_text: coverCaption,
-        media_ref: lead.media_ref,
+        media_ref: coverMediaRef,
         alt: lead.alt ?? null,
       });
       if (
