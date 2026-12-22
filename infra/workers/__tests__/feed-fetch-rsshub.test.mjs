@@ -7,7 +7,9 @@ import {
 } from "../author-rsshub.ts";
 import {
   RSSHUB_FEED_CACHE_PREFIX,
+  RSSHUB_FETCH_TIMEOUT_MS,
   buildRssHubFeedCacheKey,
+  fetchRawRssHubRoute,
   handleFeedFetch,
 } from "../feed-fetch.ts";
 import {
@@ -274,7 +276,11 @@ describe("Edge Feed Fetch RSSHub Container Routing, 15m R2 Cache & Radar Fallbac
     assert.ok(cacheKey.startsWith(RSSHUB_FEED_CACHE_PREFIX));
     assert.ok(bucket.store.has(cacheKey), "Parsed RSSHub feed must be cached in R2");
     assert.equal(harness.calls.length, 1);
-    assert.equal(harness.getStopCount(), 1, "Single request must stop RssHubContainer immediately");
+    assert.equal(
+      harness.getStopCount(),
+      0,
+      "Single interactive request must stay warm within sleepAfter instead of stopping immediately"
+    );
 
     // Second fetch hits the 15-minute R2 cache without waking RssHubContainer again!
     const req2 = new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
@@ -456,5 +462,121 @@ describe("Edge Feed Fetch RSSHub Container Routing, 15m R2 Cache & Radar Fallbac
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("returns 504 timeout (not 503 rsshub_unavailable) on RssHubContainer timeout and preserves 503 on non-timeout container failures", async () => {
+    assert.equal(RSSHUB_FETCH_TIMEOUT_MS, 28_000);
+
+    // 1. Real timeout expiry via fetchRawRssHubRoute({ timeoutMs: 25 })
+    const slowHarness = createRssHubTestHarness(
+      (request) =>
+        new Promise((_resolve, reject) => {
+          request.signal.addEventListener("abort", () => {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          });
+        })
+    );
+    const route = parseSafeRssHubUrl("rsshub://sspai/index");
+    assert.ok(route);
+    const rawTimeout = await fetchRawRssHubRoute(
+      route,
+      { RSSHUB_CONTAINER: slowHarness.binding, RSSHUB_BASE_URL: "" },
+      { timeoutMs: 25 }
+    );
+    assert.equal(rawTimeout.ok, false);
+    assert.equal(rawTimeout.status, 504);
+    assert.equal(rawTimeout.category, "timeout");
+    assert.equal(rawTimeout.message, "RSSHub route request timed out.");
+    assert.equal(slowHarness.getStopCount(), 0);
+
+    // 2. Full handleFeedFetch HTTP response on container AbortError -> 504 timeout
+    const abortHarness = createRssHubTestHarness(async () => {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    });
+    const timeoutResp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Request-Id": "req-rsshub-timeout-1" },
+        body: JSON.stringify({ url: "rsshub://sspai/index" }),
+      }),
+      { CONTENT_BUCKET: createMemoryR2(), RSSHUB_CONTAINER: abortHarness.binding, RSSHUB_BASE_URL: "" }
+    );
+    assert.equal(timeoutResp.status, 504);
+    const timeoutBody = await timeoutResp.json();
+    assert.equal(timeoutBody.code, "timeout");
+    assert.equal(timeoutBody.error_category, "timeout");
+    assert.equal(timeoutBody.message, "RSSHub route request timed out.");
+    assert.equal(abortHarness.getStopCount(), 0);
+
+    // 3. Non-timeout container error still classifies as 503 rsshub_unavailable
+    const unavailableHarness = createRssHubTestHarness(async () => {
+      throw new Error("container connection reset");
+    });
+    const unavailableResp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "rsshub://sspai/index" }),
+      }),
+      { CONTENT_BUCKET: createMemoryR2(), RSSHUB_CONTAINER: unavailableHarness.binding, RSSHUB_BASE_URL: "" }
+    );
+    assert.equal(unavailableResp.status, 503);
+    const unavailableBody = await unavailableResp.json();
+    assert.equal(unavailableBody.code, "rsshub_unavailable");
+    assert.equal(unavailableBody.error_category, "rsshub_unavailable");
+  });
+
+  it("reuses the warm RssHubContainer across back-to-back retry requests without stopping mid-retry and populates R2 cache on recovery", async () => {
+    const bucket = createMemoryR2();
+    let attempt = 0;
+    const harness = createRssHubTestHarness(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      }
+      return new Response(SSPAI_RSSHUB_XML, {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
+      });
+    });
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      RSSHUB_CONTAINER: harness.binding,
+      RSSHUB_BASE_URL: "",
+    };
+
+    const firstResp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "rsshub://sspai/index", max_entries: 10 }),
+      }),
+      env
+    );
+    await harness.doCtx.flush();
+    assert.equal(firstResp.status, 504);
+    assert.equal((await firstResp.json()).error_category, "timeout");
+    assert.equal(harness.getStopCount(), 0, "Timed-out attempt must leave container warm for immediate retry");
+
+    // Immediate back-to-back retry hits the warm container cleanly and populates R2 cache.
+    const retryResp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "rsshub://sspai/index", max_entries: 10 }),
+      }),
+      env
+    );
+    await harness.doCtx.flush();
+    assert.equal(retryResp.status, 200);
+    const retryData = await retryResp.json();
+    assert.equal(retryData.status, "ok");
+    assert.equal(retryData.entries.length, 1);
+    assert.equal(harness.calls.length, 2);
+    assert.equal(harness.getStopCount(), 0);
+
+    const cacheKey = await buildRssHubFeedCacheKey("rsshub://sspai/index");
+    assert.ok(bucket.store.has(cacheKey), "Successful retry must populate 15m R2 cache");
   });
 });
