@@ -2920,6 +2920,68 @@ def test_spec011_concurrent_library_item_conflict_emits_no_phantom_sync_changelo
 
 
 @pytest.mark.django_db
+def test_spec011_concurrent_article_and_import_job_conflicts_fall_back_to_db_requery(
+    monkeypatch, users
+):
+    """Verify _bulk_create_count_inserted falls back to DB re-query on CanonicalArticle & ImportJob conflicts."""
+    from apps.extraction.models import ImportJob
+    from apps.library.models import CanonicalArticle
+
+    alice = users["alice"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://paulgraham.com/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    real_article_bulk = CanonicalArticle.objects.bulk_create
+    real_job_bulk = ImportJob.objects.bulk_create
+    injected = {"article": False, "job": False}
+    winning_ids: dict[str, object] = {}
+
+    def racing_article_bulk(objs, *args, **kwargs):
+        if not injected["article"] and objs:
+            injected["article"] = True
+            first = objs[0]
+            winner = CanonicalArticle.objects.create(
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                url_hash=first.url_hash,
+                source_type=first.source_type,
+                canonical_url=first.canonical_url,
+                owner_user=None,
+                source_domain=first.source_domain,
+                title="Winning Concurrent Article",
+                access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+            )
+            winning_ids["article"] = winner.id
+        return real_article_bulk(objs, *args, **kwargs)
+
+    def racing_job_bulk(objs, *args, **kwargs):
+        if not injected["job"] and objs:
+            injected["job"] = True
+            first = objs[0]
+            winner = ImportJob.objects.create(
+                user_id=first.user_id,
+                idempotency_key=first.idempotency_key,
+                submitted_url=first.submitted_url,
+                source_type=first.source_type,
+                status=ImportJob.Status.QUEUED,
+            )
+            winning_ids["job"] = winner.id
+        return real_job_bulk(objs, *args, **kwargs)
+
+    monkeypatch.setattr(CanonicalArticle.objects, "bulk_create", racing_article_bulk)
+    monkeypatch.setattr(ImportJob.objects, "bulk_create", racing_job_bulk)
+
+    res = poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+        create_import_jobs=True,
+    )
+    assert res.status == "ok"
+    assert res.entries_created == 2
+    assert LibraryItem.objects.filter(user=alice, article_id=winning_ids["article"]).exists()
+    assert str(winning_ids["job"]) in {job["job_id"] for job in (res.new_import_jobs or [])}
+
+
+@pytest.mark.django_db
 def test_spec011_repeat_import_status_transitions_emit_every_sync_pull_delta(auth_client, users):
     """Finding 2 regression: queued -> ready -> fallback -> ready emits every delta to /v1/sync/pull."""
     from apps.library.models import CanonicalArticle

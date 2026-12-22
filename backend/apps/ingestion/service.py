@@ -733,6 +733,50 @@ class _PublicArticleRef:
 _INGEST_BULK_BATCH_SIZE = 200
 
 
+def _bulk_create_count_inserted(
+    model: type[Any],
+    objs: list[Any],
+    *,
+    batch_size: int = _INGEST_BULK_BATCH_SIZE,
+) -> int:
+    """Run `bulk_create(..., ignore_conflicts=True)` and return exact inserted rowcount, or -1 if unknown."""
+    if not objs:
+        return 0
+    inserted = 0
+    matched_statements = 0
+    unknown_rowcount = False
+    conn = transaction.get_connection()
+
+    def _count_rows(
+        execute: Callable[..., Any],
+        sql: str,
+        params: Any,
+        many: bool,
+        context: dict[str, Any],
+    ) -> Any:
+        nonlocal inserted, matched_statements, unknown_rowcount
+        result = execute(sql, params, many, context)
+        upper_sql = sql.upper()
+        if "ON CONFLICT" in upper_sql or "OR IGNORE" in upper_sql:
+            matched_statements += 1
+            rc = getattr(context.get("cursor"), "rowcount", None)
+            if isinstance(rc, int) and rc >= 0:
+                inserted += rc
+            else:
+                unknown_rowcount = True
+        return result
+
+    with conn.execute_wrapper(_count_rows):
+        model.objects.bulk_create(
+            objs,
+            ignore_conflicts=True,
+            batch_size=batch_size,
+        )
+    if unknown_rowcount or matched_statements == 0:
+        return -1
+    return inserted
+
+
 def _fetch_public_article_refs(url_hashes: list[str]) -> dict[str, _PublicArticleRef]:
     """Fetch public CanonicalArticle IDs and stored-content status without transferring content_json."""
     if not url_hashes:
@@ -897,12 +941,19 @@ def _ingest_parsed_entries(
             for h in missing_hashes
             for entry in (unique_entries_by_hash[h],)
         ]
-        CanonicalArticle.objects.bulk_create(
+        inserted_articles = _bulk_create_count_inserted(
+            CanonicalArticle,
             new_articles,
-            ignore_conflicts=True,
             batch_size=_INGEST_BULK_BATCH_SIZE,
         )
-        articles_by_hash.update(_fetch_public_article_refs(missing_hashes))
+        if inserted_articles == len(new_articles):
+            for article in new_articles:
+                articles_by_hash[article.url_hash] = _PublicArticleRef(
+                    id=article.id,
+                    stored_import_status=None,
+                )
+        else:
+            articles_by_hash.update(_fetch_public_article_refs(missing_hashes))
 
     if not subscriptions:
         return 0, 0
@@ -974,20 +1025,23 @@ def _ingest_parsed_entries(
 
     inserted_ids: set[UUID] = set()
     if items_to_create:
-        LibraryItem.objects.bulk_create(
+        inserted_items = _bulk_create_count_inserted(
+            LibraryItem,
             items_to_create,
-            ignore_conflicts=True,
             batch_size=_INGEST_BULK_BATCH_SIZE,
         )
-        created_ids = [item.id for item in items_to_create]
-        for id_chunk in batched(created_ids, _INGEST_BULK_BATCH_SIZE):
-            inserted_ids.update(
-                LibraryItem.objects.filter(id__in=list(id_chunk)).values_list("id", flat=True)
-            )
-        conflict_skips = len(items_to_create) - len(inserted_ids)
-        if conflict_skips > 0:
-            entries_created -= conflict_skips
-            entries_skipped += conflict_skips
+        if inserted_items == len(items_to_create):
+            inserted_ids = {item.id for item in items_to_create}
+        else:
+            created_ids = [item.id for item in items_to_create]
+            for id_chunk in batched(created_ids, _INGEST_BULK_BATCH_SIZE):
+                inserted_ids.update(
+                    LibraryItem.objects.filter(id__in=list(id_chunk)).values_list("id", flat=True)
+                )
+            conflict_skips = len(items_to_create) - len(inserted_ids)
+            if conflict_skips > 0:
+                entries_created -= conflict_skips
+                entries_skipped += conflict_skips
     if items_to_update_by_id:
         LibraryItem.objects.bulk_update(
             list(items_to_update_by_id.values()),
@@ -1078,17 +1132,21 @@ def _ingest_parsed_entries(
                     )
                     for user_id, idem_key in missing_job_pairs
                 ]
-                ImportJob.objects.bulk_create(
+                inserted_jobs = _bulk_create_count_inserted(
+                    ImportJob,
                     new_jobs,
-                    ignore_conflicts=True,
                     batch_size=_INGEST_BULK_BATCH_SIZE,
                 )
-                missing_idem_keys = list({idem_key for _, idem_key in missing_job_pairs})
-                for job_id, user_id, idem_key, status in ImportJob.objects.filter(
-                    user_id__in=sub_user_ids,
-                    idempotency_key__in=missing_idem_keys,
-                ).values_list("id", "user_id", "idempotency_key", "status"):
-                    existing_jobs[(user_id, idem_key)] = (job_id, status)
+                if inserted_jobs == len(new_jobs):
+                    for job in new_jobs:
+                        existing_jobs[(job.user_id, job.idempotency_key)] = (job.id, job.status)
+                else:
+                    missing_idem_keys = list({idem_key for _, idem_key in missing_job_pairs})
+                    for job_id, user_id, idem_key, status in ImportJob.objects.filter(
+                        user_id__in=sub_user_ids,
+                        idempotency_key__in=missing_idem_keys,
+                    ).values_list("id", "user_id", "idempotency_key", "status"):
+                        existing_jobs[(user_id, idem_key)] = (job_id, status)
 
             listed_job_ids = {existing["job_id"] for existing in import_jobs_out}
             for (user_id, idem_key), (canonical_url, source_type) in job_specs.items():
