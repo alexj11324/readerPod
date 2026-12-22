@@ -259,20 +259,9 @@ public struct SubscriptionsView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .proFeatureGate(
-            isLocked: !store.hasProAccess,
-            title: String(localized: "Following requires Plus or Pro"),
-            subtitle: String(localized: "Follow writers, newsletters, and RSS feeds\nin one place."),
-            onUpgrade: { store.isPresentingProPaywall = true },
-            onGoToQueue: {
-                store.isPresentingSubscriptions = false
-                store.selectedPrimaryTab = .queue
-                store.selectedSidebarDestination = .primary(.queue)
-            }
-        )
         .navigationTitle("Following")
         .navigationBarTitleDisplayMode(.inline)
-        .modifier(ConditionalSearchableModifier(isEnabled: store.hasProAccess && hasAnyFollowingSources, text: $searchText, prompt: "Search Following"))
+        .modifier(ConditionalSearchableModifier(isEnabled: hasAnyFollowingSources, text: $searchText, prompt: "Search Following"))
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .alert(
@@ -312,19 +301,17 @@ public struct SubscriptionsView: View {
             Text("New issues from this source will stop appearing in your Feeds.")
         }
         .toolbar {
-            if store.hasProAccess {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        store.sourceAddCoordinator.presentAddSources(
-                            tab: .feedsAndWriters,
-                            from: .followingToolbar
-                        )
-                    } label: {
-                        Label("Add Sources", systemImage: "plus")
-                    }
-                    .accessibilityLabel("Add Sources")
-                    .accessibilityIdentifier("following.toolbar.addSourcesButton")
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    store.sourceAddCoordinator.presentAddSources(
+                        tab: .feedsAndWriters,
+                        from: .followingToolbar
+                    )
+                } label: {
+                    Label("Add Sources", systemImage: "plus")
                 }
+                .accessibilityLabel("Add Sources")
+                .accessibilityIdentifier("following.toolbar.addSourcesButton")
             }
         }
         .alert(

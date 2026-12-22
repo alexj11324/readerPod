@@ -81,7 +81,9 @@ public struct AddSourcesView: View {
         self.initialRoute = initialRoute
         self._selectedTab = State(initialValue: initialRoute.initialTab)
         let gmailEnabled = LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled)
-        self._isPushingGmailManagement = State(initialValue: gmailEnabled && initialRoute.openGmailManagement)
+        self._isPushingGmailManagement = State(
+            initialValue: store.hasPlusAccess && gmailEnabled && initialRoute.openGmailManagement
+        )
     }
 
     private var isGmailSyncEnabled: Bool {
@@ -94,7 +96,7 @@ public struct AddSourcesView: View {
 
     /// Returns only a verified backend `rp-*` forwarding address — never a fabricated `reader-*` placeholder.
     private var resolvedForwardingAddress: String? {
-        guard !isForwardingAliasDisabled else { return nil }
+        guard store.hasPlusAccess, !isForwardingAliasDisabled else { return nil }
         if let fetched = AddSourcesForwardingAliasValidator.sanitizedAuthoritativeAddress(fetchedForwardingAddress) {
             return fetched
         }
@@ -103,7 +105,7 @@ public struct AddSourcesView: View {
     }
 
     private var forwardingRefreshTaskID: String {
-        "\(selectedTab == .newsletters)-\(isSignedInForForwarding)-\(forwardingRefreshNonce.uuidString)"
+        "\(selectedTab == .newsletters)-\(store.hasPlusAccess)-\(isSignedInForForwarding)-\(forwardingRefreshNonce.uuidString)"
     }
 
     private var trimmedQuery: String {
@@ -397,18 +399,24 @@ public struct AddSourcesView: View {
             }
             forwardingRefreshNonce = UUID()
         }
-        .task(id: selectedTab == .newsletters && isGmailSyncEnabled ? gmailRefreshID : nil) {
-            guard selectedTab == .newsletters, isGmailSyncEnabled else { return }
+        .task(id: selectedTab == .newsletters && store.hasPlusAccess && isGmailSyncEnabled ? gmailRefreshID : nil) {
+            guard store.hasPlusAccess, selectedTab == .newsletters, isGmailSyncEnabled else { return }
             await refreshGmailConnectionState(for: gmailRefreshID)
         }
         .task(id: forwardingRefreshTaskID) {
-            guard selectedTab == .newsletters else { return }
+            guard store.hasPlusAccess, selectedTab == .newsletters else { return }
             await refreshForwardingAlias()
+        }
+        .onChange(of: store.hasPlusAccess) { _, hasAccess in
+            if !hasAccess {
+                isPushingGmailManagement = false
+                fetchedForwardingAddress = nil
+            }
         }
         .onChange(of: store.sourceAddCoordinator.presentationRevision) { _, _ in
             if let route = store.sourceAddCoordinator.activeRoute {
                 selectedTab = route.initialTab
-                isPushingGmailManagement = isGmailSyncEnabled && route.openGmailManagement
+                isPushingGmailManagement = store.hasPlusAccess && isGmailSyncEnabled && route.openGmailManagement
             }
         }
         .onAppear {
@@ -788,6 +796,15 @@ public struct AddSourcesView: View {
         }
         .listStyle(.insetGrouped)
         .accessibilityIdentifier("addSources.newslettersContent")
+        .proFeatureGate(
+            isLocked: !store.hasPlusAccess,
+            title: String(localized: "Newsletters require Plus or Pro"),
+            subtitle: String(localized: "Forward email newsletters and connect Gmail\nstraight into your Feeds."),
+            onUpgrade: {
+                store.paywallPreferredTier = .plus
+                store.isPresentingProPaywall = true
+            }
+        )
     }
 
     private var gmailStatusDescription: String {
@@ -923,18 +940,18 @@ public struct AddSourcesView: View {
 
     @MainActor
     private func refreshGmailConnectionState(for request: UUID) async {
-        guard !Task.isCancelled, isGmailSyncEnabled, selectedTab == .newsletters, gmailRefreshID == request else { return }
+        guard store.hasPlusAccess, !Task.isCancelled, isGmailSyncEnabled, selectedTab == .newsletters, gmailRefreshID == request else { return }
         gmailHealth = nil
         gmailAccountEmail = nil
         let connection = await IntegrationsService.shared.gmailConnectionSnapshot()
-        guard !Task.isCancelled, isGmailSyncEnabled, selectedTab == .newsletters, gmailRefreshID == request else { return }
+        guard store.hasPlusAccess, !Task.isCancelled, isGmailSyncEnabled, selectedTab == .newsletters, gmailRefreshID == request else { return }
         gmailHealth = connection.health
         gmailAccountEmail = connection.email
     }
 
     @MainActor
     private func refreshForwardingAlias() async {
-        guard !Task.isCancelled, selectedTab == .newsletters else { return }
+        guard store.hasPlusAccess, !Task.isCancelled, selectedTab == .newsletters else { return }
         guard isSignedInForForwarding else {
             fetchedForwardingAddress = nil
             forwardingAliasStatusMessage = nil
@@ -976,7 +993,7 @@ public struct AddSourcesView: View {
     }
 
     private func connectGmail() {
-        guard isGmailSyncEnabled, !isConnectingGmail else { return }
+        guard store.hasPlusAccess, isGmailSyncEnabled, !isConnectingGmail else { return }
         isConnectingGmail = true
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
@@ -1078,7 +1095,7 @@ public struct AddSourcesView: View {
     }
 
     private func checkForwardedIssues() {
-        guard let address = resolvedForwardingAddress, !isCheckingForwarded else { return }
+        guard store.hasPlusAccess, let address = resolvedForwardingAddress, !isCheckingForwarded else { return }
         isCheckingForwarded = true
         forwardingStatusMessage = nil
         let timer = ReliabilityOperationTimer()

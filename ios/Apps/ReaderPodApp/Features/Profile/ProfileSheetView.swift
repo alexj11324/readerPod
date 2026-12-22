@@ -405,7 +405,7 @@ public struct ProfileSheetView: View {
                             store.isReverseTrialActive
                                 ? String(localized: "\(store.trialDaysRemaining) days left · Ends automatically with no charge")
                                 : (showUpgrade
-                                    ? String(localized: "Discover, Feeds, unlimited TTS, frontier voices & translation")
+                                    ? String(localized: "Discover, newsletters, unlimited TTS, frontier voices & translation")
                                     : String(localized: "Compare plans or restore an existing subscription"))
                         )
                 )

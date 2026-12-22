@@ -114,7 +114,7 @@ public final class ReaderPodAppStore {
     public var isReverseTrialActive: Bool {
         trialDaysRemaining > 0
     }
-    /// Unlocks Plus features: Discover, Inbox, Following, newsletters, translation, Folio AI, transcripts, unlimited standard TTS.
+    /// Unlocks Plus features: Discover, newsletters, translation, Folio AI, transcripts, unlimited standard TTS (Feeds / RSS / Following are Free).
     public var hasPlusAccess: Bool {
         paidSubscriptionTier >= .plus || isReverseTrialActive
     }
@@ -122,7 +122,7 @@ public final class ReaderPodAppStore {
     public var hasFrontierTTSAccess: Bool {
         paidSubscriptionTier == .pro || isReverseTrialActive
     }
-    /// Effective paid/trial feature access for Discover, Inbox, and Following surfaces.
+    /// Effective paid/trial feature access for Discover and newsletter surfaces.
     public var hasProAccess: Bool {
         hasPlusAccess
     }

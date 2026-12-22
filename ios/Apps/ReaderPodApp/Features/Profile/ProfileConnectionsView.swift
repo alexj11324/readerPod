@@ -38,7 +38,8 @@ struct ConnectionsSettingsView: View {
     }
 
     private var resolvedForwardingAddress: String? {
-        guard let currentUserID = LiveServicesManager.currentUserID,
+        guard store.hasPlusAccess,
+              let currentUserID = LiveServicesManager.currentUserID,
               !currentUserID.isEmpty,
               !forwardingAddressRequiresSignIn else {
             return nil
@@ -58,29 +59,7 @@ struct ConnectionsSettingsView: View {
     private static let forwardingAliasOwnerDefaultsKey = "readerpod.forwarding.inboxAliasOwnerID"
 
     private static func validatedServerForwardingAddress(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let parts = trimmed.split(separator: "@", maxSplits: 2, omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return nil }
-        let localPart = parts[0]
-        let domainPart = parts[1]
-        guard localPart.hasPrefix("rp-"),
-              localPart.count >= 5,
-              localPart.count <= 64,
-              domainPart.contains("."),
-              !domainPart.hasPrefix("."),
-              !domainPart.hasSuffix(".") else {
-            return nil
-        }
-        let localSuffix = localPart.dropFirst(3)
-        guard let firstChar = localSuffix.first,
-              (firstChar.isASCII && (firstChar.isLowercase || firstChar.isNumber)),
-              localSuffix.allSatisfy({ char in
-                  char.isASCII && (char.isLowercase || char.isNumber || char == "_" || char == "-")
-              }) else {
-            return nil
-        }
-        return trimmed
+        ReaderPodAppStore.validatedServerForwardingAddress(raw)
     }
 
     private struct HighlightProvider: Identifiable {
@@ -134,51 +113,69 @@ struct ConnectionsSettingsView: View {
             // Section 1: Newsletters
             Section {
                 if isGmailSyncEnabled {
-                    NavigationLink {
-                        GmailConnectionDetailView(store: store, forwardingAddress: resolvedForwardingAddress ?? "")
-                    } label: {
-                        HStack(spacing: DesignTokens.Spacing.md) {
-                            ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: "Gmail")
-                                    .font(DesignTokens.Typography.body)
-                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-                                if gmailHealth != .disconnected, let gmailAccountEmail, !gmailAccountEmail.isEmpty {
-                                    Text(gmailAccountEmail)
-                                        .font(DesignTokens.Typography.caption)
-                                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                    if store.hasPlusAccess {
+                        NavigationLink {
+                            GmailConnectionDetailView(store: store, forwardingAddress: resolvedForwardingAddress ?? "")
+                        } label: {
+                            HStack(spacing: DesignTokens.Spacing.md) {
+                                ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(verbatim: "Gmail")
+                                        .font(DesignTokens.Typography.body)
+                                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                    if gmailHealth != .disconnected, let gmailAccountEmail, !gmailAccountEmail.isEmpty {
+                                        Text(gmailAccountEmail)
+                                            .font(DesignTokens.Typography.caption)
+                                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                Spacer(minLength: DesignTokens.Spacing.sm)
+                                switch gmailHealth {
+                                case .connected:
+                                    ConnectionStatusIndicator()
+                                case .sessionExpired:
+                                    ConnectionStatusIndicator(
+                                        label: "Session Expired",
+                                        dotColor: DesignTokens.Colors.warning,
+                                        textColor: DesignTokens.Colors.warning
+                                    )
+                                case .disconnected:
+                                    EmptyView()
                                 }
                             }
-                            Spacer(minLength: DesignTokens.Spacing.sm)
-                            switch gmailHealth {
-                            case .connected:
-                                ConnectionStatusIndicator()
-                            case .sessionExpired:
-                                ConnectionStatusIndicator(
-                                    label: "Session Expired",
-                                    dotColor: DesignTokens.Colors.warning,
-                                    textColor: DesignTokens.Colors.warning
-                                )
-                            case .disconnected:
-                                EmptyView()
-                            }
+                            .padding(.vertical, 2)
                         }
-                        .padding(.vertical, 2)
+                    } else {
+                        lockedNewsletterRow(
+                            title: String(localized: "Gmail"),
+                            subtitle: String(localized: "Sync newsletters with Plus or Pro"),
+                            assetName: "BrandGmail",
+                            fallbackSymbol: "envelope",
+                            identifier: "settings.connections.gmailLocked"
+                        )
                     }
                 }
 
                 forwardingAddressRow
 
                 Button {
-                    isPresentingInboxForwardingInfo = true
+                    if store.hasPlusAccess {
+                        isPresentingInboxForwardingInfo = true
+                    } else {
+                        presentNewsletterPaywall()
+                    }
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.md) {
                         ConnectionBrandIcon(assetName: nil, fallbackSymbol: "questionmark.circle")
                         Text("How Forwarding Works")
                             .font(DesignTokens.Typography.body)
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        if !store.hasPlusAccess {
+                            Spacer(minLength: DesignTokens.Spacing.sm)
+                            plusTierBadge
+                        }
                     }
                     .padding(.vertical, 2)
                 }
@@ -292,13 +289,29 @@ struct ConnectionsSettingsView: View {
             refreshConnectionBadges()
         }
         .task {
+            guard store.hasPlusAccess else { return }
             await loadGmailBadgeIfEnabled()
             await loadServerForwardingAddress()
         }
+        .onChange(of: store.hasPlusAccess) { _, hasAccess in
+            if hasAccess {
+                Task {
+                    await loadGmailBadgeIfEnabled()
+                    await loadServerForwardingAddress()
+                }
+            } else {
+                gmailHealth = .disconnected
+                gmailAccountEmail = nil
+                serverForwardingAddress = nil
+                isPresentingInboxForwardingInfo = false
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
+            guard store.hasPlusAccess else { return }
             Task { await loadGmailBadgeIfEnabled() }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+            guard store.hasPlusAccess else { return }
             Task { await loadServerForwardingAddress() }
         }
         .sheet(isPresented: $isPresentingInboxForwardingInfo) {
@@ -306,9 +319,61 @@ struct ConnectionsSettingsView: View {
         }
     }
 
+    private func presentNewsletterPaywall() {
+        store.paywallPreferredTier = .plus
+        store.isPresentingProPaywall = true
+    }
+
+    private var plusTierBadge: some View {
+        Text("Plus")
+            .font(DesignTokens.Typography.badge)
+            .foregroundStyle(DesignTokens.Colors.accent)
+            .padding(.horizontal, DesignTokens.Spacing.sm)
+            .padding(.vertical, 3)
+            .background(DesignTokens.Colors.accent.opacity(0.14), in: Capsule())
+    }
+
+    private func lockedNewsletterRow(
+        title: String,
+        subtitle: String,
+        assetName: String?,
+        fallbackSymbol: String,
+        identifier: String
+    ) -> some View {
+        Button {
+            presentNewsletterPaywall()
+        } label: {
+            HStack(spacing: DesignTokens.Spacing.md) {
+                ConnectionBrandIcon(assetName: assetName, fallbackSymbol: fallbackSymbol)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(DesignTokens.Typography.body)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    Text(subtitle)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                }
+                Spacer(minLength: DesignTokens.Spacing.sm)
+                plusTierBadge
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+    }
+
     @ViewBuilder
     private var forwardingAddressRow: some View {
-        if let address = resolvedForwardingAddress {
+        if !store.hasPlusAccess {
+            lockedNewsletterRow(
+                title: String(localized: "ReaderPod Email"),
+                subtitle: String(localized: "Forward newsletters with Plus or Pro"),
+                assetName: nil,
+                fallbackSymbol: "envelope.badge",
+                identifier: "settings.connections.forwardingLocked"
+            )
+        } else if let address = resolvedForwardingAddress {
             CopyableAddressRow(
                 title: "ReaderPod Email",
                 leadingSymbol: "envelope.badge",
@@ -397,7 +462,7 @@ struct ConnectionsSettingsView: View {
 
     @MainActor
     private func loadGmailBadgeIfEnabled() async {
-        guard isGmailSyncEnabled else {
+        guard store.hasPlusAccess, isGmailSyncEnabled else {
             gmailHealth = .disconnected
             gmailAccountEmail = nil
             return
@@ -410,6 +475,13 @@ struct ConnectionsSettingsView: View {
 
     @MainActor
     private func loadServerForwardingAddress() async {
+        guard store.hasPlusAccess else {
+            serverForwardingAddress = nil
+            forwardingAddressRequiresSignIn = false
+            forwardingAddressLoadFailed = false
+            isLoadingForwardingAddress = false
+            return
+        }
         guard LiveServicesManager.currentUserID != nil else {
             serverForwardingAddress = nil
             forwardingAddressRequiresSignIn = true

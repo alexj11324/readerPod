@@ -613,24 +613,36 @@ struct StoreKitPricingContractTests {
 
         // Must reflect honest, shipped Free / Plus / Pro entitlements (zero hour promises, zero Co-Reader, zero CLI/Notion/Kindle)
         #expect(src.contains("Queue, offline reader & highlights"))
+        #expect(src.contains("RSS feeds & Following"))
         #expect(src.contains("Standard AI voices (unlimited)"))
         #expect(src.contains("REST API access"))
-        #expect(src.contains("Discover, Feeds & Following"))
-        #expect(src.contains("RSS & newsletter forwarding"))
+        #expect(src.contains("Discover editorial picks"))
+        #expect(src.contains("Newsletter forwarding"))
         #expect(src.contains("Bilingual translation"))
         #expect(src.contains("Folio AI assistant"))
         #expect(src.contains("Frontier AI voices"))
         #expect(!src.contains("Co-Reader"))
         #expect(!src.contains("Co" + "Reader"))
 
-        // Discover, Inbox, and Following must enforce the blurred Plus/Pro gate for Free / expired-trial users
+        // Discover and Newsletters must enforce the blurred Plus/Pro gate for Free / expired-trial users,
+        // while RSS Feeds (Inbox) and Following remain open to Free users.
         let inboxSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Inbox/InboxListView.swift"), encoding: .utf8)
         let discoverSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/DiscoverView.swift"), encoding: .utf8)
         let followingSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Subscriptions/SubscriptionsView.swift"), encoding: .utf8)
+        let addSourcesSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Subscriptions/AddSourcesView.swift"), encoding: .utf8)
+        let gmailDetailSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileGmailConnectionView.swift"), encoding: .utf8)
+        let newslettersSetupSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Inbox/InboxGmailAndNewslettersView.swift"), encoding: .utf8)
+        let connectionsSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileConnectionsView.swift"), encoding: .utf8)
         let voiceCatalogSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Audio/TTSVoiceCatalog.swift"), encoding: .utf8)
-        #expect(inboxSrc.contains(".proFeatureGate("))
         #expect(discoverSrc.contains(".proFeatureGate("))
-        #expect(followingSrc.contains(".proFeatureGate("))
+        #expect(addSourcesSrc.contains(".proFeatureGate("))
+        #expect(addSourcesSrc.contains("guard store.hasPlusAccess"))
+        #expect(gmailDetailSrc.contains(".proFeatureGate("))
+        #expect(gmailDetailSrc.contains("guard store.hasPlusAccess"))
+        #expect(newslettersSetupSrc.contains(".proFeatureGate("))
+        #expect(connectionsSrc.contains("guard store.hasPlusAccess"))
+        #expect(!followingSrc.contains(".proFeatureGate("))
+        #expect(!inboxSrc.contains("forceProGatePreview || !store.hasProAccess"))
         #expect(voiceCatalogSrc.contains("hasFrontierTTSAccess"))
 
         // Must keep Restore Purchases + Privacy + Terms via canonical ReaderPodLegalURLs (App Store Guidelines 3.1.1 / 3.1.2)
@@ -688,6 +700,11 @@ struct StoreKitPricingContractTests {
         )
         #expect(
             paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "RSS feeds & Following", free: .included, plus: .included, pro: .included)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
                 #"PaywallComparisonRow(feature: "Standard AI voices (unlimited)", free: .included, plus: .included, pro: .included)"#
             )
         )
@@ -698,12 +715,12 @@ struct StoreKitPricingContractTests {
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "Discover, Feeds & Following", free: .unavailable, plus: .included, pro: .included)"#
+                #"PaywallComparisonRow(feature: "Discover editorial picks", free: .unavailable, plus: .included, pro: .included)"#
             )
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "RSS & newsletter forwarding", free: .unavailable, plus: .included, pro: .included)"#
+                #"PaywallComparisonRow(feature: "Newsletter forwarding", free: .unavailable, plus: .included, pro: .included)"#
             )
         )
         #expect(

@@ -73,10 +73,11 @@ public struct ProPaywallView: View {
 
     private let comparisonRows: [PaywallComparisonRow] = [
         PaywallComparisonRow(feature: "Queue, offline reader & highlights", free: .included, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "RSS feeds & Following", free: .included, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "Standard AI voices (unlimited)", free: .included, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "REST API access", free: .included, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "Discover, Feeds & Following", free: .unavailable, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "RSS & newsletter forwarding", free: .unavailable, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "Discover editorial picks", free: .unavailable, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "Newsletter forwarding", free: .unavailable, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "Bilingual translation", free: .limited, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "Folio AI assistant", free: .limited, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "Frontier AI voices", free: .unavailable, plus: .unavailable, pro: .included)
@@ -134,16 +135,16 @@ public struct ProPaywallView: View {
 
     private let plusBenefits: [PaywallTierBenefit] = [
         PaywallTierBenefit(
-            id: "discover_inbox_following",
-            icon: "tray.full",
-            title: "Discover, Feeds & Following",
-            subtitle: "Curated editorial picks and your unified subscription stream."
+            id: "discover_editorial",
+            icon: "safari",
+            title: "Discover Editorial Picks",
+            subtitle: "Curated daily picks and personalized recommendations."
         ),
         PaywallTierBenefit(
-            id: "rss_newsletters",
+            id: "newsletter_forwarding",
             icon: "envelope.badge",
-            title: "RSS & Newsletter Forwarding",
-            subtitle: "Follow RSS feeds and forward newsletters straight to Feeds."
+            title: "Newsletter Forwarding",
+            subtitle: "Forward email newsletters straight to your Feeds."
         ),
         PaywallTierBenefit(
             id: "translate",
@@ -167,10 +168,10 @@ public struct ProPaywallView: View {
             subtitle: "Lifelike frontier models for immersive long-form listening."
         ),
         PaywallTierBenefit(
-            id: "discover_inbox_following",
+            id: "discover_editorial",
             icon: "tray.full",
             title: "Everything in Plus",
-            subtitle: "Discover, Feeds, Following, RSS & newsletter forwarding."
+            subtitle: "Discover, newsletter forwarding, expanded AI & translation."
         ),
         PaywallTierBenefit(
             id: "ai_and_translation",
@@ -463,7 +464,7 @@ public struct ProPaywallView: View {
                             .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(isSelected ? .black : DesignTokens.Colors.obsidianSecondaryText)
 
-                        Text(tier == .pro ? "Frontier TTS" : "Feeds & AI")
+                        Text(tier == .pro ? "Frontier TTS" : "Discover & AI")
                             .font(DesignTokens.Typography.captionSemibold)
                             .foregroundStyle(isSelected ? .black : DesignTokens.Colors.obsidianSecondaryText)
                             .fixedSize(horizontal: false, vertical: true)
