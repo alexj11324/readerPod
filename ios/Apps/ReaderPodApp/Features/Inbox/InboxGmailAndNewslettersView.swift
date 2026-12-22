@@ -44,7 +44,7 @@ struct SyncNewslettersView: View {
         let isGmailSyncEnabled = LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled)
         let resolvedStore = store ?? ReaderPodAppStore.current
         let initialAuthoritativeAddress: String? = {
-            guard LiveServicesManager.isSignedIn else { return nil }
+            guard resolvedStore?.hasPlusAccess == true, LiveServicesManager.isSignedIn else { return nil }
             return IntegrationsService.normalizedAuthoritativeForwardingAddress(explicitForwardingAddress)
                 ?? IntegrationsService.normalizedAuthoritativeForwardingAddress(resolvedStore?.newsletterForwardingAddress)
         }()
@@ -107,13 +107,17 @@ private struct UnifiedNewsletterSetupSheet: View {
         self.store = store
         self.isGmailSyncEnabled = isGmailSyncEnabled
         self._activeTab = State(initialValue: isGmailSyncEnabled ? initialTab : .forwarding)
-        if !LiveServicesManager.isSignedIn {
+        if !(store?.hasPlusAccess ?? false) || !LiveServicesManager.isSignedIn {
             self._aliasState = State(initialValue: .signedOut)
         } else if let valid = IntegrationsService.normalizedAuthoritativeForwardingAddress(initialForwardingAddress) {
             self._aliasState = State(initialValue: .loaded(valid))
         } else {
             self._aliasState = State(initialValue: .loading)
         }
+    }
+
+    private var isNewsletterLocked: Bool {
+        !(store?.hasPlusAccess ?? false)
     }
 
     private var effectiveTab: NewsletterSetupTab {
@@ -179,6 +183,18 @@ private struct UnifiedNewsletterSetupSheet: View {
                 }
             }
             .background(DesignTokens.Colors.groupedSurface.ignoresSafeArea())
+            .proFeatureGate(
+                isLocked: isNewsletterLocked,
+                title: String(localized: "Newsletters require Plus or Pro"),
+                subtitle: String(localized: "Forward email newsletters and connect Gmail\nstraight into your Feeds."),
+                onUpgrade: {
+                    dismiss()
+                    if let targetStore = store ?? ReaderPodAppStore.current {
+                        targetStore.paywallPreferredTier = .plus
+                        targetStore.isPresentingProPaywall = true
+                    }
+                }
+            )
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -213,19 +229,21 @@ private struct UnifiedNewsletterSetupSheet: View {
                 }
             }
         }
-        .task {
+        .task(id: !isNewsletterLocked) {
+            guard !isNewsletterLocked else { return }
             if isGmailSyncEnabled {
                 await refreshGmailConnectionStateAsync()
             }
             await loadAuthoritativeAlias(forceReload: false)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
+            guard !isNewsletterLocked else { return }
             Task { @MainActor in
                 await loadAuthoritativeAlias(forceReload: true)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
-            guard isGmailSyncEnabled else { return }
+            guard !isNewsletterLocked, isGmailSyncEnabled else { return }
             Task { @MainActor in
                 await refreshGmailConnectionStateAsync()
             }
@@ -696,6 +714,7 @@ private struct UnifiedNewsletterSetupSheet: View {
 
     @MainActor
     private func loadAuthoritativeAlias(forceReload: Bool) async {
+        guard !isNewsletterLocked else { return }
         guard LiveServicesManager.isSignedIn else {
             store?.clearCachedServerNewsletterForwardingAddress()
             aliasState = .signedOut
@@ -739,7 +758,7 @@ private struct UnifiedNewsletterSetupSheet: View {
     }
 
     private func rotateAuthoritativeAlias() {
-        guard !isRotatingAlias else { return }
+        guard !isNewsletterLocked, !isRotatingAlias else { return }
         guard LiveServicesManager.isSignedIn else {
             aliasState = .signedOut
             return
@@ -812,7 +831,7 @@ private struct UnifiedNewsletterSetupSheet: View {
 
     @MainActor
     private func refreshGmailConnectionStateAsync() async {
-        guard isGmailSyncEnabled else { return }
+        guard !isNewsletterLocked, isGmailSyncEnabled else { return }
         let snapshot = await IntegrationsService.shared.gmailConnectionSnapshot()
         gmailHealth = snapshot.health
         accountEmail = snapshot.email
@@ -827,6 +846,7 @@ private struct UnifiedNewsletterSetupSheet: View {
     }
 
     private func connectGmail() {
+        guard !isNewsletterLocked else { return }
         guard isGmailSyncEnabled else {
             activeTab = .forwarding
             return
@@ -1101,9 +1121,11 @@ struct ManageGmailSyncView: View {
                     if LiveServicesManager.isFeatureEnabled(.gmailNewsletterSyncEnabled) {
                         GmailConnectionDetailView(
                             store: store,
-                            forwardingAddress: IntegrationsService.normalizedAuthoritativeForwardingAddress(
-                                store.newsletterForwardingAddress
-                            ) ?? ""
+                            forwardingAddress: store.hasPlusAccess
+                                ? (IntegrationsService.normalizedAuthoritativeForwardingAddress(
+                                    store.newsletterForwardingAddress
+                                ) ?? "")
+                                : ""
                         )
                     } else {
                         ContentUnavailableView {

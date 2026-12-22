@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// Blurred subscription overlay for paid features in Discover, Feeds, and Following.
+/// Blurred subscription overlay for paid features such as Discover and Newsletters.
 /// Keeps the underlying surface softly blurred and non-interactive while presenting a restrained,
-/// centered `PLUS & PRO` badge, accurate headline + subtitle, and side-by-side `Upgrade` / `Go to Queue` pills.
+/// centered `PLUS & PRO` badge, accurate headline + subtitle, and an `Upgrade` (plus optional `Go to Queue`) pill.
 public struct ProFeatureGateOverlay: View {
     public nonisolated static let defaultBadgeLabel = "PLUS & PRO"
 
@@ -10,7 +10,7 @@ public struct ProFeatureGateOverlay: View {
     public let title: String
     public let subtitle: String
     public let onUpgrade: () -> Void
-    public let onGoToQueue: () -> Void
+    public let onGoToQueue: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -21,7 +21,7 @@ public struct ProFeatureGateOverlay: View {
         title: String,
         subtitle: String,
         onUpgrade: @escaping () -> Void,
-        onGoToQueue: @escaping () -> Void
+        onGoToQueue: (() -> Void)? = nil
     ) {
         self.badgeLabel = badgeLabel
         self.title = title
@@ -31,7 +31,7 @@ public struct ProFeatureGateOverlay: View {
     }
 
     /// Rewrites legacy `"<Surface> is a Pro feature"` headlines on Plus-and-Pro surfaces
-    /// (Discover, Inbox, Following) into accurate `"<Surface> requires Plus or Pro"` copy so
+    /// (Discover, Newsletters) into accurate `"<Surface> requires Plus or Pro"` copy so
     /// Plus buyers are never misled into thinking these surfaces require Pro.
     public nonisolated static func normalizedTitle(
         for rawTitle: String,
@@ -127,18 +127,20 @@ public struct ProFeatureGateOverlay: View {
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("pro_gate_upgrade_button")
 
-                    Button(action: onGoToQueue) {
-                        Text("Go to Queue")
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            .frame(minWidth: 132, minHeight: 48)
-                            .padding(.horizontal, DesignTokens.Spacing.lg)
-                            .contentShape(Capsule())
+                    if let onGoToQueue {
+                        Button(action: onGoToQueue) {
+                            Text("Go to Queue")
+                                .font(DesignTokens.Typography.subheadlineSemibold)
+                                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                .frame(minWidth: 132, minHeight: 48)
+                                .padding(.horizontal, DesignTokens.Spacing.lg)
+                                .contentShape(Capsule())
+                        }
+                        // Non-interactive glass + press feedback at the ButtonStyle level (Rule 70):
+                        // interactive glass inside a `.plain` label steals the tap on iOS 26/27.
+                        .buttonStyle(.readerPodGlassCapsule)
+                        .accessibilityIdentifier("pro_gate_go_to_queue_button")
                     }
-                    // Non-interactive glass + press feedback at the ButtonStyle level (Rule 70):
-                    // interactive glass inside a `.plain` label steals the tap on iOS 26/27.
-                    .buttonStyle(.readerPodGlassCapsule)
-                    .accessibilityIdentifier("pro_gate_go_to_queue_button")
                 }
                 .padding(.top, DesignTokens.Spacing.sm)
             }
@@ -156,7 +158,7 @@ public extension View {
         title: String,
         subtitle: String,
         onUpgrade: @escaping () -> Void,
-        onGoToQueue: @escaping () -> Void
+        onGoToQueue: (() -> Void)? = nil
     ) -> some View {
         ZStack {
             self

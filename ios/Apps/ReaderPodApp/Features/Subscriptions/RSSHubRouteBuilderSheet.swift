@@ -900,7 +900,7 @@ struct FeedsZeroSubscriptionsEmptyView: View {
                     .accessibilityIdentifier("inbox.emptyState.addFeedsButton")
 
                     Button {
-                        if gmailHealth == .sessionExpired {
+                        if store.hasPlusAccess && gmailHealth == .sessionExpired {
                             store.sourceAddCoordinator.presentGmailConnectionManagement(from: .inboxEmptyState)
                         } else {
                             store.sourceAddCoordinator.presentAddSources(
@@ -909,7 +909,7 @@ struct FeedsZeroSubscriptionsEmptyView: View {
                             )
                         }
                     } label: {
-                        Text(gmailHealth == .sessionExpired ? "Reconnect Gmail" : "Newsletters")
+                        Text(store.hasPlusAccess && gmailHealth == .sessionExpired ? "Reconnect Gmail" : "Newsletters")
                             .font(DesignTokens.Typography.subheadlineSemibold)
                             .fixedSize()
                             .foregroundStyle(DesignTokens.Colors.textPrimary)

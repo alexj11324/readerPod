@@ -36,7 +36,7 @@ struct SubscriptionStatusView: View {
             ProHighlight(id: "audio", icon: "waveform", title: String(localized: "Unlimited standard TTS & access to frontier TTS models")),
             ProHighlight(id: "translate", icon: "globe", title: String(localized: "Side-by-side translation")),
             ProHighlight(id: "ai", icon: "text.alignleft", title: String(localized: "Folio AI reader, summaries & cited Q&A")),
-            ProHighlight(id: "discover", icon: "dot.radiowaves.up.forward", title: String(localized: "Discover, Feeds, newsletters & transcripts"))
+            ProHighlight(id: "discover", icon: "dot.radiowaves.up.forward", title: String(localized: "Discover, newsletters & transcripts"))
         ]
     }
 
