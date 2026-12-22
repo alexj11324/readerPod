@@ -1,8 +1,8 @@
 # Implementation Plan: Root-Cause Performance Architecture & 6-Pillar Mechanical Governance
 
 **Feature Spec**: [spec.md](spec.md)
-**Related Issue**: [#926](https://github.com/alexj11324/readerPod/issues/926)
-**ADR**: [ADR-0926](../../docs/adr/ADR-0926-root-cause-perf-architecture-and-ci-gates.md)
+**Related Issue**: [#930](https://github.com/alexj11324/readerPod/issues/930)
+**ADR**: [ADR-0930](../../docs/adr/ADR-0930-root-cause-perf-architecture-and-ci-gates.md)
 **Status**: Phase 0 Design Complete (Waves 1–2 In Flight; Wave 3 & Wave 4 Ready for Sequenced Execution)
 
 ---

@@ -34,9 +34,9 @@ Related Issue: `#`
 
 ---
 
-## Capacity & Complexity Checklist (Pillar 6 — ADR-0926)
+## Capacity & Complexity Checklist (Pillar 6 — ADR-0930)
 
-<!-- Mandatory for any PR touching Edge Workers (`infra/workers/`), Django backend (`backend/`), migrations, or data pipelines. See docs/adr/ADR-0926-root-cause-perf-architecture-and-ci-gates.md and specs/010-perf-engineering-and-root-cause-arch/spec.md. -->
+<!-- Mandatory for any PR touching Edge Workers (`infra/workers/`), Django backend (`backend/`), migrations, or data pipelines. See docs/adr/ADR-0930-root-cause-perf-architecture-and-ci-gates.md and specs/010-perf-engineering-and-root-cause-arch/spec.md. -->
 
 - [ ] **10× Scale Cliff Checked**: Verified behavior at 10× volume (e.g., 1,000 Discover sources, 5,000 catalog items, 500 library articles, 100 sync mutations, 200 bulk ops) — bounded subrequests/CPU/memory; no unbounded in-RAM `list(qs)` or full-table scans. Notes: `...`
 - [ ] **Max SQL / R2 / HTTP Budget Declared**: Worst-case per-request budget (`SQL: _`, `R2: _`, `Django/HTTP/RC hops: _`); zero N+1 loops, zero loop `.save()`/`.create()`, shared R2 client singleton (`get_r2_client()`), and `CanonicalArticle.content_json` deferred unless explicitly required.

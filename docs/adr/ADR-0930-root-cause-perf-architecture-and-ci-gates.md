@@ -1,8 +1,8 @@
-# ADR-0926: Root-Cause Performance Architecture & 6-Pillar Mechanical Governance
+# ADR-0930: Root-Cause Performance Architecture & 6-Pillar Mechanical Governance
 
 - **Status**: Proposed (Wave 1–2 code mitigations and Pillar 1/2/4/5 CI gates in flight; Wave 3 production Postgres migrations and Wave 4 root-cause refactors gated by separate Change IDs and PRs)
 - **Date**: 2026-12-22
-- **Related Issue**: `#926`
+- **Related Issue**: `#930`
 - **Owners**: Edge Gateway (`infra/workers/`), Backend Core & Storage (`backend/apps/`), CI & Release Governance (`.github/`, `scripts/`)
 - **Specification**: [specs/010-perf-engineering-and-root-cause-arch/spec.md](../../specs/010-perf-engineering-and-root-cause-arch/spec.md)
 - **Relates To**: [ADR 0004](0004-planetscale-postgres-django-ninja-and-cf-gateway.md), [ADR 0006](0006-ai-provider-cost-governance-and-routing.md), [ADR-0033](ADR-0033-markdown-first-content-architecture.md), [ADR-0291](ADR-0291-durable-unbounded-discover-intake.md), [ADR-0294](ADR-0294-single-discover-pager-and-unread-ranking.md), [ADR-0301](ADR-0301-runtime-policy-and-durable-action-audit.md), [ADR-0307](ADR-0307-signed-in-product-access.md), [ADR-0564](ADR-0564-separate-deploy-from-high-risk-exposure.md), [ADR-0925](ADR-0925-mcp-oauth-only-and-pat-retirement.md)

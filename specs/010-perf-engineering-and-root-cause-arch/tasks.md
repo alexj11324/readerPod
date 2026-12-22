@@ -1,12 +1,12 @@
 # Tasks: Root-Cause Performance Architecture & 6-Pillar Mechanical Governance
 
-**Feature Spec**: [spec.md](spec.md) · **Plan**: [plan.md](plan.md) · **Verification**: [verification-plan.md](verification-plan.md) · **ADR**: [ADR-0926](../../docs/adr/ADR-0926-root-cause-perf-architecture-and-ci-gates.md)
+**Feature Spec**: [spec.md](spec.md) · **Plan**: [plan.md](plan.md) · **Verification**: [verification-plan.md](verification-plan.md) · **ADR**: [ADR-0930](../../docs/adr/ADR-0930-root-cause-perf-architecture-and-ci-gates.md)
 
 ---
 
-## Phase 0 — SDD Specification, ADR-0926 & Pillar 6 PR Checklist (Docs-Only PR)
+## Phase 0 — SDD Specification, ADR-0930 & Pillar 6 PR Checklist (Docs-Only PR)
 - [x] T001 Audit existing Postgres models/indexes, R2 clients, `transaction.atomic()` I/O sites, `exclude_owner_paywall_domains`, `search_user_library`, `UserQuotaLedgerDO`, and Wave 1–2 active workstreams against `origin/main`.
-- [x] T002 Author issue-bound [ADR-0926](../../docs/adr/ADR-0926-root-cause-perf-architecture-and-ci-gates.md) (`#926`) documenting all 5 Root-Cause Architectural Replacements and all 6 Big-Tech Performance Governance Pillars, and register it in `docs/adr/README.md`.
+- [x] T002 Author issue-bound [ADR-0930](../../docs/adr/ADR-0930-root-cause-perf-architecture-and-ci-gates.md) (`#930`) documenting all 5 Root-Cause Architectural Replacements and all 6 Big-Tech Performance Governance Pillars, and register it in `docs/adr/README.md`.
 - [x] T003 Author `specs/010-perf-engineering-and-root-cause-arch/{spec.md,plan.md,tasks.md,verification-plan.md}` with exact Wave 3 Change IDs (`CHG-2026-12-22-PG-PERF-INDEXES-01`, `CHG-2026-12-22-PG-SEARCH-FTS-01`), lock-safe DDL, rollback SQL, and Wave 4 refactor roadmap, and register `010` in `specs/ROADMAP.md`.
 - [x] T004 Add Pillar 6 (**Capacity & Complexity Checklist**) to `.github/pull_request_template.md` (10× scale cliff, max SQL/R2/HTTP budget, zero external I/O in DB transactions, cache-before-quota invariant) and verify `scripts/adr-governance-check.sh`, Spec Kit integrity/hygiene checks, and `scripts/contract-check.sh` pass cleanly (FR-015).
 

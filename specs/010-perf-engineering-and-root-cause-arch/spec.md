@@ -1,8 +1,8 @@
 # Feature Specification: Root-Cause Performance Architecture & 6-Pillar Mechanical Governance
 
 **Feature ID**: `010-perf-engineering-and-root-cause-arch`
-**Related Issue**: [#926](https://github.com/alexj11324/readerPod/issues/926)
-**ADR**: [ADR-0926](../../docs/adr/ADR-0926-root-cause-perf-architecture-and-ci-gates.md)
+**Related Issue**: [#930](https://github.com/alexj11324/readerPod/issues/930)
+**ADR**: [ADR-0930](../../docs/adr/ADR-0930-root-cause-perf-architecture-and-ci-gates.md)
 **Priority**: P0 (Production Scalability, Database Efficiency & Mechanical CI Performance Governance)
 **Status**: Phase 0 Design Complete (Wave 1–2 Tactical Fixes & Pillar 1/2/4/5 CI Gates In Flight; Wave 3 Postgres Migrations & Wave 4 Root-Cause Refactors Gated by Named Change IDs / PRs)
 **Depends On**: [ADR 0004](../../docs/adr/0004-planetscale-postgres-django-ninja-and-cf-gateway.md), [ADR 0006](../../docs/adr/0006-ai-provider-cost-governance-and-routing.md), [ADR-0033](../../docs/adr/ADR-0033-markdown-first-content-architecture.md), [ADR-0291](../../docs/adr/ADR-0291-durable-unbounded-discover-intake.md), [ADR-0294](../../docs/adr/ADR-0294-single-discover-pager-and-unread-ranking.md), [ADR-0301](../../docs/adr/ADR-0301-runtime-policy-and-durable-action-audit.md), [ADR-0307](../../docs/adr/ADR-0307-signed-in-product-access.md), [ADR-0564](../../docs/adr/ADR-0564-separate-deploy-from-high-risk-exposure.md), [ADR-0925](../../docs/adr/ADR-0925-mcp-oauth-only-and-pat-retirement.md)
@@ -36,7 +36,7 @@ Auditing the full production request and background paths revealed systemic late
 ## 2. Scope, Waves & Explicit Non-Goals
 
 ### Wave Decomposition (Zero File Overlap Across Active Workstreams)
-- **Phase 0 (This SDD & ADR PR — Docs/Spec/ADR/PR Template Only)**: [ADR-0926](../../docs/adr/ADR-0926-root-cause-perf-architecture-and-ci-gates.md), `docs/adr/README.md`, `specs/ROADMAP.md`, `specs/010-perf-engineering-and-root-cause-arch/{spec,plan,tasks,verification-plan}.md`, and Pillar 6 Capacity & Complexity Checklist in `.github/pull_request_template.md`.
+- **Phase 0 (This SDD & ADR PR — Docs/Spec/ADR/PR Template Only)**: [ADR-0930](../../docs/adr/ADR-0930-root-cause-perf-architecture-and-ci-gates.md), `docs/adr/README.md`, `specs/ROADMAP.md`, `specs/010-perf-engineering-and-root-cause-arch/{spec,plan,tasks,verification-plan}.md`, and Pillar 6 Capacity & Complexity Checklist in `.github/pull_request_template.md`.
 - **Wave 1 + Wave 2 (Already In Flight — Pure Code + Mechanical CI Gates, Zero Schema Migrations)**:
   1. `perf/discover-cron-snapshot-and-intake-scale`: Checkpoint-resumable Discover cron, `discover-catalog-sync` batch size 50 + compact checkpoints, memoized `EditionIndex`, `rssOnlyOrigins` ETag cache, parallel `publish()` HEAD checks, podcast serving-authority cache.
   2. `perf/edge-admission-container-pool-and-quota-cache`: Short-TTL fail-closed positive admission cache + erasure invalidation, skip redundant preflight on direct Django proxy, 3-container pool distribution (`primary`/`replica-1`/`replica-2`), non-Pro RevenueCat DO caching + webhook/sync invalidation, R2 cache before quota on translation/summary/HN routes, `CryptoKey` cache, `extract.ts` single-pass DOM, `HEAD`/`304` on avatar/publisher assets.
