@@ -846,6 +846,16 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
         )!
     }
 
+    static func rateLimitedHTTPResponse(for request: URLRequest, retryAfterSeconds: String = "1") -> HTTPURLResponse {
+        let url = request.url ?? URL(string: "https://example.com/v1/translations/blocks/stream")!
+        return HTTPURLResponse(
+            url: url,
+            statusCode: 429,
+            httpVersion: nil,
+            headerFields: ["Retry-After": retryAfterSeconds]
+        )!
+    }
+
     static func sseBlockEvent(locatorID: String, translatedText: String) -> SSEEvent {
         let payload = "{\"type\":\"block\",\"locator_id\":\"\(locatorID)\",\"translated_text\":\"\(translatedText)\"}"
         return SSEEvent(event: "block", data: payload)
@@ -1457,5 +1467,302 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
                 cache: cache
             ) == false
         )
+    }
+
+    @Test("HTTP 429 retry on Batch 0 holds buffered Batch 1 until retried Batch 0 succeeds in strict top-down order")
+    func rateLimitRetryOnBatch0HoldsBatch1UntilRetrySucceeds() async throws {
+        let tempFile = makeTempCacheURL("429-retry-order")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let batch0Attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let batch0RetryStarted = SignalLatch()
+        let releaseBatch0Retry = CancellationSafeGate()
+        let batch1Buffered = SignalLatch()
+
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            if locators.first == "p0" {
+                let attempt = batch0Attempts.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    _ = try await onResponse(MockTranslationNetworkTransport.rateLimitedHTTPResponse(for: request, retryAfterSeconds: "1"))
+                    return
+                }
+                await batch0RetryStarted.signal()
+                try await releaseBatch0Retry.wait()
+                guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "重试-\(id)"))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+            } else {
+                guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "预取-\(id)"))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+                await batch1Buffered.signal()
+            }
+        }
+
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempFile,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        let blocks = makeBlocks(count: 8)
+        let revealOrder = OSAllocatedUnfairLock<[String]>(initialState: [])
+        for block in blocks {
+            let locatorID = block.locatorID
+            withObservationTracking {
+                _ = cache.committedTranslatedText(for: block, targetLanguage: .zhHans)
+            } onChange: {
+                revealOrder.withLock { list in
+                    if !list.contains(locatorID) { list.append(locatorID) }
+                }
+            }
+        }
+
+        let worker = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-429-retry",
+                blocks: blocks,
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "p0",
+                sourceLanguage: "en"
+            )
+        }
+
+        await batch1Buffered.wait()
+        await batch0RetryStarted.wait()
+        await Task.yield()
+
+        // While Batch 0 is retrying after 429, Batch 1 (p4..p7) MUST stay buffered!
+        for idx in 4..<8 {
+            #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == nil)
+        }
+
+        await releaseBatch0Retry.open()
+        await worker.value
+
+        #expect(batch0Attempts.withLock { $0 } == 2)
+        #expect(revealOrder.withLock { $0 } == ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"])
+        #expect(!cache.hasFailed(articleID: "art-429-retry", targetLanguage: .zhHans))
+    }
+
+    @Test("Exhausting HTTP 429 retries on Batch 0 unblocks buffered Batch 1 without deadlock")
+    func rateLimitRetryExhaustionUnblocksBatch1WithoutDeadlock() async throws {
+        let tempFile = makeTempCacheURL("429-exhaust")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let batch0Attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            if locators.first == "p0" {
+                batch0Attempts.withLock { $0 += 1 }
+                _ = try await onResponse(MockTranslationNetworkTransport.rateLimitedHTTPResponse(for: request, retryAfterSeconds: "1"))
+                return
+            }
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "解阻塞-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempFile,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        let blocks = makeBlocks(count: 8)
+
+        await cache.requestArticleTranslation(
+            articleID: "art-429-exhaust",
+            blocks: blocks,
+            targetLanguage: .zhHans,
+            articleTitle: "",
+            priorityLocatorID: "p0",
+            sourceLanguage: "en"
+        )
+
+        // Initial attempt + 2 retries = 3 attempts, then Batch 0 settles and flushes Batch 1 cleanly.
+        #expect(batch0Attempts.withLock { $0 } == 3)
+        for idx in 0..<4 {
+            #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == nil)
+        }
+        for idx in 4..<8 {
+            #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == "解阻塞-p\(idx)")
+        }
+        #expect(cache.hasFailed(articleID: "art-429-exhaust", targetLanguage: .zhHans))
+    }
+
+    @Test("HTTP 429 on Batch 0 with a non-preempting micro-scroll pending (p0 -> p1) never flashes buffered Batch 1 ahead of p1..p3")
+    func rateLimitWithPendingMicroScrollNeverFlashesBatch1OutOfOrder() async throws {
+        let tempFile = makeTempCacheURL("429-micro-scroll")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let batch0Started = SignalLatch()
+        let releaseBatch0RateLimit = CancellationSafeGate()
+        let batch1Buffered = SignalLatch()
+        let cycle2Started = SignalLatch()
+        let releaseCycle2 = CancellationSafeGate()
+
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            if locators.first == "p0" {
+                await batch0Started.signal()
+                try await releaseBatch0RateLimit.wait()
+                _ = try await onResponse(MockTranslationNetworkTransport.rateLimitedHTTPResponse(for: request, retryAfterSeconds: "1"))
+                return
+            }
+            if locators.first == "p4" {
+                guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "旧批次1-\(id)"))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+                await batch1Buffered.signal()
+                return
+            }
+            // Cycle 2 starting at p1: gate before emitting so we can inspect slots right after Cycle 1 exits!
+            if locators.first == "p1" {
+                await cycle2Started.signal()
+                try await releaseCycle2.wait()
+            }
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "新周期-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempFile,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        let blocks = makeBlocks(count: 8)
+        let revealOrder = OSAllocatedUnfairLock<[String]>(initialState: [])
+        for block in blocks {
+            let locatorID = block.locatorID
+            withObservationTracking {
+                _ = cache.committedTranslatedText(for: block, targetLanguage: .zhHans)
+            } onChange: {
+                revealOrder.withLock { list in
+                    if !list.contains(locatorID) { list.append(locatorID) }
+                }
+            }
+        }
+
+        let initialTask = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-429-micro",
+                blocks: blocks,
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "p0",
+                sourceLanguage: "en"
+            )
+        }
+
+        await batch0Started.wait()
+        await batch1Buffered.wait()
+
+        // Micro-scroll from p0 -> p1 (inside frontier Batch 0): sets pendingRequestByFlightKey without cancelling Cycle 1.
+        let microScrollTask = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-429-micro",
+                blocks: blocks,
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "p1",
+                sourceLanguage: "en"
+            )
+        }
+        for _ in 0..<5 { await Task.yield() }
+
+        // Now Batch 0 returns 429 while micro-scroll p1 is pending -> Cycle 1 exits and Cycle 2 starts at p1!
+        await releaseBatch0RateLimit.open()
+        await cycle2Started.wait()
+        await Task.yield()
+
+        // CRITICAL: Buffered Batch 1 (p4..p7) MUST NOT have flashed ahead of untranslated visible p1..p3!
+        for idx in 1..<8 {
+            #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == nil)
+        }
+
+        await releaseCycle2.open()
+        await microScrollTask.value
+        await initialTask.value
+
+        #expect(revealOrder.withLock { $0 } == ["p1", "p2", "p3", "p4", "p5", "p6", "p7"])
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == nil)
+        for idx in 1..<8 {
+            #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == "新周期-p\(idx)")
+        }
+    }
+
+    @Test("Immediate scroll pivot queued before workerTask begins Cycle 1 skips stale p0 and translates p10 directly")
+    func immediatePivotBeforeWorkerStartupSkipsStaleInitialRequest() async throws {
+        let tempFile = makeTempCacheURL("startup-pivot-race")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "直达-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempFile,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        let blocks = makeBlocks(count: 14)
+
+        // Synchronously enqueue p0 and then p10 back-to-back on @MainActor BEFORE workerTask gets its first turn!
+        let firstTask = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-startup-pivot",
+                blocks: blocks,
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "p0",
+                sourceLanguage: "en"
+            )
+        }
+        let secondTask = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-startup-pivot",
+                blocks: blocks,
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "p10",
+                sourceLanguage: "en"
+            )
+        }
+
+        await firstTask.value
+        await secondTask.value
+
+        // Stale p0..p3 MUST NEVER have been requested over HTTP or committed (zero above-viewport CLS)!
+        #expect(transport.telemetry.sseBatches == [["p10", "p11", "p12", "p13"]])
+        for idx in 0..<10 {
+            #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == nil)
+        }
+        for idx in 10..<14 {
+            #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == "直达-p\(idx)")
+        }
     }
 }

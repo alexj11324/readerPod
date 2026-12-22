@@ -2131,7 +2131,7 @@ public final class LiveTranslationCache {
                 }
             }
 
-            var currentRequest: PendingTranslationRequest? = request
+            var currentRequest: PendingTranslationRequest? = self.pendingRequestByFlightKey.removeValue(forKey: flightKey) ?? request
             while let activeReq = currentRequest {
                 if Task.isCancelled || self.activeTaskTokensByFlightKey[flightKey] != workerToken { break }
                 self.activeRequestByFlightKey[flightKey] = activeReq
@@ -2154,6 +2154,7 @@ public final class LiveTranslationCache {
             }
         }
         activeTaskTokensByFlightKey[flightKey] = workerToken
+        activeRequestByFlightKey[flightKey] = request
         activeTasksByFlightKey[flightKey] = workerTask
         await workerTask.value
     }
@@ -2934,28 +2935,23 @@ public final class LiveTranslationCache {
                     if let retryDelay = result.rateLimitRetryAfter {
                         let attempts = rateLimitRetriesByBatch[result.batchIndex, default: 0] + 1
                         rateLimitRetriesByBatch[result.batchIndex] = attempts
-                        if attempts <= Self.maxRateLimitRetriesPerBatch && self.pendingRequestByFlightKey[flightKey] == nil {
-                            pendingBatchIndices.insert(result.batchIndex, at: 0)
-                            try? await Task.sleep(for: .seconds(retryDelay))
-                            if Task.isCancelled
-                                || self.activeTaskTokensByFlightKey[flightKey] != workerToken
-                                || activeCycle.isCancelledForPivot {
-                                group.cancelAll()
-                                break
+                        if attempts <= Self.maxRateLimitRetriesPerBatch {
+                            if self.pendingRequestByFlightKey[flightKey] == nil {
+                                pendingBatchIndices.insert(result.batchIndex, at: 0)
+                                try? await Task.sleep(for: .seconds(retryDelay))
+                                if Task.isCancelled
+                                    || self.activeTaskTokensByFlightKey[flightKey] != workerToken
+                                    || activeCycle.isCancelledForPivot {
+                                    group.cancelAll()
+                                    break
+                                }
                             }
-                            if self.pendingRequestByFlightKey[flightKey] != nil {
-                                _ = self.finishOrderedBatch(
-                                    batchIndex: result.batchIndex,
-                                    targetLanguage: targetLanguage,
-                                    flightKey: flightKey,
-                                    workerToken: workerToken,
-                                    cycleToken: cycleToken
-                                )
-                            }
+                            // If pendingRequestByFlightKey[flightKey] != nil before or during sleep,
+                            // abandon retrying without settling this batch in the reveal buffer so
+                            // ahead-of-frontier Batch k+1 never flashes out of order or above viewport;
+                            // the next cycle translates strictly top-down from the pending anchor.
                         } else {
-                            if attempts > Self.maxRateLimitRetriesPerBatch {
-                                activeCycle.anyBatchFailed = true
-                            }
+                            activeCycle.anyBatchFailed = true
                             _ = self.finishOrderedBatch(
                                 batchIndex: result.batchIndex,
                                 targetLanguage: targetLanguage,
