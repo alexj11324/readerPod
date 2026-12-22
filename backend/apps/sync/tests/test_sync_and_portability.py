@@ -2352,3 +2352,88 @@ def test_search_user_library_deterministic_pagination_across_mixed_r2_and_pg_onl
     assert page1["total"] > 5
     assert page2["total"] > 10
     assert page3["total"] == 12
+
+
+@pytest.mark.django_db
+def test_rejected_library_item_mutation_does_not_poison_shared_batch_context(sync_users):
+    from apps.sync.service import push_sync_mutations
+
+    alice = sync_users["alice"]
+    _, it1 = _seed_library_item(
+        alice, title="Item One", url="https://example.com/rollback-1", tags=["original"]
+    )
+    _, it2 = _seed_library_item(
+        alice, title="Item Two", url="https://example.com/rollback-2", tags=["keep"]
+    )
+    # Advance it1 read_revision to 1 so read_revision=0 raises ProgressConflict.
+    LibraryItem.objects.filter(pk=it1.pk).update(read_revision=1, is_favorite=False, is_pinned=False)
+    it1.refresh_from_db()
+
+    now = timezone.now()
+    mut1_id = uuid4()
+    mut2_id = uuid4()
+    mut3_id = uuid4()
+
+    res = push_sync_mutations(
+        user=alice,
+        device_id="iphone-rollback-check",
+        platform="ios",
+        app_version="1.0.0",
+        mutations=[
+            {
+                "mutation_id": str(mut1_id),
+                "entity_type": "library_item",
+                "entity_id": str(it1.id),
+                "operation": "upsert",
+                "base_version": None,
+                "client_ts": now,
+                "payload": {
+                    "state": "archive",
+                    "tags": ["poison"],
+                    "is_favorite": True,
+                    "read_action": "mark_read",
+                    "read_revision": 0,
+                },
+            },
+            {
+                "mutation_id": str(mut2_id),
+                "entity_type": "library_item",
+                "entity_id": str(it1.id),
+                "operation": "upsert",
+                "base_version": None,
+                "client_ts": now,
+                "payload": {"is_pinned": True},
+            },
+            {
+                "mutation_id": str(mut3_id),
+                "entity_type": "library_item",
+                "entity_id": str(it2.id),
+                "operation": "upsert",
+                "base_version": None,
+                "client_ts": now,
+                "payload": {"state": "inbox"},
+            },
+        ],
+    )
+
+    assert [r["status"] for r in res["results"]] == ["rejected", "applied", "applied"]
+    assert res["results"][0]["error_code"] == "read_revision_conflict"
+
+    # Postgres row for it1 MUST retain original state/tags/is_favorite (zero poison leak!).
+    it1.refresh_from_db()
+    assert it1.state == LibraryItem.State.QUEUE
+    assert it1.archived_at is None
+    assert it1.tags == ["original"]
+    assert it1.is_favorite is False
+    assert it1.is_pinned is True
+
+    it2.refresh_from_db()
+    assert it2.state == LibraryItem.State.INBOX
+
+    # SyncChangeLog for mut2 MUST also reflect clean unpoisoned fields for it1.
+    log2 = SyncChangeLog.objects.get(user=alice, mutation_id=mut2_id)
+    assert log2.payload_json["state"] == LibraryItem.State.QUEUE
+    assert log2.payload_json["tags"] == ["original"]
+    assert log2.payload_json["is_favorite"] is False
+    assert log2.payload_json["is_pinned"] is True
+    assert not SyncChangeLog.objects.filter(user=alice, mutation_id=mut1_id).exists()

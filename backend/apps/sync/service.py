@@ -782,8 +782,15 @@ def _apply_library_item_mutation(
             snapshot[_PRIVATE_PURGE] = related
         return "applied", 1, snapshot, None
 
+    # Validate & apply reading progress FIRST so a rejected ProgressConflict can NEVER
+    # leave partially mutated non-progress fields on a shared batch_ctx LibraryItem instance.
+    try:
+        reading_fields = apply_reading_change(item, payload, client_ts=client_ts, sync=True)
+    except ProgressConflict as exc:
+        return "rejected", 0, {}, str(exc)
+
     status = "applied"
-    update_fields: list[str] = []
+    update_fields: list[str] = list(reading_fields)
 
     if "state" in payload and payload["state"] in {
         LibraryItem.State.INBOX,
@@ -835,11 +842,6 @@ def _apply_library_item_mutation(
         else:
             item.note = incoming_note
         update_fields.append("note")
-
-    try:
-        update_fields.extend(apply_reading_change(item, payload, client_ts=client_ts, sync=True))
-    except ProgressConflict as exc:
-        return "rejected", 0, {}, str(exc)
 
     if update_fields:
         if batch_ctx is not None:
