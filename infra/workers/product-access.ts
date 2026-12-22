@@ -81,18 +81,24 @@ export function resetProductAdmissionCacheForTests(): void {
   positiveProductAdmissionCache.clear();
 }
 
+function normalizeProductPath(path: string): string {
+  const collapsed = path.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+  return collapsed || "/";
+}
+
 export function isAccountErasureOrRevocationRoute(method: string, path: string): boolean {
   const upper = method.toUpperCase();
+  const normalized = normalizeProductPath(path);
   if (
-    path === "/v1/sync/account/erasure-requests" ||
-    path.startsWith("/v1/sync/account/erasure-requests/")
+    normalized === "/v1/sync/account/erasure-requests" ||
+    normalized.startsWith("/v1/sync/account/erasure-requests/")
   ) {
     return upper !== "GET" && upper !== "HEAD";
   }
-  if (path === "/v1/accounts" || path.startsWith("/v1/accounts/")) {
+  if (normalized === "/v1/accounts" || normalized.startsWith("/v1/accounts/")) {
     return upper === "DELETE" || upper === "POST" || upper === "PUT" || upper === "PATCH";
   }
-  if (path === "/v1/users/me" || path.startsWith("/v1/users/")) {
+  if (normalized === "/v1/users/me" || normalized.startsWith("/v1/users/")) {
     return upper === "DELETE";
   }
   return false;
@@ -103,16 +109,17 @@ export function isAccountErasureOrRevocationRoute(method: string, path: string):
  * NEVER receive a delegated `X-ReaderPod-Api-User-Id` header for Clerk Bearer sessions.
  */
 export function shouldForwardVerifiedSubjectToDjango(path: string): boolean {
+  const normalized = normalizeProductPath(path);
   if (
-    path === "/v1/sync/account/erasure-requests" ||
-    path.startsWith("/v1/sync/account/erasure-requests/")
+    normalized === "/v1/sync/account/erasure-requests" ||
+    normalized.startsWith("/v1/sync/account/erasure-requests/")
   ) {
     return false;
   }
-  if (path === "/v1/mcp" || path.startsWith("/v1/mcp/")) {
+  if (normalized === "/v1/mcp" || normalized.startsWith("/v1/mcp/")) {
     return false;
   }
-  if (path === "/v1/users/session/initialize") {
+  if (normalized === "/v1/users/session/initialize") {
     return false;
   }
   return true;
@@ -129,7 +136,7 @@ const LIBRARY_REEXTRACT_ROUTE_RE =
  */
 export function isDirectDjangoProxyRoute(method: string, path: string): boolean {
   const upper = method.toUpperCase();
-  const normalized = path.replace(/\/{2,}/g, "/");
+  const normalized = normalizeProductPath(path);
   if (normalized === "/v1/library" || normalized === "/v1/extended/exports/integrations") {
     return upper === "GET";
   }

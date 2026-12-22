@@ -495,7 +495,14 @@ function isUpstreamTimeoutError(error: unknown): boolean {
 const DJANGO_INTERACTIVE_POOL = ["primary", "replica-1", "replica-2"] as const;
 let djangoPoolCursor = 0;
 
-export function selectDjangoContainerInstance(pathname: string): string {
+export function selectDjangoContainerInstance(
+  pathname: string,
+  env?: Pick<Env, "READERPOD_ENVIRONMENT">
+): string {
+  // Staging configures `max_instances: 1` (`infra/wrangler.staging.jsonc`); keep all traffic pinned to "primary".
+  if (env && isStagingEnvironment(env)) {
+    return "primary";
+  }
   // Keep release-readiness, health, and internal/catalog probes pinned to "primary".
   if (
     pathname === "/v1/internal/release-ready" ||
@@ -526,7 +533,7 @@ async function fetchDjangoContainer(env: Env, request: Request): Promise<Respons
     return containerFetchOverride(boundedRequest, env);
   }
   const pathname = new URL(boundedRequest.url).pathname;
-  const instanceName = selectDjangoContainerInstance(pathname);
+  const instanceName = selectDjangoContainerInstance(pathname, env);
   const container = getContainer(env.DJANGO_BACKEND, instanceName);
   try {
     return await container.fetch(boundedRequest);
@@ -572,7 +579,7 @@ async function initializeNativeProductAccount(request: Request, env: Env, url: U
   // This one explicit product setup endpoint accepts no delegated/admin or personal API credential.
   if (!match || authorization.length > 16392 || request.headers.has("X-Worker-Secret") ||
       request.headers.has("X-ReaderPod-Api-User-Id")) return denied();
-  const identity = await verifyClerkJWT(match[1], env);
+  const identity = await verifyClerkJWT(match[1], env, { requireActiveSession: true });
   if (!identity.ok || !identity.sub) return denied();
   if (request.method !== "POST") {
     return Response.json({code:"method_not_allowed"},{status:405,headers:{...headers,Allow:"POST"}});
@@ -808,7 +815,9 @@ export async function verifyOptionalEdgeAuth(
     }
 
     if (requireStrictAuth) {
-      const verifiedJwt = await verifyClerkJWT(token, env);
+      const verifiedJwt = await verifyClerkJWT(token, env, {
+        requireActiveSession: requireSignedIdentity,
+      });
       if (!verifiedJwt.ok || !verifiedJwt.sub) {
         const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
         const message =
@@ -956,7 +965,7 @@ async function resolveDiscoverSignalUserId(
   if (!match) return undefined;
   const token = match[1].trim();
   if (isPersonalApiTokenValue(token)) return undefined;
-  const verified = await verifyClerkJWT(token, env);
+  const verified = await verifyClerkJWT(token, env, { requireActiveSession: true });
   return verified.ok && verified.sub ? verified.sub : undefined;
 }
 

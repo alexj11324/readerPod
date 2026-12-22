@@ -11,6 +11,10 @@ import worker, {
   setContainerFetchForTests,
 } from "../index.ts";
 import { verifyClerkJWT } from "../integrations.ts";
+import {
+  isAccountErasureOrRevocationRoute,
+  shouldForwardVerifiedSubjectToDjango,
+} from "../product-access.ts";
 import { handleAuthorAvatarServe } from "../author-registry.ts";
 import { handlePublisherAssetServe } from "../publisher-brand.ts";
 import { extractArticleFromHtml, extractOriginMetadataFromHtml } from "../extract.ts";
@@ -313,6 +317,154 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
       selectDjangoContainerInstance("/v1/internal/accounts/product-session"),
     ];
     assert.deepEqual(interactiveSequence, ["primary", "replica-1", "replica-2", "primary"]);
+
+    // Staging configures max_instances: 1 -> ALWAYS pinned to "primary"
+    const stagingEnv = { READERPOD_ENVIRONMENT: "staging" };
+    assert.deepEqual(
+      [
+        selectDjangoContainerInstance("/v1/library/items", stagingEnv),
+        selectDjangoContainerInstance("/v1/sync/pull", stagingEnv),
+        selectDjangoContainerInstance("/v1/internal/accounts/product-session", stagingEnv),
+      ],
+      ["primary", "primary", "primary"],
+      "Staging (max_instances: 1) must pin all container traffic to primary"
+    );
+
+    // Repeated slashes must be normalized consistently across erasure & delegation guards
+    assert.equal(isAccountErasureOrRevocationRoute("POST", "//v1//sync//account//erasure-requests//"), true);
+    assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//sync//account//erasure-requests//"), false);
+    assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//mcp//"), false);
+    assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//users//session//initialize"), false);
+    assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//library//items"), true);
+  });
+
+  it("enforces full Clerk session/delegation claim parity (sid, sts, act, sub bounds) before admitting, caching, or delegating X-ReaderPod-Api-User-Id", async (t) => {
+    resetClerkJwksCacheForTests();
+    resetProductAdmissionCacheForTests();
+    setClerkJwtVerifierForTests(null);
+
+    const keyPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256",
+      },
+      true,
+      ["sign", "verify"]
+    );
+    const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+    const kid = "kid_claim_parity_01";
+    const issuer = "https://clerk.getreaderpod.app";
+    const jwksUrl = `${issuer}/.well-known/jwks.json`;
+    const encodeB64Url = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const signClaims = async (claims) => {
+      const headerB64 = encodeB64Url({ alg: "RS256", typ: "JWT", kid });
+      const payloadB64 = encodeB64Url(claims);
+      const sigBuf = await crypto.subtle.sign(
+        "RSASSA-PKCS1-v1_5",
+        keyPair.privateKey,
+        new TextEncoder().encode(`${headerB64}.${payloadB64}`)
+      );
+      return `${headerB64}.${payloadB64}.${Buffer.from(sigBuf).toString("base64url")}`;
+    };
+
+    t.mock.method(globalThis, "fetch", async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      assert.equal(url, jwksUrl);
+      return Response.json({
+        keys: [{ kty: "RSA", use: "sig", alg: "RS256", kid, n: pubJwk.n, e: pubJwk.e }],
+      });
+    });
+
+    const containerCalls = [];
+    setContainerFetchForTests(async (req) => {
+      containerCalls.push({
+        path: new URL(req.url).pathname,
+        apiUserId: req.headers.get("X-ReaderPod-Api-User-Id"),
+        workerSecret: req.headers.get("X-Worker-Secret"),
+      });
+      if (new URL(req.url).pathname === PROOF_PATH) {
+        return existingOwnerReceipt(req, req.headers.get("Authorization"));
+      }
+      return Response.json({ items: [] }, { status: 200 });
+    });
+    t.after(() => {
+      resetClerkJwksCacheForTests();
+      resetProductAdmissionCacheForTests();
+      setContainerFetchForTests(null);
+    });
+
+    const assetKey = `${"f".repeat(64)}.png`;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const bucket = createMemoryR2([
+      [`authors/avatars/${assetKey}`, { bytes: pngBytes, httpMetadata: { contentType: "image/png" } }],
+    ]);
+    const env = {
+      CLERK_ISSUER: issuer,
+      CLERK_JWKS_URL: jwksUrl,
+      WORKER_SHARED_SECRET: "worker-secret-parity",
+      CONTENT_BUCKET: bucket,
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const base = {
+      sub: "user_claim_parity_1",
+      sid: "sess_claim_parity_1",
+      iss: issuer,
+      exp: nowSec + 300,
+      nbf: nowSec - 10,
+    };
+
+    const invalidCases = [
+      { label: "sts=pending", claims: { ...base, sts: "pending" } },
+      { label: "sts=revoked", claims: { ...base, sts: "revoked" } },
+      { label: "delegated act claim", claims: { ...base, act: { sub: "user_impersonator" } } },
+      { label: "missing sid", claims: { sub: base.sub, iss: base.iss, exp: base.exp, nbf: base.nbf } },
+      { label: "whitespace sid", claims: { ...base, sid: " sess_bad " } },
+      { label: "sub > 128 chars", claims: { ...base, sub: "u".repeat(129) } },
+      { label: "whitespace sub", claims: { ...base, sub: " user_bad " } },
+    ];
+
+    for (const tc of invalidCases) {
+      const badJwt = await signClaims(tc.claims);
+      // Direct Django proxy route: must reject with 401 and make 0 container calls!
+      const proxyResp = await worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/library/items", {
+          headers: { Authorization: `Bearer ${badJwt}` },
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(proxyResp.status, 401, `${tc.label} must fail closed 401 on direct Django proxy`);
+
+      // Edge product route: must reject with 401 and make 0 container/R2 calls!
+      const edgeResp = await worker.fetch(
+        new Request(`https://api.getreaderpod.app/v1/authors/avatar/${assetKey}`, {
+          headers: { Authorization: `Bearer ${badJwt}` },
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(edgeResp.status, 401, `${tc.label} must fail closed 401 on Edge product route`);
+    }
+
+    assert.equal(containerCalls.length, 0, "Invalid Clerk session/actor claims must NEVER reach Django or be delegated");
+
+    // Control: valid active session (sub 1..128, sid 1..128, sts="active", no act) succeeds and delegates cleanly
+    const validJwt = await signClaims({ ...base, sts: "active" });
+    const okResp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/library/items", {
+        headers: { Authorization: `Bearer ${validJwt}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(okResp.status, 200);
+    assert.equal(containerCalls.length, 1);
+    assert.equal(containerCalls[0].path, "/v1/library/items");
+    assert.equal(containerCalls[0].apiUserId, "user_claim_parity_1");
+    assert.equal(containerCalls[0].workerSecret, "worker-secret-parity");
   });
 });
 
@@ -685,6 +837,7 @@ describe("P2-1 & P2-2: JWT CryptoKey cache, deduped verifyOptionalEdgeAuth, and 
     const headerB64 = encodeB64Url({ alg: "RS256", typ: "JWT", kid });
     const payloadB64 = encodeB64Url({
       sub: "user_cryptokey_cache_1",
+      sid: "sess_cryptokey_cache_1",
       iss: issuer,
       exp: nowSec + 300,
       nbf: nowSec - 10,
