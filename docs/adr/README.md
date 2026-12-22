@@ -54,3 +54,4 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0301` | `#301` | Accepted | [Hot-updatable operating policy and durable action audit](ADR-0301-runtime-policy-and-durable-action-audit.md) |
 | `ADR-0307` | `#307` | Accepted | [ReaderPod product features require sign-in](ADR-0307-signed-in-product-access.md) |
 | `ADR-0564` | `#564` | Accepted | [Separate deploy from exposure for high-risk changes](ADR-0564-separate-deploy-from-high-risk-exposure.md) |
+| `ADR-0925` | `#925` | Proposed | [OAuth 2.1–Only MCP Server (Clerk Production) & Complete Personal API Token / CLI Retirement](ADR-0925-mcp-oauth-only-and-pat-retirement.md) |
