@@ -555,8 +555,7 @@ def apply_preextracted_content(
         try:
             written = article_content_repo.write_article_content(
                 article,
-                markdown_body=preextracted.markdown_body,
-                sidecar=preextracted.sidecar,
+                parsed_doc=parsed_doc,
                 detected_language=detected_lang_pre,
                 save_article=False,
             )

@@ -76,6 +76,7 @@ def parse_database_url(database_url: str) -> dict:
     return dj_database_url.parse(
         database_url,
         conn_max_age=0 if is_sqlite else 60,
+        conn_health_checks=not is_sqlite,
         ssl_require=not is_sqlite and not has_explicit_sslmode,
     )
 
