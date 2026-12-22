@@ -19,6 +19,7 @@ from pydantic import Field
 
 from apps.accounts.auth import ExistingClerkBearerAuth, _extract_header, _get_worker_shared_secret
 from apps.accounts.models import UserProfile
+from apps.discovery.metadata_policy import discover_owner_paywall_held
 from apps.extraction.locators import (
     ALLOWED_BLOCK_TYPES,
     LOCATOR_ANY_RE,
@@ -28,9 +29,12 @@ from apps.extraction.locators import (
 from apps.extraction.markdown_content import (
     CONTENT_FORMAT_JSON_V1,
     CONTENT_FORMAT_MARKDOWN_V1,
+    _sanitize_media_url,
+    parse_markdown_to_canonical_document,
     sha256_text,
 )
 from apps.extraction.models import ImportJob, TranscriptDocument
+from apps.extraction.policy import evaluate_extraction_policy
 from apps.extraction.security import (
     UnsafeURLError,
     assert_safe_public_url,
@@ -43,6 +47,7 @@ from apps.library.import_processing import (
     article_stored_content_filter,
     bound_import_item,
     finish_unreadable_web_import,
+    has_readable_text_blocks,
     mark_import_job_extracted,
     matching_import_items,
     record_bodyless_web_verdict,
@@ -197,11 +202,16 @@ class PreextractedContentSchema(Schema):
     word_count: int | None = None
     hero_image_url: str | None = None
     extractor_provider: str | None = None
+    canonical_url: str | None = None
     content_format: str | None = None
     markdown_body: str | None = None
     content_sha256: str | None = None
     sidecar: dict[str, Any] | None = None
     blocks: list[PreextractedBlockSchema] = Field(default_factory=list)
+
+
+class ReextractLibraryItemRequestSchema(Schema):
+    preextracted_content: PreextractedContentSchema | None = None
 
 
 class ImportRequestSchema(Schema):
@@ -295,6 +305,12 @@ class ArticleContentPayloadSchema(Schema):
     markdown_body: str | None = None
     content_sha256: str | None = None
     sidecar: dict[str, Any] | None = None
+
+
+class LibraryItemReextractResponseSchema(Schema):
+    library_item: LibraryItemSchema
+    content: ArticleContentPayloadSchema
+    hero_image_url: str | None = None
 
 
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -1413,43 +1429,17 @@ def delete_library_item(request: Any, item_id: UUID):
     return Status(204, None)
 
 
-@router.get(
-    "/items/{item_id}/content",
-    response={200: ArticleContentPayloadSchema, 404: ErrorResponseSchema},
-    operation_id="getArticleContent",
-)
-def get_article_content(
+def _build_article_content_payload(
     request: Any,
-    item_id: UUID,
-    format: str | None = Query(default=None),
-):
-    user = _get_current_user(request)
-    item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
-    if item is None:
-        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
-
-    article = item.article
-    try:
-        raw_payload = article_content_repo.read_article_content(
-            article, requesting_user_id=user.id
-        )
-    except TenantIsolationError:
-        return Status(
-            404, ErrorResponseSchema(code="not_found", message="Article content not found.")
-        )
-
-    if raw_payload is None:
-        return Status(
-            404,
-            ErrorResponseSchema(
-                code="content_not_ready", message="Article content has not been extracted yet."
-            ),
-        )
-
+    article: CanonicalArticle,
+    user: UserProfile,
+    raw_payload: dict[str, Any],
+    format_param: str | None = None,
+) -> ArticleContentPayloadSchema:
     header_fmt = _extract_header(
         request, "X-ReaderPod-Content-Format", "HTTP_X_READERPOD_CONTENT_FORMAT"
     )
-    requested_fmt = (format or header_fmt or "").strip().lower() or None
+    requested_fmt = (format_param or header_fmt or "").strip().lower() or None
     if requested_fmt is None or requested_fmt in {"markdown", CONTENT_FORMAT_MARKDOWN_V1}:
         include_markdown = raw_payload.get("content_format") == CONTENT_FORMAT_MARKDOWN_V1
     elif requested_fmt in {"json", CONTENT_FORMAT_JSON_V1}:
@@ -1506,20 +1496,408 @@ def get_article_content(
         except TenantIsolationError:
             transcript_payload = None
 
+    return ArticleContentPayloadSchema(
+        schema_version=1,
+        article_id=article.id,
+        content_version=int(raw_payload.get("content_version", article.content_version)),
+        detected_language=str(raw_payload.get("detected_language", article.detected_language)),
+        blocks=blocks,
+        transcript=transcript_payload,
+        content_format=(
+            CONTENT_FORMAT_MARKDOWN_V1 if include_markdown else CONTENT_FORMAT_JSON_V1
+        ),
+        markdown_body=raw_payload.get("markdown_body") if include_markdown else None,
+        content_sha256=raw_payload.get("content_sha256") if include_markdown else None,
+        sidecar=raw_payload.get("sidecar") if include_markdown else None,
+    )
+
+
+def _extract_reextract_blocks(preextracted: PreextractedContentSchema) -> list[dict[str, Any]]:
+    raw_blocks: list[dict[str, Any]] = []
+    valid_source_blocks: list[PreextractedBlockSchema] = []
+    for blk in preextracted.blocks:
+        if blk.block_type not in ALLOWED_BLOCK_TYPES:
+            continue
+        raw_entry: dict[str, Any] = {
+            "block_type": blk.block_type,
+            "plain_text": blk.plain_text,
+            "level": blk.level,
+            "media_ref": blk.media_ref,
+            "rich_spans": [sp.model_dump() for sp in blk.rich_spans] if blk.rich_spans else [],
+        }
+        for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+            val = getattr(blk, meta_key, None)
+            if val is not None:
+                raw_entry[meta_key] = val
+        raw_blocks.append(raw_entry)
+        valid_source_blocks.append(blk)
+
+    if not raw_blocks:
+        return []
+
+    built_blocks = build_content_blocks(raw_blocks)
+    serialized_blocks: list[dict[str, Any]] = []
+    for idx, built in enumerate(built_blocks):
+        block_dict = built.to_dict()
+        incoming_locator = (
+            valid_source_blocks[idx].locator_id if idx < len(valid_source_blocks) else None
+        )
+        if incoming_locator and (
+            LOCATOR_BLOCK_RE.match(incoming_locator) or LOCATOR_ANY_RE.match(incoming_locator)
+        ):
+            block_dict["locator_id"] = incoming_locator
+        for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+            if meta_key in raw_blocks[idx]:
+                block_dict[meta_key] = raw_blocks[idx][meta_key]
+        serialized_blocks.append(block_dict)
+    return serialized_blocks
+
+
+_REEXTRACT_ELIGIBLE_SOURCE_TYPES = frozenset(
+    {CanonicalArticle.SourceType.WEB, CanonicalArticle.SourceType.X_POST}
+)
+_REEXTRACT_INELIGIBLE_SAVED_VIA = frozenset(
+    {"file_import", LibraryItem.SavedVia.AUTHORIZED_WEB}
+)
+
+
+def _check_reextract_eligibility(item: LibraryItem, article: CanonicalArticle) -> tuple[str, str] | None:
+    """Return `(error_code, message)` if the item/article cannot be re-extracted, else None."""
+    if (
+        article.visibility_zone != CanonicalArticle.VisibilityZone.PUBLIC
+        or article.owner_user_id is not None
+        or item.saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
+        or item.client_saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
+        or article.source_type not in _REEXTRACT_ELIGIBLE_SOURCE_TYPES
+    ):
+        return (
+            "reextract_not_eligible",
+            "This library item is not eligible for public web re-extraction.",
+        )
+    try:
+        validate_safe_public_url(article.canonical_url, resolve_dns=False)
+    except UnsafeURLError:
+        return (
+            "reextract_not_eligible",
+            "This library item does not have a valid public HTTP(S) URL for re-extraction.",
+        )
+
+    policy = evaluate_extraction_policy(article.canonical_url)
+    if (
+        not policy.should_scrape
+        or discover_owner_paywall_held(article.canonical_url)
+        or discover_owner_paywall_held(article.source_domain)
+    ):
+        return (
+            "reextract_withheld",
+            "This publication is excluded from public re-extraction.",
+        )
+    return None
+
+
+@router.post(
+    "/items/{item_id}/reextract",
+    response={
+        200: LibraryItemReextractResponseSchema,
+        403: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+        422: ErrorResponseSchema,
+        502: ErrorResponseSchema,
+    },
+    operation_id="reextractLibraryItem",
+)
+def reextract_library_item(
+    request: Any,
+    item_id: UUID,
+    payload: ReextractLibraryItemRequestSchema,
+    format: str | None = Query(default=None),
+):
+    """Persist an explicit user-initiated Edge re-extraction as a new immutable R2 + PG edition."""
+    user = _get_current_user(request)
+    if not _has_verified_worker_secret(request):
+        return Status(
+            403,
+            ErrorResponseSchema(
+                code="reextract_forbidden",
+                message="Manual re-extraction requires a verified Edge Worker request.",
+            ),
+        )
+
+    item = (
+        LibraryItem.objects.select_related("article")
+        .filter(id=item_id, user=user)
+        .first()
+    )
+    if item is None:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+
+    article = item.article
+    try:
+        assert_can_read_article(
+            visibility_zone=article.visibility_zone,
+            owner_user_id=article.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+
+    eligibility_error = _check_reextract_eligibility(item, article)
+    if eligibility_error is not None:
+        return Status(422, ErrorResponseSchema(code=eligibility_error[0], message=eligibility_error[1]))
+
+    preextracted = payload.preextracted_content
+    if preextracted is None:
+        return Status(
+            422,
+            ErrorResponseSchema(
+                code="reextract_invalid_content",
+                message="Pre-extracted article content is required.",
+            ),
+        )
+    if preextracted.access_state != CanonicalArticle.AccessState.PUBLIC_FULL:
+        error_code = (
+            "reextract_withheld"
+            if preextracted.access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW
+            else "reextract_invalid_content"
+        )
+        return Status(
+            422,
+            ErrorResponseSchema(
+                code=error_code,
+                message="Only full public extracted content may replace a stored edition.",
+            ),
+        )
+
+    use_markdown = (
+        preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
+        or preextracted.markdown_body is not None
+    )
+    parsed_blocks: list[dict[str, Any]]
+    if use_markdown:
+        if preextracted.markdown_body is None or not preextracted.markdown_body.strip():
+            return Status(
+                422,
+                ErrorResponseSchema(
+                    code="reextract_invalid_content",
+                    message="Re-extracted markdown body is empty.",
+                ),
+            )
+        normalized_md = preextracted.markdown_body.replace("\r\n", "\n").replace("\r", "\n")
+        if preextracted.content_sha256 is not None:
+            expected_sha = preextracted.content_sha256.strip().lower()
+            if not expected_sha or sha256_text(normalized_md) != expected_sha:
+                return Status(
+                    422,
+                    ErrorResponseSchema(
+                        code="reextract_checksum_mismatch",
+                        message="Re-extracted markdown SHA-256 checksum did not match.",
+                    ),
+                )
+        try:
+            parsed_doc = parse_markdown_to_canonical_document(
+                preextracted.markdown_body,
+                sidecar=preextracted.sidecar,
+            )
+        except (ValueError, TypeError):
+            return Status(
+                422,
+                ErrorResponseSchema(
+                    code="reextract_invalid_content",
+                    message="Re-extracted markdown or sidecar payload is malformed.",
+                ),
+            )
+        parsed_blocks = parsed_doc["blocks"]
+    else:
+        if preextracted.content_sha256 is not None:
+            return Status(
+                422,
+                ErrorResponseSchema(
+                    code="reextract_invalid_content",
+                    message="content_sha256 requires a markdown_body payload.",
+                ),
+            )
+        parsed_blocks = _extract_reextract_blocks(preextracted)
+
+    if not has_readable_text_blocks(parsed_blocks):
+        return Status(
+            422,
+            ErrorResponseSchema(
+                code="reextract_invalid_content",
+                message="Re-extracted content did not contain readable text blocks.",
+            ),
+        )
+
+    with transaction.atomic():
+        locked_article = (
+            CanonicalArticle.objects.select_for_update()
+            .filter(id=article.id)
+            .first()
+        )
+        locked_item = (
+            LibraryItem.objects.select_for_update()
+            .filter(id=item.id, user=user)
+            .first()
+        )
+        if locked_article is None or locked_item is None:
+            return Status(
+                404, ErrorResponseSchema(code="not_found", message="Library item not found.")
+            )
+        locked_item.article = locked_article
+
+        locked_error = _check_reextract_eligibility(locked_item, locked_article)
+        if locked_error is not None:
+            return Status(422, ErrorResponseSchema(code=locked_error[0], message=locked_error[1]))
+
+        detected_lang_pre = (
+            preextracted.detected_language.strip()
+            if preextracted.detected_language and preextracted.detected_language.strip()
+            else _infer_language_from_blocks(
+                parsed_blocks, preextracted.title or locked_article.title
+            )
+        )
+
+        locked_article.content_version = max(1, int(locked_article.content_version or 1)) + 1
+        try:
+            if use_markdown:
+                written = article_content_repo.write_article_content(
+                    locked_article,
+                    markdown_body=preextracted.markdown_body,
+                    sidecar=preextracted.sidecar,
+                    detected_language=detected_lang_pre,
+                    save_article=False,
+                )
+            else:
+                written = article_content_repo.write_article_content(
+                    locked_article,
+                    blocks=parsed_blocks,
+                    detected_language=detected_lang_pre,
+                    save_article=False,
+                )
+        except Exception:
+            transaction.set_rollback(True)
+            return Status(
+                502,
+                ErrorResponseSchema(
+                    code="reextract_storage_failed",
+                    message="Failed to persist re-extracted article content.",
+                ),
+            )
+
+        serialized_blocks = written["blocks"]
+        detected_language = (
+            preextracted.detected_language.strip()
+            if preextracted.detected_language and preextracted.detected_language.strip()
+            else _infer_language_from_blocks(
+                serialized_blocks, preextracted.title or locked_article.title
+            )
+        )
+        word_count = (
+            int(preextracted.word_count)
+            if preextracted.word_count is not None and preextracted.word_count >= 0
+            else _compute_word_count_from_blocks(serialized_blocks)
+        )
+
+        new_title = (preextracted.title or "").strip()
+        if new_title:
+            locked_article.title = new_title
+        new_authors = _normalize_authors(preextracted.authors)
+        if new_authors:
+            locked_article.authors = new_authors
+        if preextracted.published_at is not None:
+            locked_article.published_at = preextracted.published_at
+        locked_article.word_count = word_count
+        locked_article.detected_language = detected_language
+        locked_article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
+        locked_article.fallback_reason = None
+        if isinstance(locked_article.content_json, dict):
+            locked_article.content_json["detected_language"] = detected_language
+        locked_article.save(
+            update_fields=[
+                "content_version",
+                "title",
+                "authors",
+                "published_at",
+                "word_count",
+                "detected_language",
+                "access_state",
+                "fallback_reason",
+                "r2_content_key",
+                "content_json",
+                "content_format",
+                "r2_markdown_key",
+                "r2_sidecar_key",
+                "content_sha256",
+                "updated_at",
+            ]
+        )
+
+        locked_item.import_status = LibraryItem.ImportStatus.READY
+        locked_item.save(update_fields=["import_status"])
+
+    raw_payload = article_content_repo.read_article_content(
+        locked_article, requesting_user_id=user.id
+    )
+    if raw_payload is None:
+        return Status(
+            502,
+            ErrorResponseSchema(
+                code="reextract_storage_failed",
+                message="Re-extracted article content could not be read back.",
+            ),
+        )
+
+    hero_image_url = _sanitize_media_url(preextracted.hero_image_url)
+    if hero_image_url is None:
+        for blk in raw_payload.get("blocks", []):
+            if blk.get("block_type") == "cover" and blk.get("media_ref"):
+                hero_image_url = _sanitize_media_url(blk.get("media_ref"))
+                if hero_image_url is not None:
+                    break
+
+    content_payload = _build_article_content_payload(
+        request, locked_article, user, raw_payload, format
+    )
     return Status(
         200,
-        ArticleContentPayloadSchema(
-            schema_version=1,
-            article_id=article.id,
-            content_version=int(raw_payload.get("content_version", article.content_version)),
-            detected_language=str(raw_payload.get("detected_language", article.detected_language)),
-            blocks=blocks,
-            transcript=transcript_payload,
-            content_format=(
-                CONTENT_FORMAT_MARKDOWN_V1 if include_markdown else CONTENT_FORMAT_JSON_V1
-            ),
-            markdown_body=raw_payload.get("markdown_body") if include_markdown else None,
-            content_sha256=raw_payload.get("content_sha256") if include_markdown else None,
-            sidecar=raw_payload.get("sidecar") if include_markdown else None,
+        LibraryItemReextractResponseSchema(
+            library_item=_serialize_library_item(locked_item),
+            content=content_payload,
+            hero_image_url=hero_image_url,
         ),
     )
+
+
+@router.get(
+    "/items/{item_id}/content",
+    response={200: ArticleContentPayloadSchema, 404: ErrorResponseSchema},
+    operation_id="getArticleContent",
+)
+def get_article_content(
+    request: Any,
+    item_id: UUID,
+    format: str | None = Query(default=None),
+):
+    user = _get_current_user(request)
+    item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
+    if item is None:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+
+    article = item.article
+    try:
+        raw_payload = article_content_repo.read_article_content(
+            article, requesting_user_id=user.id
+        )
+    except TenantIsolationError:
+        return Status(
+            404, ErrorResponseSchema(code="not_found", message="Article content not found.")
+        )
+
+    if raw_payload is None:
+        return Status(
+            404,
+            ErrorResponseSchema(
+                code="content_not_ready", message="Article content has not been extracted yet."
+            ),
+        )
+
+    return Status(200, _build_article_content_payload(request, article, user, raw_payload, format))

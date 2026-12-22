@@ -6032,7 +6032,7 @@ export async function handleWebExtract(
       url?: string;
       html?: string;
       force_refresh?: boolean;
-      context?: "discover" | "reader" | "import";
+      context?: "discover" | "reader" | "import" | "manual_reextract";
       visibility_zone?: string;
       privacy_zone?: string;
     };

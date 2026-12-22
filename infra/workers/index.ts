@@ -57,6 +57,8 @@ import {
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse, withheldReading } from "./extract";
+import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
+import { isPrivateOrBlockedHost } from "./url-resolver";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import { maybeRunScheduledDirectorySync } from "./directory-sync";
 import {
@@ -734,7 +736,9 @@ const activeRequestIdStore = new AsyncLocalStorage<string>();
 export function buildContainerForwardRequest(
   request: Request,
   options: {
+    method?: string;
     pathname?: string;
+    clearSearch?: boolean;
     requestId?: string;
     verifiedApiUserId?: string;
     workerSecret?: string;
@@ -749,6 +753,9 @@ export function buildContainerForwardRequest(
   const targetUrl = new URL(request.url);
   if (options.pathname) {
     targetUrl.pathname = options.pathname;
+  }
+  if (options.clearSearch) {
+    targetUrl.search = "";
   }
   const headers = new Headers(request.headers);
   for (const key of [...headers.keys()]) {
@@ -794,15 +801,19 @@ export function buildContainerForwardRequest(
   } else if (options.attachWorkerSecret && workerSecret) {
     headers.set("X-Worker-Secret", workerSecret);
   }
+  const method = options.method || request.method;
   const init: RequestInit & { duplex?: "half" } = {
-    method: request.method,
+    method,
     headers,
   };
-  if (options.bodyOverride !== undefined) {
+  if (method === "GET" || method === "HEAD") {
+    headers.delete("Content-Type");
+    headers.delete("Content-Length");
+  } else if (options.bodyOverride !== undefined) {
     headers.set("Content-Type", "application/json");
     headers.delete("Content-Length");
     init.body = options.bodyOverride;
-  } else if (request.method !== "GET" && request.method !== "HEAD" && request.body !== null) {
+  } else if (request.body !== null) {
     init.body = request.body;
     init.duplex = "half";
   }
@@ -927,7 +938,17 @@ const PREEXTRACTED_ALLOWED_BLOCK_TYPES = new Set([
   "divider",
 ]);
 
+const PREEXTRACTED_NON_TEXT_BLOCK_TYPES = new Set([
+  "image",
+  "cover",
+  "video",
+  "divider",
+]);
+
 const EDGE_IMPORT_PREEXTRACT_TIMEOUT_MS = 8_000;
+const EDGE_MANUAL_REEXTRACT_TIMEOUT_MS = 20_000;
+const LIBRARY_ITEM_REEXTRACT_PATH_RE =
+  /^\/v1\/library\/items\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/reextract\/?$/i;
 
 function inferPreextractedLanguage(blocks: Array<{ plain_text?: string }>, title?: string): string {
   const sample = blocks
@@ -939,6 +960,89 @@ function inferPreextractedLanguage(blocks: Array<{ plain_text?: string }>, title
   const cjkMatches = sample.match(/[\u4e00-\u9fff]/g);
   const cjkCount = cjkMatches ? cjkMatches.length : 0;
   return cjkCount >= Math.max(8, Math.floor(sample.length * 0.12)) ? "zh-Hans" : "en";
+}
+
+function normalizePreextractedTimestamp(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return null;
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) return trimmed;
+  return new Date(parsedMs).toISOString();
+}
+
+function normalizePreextractedBlocks(extracted: WebExtractResponse) {
+  return (Array.isArray(extracted.blocks) ? extracted.blocks : [])
+    .filter((b) => PREEXTRACTED_ALLOWED_BLOCK_TYPES.has(b.block_type))
+    .map((b, idx) => ({
+      locator_id: b.locator_id,
+      position: typeof b.position === "number" ? b.position : idx,
+      block_type: b.block_type,
+      level: b.level ?? null,
+      plain_text: typeof b.plain_text === "string" ? b.plain_text : "",
+      media_ref: b.media_ref ?? b.image_url ?? b.poster ?? null,
+      ...(Array.isArray(b.rich_spans) && b.rich_spans.length > 0 ? { rich_spans: b.rich_spans } : {}),
+      ...(b.media_meta ? { media_meta: b.media_meta } : {}),
+      ...(b.block_type === "video"
+        ? {
+            type: b.type ?? ("video" as const),
+            video_url: b.video_url ?? null,
+            embed_url: b.embed_url ?? null,
+            poster: b.poster ?? b.media_ref ?? b.image_url ?? null,
+            image_url: b.image_url ?? b.poster ?? b.media_ref ?? null,
+            duration_seconds: b.duration_seconds ?? null,
+            provider: b.provider ?? null,
+          }
+        : {}),
+    }));
+}
+
+function hasReadablePreextractedTextBlocks(
+  blocks: Array<{ block_type: string; plain_text: string }>
+): boolean {
+  return blocks.some(
+    (b) =>
+      !PREEXTRACTED_NON_TEXT_BLOCK_TYPES.has(b.block_type) &&
+      /[\p{L}\p{N}]/u.test(b.plain_text || "")
+  );
+}
+
+function buildPreextractedContentPayload(
+  extracted: WebExtractResponse,
+  normalizedBlocks: ReturnType<typeof normalizePreextractedBlocks>,
+  accessState: "public_full" | "paywall_preview" | "partial_extraction" | "fetch_failed",
+  options: { includeCanonicalUrl?: boolean } = {}
+): Record<string, unknown> {
+  const canonicalUrl =
+    options.includeCanonicalUrl && typeof extracted.canonical_url === "string"
+      ? extracted.canonical_url.trim()
+      : "";
+  return {
+    title: extracted.title || null,
+    authors: Array.isArray(extracted.authors) ? extracted.authors : [],
+    published_at: normalizePreextractedTimestamp(extracted.published_at),
+    detected_language: inferPreextractedLanguage(normalizedBlocks, extracted.title),
+    access_state: accessState,
+    fallback_reason:
+      extracted.fallback_reason ||
+      (extracted.paywall_policy === "allowlist_handoff"
+        ? "paywall_allowlist_handoff"
+        : null),
+    word_count: extracted.quality_signals?.word_count ?? null,
+    hero_image_url: extracted.hero_image_url || null,
+    extractor_provider: extracted.extractor_provider || "dom_defuddle",
+    ...(canonicalUrl ? { canonical_url: canonicalUrl } : {}),
+    ...(extracted.content_format ? { content_format: extracted.content_format } : {}),
+    ...(typeof extracted.markdown_body === "string"
+      ? { markdown_body: extracted.markdown_body }
+      : {}),
+    ...(typeof extracted.content_sha256 === "string"
+      ? { content_sha256: extracted.content_sha256 }
+      : {}),
+    ...(extracted.sidecar ? { sidecar: extracted.sidecar } : {}),
+    blocks: normalizedBlocks,
+  };
 }
 
 export async function handleLibraryImportWithEdgeSSOT(
@@ -1086,29 +1190,7 @@ export async function handleLibraryImportWithEdgeSSOT(
           }
         }
 
-        const normalizedBlocks = (Array.isArray(extracted.blocks) ? extracted.blocks : [])
-          .filter((b) => PREEXTRACTED_ALLOWED_BLOCK_TYPES.has(b.block_type))
-          .map((b, idx) => ({
-            locator_id: b.locator_id,
-            position: typeof b.position === "number" ? b.position : idx,
-            block_type: b.block_type,
-            level: b.level ?? null,
-            plain_text: typeof b.plain_text === "string" ? b.plain_text : "",
-            media_ref: b.media_ref ?? b.image_url ?? b.poster ?? null,
-            ...(Array.isArray(b.rich_spans) && b.rich_spans.length > 0 ? { rich_spans: b.rich_spans } : {}),
-            ...(b.media_meta ? { media_meta: b.media_meta } : {}),
-            ...(b.block_type === "video"
-              ? {
-                  type: b.type ?? ("video" as const),
-                  video_url: b.video_url ?? null,
-                  embed_url: b.embed_url ?? null,
-                  poster: b.poster ?? b.media_ref ?? b.image_url ?? null,
-                  image_url: b.image_url ?? b.poster ?? b.media_ref ?? null,
-                  duration_seconds: b.duration_seconds ?? null,
-                  provider: b.provider ?? null,
-                }
-              : {}),
-          }));
+        const normalizedBlocks = normalizePreextractedBlocks(extracted);
 
         const accessState =
           extracted.access_state === "paywall_preview" || extracted.access_state === "paywall_direct"
@@ -1124,30 +1206,11 @@ export async function handleLibraryImportWithEdgeSSOT(
           accessState === "fetch_failed";
 
         if (normalizedBlocks.length > 0 || isTerminalNonFullState) {
-          parsedBody.preextracted_content = {
-            title: extracted.title || null,
-            authors: Array.isArray(extracted.authors) ? extracted.authors : [],
-            published_at: extracted.published_at || null,
-            detected_language: inferPreextractedLanguage(normalizedBlocks, extracted.title),
-            access_state: accessState,
-            fallback_reason:
-              extracted.fallback_reason ||
-              (extracted.paywall_policy === "allowlist_handoff"
-                ? "paywall_allowlist_handoff"
-                : null),
-            word_count: extracted.quality_signals?.word_count ?? null,
-            hero_image_url: extracted.hero_image_url || null,
-            extractor_provider: extracted.extractor_provider || "dom_defuddle",
-            ...(extracted.content_format ? { content_format: extracted.content_format } : {}),
-            ...(typeof extracted.markdown_body === "string"
-              ? { markdown_body: extracted.markdown_body }
-              : {}),
-            ...(typeof extracted.content_sha256 === "string"
-              ? { content_sha256: extracted.content_sha256 }
-              : {}),
-            ...(extracted.sidecar ? { sidecar: extracted.sidecar } : {}),
-            blocks: normalizedBlocks,
-          };
+          parsedBody.preextracted_content = buildPreextractedContentPayload(
+            extracted,
+            normalizedBlocks,
+            accessState
+          );
           attachWorkerSecret = true;
         }
       }
@@ -1169,6 +1232,267 @@ export async function handleLibraryImportWithEdgeSSOT(
       bodyOverride: JSON.stringify(parsedBody),
     })
   );
+}
+
+interface AuthoritativeLibraryItemPayload {
+  id?: string;
+  saved_via?: string;
+  article?: {
+    id?: string;
+    source_type?: string;
+    canonical_url?: string;
+    access_state?: string;
+  };
+}
+
+export async function handleLibraryItemReextract(
+  request: Request,
+  itemId: string,
+  env: Env,
+  ctx?: ExecutionContext,
+  verifiedApiUserId?: string
+): Promise<Response> {
+  const privateHeaders = {
+    "Cache-Control": "private, no-store",
+    Vary: "Authorization",
+  };
+  const hasBearer = /^Bearer\s+[^\s]+$/i.test(request.headers.get("Authorization") || "");
+  if (!verifiedApiUserId && !hasBearer) {
+    return Response.json(
+      { code: "sign_in_required", message: "Authentication is required to re-extract an article." },
+      { status: 401, headers: { ...privateHeaders, "WWW-Authenticate": "Bearer" } }
+    );
+  }
+
+  const workerSecret = getConfiguredWorkerSecret(env);
+  if (!workerSecret) {
+    return Response.json(
+      { code: "reextract_unavailable", message: "Re-extraction service is not configured." },
+      { status: 503, headers: privateHeaders }
+    );
+  }
+
+  // Step A: Authoritative ownership & metadata lookup via Django (never trust client body/url).
+  let itemResp: Response;
+  try {
+    itemResp = await fetchDjangoContainer(
+      env,
+      buildContainerForwardRequest(request, {
+        method: "GET",
+        pathname: `/v1/library/items/${itemId}`,
+        clearSearch: true,
+        verifiedApiUserId,
+        workerSecret,
+      })
+    );
+  } catch (error) {
+    if (isUpstreamTimeoutError(error)) {
+      return Response.json(
+        { code: "upstream_timeout", message: "Backend request timed out. Please try again." },
+        { status: 504, headers: privateHeaders }
+      );
+    }
+    return Response.json(
+      { code: "reextract_failed", message: "Failed to verify library item before re-extraction." },
+      { status: 502, headers: privateHeaders }
+    );
+  }
+
+  if (itemResp.status !== 200) {
+    return itemResp;
+  }
+
+  let itemData: AuthoritativeLibraryItemPayload | null = null;
+  try {
+    const candidate = await itemResp.json();
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      itemData = candidate as AuthoritativeLibraryItemPayload;
+    }
+  } catch {
+    itemData = null;
+  }
+
+  const article = itemData?.article;
+  if (!article || typeof article !== "object") {
+    return Response.json(
+      { code: "reextract_failed", message: "Authoritative library item metadata was malformed." },
+      { status: 502, headers: privateHeaders }
+    );
+  }
+
+  const savedVia = typeof itemData?.saved_via === "string" ? itemData.saved_via.trim().toLowerCase() : "";
+  const sourceType = typeof article.source_type === "string" ? article.source_type.trim().toLowerCase() : "";
+  const existingAccessState =
+    typeof article.access_state === "string" ? article.access_state.trim().toLowerCase() : "";
+  const canonicalUrl =
+    typeof article.canonical_url === "string" ? article.canonical_url.trim() : "";
+
+  let parsedCanonicalUrl: URL | null = null;
+  if (canonicalUrl) {
+    try {
+      parsedCanonicalUrl = new URL(canonicalUrl);
+    } catch {
+      parsedCanonicalUrl = null;
+    }
+  }
+
+  const isEligible =
+    savedVia !== "file_import" &&
+    savedVia !== "authorized_web" &&
+    existingAccessState !== "authorized_full" &&
+    (sourceType === "web" || sourceType === "x_post") &&
+    parsedCanonicalUrl !== null &&
+    (parsedCanonicalUrl.protocol === "http:" || parsedCanonicalUrl.protocol === "https:") &&
+    !isPrivateOrBlockedHost(parsedCanonicalUrl.hostname);
+
+  if (!isEligible || !parsedCanonicalUrl) {
+    return Response.json(
+      {
+        code: "reextract_not_eligible",
+        message: "This library item is not eligible for public web re-extraction.",
+      },
+      { status: 422, headers: privateHeaders }
+    );
+  }
+
+  if (discoverOwnerPaywallHeld(parsedCanonicalUrl.hostname)) {
+    return Response.json(
+      {
+        code: "reextract_withheld",
+        message: "This publication is excluded from public re-extraction.",
+      },
+      { status: 422, headers: privateHeaders }
+    );
+  }
+
+  // Step B: Edge Defuddle/FxTwitter extraction with force_refresh: true (bounded timeout).
+  let extractResp: Response | null = null;
+  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const extractReq = new Request("https://internal.readerpod.local/v1/extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        url: canonicalUrl,
+        force_refresh: true,
+        context: "manual_reextract",
+      }),
+    });
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timeoutHandle = setTimeout(() => resolve(null), EDGE_MANUAL_REEXTRACT_TIMEOUT_MS);
+    });
+    extractResp = await Promise.race<Response | null>([
+      handleWebExtract(extractReq, env, ctx),
+      timeoutPromise,
+    ]);
+  } catch {
+    extractResp = null;
+  } finally {
+    if (timeoutHandle !== undefined) {
+      clearTimeout(timeoutHandle);
+    }
+  }
+
+  if (!extractResp) {
+    return Response.json(
+      { code: "reextract_failed", message: "Article re-extraction timed out or failed." },
+      { status: 502, headers: privateHeaders }
+    );
+  }
+
+  if (extractResp.headers.get("X-Discover-Reading") === "withheld" || extractResp.status === 451) {
+    return Response.json(
+      {
+        code: "reextract_withheld",
+        message: "This article is withheld or excluded from public re-extraction.",
+      },
+      { status: 422, headers: privateHeaders }
+    );
+  }
+
+  if (!extractResp.ok) {
+    return Response.json(
+      { code: "reextract_failed", message: "Upstream article extraction failed." },
+      { status: 502, headers: privateHeaders }
+    );
+  }
+
+  let extracted: WebExtractResponse;
+  try {
+    extracted = (await extractResp.json()) as WebExtractResponse;
+  } catch {
+    return Response.json(
+      { code: "reextract_failed", message: "Upstream article extraction returned invalid JSON." },
+      { status: 502, headers: privateHeaders }
+    );
+  }
+
+  if (
+    extracted.access_state === "paywall_preview" ||
+    extracted.access_state === "paywall_direct" ||
+    extracted.paywall_policy === "allowlist_handoff" ||
+    extracted.paywall_policy === "domain_blocklisted" ||
+    (typeof extracted.canonical_url === "string" &&
+      extracted.canonical_url.trim() !== "" &&
+      discoverOwnerPaywallHeld(extracted.canonical_url))
+  ) {
+    return Response.json(
+      {
+        code: "reextract_withheld",
+        message: "This article is paywalled or restricted and cannot be overwritten via re-extraction.",
+      },
+      { status: 422, headers: privateHeaders }
+    );
+  }
+
+  const normalizedBlocks = normalizePreextractedBlocks(extracted);
+  const hasEmptyMarkdownBody =
+    extracted.content_format === "markdown_v1" &&
+    !(typeof extracted.markdown_body === "string" && extracted.markdown_body.trim().length > 0);
+
+  if (
+    extracted.access_state !== "public_full" ||
+    hasEmptyMarkdownBody ||
+    !hasReadablePreextractedTextBlocks(normalizedBlocks)
+  ) {
+    return Response.json(
+      {
+        code: "reextract_failed",
+        message: "Re-extraction did not produce readable public article content.",
+      },
+      { status: 502, headers: privateHeaders }
+    );
+  }
+
+  const preextractedContent = buildPreextractedContentPayload(
+    extracted,
+    normalizedBlocks,
+    "public_full",
+    { includeCanonicalUrl: true }
+  );
+
+  // Step C: Forward trusted re-extracted payload to Django for atomic R2 + PostgreSQL persistence.
+  try {
+    return await fetchDjangoContainer(
+      env,
+      buildContainerForwardRequest(request, {
+        method: "POST",
+        pathname: `/v1/library/items/${itemId}/reextract`,
+        verifiedApiUserId,
+        workerSecret,
+        attachWorkerSecret: true,
+        bodyOverride: JSON.stringify({ preextracted_content: preextractedContent }),
+      })
+    );
+  } catch (error) {
+    if (isUpstreamTimeoutError(error)) {
+      return Response.json(
+        { code: "upstream_timeout", message: "Backend request timed out. Please try again." },
+        { status: 504, headers: privateHeaders }
+      );
+    }
+    throw error;
+  }
 }
 
 export function checkEdgeRateLimit(
@@ -5961,6 +6285,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       (url.pathname === "/v1/library/imports" || url.pathname === "/v1/library/imports/")
     ) {
       return handleLibraryImportWithEdgeSSOT(request, env, ctx, verifiedApiUserId);
+    }
+    const reextractMatch =
+      request.method === "POST" ? LIBRARY_ITEM_REEXTRACT_PATH_RE.exec(url.pathname) : null;
+    if (reextractMatch) {
+      return handleLibraryItemReextract(request, reextractMatch[1], env, ctx, verifiedApiUserId);
     }
     if (
       request.method === "POST" &&

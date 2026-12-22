@@ -95,7 +95,7 @@ export interface UrlResolverEnv extends PostHogEnv, FirecrawlEnv, CostGuardEnv {
 
 export interface ResolveUrlOptions {
   forceRefresh?: boolean;
-  context?: "discover" | "reader" | "import";
+  context?: "discover" | "reader" | "import" | "manual_reextract";
   /** Additional publisher restrictions for scheduled metadata. Never grants access. */
   allowUrl?: (url: string) => boolean;
   /** Stop at a known stored article before following a new redirect. */

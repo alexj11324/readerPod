@@ -59,6 +59,7 @@ required_prefixes = [
     "/v1/health",
     "/v1/library/imports",
     "/v1/library/items",
+    "/v1/library/items/{item_id}/reextract",
     "/v1/feeds/subscriptions",
     "/v1/discover/",
     "/v1/translations/",
