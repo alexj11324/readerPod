@@ -442,7 +442,7 @@ public struct DiscoverView: View {
 
             // Rows are already bounded to the section's visible card budget. A second lazy layout
             // inside the feed's outer LazyVStack can continuously invalidate placements while scrolling.
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xl) {
                 ForEach(rows) { row in
                     switch row {
                     case .wideFeature(let card, let aspectRatio, let isLeadHero):

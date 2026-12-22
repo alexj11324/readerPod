@@ -187,9 +187,52 @@ public struct DiscoverEditorialCardView: View {
         return false
     }
 
+    private var isGridTile: Bool {
+        if case .gridTile = style { return true }
+        return false
+    }
+
     private var isLeadHero: Bool {
         if case .wideFeature(_, let lead) = style { return lead }
         return false
+    }
+
+    nonisolated static func showsInlineMoreOptionsButton(for style: PresentationStyle) -> Bool {
+        switch style {
+        case .wideFeature, .editorialText:
+            return true
+        case .gridTile:
+            return false
+        }
+    }
+
+    nonisolated static func headlineToMetadataSpacing(for style: PresentationStyle) -> CGFloat {
+        switch style {
+        case .gridTile:
+            return DesignTokens.Spacing.xs
+        case .wideFeature, .editorialText:
+            return DesignTokens.Spacing.sm
+        }
+    }
+
+    static func gridTileAccessibilityActionTitles(
+        for card: DiscoverCardItem,
+        isSaved: Bool,
+        hasLikeAction: Bool
+    ) -> [String] {
+        var titles = [
+            isSaved ? String(localized: "Remove from Queue") : String(localized: "Save to Queue")
+        ]
+        if hasLikeAction {
+            titles.append(String(localized: "Recommend More Like This"))
+        }
+        titles.append(String(localized: "Browse Similar Articles"))
+        titles.append(String(localized: "Hide This Article"))
+        if !card.authors.isEmpty {
+            titles.append(String(localized: "Less from \(card.primaryAuthor)"))
+        }
+        titles.append(String(localized: "Less from \(card.sourceDomain)"))
+        return titles
     }
 
     private var artworkAspectRatio: CGFloat {
@@ -265,8 +308,10 @@ public struct DiscoverEditorialCardView: View {
     public var body: some View {
         if isEditorialText {
             editorialTextCardBody
+        } else if isGridTile {
+            gridTileCardBody
         } else {
-            visualCardBody
+            wideFeatureCardBody
         }
     }
 
@@ -356,68 +401,56 @@ public struct DiscoverEditorialCardView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
-    private var visualCardBody: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+    /// Compact 2-up / 3-up photo grid tile: full card is one tappable button with natural-height
+    /// metadata (~16pt), long-press context menu, and VoiceOver custom actions so publication names
+    /// use full card width and vertical rhythm stays tight on the 4/8pt grid.
+    private var gridTileCardBody: some View {
+        Button(action: onOpen) {
+            VStack(alignment: .leading, spacing: Self.headlineToMetadataSpacing(for: style)) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    artworkView
+                    headlineStack
+                }
+
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        metadataIdentityItems
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if let badge = badgeDescriptor {
+                        badgePill(badge)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(cardAccessibilityLabel)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("discover.card.\(card.id)")
+        .modifier(
+            DiscoverGridTileAccessibilityActionsModifier(
+                card: card,
+                isSaved: isSaved,
+                onSave: onSave,
+                onLike: onLike,
+                onShowSimilar: onShowSimilar,
+                onNotInterested: onNotInterested
+            )
+        )
+        .contextMenu { cardMenuItems }
+    }
+
+    private var wideFeatureCardBody: some View {
+        VStack(alignment: .leading, spacing: Self.headlineToMetadataSpacing(for: style)) {
             // Single merged VoiceOver button covering artwork + headline + summary (no double-focus).
             Button(action: onOpen) {
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-                    Group {
-                        if isLoading {
-                            RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous)
-                                .fill(Color.primary.opacity(0.08))
-                                .aspectRatio(artworkAspectRatio, contentMode: .fit)
-                        } else {
-                            FixedAspectImage(
-                                url: card.coverImageURL.flatMap(URL.init(string:)),
-                                refererURL: ImageRefererPolicy.originReferer(forArticleURLString: card.canonicalURL),
-                                aspectRatio: artworkAspectRatio,
-                                cornerRadius: artworkCornerRadius,
-                                contentMode: .fill,
-                                onFailure: onCoverFailed,
-                                placeholder: {
-                                    DiscoverImageSkeletonView()
-                                },
-                                failure: {
-                                    DiscoverRuntimeCoverFallbackView(
-                                        card: card,
-                                        sourceLabel: compactSourceLabel,
-                                        isWide: isWideFeature
-                                    )
-                                }
-                            )
-                            .id(coverRetryEpoch)
-                        }
-                    }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous)
-                            .strokeBorder(
-                                DesignTokens.Colors.hairlineBorder(for: colorScheme, contrast: colorSchemeContrast),
-                                lineWidth: colorSchemeContrast == .increased
-                                    ? DesignTokens.Border.highContrast
-                                    : DesignTokens.Border.hairline
-                            )
-                    )
-                    .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                        Text(displayedTitle)
-                            .font(isWideFeature ? .title3.weight(.bold) : .subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(3)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if isWideFeature && !displayedSummary.isEmpty {
-                            Text(displayedSummary)
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
+                    artworkView
+                    headlineStack
                 }
                 .contentShape(Rectangle())
             }
@@ -431,49 +464,11 @@ public struct DiscoverEditorialCardView: View {
             // Publication identity, reading time, and >= 44x44pt actions (no negative padding overlap)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 HStack(spacing: DesignTokens.Spacing.xs) {
-                    if isLoading {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.primary.opacity(0.08))
-                            .frame(width: 16, height: 16)
-                    } else {
-                        SourceFaviconView(
-                            domain: card.sourceDomain,
-                            fallbackTitle: compactSourceLabel,
-                            artworkURL: card.publisherIconURL.flatMap(AuthorDirectory.validHTTPURL)
-                                ?? card.publisherLogoURL.flatMap(AuthorDirectory.validHTTPURL),
-                            size: 16,
-                            cornerRadius: 4,
-                            preferSiteIconOnly: false
-                        )
-                        .padding(.trailing, 2)
-                    }
-
-                    Text(compactSourceLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    if card.readingTimeMinutes > 0 {
-                        Text(verbatim: "·")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-
-                        Text("\(card.readingTimeMinutes) min")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                            .fixedSize()
-                    }
+                    metadataIdentityItems
 
                     Spacer(minLength: 2)
 
-                    if isWideFeature {
-                        bookmarkActionButton
-                    }
-
+                    bookmarkActionButton
                     moreOptionsMenuButton
                 }
 
@@ -484,6 +479,108 @@ public struct DiscoverEditorialCardView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+    }
+
+    private var artworkView: some View {
+        Group {
+            if isLoading {
+                RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous)
+                    .fill(Color.primary.opacity(0.08))
+                    .aspectRatio(artworkAspectRatio, contentMode: .fit)
+            } else {
+                FixedAspectImage(
+                    url: card.coverImageURL.flatMap(URL.init(string:)),
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: card.canonicalURL),
+                    aspectRatio: artworkAspectRatio,
+                    cornerRadius: artworkCornerRadius,
+                    contentMode: .fill,
+                    onFailure: onCoverFailed,
+                    placeholder: {
+                        DiscoverImageSkeletonView()
+                    },
+                    failure: {
+                        DiscoverRuntimeCoverFallbackView(
+                            card: card,
+                            sourceLabel: compactSourceLabel,
+                            isWide: isWideFeature
+                        )
+                    }
+                )
+                .id(coverRetryEpoch)
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous)
+                .strokeBorder(
+                    DesignTokens.Colors.hairlineBorder(for: colorScheme, contrast: colorSchemeContrast),
+                    lineWidth: colorSchemeContrast == .increased
+                        ? DesignTokens.Border.highContrast
+                        : DesignTokens.Border.hairline
+                )
+        )
+        .accessibilityHidden(true)
+    }
+
+    private var headlineStack: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            Text(displayedTitle)
+                .font(isWideFeature ? .title3.weight(.bold) : .subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if isWideFeature && !displayedSummary.isEmpty {
+                Text(displayedSummary)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var metadataIdentityItems: some View {
+        if isLoading {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(Color.primary.opacity(0.08))
+                .frame(width: 16, height: 16)
+        } else {
+            SourceFaviconView(
+                domain: card.sourceDomain,
+                fallbackTitle: compactSourceLabel,
+                artworkURL: card.publisherIconURL.flatMap(AuthorDirectory.validHTTPURL)
+                    ?? card.publisherLogoURL.flatMap(AuthorDirectory.validHTTPURL),
+                size: 16,
+                cornerRadius: 4,
+                preferSiteIconOnly: false
+            )
+            .padding(.trailing, 2)
+        }
+
+        Text(compactSourceLabel)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+
+        if card.readingTimeMinutes > 0 {
+            Text(verbatim: "·")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            Text("\(card.readingTimeMinutes) min")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .layoutPriority(1)
+                .fixedSize()
+        }
     }
 
     private var bookmarkActionButton: some View {
@@ -576,6 +673,52 @@ public struct DiscoverEditorialCardView: View {
             }
         } label: {
             Label("Not Interested", systemImage: "hand.thumbsdown")
+        }
+    }
+}
+
+private struct DiscoverGridTileAccessibilityActionsModifier: ViewModifier {
+    let card: DiscoverCardItem
+    let isSaved: Bool
+    let onSave: () -> Void
+    let onLike: (() -> Void)?
+    let onShowSimilar: () -> Void
+    let onNotInterested: (NotInterestedTarget) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityAction(
+                named: isSaved ? String(localized: "Remove from Queue") : String(localized: "Save to Queue"),
+                onSave
+            )
+            .optionalAccessibilityAction(
+                named: String(localized: "Recommend More Like This"),
+                action: onLike
+            )
+            .accessibilityAction(
+                named: String(localized: "Browse Similar Articles"),
+                onShowSimilar
+            )
+            .accessibilityAction(named: String(localized: "Hide This Article")) {
+                onNotInterested(.article(card.id))
+            }
+            .optionalAccessibilityAction(
+                named: String(localized: "Less from \(card.primaryAuthor)"),
+                action: card.authors.isEmpty ? nil : { onNotInterested(.author(card.primaryAuthor)) }
+            )
+            .accessibilityAction(named: String(localized: "Less from \(card.sourceDomain)")) {
+                onNotInterested(.source(card.sourceDomain))
+            }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func optionalAccessibilityAction(named name: String, action: (() -> Void)?) -> some View {
+        if let action {
+            accessibilityAction(named: name, action)
+        } else {
+            self
         }
     }
 }
