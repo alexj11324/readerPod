@@ -192,16 +192,18 @@ def test_co_reader_quota_lock_is_not_held_globally_across_quota_snapshot_query(
         # Prove Alice and Bob can both be inside get_co_reader_quota_snapshot simultaneously
         barrier.wait()
         with sqlite_write_gate:
-            return real_snapshot(user)
+            snap = real_snapshot(user)
+        # Deterministically serialize all post-snapshot SQLite DB access (including prior_messages
+        # SELECT and INSERTs) so SQLite's shared-cache table lock never flakes while still proving
+        # concurrent lock-free quota snapshot execution above.
+        if user.id == bob.id:
+            alice_finished.wait(timeout=3.0)
+        return snap
 
     monkeypatch.setattr(ai_service, "get_co_reader_quota_snapshot", concurrent_snapshot)
 
     class _StubLLM:
         def generate(self, ctx: LLMRequestContext) -> LLMGenerationResult:
-            # Deterministically serialize only the post-quota SQLite INSERT phase so SQLite's
-            # single-writer lock never flakes while still proving concurrent quota checks above.
-            if ctx.user_id == str(bob.id):
-                alice_finished.wait(timeout=3.0)
             return LLMGenerationResult(
                 answer_sections=[
                     {

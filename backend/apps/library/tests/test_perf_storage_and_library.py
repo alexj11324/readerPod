@@ -527,22 +527,23 @@ def test_list_library_items_pushes_max_minutes_tag_and_q_into_sql_with_limit(
 
 
 @pytest.mark.django_db
-def test_get_article_content_skips_transcript_query_and_defers_content_json_for_public_web(
+def test_get_article_content_defers_content_json_and_preserves_public_web_transcripts(
     perf_client, perf_user
 ):
     web_article = CanonicalArticle.objects.create(
         source_type=CanonicalArticle.SourceType.WEB,
-        canonical_url="https://example.org/public-web-no-transcript",
+        canonical_url="https://example.org/public-web-content-defer",
         url_hash=uuid.uuid4().hex,
         visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
         source_domain="example.org",
         title="Public Web Essay",
         detected_language="en",
+        duration_seconds=None,
         access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
     )
     article_content_repo.write_article_content(
         web_article,
-        markdown_body="# Public Web Essay\n\nNo audio transcript query needed.",
+        markdown_body="# Public Web Essay\n\nDeferred content_json on markdown read.",
     )
     web_item = LibraryItem.objects.create(user=perf_user, article=web_article)
 
@@ -550,10 +551,33 @@ def test_get_article_content_skips_transcript_query_and_defers_content_json_for_
         res = perf_client.get(f"/library/items/{web_item.id}/content", headers=_auth_headers())
     assert res.status_code == 200
     assert res.json()["transcript"] is None
-    assert all("transcript_document" not in q["sql"].lower() for q in web_queries)
     assert all("content_json" not in q["sql"] for q in web_queries)
 
-    # Podcast articles still query and return TranscriptDocument
+    # A public WEB article with duration_seconds=None that received a persisted TranscriptDocument
+    # (e.g. via POST /v1/audio/transcribe) MUST still return its transcript accurately.
+    web_segs = build_transcript_segments(
+        [{"start_ms": 0, "end_ms": 2500, "speaker": "Author", "text": "Embedded web audio note."}]
+    )
+    web_trn_key = f"public-transcripts/{web_article.id}/v1.json"
+    content_store.put_json(web_trn_key, {"segments": [s.to_dict() for s in web_segs]})
+    TranscriptDocument.objects.create(
+        article=web_article,
+        audio_language="en",
+        transcript_language="en",
+        source_kind=TranscriptDocument.SourceKind.STT,
+        r2_transcript_key=web_trn_key,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+    )
+    with CaptureQueriesContext(connection) as web_trn_queries:
+        res_with_trn = perf_client.get(
+            f"/library/items/{web_item.id}/content", headers=_auth_headers()
+        )
+    assert res_with_trn.status_code == 200
+    assert res_with_trn.json()["transcript"] is not None
+    assert res_with_trn.json()["transcript"]["segments"][0]["text"] == "Embedded web audio note."
+    assert all("content_json" not in q["sql"] for q in web_trn_queries)
+
+    # Podcast articles also query and return TranscriptDocument
     pod_article = CanonicalArticle.objects.create(
         source_type=CanonicalArticle.SourceType.PODCAST,
         canonical_url="https://podcast.example.org/ep-1",

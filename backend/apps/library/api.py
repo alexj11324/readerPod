@@ -1370,17 +1370,10 @@ def _build_article_content_payload(
     ]
 
     transcript_payload: TranscriptPayloadSchema | None = None
-    should_query_transcript = not (
-        article.source_type == CanonicalArticle.SourceType.WEB
-        and article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
-        and article.duration_seconds is None
-    )
     transcript_doc = (
         TranscriptDocument.objects.filter(article=article)
         .order_by("-created_at")
         .first()
-        if should_query_transcript
-        else None
     )
     if transcript_doc is not None:
         try:

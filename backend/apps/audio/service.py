@@ -585,10 +585,12 @@ def _collect_article_block_locators(article: CanonicalArticle, user: UserProfile
         return valid
 
     prefer_md = bool(getattr(settings, "CONTENT_READ_PREFER_MARKDOWN", True))
+    md_key = getattr(article, "r2_markdown_key", "") or ""
     sidecar_key = getattr(article, "r2_sidecar_key", "") or ""
     if (
         prefer_md
         and getattr(article, "content_format", None) == CONTENT_FORMAT_MARKDOWN_V1
+        and md_key
         and sidecar_key
     ):
         sidecar = content_store.get_json(sidecar_key)
