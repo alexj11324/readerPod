@@ -175,6 +175,7 @@ def _upsert_public_catalog_item(
     fill_missing_metadata: bool = True,
     initial_rights_basis: str = "",
     initial_triage: str = CatalogItem.TriageAction.PASS,
+    existing_article: CanonicalArticle | None = None,
 ) -> CatalogItem:
     """Create or update a Zone A public CanonicalArticle + CatalogItem with SSRF & dedup guards.
 
@@ -194,21 +195,24 @@ def _upsert_public_catalog_item(
     clean_summary = re.sub(r"\s+", " ", clean_summary).strip()[:320]
 
     with transaction.atomic():
-        article, _ = CanonicalArticle.objects.get_or_create(
-            url_hash=url_hash,
-            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-            defaults={
-                "source_type": detect_source_type(canonical_url),
-                "canonical_url": canonical_url,
-                "source_domain": domain,
-                "title": title.strip()[:500],
-                "authors": [a["name"] for a in norm_authors],
-                "published_at": published_at,
-                "detected_language": detected_language or "en",
-                "access_state": article_access_state,
-                "word_count": word_count,
-            },
-        )
+        if existing_article is not None:
+            article = existing_article
+        else:
+            article, _ = CanonicalArticle.objects.get_or_create(
+                url_hash=url_hash,
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                defaults={
+                    "source_type": detect_source_type(canonical_url),
+                    "canonical_url": canonical_url,
+                    "source_domain": domain,
+                    "title": title.strip()[:500],
+                    "authors": [a["name"] for a in norm_authors],
+                    "published_at": published_at,
+                    "detected_language": detected_language or "en",
+                    "access_state": article_access_state,
+                    "word_count": word_count,
+                },
+            )
         metadata_recoverable_states = {
             CanonicalArticle.AccessState.FETCH_FAILED,
             CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
@@ -473,28 +477,45 @@ def _recompute_platform_engagement(
 ) -> None:
     """Recompute time-decayed Zone A engagement aggregates excluding anomaly-flagged bursts."""
     ts = now or timezone.now()
-    windows = [
-        (PlatformEngagementSignal.WindowBucket.HOURS_24, timedelta(hours=24), 12.0),
-        (PlatformEngagementSignal.WindowBucket.DAYS_7, timedelta(days=7), 72.0),
-    ]
-    for bucket, delta, half_life_hours in windows:
-        cutoff = ts - delta
-        signals = list(
-            _qualified_signals().filter(catalog_item=catalog_item, created_at__gt=cutoff, created_at__lte=ts)
-        )
-        counts: dict[str, set[UUID]] = {et: set() for et in EVENT_WEIGHTS}
-        unique_users: set[UUID] = set()
-        decayed_score = 0.0
+    cutoff_24h = ts - timedelta(hours=24)
+    cutoff_7d = ts - timedelta(days=7)
 
-        for sig in signals:
-            unique_users.add(sig.user_id)
-            if sig.event_type in counts:
-                counts[sig.event_type].add(sig.user_id)
-            weight = EVENT_WEIGHTS.get(sig.event_type, 1.0)
-            age_hours = max(0.0, (ts - sig.created_at).total_seconds() / 3600.0)
-            decay = math.exp(-math.log(2.0) * age_hours / half_life_hours)
-            decayed_score += weight * decay
+    # Fetch the 7d window once as lightweight tuples; every 24h signal is a strict subset.
+    signal_rows = list(
+        _qualified_signals()
+        .filter(catalog_item=catalog_item, created_at__gt=cutoff_7d, created_at__lte=ts)
+        .values_list("user_id", "event_type", "created_at")
+    )
 
+    counts_24h: dict[str, set[UUID]] = {et: set() for et in EVENT_WEIGHTS}
+    users_24h: set[UUID] = set()
+    decayed_24h = 0.0
+
+    counts_7d: dict[str, set[UUID]] = {et: set() for et in EVENT_WEIGHTS}
+    users_7d: set[UUID] = set()
+    decayed_7d = 0.0
+
+    ln2 = math.log(2.0)
+    for user_id, event_type, created_at in signal_rows:
+        weight = EVENT_WEIGHTS.get(event_type, 1.0)
+        age_hours = max(0.0, (ts - created_at).total_seconds() / 3600.0)
+
+        users_7d.add(user_id)
+        if event_type in counts_7d:
+            counts_7d[event_type].add(user_id)
+        decayed_7d += weight * math.exp(-ln2 * age_hours / 72.0)
+
+        if created_at > cutoff_24h:
+            users_24h.add(user_id)
+            if event_type in counts_24h:
+                counts_24h[event_type].add(user_id)
+            decayed_24h += weight * math.exp(-ln2 * age_hours / 12.0)
+
+    bucket_aggregates = (
+        (PlatformEngagementSignal.WindowBucket.HOURS_24, counts_24h, users_24h, decayed_24h),
+        (PlatformEngagementSignal.WindowBucket.DAYS_7, counts_7d, users_7d, decayed_7d),
+    )
+    for bucket, counts, unique_users, decayed_score in bucket_aggregates:
         PlatformEngagementSignal.objects.update_or_create(
             catalog_item=catalog_item,
             window_bucket=bucket,
@@ -551,7 +572,9 @@ def record_published_reading_event(
     if session_id is not None:
         lock_change_stream(user)
     try:
-        item = _active_discover_base_qs().select_for_update(of=("self", "article")).get(
+        # Lock only CatalogItem (never library_canonical_article) so popular
+        # articles do not contend with catalog sync, extraction or library saves.
+        item = _active_discover_base_qs().select_for_update(of=("self",)).get(
             url_hash=digest, article__url_hash=digest,
             article__access_state__in=[
                 CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.METADATA_ONLY,
@@ -567,7 +590,7 @@ def record_published_reading_event(
         return False
     accepted = _record_engagement_event(
         user=user, catalog_item_id=item.id, event_type=event_type, dwell_seconds=dwell_seconds,
-        published_body_verified=True,
+        published_body_verified=True, catalog_item=item,
     )
     if not accepted or session_id is None or occurred_at is None:
         return accepted
@@ -606,6 +629,7 @@ def _record_engagement_event(
     dwell_seconds: int | None = None,
     now: datetime | None = None,
     min_unique_users: int = MIN_TRENDING_UNIQUE_USERS,
+    catalog_item: CatalogItem | None = None,
 ) -> bool:
     """Only the internal, paired Worker receipt may certify a metadata-only row."""
     ts = now or timezone.now()
@@ -622,14 +646,17 @@ def _record_engagement_event(
     ):
         return False
 
-    try:
-        item = CatalogItem.objects.select_related("article").get(
-            id=catalog_item_id,
-            is_dead_link=False,
-            is_suppressed=False,
-        )
-    except CatalogItem.DoesNotExist:
-        return False
+    if catalog_item is not None:
+        item = catalog_item
+    else:
+        try:
+            item = CatalogItem.objects.select_related("article").get(
+                id=catalog_item_id,
+                is_dead_link=False,
+                is_suppressed=False,
+            )
+        except CatalogItem.DoesNotExist:
+            return False
 
     allowed_access_states = {
         CanonicalArticle.AccessState.PUBLIC_FULL,
@@ -2538,17 +2565,19 @@ def get_related_catalog_items(
     if user is not None:
         # An explicit completion can arrive without a ranking event. Apply the
         # same per-account exclusion before either bounded recall as on Home.
-        base_qs = base_qs.exclude(article_id__in=_completion_keys(user))
+        base_qs = _exclude_completed_for_user(base_qs, user)
         # Keep this as a SQL anti-join, not an unbounded list of every past
         # tap, save or reaction. A history reset leaves Library state intact.
         pref = UserPreference.objects.filter(user=user).first()
         if pref is None or pref.personalization_enabled:
             reads = _reader_signals(user).filter(
-                event_type__in=_READ_EVENTS, catalog_item__content_kind__in=_WRITTEN_CONTENT,
+                event_type__in=_READ_EVENTS,
+                catalog_item_id=OuterRef("pk"),
+                catalog_item__content_kind__in=_WRITTEN_CONTENT,
             )
             if pref is not None and pref.last_reset_at is not None:
                 reads = reads.filter(created_at__gt=pref.last_reset_at)
-            base_qs = base_qs.exclude(pk__in=reads.values("catalog_item_id"))
+            base_qs = base_qs.filter(~Exists(reads))
 
     persisted_related = {
         rel.target_item_id: rel

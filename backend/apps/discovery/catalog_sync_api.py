@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import logging
 import re
@@ -591,14 +592,23 @@ def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
     return DiscoverySource.SourceKind.RSS
 
 
-def _polling_sources(*, lifecycle_only: bool = False, acquisition: bool = False) -> Iterator[DiscoverySource]:
+def _polling_sources(
+    *,
+    lifecycle_only: bool = False,
+    acquisition: bool = False,
+    source_kind: str | None = None,
+) -> Iterator[DiscoverySource]:
     """An HTTP identifier is not sufficient evidence of a publisher feed."""
     rows = discover_polling_source_rows().order_by("feed_url", "created_at")
+    if source_kind:
+        rows = rows.filter(source_kind=source_kind)
     if lifecycle_only:
         rows = rows.only("feed_url", "is_active", "is_withdrawn")
     elif acquisition:
-        rows = rows.only("feed_url", "is_active", "is_withdrawn", "discovery_method", "site_domain",
-                         "source_category", "source_kind", "name", "daily_candidate_budget")
+        rows = rows.only(
+            "feed_url", "is_active", "is_withdrawn", "discovery_method", "site_domain",
+            "source_category", "source_kind", "name", "daily_candidate_budget",
+        )
     for row in rows:
         # Include real paused and withdrawn feeds to veto embedded defaults.
         if feed_identity_key(row.feed_url):
@@ -611,8 +621,13 @@ def _polling_sources(*, lifecycle_only: bool = False, acquisition: bool = False)
     response={200: DiscoverCatalogSourceDirectoryResponseSchema, 503: ErrorResponseSchema},
     operation_id="getDiscoverCatalogSourceDirectory",
 )
-def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquisition"] | None = None):
+def get_discover_catalog_source_directory(
+    request: Any,
+    purpose: Literal["acquisition"] | None = None,
+    source_kind: str | None = None,
+):
     """Expose PostgreSQL's operator-controlled source directory as the Edge polling projection."""
+    normalized_source_kind = (source_kind or "").strip() or None
     operating_policy_schema: DiscoverOperatingPolicySchema | None = None
     if purpose != "acquisition":
         try:
@@ -627,7 +642,10 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
             )
     grouped_sources: dict[str, list[DiscoverySource]] = {}
     source_domains: set[str] = set()
-    for row in _polling_sources(acquisition=purpose == "acquisition"):
+    for row in _polling_sources(
+        acquisition=purpose == "acquisition",
+        source_kind=normalized_source_kind,
+    ):
         grouped_sources.setdefault(row.feed_url, []).append(row)
         norm_domain = normalize_domain(row.site_domain)
         if norm_domain:
@@ -644,16 +662,6 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
             ),
         )
 
-    source_hosts = source_domains | {f"www.{domain}" for domain in source_domains}
-    substack_identity_filter = Q(platform="substack") & (
-        Q(_domain_lower__in=source_hosts)
-        | (
-            Q(feed_url__icontains="/feed")
-            & ~Q(feed_url__icontains=".substack.com/")
-            & ~Q(feed_url__icontains="//substack.com/")
-        )
-    )
-
     authors_by_domain_feed: dict[str, dict[str, tuple[UUID, str] | None]] = {}
 
     def remember_author_feed(author_id: UUID, display_name: str, domain: str, feed_url: str) -> None:
@@ -665,18 +673,20 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
                 # A colliding exact claim is not a verified default byline.
                 claims[feed_key] = None
 
-    if purpose == "acquisition":
+    if normalized_source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
+        # Podcast charts are never Substack feeds and do not use author byline hydration.
+        feed_only: set[str] = set()
+    elif purpose == "acquisition":
         # Body verification does not use authorship, titles or topics to grant
-        # admission. Retain the positive platform veto, without rebuilding all
-        # author identities, exact byline claims and source-topic payloads.
+        # admission. Retain the positive platform veto via the indexed platform
+        # column without AuthorProfile queries or LOWER(...)/ILIKE scans.
         feed_only = substack_identity_domains(
-            AuthorIdentity.objects.annotate(_domain_lower=Lower("domain"))
-            .filter(substack_identity_filter)
-            .values_list("domain", "feed_url")
+            AuthorIdentity.objects.filter(platform="substack").values_list("domain", "feed_url")
         )
     else:
         # Bound author/identity hydration to actual polling source domains instead of
         # loading every AuthorProfile and AuthorIdentity row in PostgreSQL.
+        source_hosts = source_domains | {f"www.{domain}" for domain in source_domains}
         authors_by_id: dict[UUID, tuple[str, str]] = {}
         for author_id, display_name, primary_domain, feed_url in (
             AuthorProfile.objects.annotate(_primary_domain_lower=Lower("primary_domain"))
@@ -688,12 +698,11 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
                 authors_by_id[author_id] = (display_name, domain)
                 if feed_url:
                     remember_author_feed(author_id, display_name, domain, feed_url)
-        alias_filter = substack_identity_filter
+        alias_filter = Q(platform="substack")
         if authors_by_id:
             alias_filter = alias_filter | (Q(author_id__in=authors_by_id.keys()) & ~Q(feed_url=""))
         aliases = (
-            AuthorIdentity.objects.annotate(_domain_lower=Lower("domain"))
-            .filter(alias_filter)
+            AuthorIdentity.objects.filter(alias_filter)
             .values_list("author_id", "feed_url", "platform", "domain")
         )
         substack_rows: list[tuple[str, str]] = []
@@ -1064,7 +1073,12 @@ def _refresh_existing_topics(
             return False
         _add_missing_assessment(existing, item)
         return existing
-    existing = CatalogItem.objects.select_for_update().filter(url_hash=url_hash).first()
+    existing = (
+        CatalogItem.objects.select_related("article", "source")
+        .select_for_update(of=("self",))
+        .filter(url_hash=url_hash)
+        .first()
+    )
     if existing is None:
         return None
     if (
@@ -1083,6 +1097,44 @@ def _refresh_existing_topics(
         if topics:
             CatalogItem.objects.filter(pk=existing.pk).update(topics=topics)
     return existing
+
+
+_ALLOWED_SYNC_ARTICLE_ACCESS_STATES = frozenset(
+    {
+        CanonicalArticle.AccessState.PUBLIC_FULL,
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        CanonicalArticle.AccessState.METADATA_ONLY,
+    }
+)
+
+_SYNC_TRACKED_CATALOG_FIELDS = (
+    "title",
+    "summary",
+    "source_name",
+    "source_domain",
+    "cover_image_url",
+    "authors",
+    "detected_language",
+    "published_at",
+    "topics",
+    "reading_time_minutes",
+    "discovered_at",
+    "external_guid",
+    "duration_seconds",
+    "audio_enclosure_url",
+    "quality_score",
+    "quality_score_source",
+    "triage_action",
+    "ranking_features",
+)
+
+_SYNC_MUTABLE_CATALOG_FIELDS = frozenset({"authors", "topics", "ranking_features"})
+
+
+def _catalog_field_changed(before: Any, after: Any) -> bool:
+    if isinstance(before, datetime) and isinstance(after, datetime):
+        return _aware_datetime(before) != _aware_datetime(after)
+    return before != after
 
 
 @router.post(
@@ -1185,7 +1237,43 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     now = timezone.now()
     facet_ids: list[UUID] = []
     decision_rows: list[ArticleDecision] = []
-    for item_payload in payload.items:
+
+    # Hoist the inactive/withdrawn alias query outside the per-item loop so
+    # manual_refresh executes at most once per batch instead of once per item.
+    blocked_alias_keys: set[str] | None = None
+
+    # Bulk pre-fetch existing CatalogItem (+ CanonicalArticle via select_related)
+    # and missing CanonicalArticle rows for the whole batch before iterating.
+    item_canonical_by_idx: dict[int, tuple[str, str]] = {}
+    prefetched_items_by_hash: dict[str, CatalogItem] = {}
+    prefetched_articles_by_hash: dict[str, CanonicalArticle] = {}
+    if payload.items and not reading_refresh:
+        batch_url_hashes: list[str] = []
+        for idx, item_payload in enumerate(payload.items):
+            try:
+                safe_url = assert_safe_public_url(item_payload.canonical_url)
+                canonical_url, url_hash = canonicalize_url(safe_url)
+            except Exception:
+                continue
+            item_canonical_by_idx[idx] = (canonical_url, url_hash)
+            batch_url_hashes.append(url_hash)
+        unique_url_hashes = list(dict.fromkeys(batch_url_hashes))
+        if unique_url_hashes:
+            prefetched_items_by_hash = {
+                row.url_hash: row
+                for row in CatalogItem.objects.select_related("article").filter(url_hash__in=unique_url_hashes)
+            }
+            missing_item_hashes = [h for h in unique_url_hashes if h not in prefetched_items_by_hash]
+            if missing_item_hashes:
+                prefetched_articles_by_hash = {
+                    art.url_hash: art
+                    for art in CanonicalArticle.objects.filter(
+                        url_hash__in=missing_item_hashes,
+                        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                    )
+                }
+
+    for idx, item_payload in enumerate(payload.items):
         try:
             with transaction.atomic():
                 declared_source = source_by_slug.get(item_payload.source_slug)
@@ -1199,12 +1287,18 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         source_kind=DiscoverySource.SourceKind.EDITORIAL_SEED,
                     ).exclude(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD).first()
                     exact_key = directory_feed_key(exact)
-                    has_blocked_alias = bool(declared_source and exact_key) and any(
-                        directory_feed_key(alias_url) == exact_key
-                        for alias_url in discover_polling_source_rows()
-                        .filter(Q(is_active=False) | Q(is_withdrawn=True))
-                        .values_list("feed_url", flat=True)
-                    )
+                    if declared_source and exact_key:
+                        if blocked_alias_keys is None:
+                            blocked_alias_keys = {
+                                key
+                                for alias_url in discover_polling_source_rows()
+                                .filter(Q(is_active=False) | Q(is_withdrawn=True))
+                                .values_list("feed_url", flat=True)
+                                if (key := directory_feed_key(alias_url))
+                            }
+                        has_blocked_alias = exact_key in blocked_alias_keys
+                    else:
+                        has_blocked_alias = False
                     if (
                         not declared_source
                         or not feed_identity_key(exact)
@@ -1237,35 +1331,66 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         else:
                             blocked += 1
                         continue
-                catalog_item = _upsert_public_catalog_item(
-                    raw_url=item_payload.canonical_url,
-                    title=item_payload.title,
-                    summary=item_payload.summary,
-                    authors=[item_payload.author_name] if item_payload.author_name else [],
-                    source=source_by_slug.get(item_payload.source_slug),
-                    source_name=item_payload.source_name,
-                    topics=item_payload.topics,
-                    detected_language=item_payload.detected_language,
-                    published_at=item_payload.published_at,
-                    word_count=item_payload.word_count,
-                    cover_image_url=item_payload.cover_image_url,
-                    quality_score=None,
-                    content_kind=item_payload.content_kind
-                    if item_payload.content_kind in CatalogItem.ContentKind.values
-                    else CatalogItem.ContentKind.ARTICLE,
-                    audio_enclosure_url=item_payload.audio_enclosure_url,
-                    article_access_state="metadata_only",
-                    # Existing fields belong to the locked, ordered projection below.
-                    fill_missing_metadata=False,
-                    initial_rights_basis="edge_discover_metadata_only",
-                )
-                catalog_item = CatalogItem.objects.select_for_update().get(pk=catalog_item.pk)
+                canonical_info = item_canonical_by_idx.get(idx)
+                url_hash = canonical_info[1] if canonical_info is not None else None
+                prefetched_item = prefetched_items_by_hash.get(url_hash) if url_hash else None
+                catalog_item: CatalogItem | None = None
+                if prefetched_item is not None:
+                    locked_item = (
+                        CatalogItem.objects.select_related("article")
+                        .select_for_update(of=("self",))
+                        .filter(pk=prefetched_item.pk)
+                        .first()
+                    )
+                    if (
+                        locked_item is not None
+                        and locked_item.article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+                        and locked_item.article.access_state in _ALLOWED_SYNC_ARTICLE_ACCESS_STATES
+                    ):
+                        catalog_item = locked_item
+                if catalog_item is None:
+                    created_or_found = _upsert_public_catalog_item(
+                        raw_url=item_payload.canonical_url,
+                        title=item_payload.title,
+                        summary=item_payload.summary,
+                        authors=[item_payload.author_name] if item_payload.author_name else [],
+                        source=source_by_slug.get(item_payload.source_slug),
+                        source_name=item_payload.source_name,
+                        topics=item_payload.topics,
+                        detected_language=item_payload.detected_language,
+                        published_at=item_payload.published_at,
+                        word_count=item_payload.word_count,
+                        cover_image_url=item_payload.cover_image_url,
+                        quality_score=None,
+                        content_kind=item_payload.content_kind
+                        if item_payload.content_kind in CatalogItem.ContentKind.values
+                        else CatalogItem.ContentKind.ARTICLE,
+                        audio_enclosure_url=item_payload.audio_enclosure_url,
+                        article_access_state="metadata_only",
+                        # Existing fields belong to the locked, ordered projection below.
+                        fill_missing_metadata=False,
+                        initial_rights_basis="edge_discover_metadata_only",
+                        existing_article=prefetched_articles_by_hash.get(url_hash) if url_hash else None,
+                    )
+                    catalog_item = (
+                        CatalogItem.objects.select_related("article")
+                        .select_for_update(of=("self",))
+                        .get(pk=created_or_found.pk)
+                    )
                 declared = source_by_slug.get(item_payload.source_slug)
                 if catalog_item.source_id and (declared is None or declared.pk != catalog_item.source_id):
                     # A second source at the same URL does not own the original grant.
                     transaction.set_rollback(True)
                     blocked += 1
                     continue
+                original_values = {
+                    field: (
+                        copy.deepcopy(getattr(catalog_item, field))
+                        if field in _SYNC_MUTABLE_CATALOG_FIELDS
+                        else getattr(catalog_item, field)
+                    )
+                    for field in _SYNC_TRACKED_CATALOG_FIELDS
+                }
                 stored_metadata_version = _stored_edge_metadata_version(catalog_item)
                 stored_metadata_completion_version = _stored_edge_metadata_completion_version(catalog_item)
                 incoming_metadata_version = (
@@ -1359,13 +1484,19 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         if item_payload.published_at is not None:
                             catalog_item.published_at = item_payload.published_at
                     if not stale_projection_replay:
-                        if item_payload.word_count > 0:
+                        if (
+                            item_payload.word_count > 0
+                            and catalog_item.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+                            and catalog_item.article.word_count == 0
+                        ):
                             # Extraction owns known counts. Metadata may only fill a still-unknown count.
-                            CanonicalArticle.objects.filter(
+                            updated_article_rows = CanonicalArticle.objects.filter(
                                 pk=catalog_item.article_id,
                                 access_state=CanonicalArticle.AccessState.METADATA_ONLY,
                                 word_count=0,
                             ).update(word_count=item_payload.word_count)
+                            if updated_article_rows:
+                                catalog_item.article.word_count = item_payload.word_count
                         catalog_item.topics = item_payload.topics
                         if item_payload.reading_time_minutes:
                             catalog_item.reading_time_minutes = item_payload.reading_time_minutes
@@ -1430,7 +1561,14 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                         incoming_triage_action, suppression_reactivation_blocked,
                     )
                 catalog_item.ranking_features = ranking_features
-                catalog_item.save()
+                changed_fields = [
+                    field
+                    for field in _SYNC_TRACKED_CATALOG_FIELDS
+                    if _catalog_field_changed(original_values[field], getattr(catalog_item, field))
+                ]
+                if changed_fields:
+                    catalog_item.save(update_fields=[*changed_fields, "updated_at"])
+            prefetched_items_by_hash[catalog_item.url_hash] = catalog_item
             facet_ids.append(catalog_item.pk)
             if can_apply_jev:
                 decision = _build_edge_article_decision(catalog_item, item_payload)
