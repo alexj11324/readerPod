@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0.0",
+  "policy": "Strictly monotonic ratchet: current findings per (rule, file) must NEVER exceed this baseline. Burn counts down to 0 across Waves 1-4; never raise counts.",
+  "totals": {
+    "direct_boto3_client": 3,
+    "io_inside_atomic_tx": 12,
+    "loop_save_or_create": 27,
+    "undeferred_content_json": 35,
+    "worker_hardcoded_primary_container": 13
+  },
+  "total_debt": 90,
+  "counts": {
+    "direct_boto3_client": {
+      "backend/apps/audio/service.py": 1,
+      "backend/apps/extended/service.py": 1,
+      "backend/apps/sync/service.py": 1
+    },
+    "io_inside_atomic_tx": {
+      "backend/apps/extended/service.py": 5,
+      "backend/apps/library/api.py": 2,
+      "backend/apps/library/import_processing.py": 2,
+      "backend/apps/library/management/commands/publish_article_correction.py": 2,
+      "backend/apps/sync/service.py": 1
+    },
+    "loop_save_or_create": {
+      "backend/apps/audio/api.py": 1,
+      "backend/apps/audio/service.py": 3,
+      "backend/apps/discovery/author_api.py": 1,
+      "backend/apps/discovery/catalog_sync_api.py": 3,
+      "backend/apps/discovery/operating_policy.py": 3,
+      "backend/apps/discovery/registry.py": 2,
+      "backend/apps/discovery/service.py": 3,
+      "backend/apps/discovery/supply.py": 4,
+      "backend/apps/extended/service.py": 1,
+      "backend/apps/library/api.py": 4,
+      "backend/apps/sync/service.py": 1,
+      "backend/apps/translation/service.py": 1
+    },
+    "undeferred_content_json": {
+      "backend/apps/ai_companion/service.py": 2,
+      "backend/apps/audio/api.py": 3,
+      "backend/apps/audio/service.py": 4,
+      "backend/apps/discovery/registry.py": 1,
+      "backend/apps/discovery/service.py": 3,
+      "backend/apps/extended/service.py": 2,
+      "backend/apps/ingestion/internal_api.py": 1,
+      "backend/apps/library/api.py": 8,
+      "backend/apps/library/import_processing.py": 1,
+      "backend/apps/library/management/commands/migrate_content_markdown.py": 2,
+      "backend/apps/sync/service.py": 7,
+      "backend/apps/translation/service.py": 1
+    },
+    "worker_hardcoded_primary_container": {
+      "infra/workers/author-cold-start.ts": 1,
+      "infra/workers/directory-sync.ts": 1,
+      "infra/workers/discover-catalog-sync.ts": 4,
+      "infra/workers/editorial-backfill.ts": 1,
+      "infra/workers/index.ts": 3,
+      "infra/workers/publisher-brand.ts": 1,
+      "infra/workers/reading-catalog.ts": 1,
+      "infra/workflows/rss-ingestion.ts": 1
+    }
+  }
+}
