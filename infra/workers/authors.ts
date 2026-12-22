@@ -11421,7 +11421,7 @@ export async function enrichAuthorAndPersist(
     capturePostHogEvent(
       env,
       "author_discovery_failed",
-      { domain, article_url: safeArticleUrl, author_hint: rawAuthor || null },
+      { domain, has_article_url: Boolean(safeArticleUrl), author_hint: rawAuthor || null },
       ctx
     );
   }
