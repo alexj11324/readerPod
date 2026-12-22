@@ -1959,7 +1959,10 @@ interface ClerkJwkRecord {
 }
 
 const CLERK_JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
-const clerkJwksCache = new Map<string, { keys: ClerkJwkRecord[]; fetchedAt: number; missRefreshed?: boolean }>();
+const clerkJwksCache = new Map<
+  string,
+  { keys: ClerkJwkRecord[]; fetchedAt: number; missRefreshed?: boolean; importedKeys: Map<string, CryptoKey> }
+>();
 let clerkJwtVerifierOverride: ClerkJwtVerifierHook | null = null;
 
 export function setClerkJwtVerifierForTests(verifier: ClerkJwtVerifierHook | null): void {
@@ -2042,7 +2045,12 @@ async function fetchClerkJwksKeys(
       );
     });
     if (rsaKeys.length > 0) {
-      clerkJwksCache.set(jwksUrl, { keys: rsaKeys, fetchedAt: now, missRefreshed: bypassCache });
+      clerkJwksCache.set(jwksUrl, {
+        keys: rsaKeys,
+        fetchedAt: now,
+        missRefreshed: bypassCache,
+        importedKeys: new Map<string, CryptoKey>(),
+      });
     }
     return { keys: rsaKeys, fromCache: false, missRefreshed: bypassCache };
   } catch {
@@ -2143,15 +2151,21 @@ export async function verifyClerkJWT(
   }
 
   const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const jwksCacheEntry = clerkJwksCache.get(jwksUrl);
   for (const jwk of candidateKeys.slice(0, 10)) {
     try {
-      const cryptoKey = await crypto.subtle.importKey(
-        "jwk",
-        { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256", ext: true },
-        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-        false,
-        ["verify"]
-      );
+      const keyCacheId = `${jwk.kid ?? ""}|${jwk.n ?? ""}|${jwk.e ?? ""}`;
+      let cryptoKey = jwksCacheEntry?.importedKeys.get(keyCacheId);
+      if (!cryptoKey) {
+        cryptoKey = await crypto.subtle.importKey(
+          "jwk",
+          { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256", ext: true },
+          { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+          false,
+          ["verify"]
+        );
+        jwksCacheEntry?.importedKeys.set(keyCacheId, cryptoKey);
+      }
       const valid = await crypto.subtle.verify(
         "RSASSA-PKCS1-v1_5",
         cryptoKey,

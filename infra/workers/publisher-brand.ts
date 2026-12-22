@@ -2902,7 +2902,56 @@ export async function handlePublisherAssetServe(
     );
   }
 
-  const obj = await bucket.get(publisherBrandAssetR2Key(decodedKey));
+  const r2Key = publisherBrandAssetR2Key(decodedKey);
+  const etag = `"${decodedKey}"`;
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  const ifNoneMatchMatched = Boolean(
+    ifNoneMatch &&
+      ifNoneMatch
+        .split(",")
+        .map((part) => part.trim())
+        .some((tag) => tag === "*" || tag === etag || tag === `W/${etag}`)
+  );
+  const isHead = request.method === "HEAD";
+  const ext = decodedKey.split(".").pop() || "png";
+  const isSvg = ext === "svg";
+
+  if (isHead || ifNoneMatchMatched) {
+    let metaObj: { size?: number; httpMetadata?: { contentType?: string } } | null;
+    if (typeof bucket.head === "function") {
+      metaObj = (await bucket.head(r2Key)) as { size?: number; httpMetadata?: { contentType?: string } } | null;
+    } else {
+      const fallbackObj = await bucket.get(r2Key);
+      if (fallbackObj?.body && typeof fallbackObj.body.cancel === "function") {
+        await fallbackObj.body.cancel().catch(() => {});
+      }
+      metaObj = fallbackObj;
+    }
+    if (!metaObj) {
+      return Response.json(
+        { code: "ASSET_NOT_FOUND", message: "Publisher asset not found." },
+        { status: 404, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    const contentType = isSvg
+      ? "image/svg+xml; charset=utf-8"
+      : metaObj.httpMetadata?.contentType || contentTypeForPublisherAssetExt(ext);
+    const headers = new Headers({
+      "Content-Type": contentType,
+      "Cache-Control": PUBLISHER_ASSET_CACHE_CONTROL,
+      "X-Content-Type-Options": "nosniff",
+      ETag: etag,
+    });
+    if (isSvg) {
+      headers.set("Content-Security-Policy", PUBLISHER_SVG_CSP);
+    }
+    if (!ifNoneMatchMatched && typeof metaObj.size === "number" && metaObj.size > 0) {
+      headers.set("Content-Length", String(metaObj.size));
+    }
+    return new Response(null, { status: ifNoneMatchMatched ? 304 : 200, headers });
+  }
+
+  const obj = await bucket.get(r2Key);
   if (!obj) {
     return Response.json(
       { code: "ASSET_NOT_FOUND", message: "Publisher asset not found." },
@@ -2910,8 +2959,6 @@ export async function handlePublisherAssetServe(
     );
   }
 
-  const ext = decodedKey.split(".").pop() || "png";
-  const isSvg = ext === "svg";
   const contentType = isSvg
     ? "image/svg+xml; charset=utf-8"
     : obj.httpMetadata?.contentType || contentTypeForPublisherAssetExt(ext);
@@ -2919,17 +2966,13 @@ export async function handlePublisherAssetServe(
     "Content-Type": contentType,
     "Cache-Control": PUBLISHER_ASSET_CACHE_CONTROL,
     "X-Content-Type-Options": "nosniff",
-    ETag: `"${decodedKey}"`,
+    ETag: etag,
   });
   if (isSvg) {
     headers.set("Content-Security-Policy", PUBLISHER_SVG_CSP);
   }
   if (typeof obj.size === "number" && obj.size > 0) {
     headers.set("Content-Length", String(obj.size));
-  }
-
-  if (request.method === "HEAD") {
-    return new Response(null, { status: 200, headers });
   }
 
   if (obj.body) {

@@ -3505,6 +3505,48 @@ export async function handleAuthorAvatarServe(
   }
 
   const r2Key = `authors/avatars/${cleanKey}`;
+  const etag = `"${cleanKey}"`;
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  const ifNoneMatchMatched = Boolean(
+    ifNoneMatch &&
+      ifNoneMatch
+        .split(",")
+        .map((part) => part.trim())
+        .some((tag) => tag === "*" || tag === etag || tag === `W/${etag}`)
+  );
+  const isHead = request.method === "HEAD";
+
+  if (isHead || ifNoneMatchMatched) {
+    let metaObj: { size?: number; httpMetadata?: { contentType?: string } } | null;
+    if (typeof bucket.head === "function") {
+      metaObj = (await bucket.head(r2Key)) as { size?: number; httpMetadata?: { contentType?: string } } | null;
+    } else {
+      const fallbackObj = await bucket.get(r2Key);
+      if (fallbackObj?.body && typeof fallbackObj.body.cancel === "function") {
+        await fallbackObj.body.cancel().catch(() => {});
+      }
+      metaObj = fallbackObj;
+    }
+    if (!metaObj) {
+      return Response.json(
+        { code: "AVATAR_NOT_FOUND", message: "Author avatar not found." },
+        { status: 404, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    const ext = cleanKey.split(".").pop() || "jpg";
+    const contentType = metaObj.httpMetadata?.contentType || contentTypeForAvatarExt(ext);
+    const headers = new Headers({
+      "Content-Type": contentType,
+      "Cache-Control": AUTHOR_AVATAR_CACHE_CONTROL,
+      "X-Content-Type-Options": "nosniff",
+      ETag: etag,
+    });
+    if (!ifNoneMatchMatched && typeof metaObj.size === "number" && metaObj.size > 0) {
+      headers.set("Content-Length", String(metaObj.size));
+    }
+    return new Response(null, { status: ifNoneMatchMatched ? 304 : 200, headers });
+  }
+
   const obj = await bucket.get(r2Key);
   if (!obj) {
     return Response.json(
@@ -3519,14 +3561,10 @@ export async function handleAuthorAvatarServe(
     "Content-Type": contentType,
     "Cache-Control": AUTHOR_AVATAR_CACHE_CONTROL,
     "X-Content-Type-Options": "nosniff",
-    ETag: `"${cleanKey}"`,
+    ETag: etag,
   });
   if (typeof obj.size === "number" && obj.size > 0) {
     headers.set("Content-Length", String(obj.size));
-  }
-
-  if (request.method === "HEAD") {
-    return new Response(null, { status: 200, headers });
   }
 
   if (obj.body) {

@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TIER_QUOTA_POLICIES,
+  NON_PRO_TIER_CACHE_TTL_MS,
   QUOTA_DEGRADED_HEADER,
   QUOTA_DEGRADED_MISSING_RC_SECRET,
   REQUIRED_QUOTA_CLOUDFLARE_SECRETS,
@@ -16,6 +17,7 @@ import {
   buildQuotaErrorResponse,
   enforceEdgeUserQuota,
   estimateQuotaCostMicroUsd,
+  invalidateQuotaTierCache,
   invalidateShortPaidTierCache,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
@@ -57,6 +59,9 @@ class InMemoryQuotaStore {
   }
   setCachedPaidTier(tier, expiresAtMs, environment) {
     this.cachedTier = { tier, expiresAtMs, environment };
+  }
+  clearCachedPaidTier() {
+    this.cachedTier = null;
   }
   releaseStaleReservations(cutoffMs, nowMs) {
     for (const row of this.reservations.values()) {
@@ -132,6 +137,10 @@ function makeMockQuotaNamespace(storeByName = new Map(), { existingTrialProtocol
           }
           if (path === "/tier-cache/set" || path === "/tier-cache-v2/set") {
             store.setCachedPaidTier(body.paidTier, (body.nowMs ?? Date.now()) + (body.ttlMs ?? 300_000), v2 ? body.environment : undefined);
+            return Response.json({ ok: true }, { status: 200 });
+          }
+          if (path === "/tier-cache/delete" || path === "/tier-cache-v2/delete") {
+            store.clearCachedPaidTier();
             return Response.json({ ok: true }, { status: 200 });
           }
           return Response.json({ error: "not_found" }, { status: 404 });
@@ -296,12 +305,13 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   assert.equal((await (await send(subject, quota)).json()).effective_tier, "trial");
   const priorTrial = { ...stores.get("user:" + subject).store.trial };
   assert.equal(priorTrial.trialDays, 7);
-  // A previous Free verification must not hide the just-activated Pro StoreKit trial.
+  // A previous cached Free verdict is immediately invalidated on explicit refresh/purchase sync
+  // so a just-activated Pro StoreKit trial becomes visible right away.
   paid = true;
-  assert.equal((await send(subject, synth, nova)).status, 200);
-  const promoted = await (await send(subject, quota)).json();
+  const promoted = await (await send(subject, quota + "?refresh=1")).json();
   assert.equal(promoted.effective_tier, "pro");
   assert.equal(promoted.frontier_tts_allowed, true);
+  assert.equal((await send(subject, synth, nova)).status, 200);
   assert.deepEqual(stores.get("user:" + subject).store.trial, priorTrial);
   assert.equal((await send(subject, "/v1/reader-audio/audio/voices/fish_en_nova/preview")).status, 200);
   assert.equal((await (await send(other, quota)).json()).effective_tier, "trial");
@@ -329,7 +339,10 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   // Unknown does not upgrade another owner or silently mint a fresh 7-day trial.
   // A previously established, unexpired trial keeps its current allowance.
   busy = true;
-  const alreadyHasTrial = stores.get("user:" + other).store.trial;
+  const otherStore = stores.get("user:" + other).store;
+  if (otherStore.cachedTier) otherStore.cachedTier.expiresAtMs = Date.now() - 1;
+  invalidateShortPaidTierCache(other);
+  const alreadyHasTrial = otherStore.trial;
   assert.equal((await send(other, synth, nova)).status, 200);
   assert.equal(stores.get("user:" + other).store.trial, alreadyHasTrial);
   const trialStatus = await send(other, quota);
@@ -420,7 +433,14 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
     assert.equal(ended.effective_tier, "free");
     assert.equal(ended.frontier_tts_allowed, false);
     assert.equal((await send(reviewOnly, synth, nova, bindings)).status, 402);
-    assert.equal(providerCalls - beforeReview, cutover ? 4 : 0);
+    // P0-3: V2 caches non-Pro verdicts in the DO SQLite tier cache (120s TTL), cutting 4 calls to 1.
+    assert.equal(providerCalls - beforeReview, cutover ? 1 : 0);
+    if (cutover) {
+      // Once the bounded DO tier cache expires, the next check refreshes live from RevenueCat V2.
+      reviewStore.cachedTier.expiresAtMs = Date.now() - 1;
+      assert.equal((await send(reviewOnly, synth, nova, bindings)).status, 402);
+      assert.equal(providerCalls - beforeReview, 2);
+    }
   }
   assert.equal(audioCalls, 6);
 });
@@ -1446,8 +1466,9 @@ it("applies AbortSignal.timeout(3500) to V1 RevenueCat fallback and caches free/
   assert.ok(observedV1Signal instanceof AbortSignal, "V1 RevenueCat fallback must pass an AbortSignal.timeout");
   assert.equal(timedOutV1, null, "Timed-out V1 RevenueCat lookup must fail closed to null");
 
-  // 2. Short 15s TTL cache deduplicates repeated free/plus lookups, expires at 15_000ms, and isolates environments
+  // 2. Bounded DO SQLite non-Pro cache (120s) + short 15s isolate cache deduplicate repeated free/plus lookups
   assert.equal(SHORT_NON_PRO_TIER_CACHE_TTL_MS, 15_000);
+  assert.equal(NON_PRO_TIER_CACHE_TTL_MS, 120_000);
   const pollLedger = makeMockQuotaNamespace(new Map());
   const pollStub = pollLedger.get(pollLedger.idFromName("user:fixture.short-cache"));
   const v2Env = {
@@ -1486,22 +1507,22 @@ it("applies AbortSignal.timeout(3500) to V1 RevenueCat fallback and caches free/
   );
   assert.equal(directRcCalls, 1);
 
-  // Within 15s -> cache hit (0 extra RevenueCat calls)
+  // Within 120s DO cache TTL -> cache hit (0 extra RevenueCat calls)
   assert.equal(
     await resolveAuthoritativePaidTier({
       env: v2Env, stub: pollStub, userId: "fixture.short-cache",
-      revenueCatFetcher: directFetcher, nowMs: T0 + 14_999, allowShortNonProCache: true,
+      revenueCatFetcher: directFetcher, nowMs: T0 + NON_PRO_TIER_CACHE_TTL_MS - 1, allowShortNonProCache: true,
     }),
     "plus"
   );
   assert.equal(directRcCalls, 1);
 
-  // At 15s expiry -> cache miss -> refreshes live
+  // At 120s DO cache expiry -> cache miss -> refreshes live
   directTier = "free";
   assert.equal(
     await resolveAuthoritativePaidTier({
       env: v2Env, stub: pollStub, userId: "fixture.short-cache",
-      revenueCatFetcher: directFetcher, nowMs: T0 + 15_000, allowShortNonProCache: true,
+      revenueCatFetcher: directFetcher, nowMs: T0 + NON_PRO_TIER_CACHE_TTL_MS, allowShortNonProCache: true,
     }),
     "free"
   );

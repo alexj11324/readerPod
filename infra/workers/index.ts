@@ -33,8 +33,19 @@ import {
 } from "./email-templates";
 import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
 import {
-  hasExistingOwnerReceipt, hideSignedProductFromSharedCaches, isProductOperatorRequest,
-  isRetiredCatalogRefresh, isSignedProductRoute, OWNER_SESSION_PATH,
+  hasExistingOwnerReceipt,
+  hideSignedProductFromSharedCaches,
+  invalidateProductAdmissionCache,
+  isAccountErasureOrRevocationRoute,
+  isDirectDjangoProxyRoute,
+  isProductOperatorRequest,
+  isRetiredCatalogRefresh,
+  isSignedProductRoute,
+  OWNER_SESSION_PATH,
+  readPositiveProductAdmissionCache,
+  resetProductAdmissionCacheForTests,
+  shouldForwardVerifiedSubjectToDjango,
+  writePositiveProductAdmissionCache,
 } from "./product-access";
 import { handleEntityResolve } from "./entity-resolver";
 import {
@@ -75,6 +86,9 @@ import {
 } from "./feed-directory";
 import { handleMediaImageProxy } from "./media-image-proxy";
 import {
+  HN_DIGEST_CACHE_TTL_MS,
+  HN_MAX_TRANSLATE_BATCH,
+  HN_TRANSLATION_CACHE_TTL_MS,
   handleHNDigest,
   handleHNLookup,
   handleHNTranslateComments,
@@ -189,6 +203,7 @@ import {
 import {
   enforceEdgeUserQuota,
   EXISTING_TRIAL_STATUS_PATH,
+  invalidateQuotaTierCache,
   invalidateShortPaidTierCache,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
@@ -196,6 +211,7 @@ import {
   resolveQuotaStub,
   UserQuotaLedgerDO,
   utf8ByteLength,
+  type EdgeQuotaGateHandle,
   type QuotaLedgerEnv,
   type QuotaStatusResponse,
 } from "./user-quota-do";
@@ -213,6 +229,8 @@ import {
 import {
   FOLIO_QA_AI_PROMPT_VERSION,
   FOLIO_SUMMARY_PROMPT_VERSION,
+  HN_COMMENT_TRANSLATION_PROMPT_VERSION,
+  HN_DIGEST_PROMPT_VERSION,
   NO_TRANSLATION_NEEDED_SENTINEL,
   TRANSLATION_PROMPT_VERSION,
   buildBlockTranslationSystemInstruction,
@@ -369,6 +387,7 @@ function getClientIp(request: Request): string {
 
 export {
   resetClerkJwksCacheForTests,
+  resetProductAdmissionCacheForTests,
   setClerkJwtVerifierForTests,
   UserQuotaLedgerDO,
   verifyClerkJWT,
@@ -376,9 +395,12 @@ export {
 
 type ContainerFetchHook = (request: Request, env: Env) => Promise<Response>;
 let containerFetchOverride: ContainerFetchHook | null = null;
+const inFlightProductAdmissions = new Map<string, Promise<"active" | "denied" | "unavailable">>();
 
 export function setContainerFetchForTests(fetcher: ContainerFetchHook | null): void {
   containerFetchOverride = fetcher;
+  resetProductAdmissionCacheForTests();
+  inFlightProductAdmissions.clear();
 }
 
 
@@ -470,13 +492,57 @@ function isUpstreamTimeoutError(error: unknown): boolean {
   );
 }
 
-function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
+const DJANGO_INTERACTIVE_POOL = ["primary", "replica-1", "replica-2"] as const;
+let djangoPoolCursor = 0;
+
+export function selectDjangoContainerInstance(pathname: string): string {
+  // Keep release-readiness, health, and internal/catalog probes pinned to "primary".
+  if (
+    pathname === "/v1/internal/release-ready" ||
+    pathname === "/v1/health" ||
+    pathname === "/v1/health/deep" ||
+    pathname.startsWith("/v1/discover/catalog/") ||
+    (pathname.startsWith("/v1/internal/") && pathname !== OWNER_SESSION_PATH)
+  ) {
+    return "primary";
+  }
+  const instance = DJANGO_INTERACTIVE_POOL[djangoPoolCursor % DJANGO_INTERACTIVE_POOL.length];
+  djangoPoolCursor = (djangoPoolCursor + 1) % DJANGO_INTERACTIVE_POOL.length;
+  return instance;
+}
+
+export function resetDjangoContainerPoolCursorForTests(): void {
+  djangoPoolCursor = 0;
+}
+
+function isContainerCapacityError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return /max_instances|capacity|too many instances|instance limit/i.test(error.message);
+}
+
+async function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
   const boundedRequest = withInteractiveContainerTimeout(request);
   if (containerFetchOverride) {
     return containerFetchOverride(boundedRequest, env);
   }
-  const container = getContainer(env.DJANGO_BACKEND, "primary");
-  return container.fetch(boundedRequest);
+  const pathname = new URL(boundedRequest.url).pathname;
+  const instanceName = selectDjangoContainerInstance(pathname);
+  const container = getContainer(env.DJANGO_BACKEND, instanceName);
+  try {
+    return await container.fetch(boundedRequest);
+  } catch (error) {
+    const method = boundedRequest.method.toUpperCase();
+    const canFallbackToPrimary =
+      instanceName !== "primary" &&
+      !isUpstreamTimeoutError(error) &&
+      (method === "GET" ||
+        method === "HEAD" ||
+        (!boundedRequest.bodyUsed && isContainerCapacityError(error)));
+    if (canFallbackToPrimary) {
+      return getContainer(env.DJANGO_BACKEND, "primary").fetch(boundedRequest);
+    }
+    throw error;
+  }
 }
 
 async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<Response | null> {
@@ -599,7 +665,11 @@ async function activeExportDirectory(request: Request, env: Env, verifiedApiUser
 }
 
 async function checkExistingProductOwner(
-  request: Request, env: Env, verifiedApiUserId: string | undefined,
+  request: Request,
+  env: Env,
+  verifiedApiUserId: string | undefined,
+  verifiedSubject?: string,
+  options?: { bypassCache?: boolean }
 ): Promise<"active" | "denied" | "unavailable"> {
   const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
   if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
@@ -607,24 +677,68 @@ async function checkExistingProductOwner(
   const authorization = request.headers.get("Authorization");
   const workerSecret = getConfiguredWorkerSecret(env);
   if (!authorization || (verifiedApiUserId && !workerSecret)) return "unavailable";
-  // A credential travels only to the fixed private Django binding, never to a
-  // product URL, another origin, a cache, or a caller-supplied redirect.
-  const headers = new Headers({Authorization: authorization});
-  if (verifiedApiUserId) {
-    headers.set("X-Worker-Secret", workerSecret);
-    headers.set("X-ReaderPod-Api-User-Id", verifiedApiUserId);
+
+  const subject = verifiedSubject || verifiedApiUserId;
+  const releasePairMode = env.RELEASE_PAIR_MODE ?? "";
+  const expectedArtifact = env.RELEASE_EXPECTED_DJANGO_ARTIFACT ?? "";
+  const bypassCache = options?.bypassCache === true;
+
+  if (!bypassCache && subject && readPositiveProductAdmissionCache(subject, releasePairMode, expectedArtifact)) {
+    return "active";
   }
-  try {
-    const check = new Request(new URL(OWNER_SESSION_PATH, request.url), {
-      headers, redirect: "manual", signal: AbortSignal.any([request.signal, AbortSignal.timeout(8000)]),
+
+  const runCheck = async (signal: AbortSignal): Promise<"active" | "denied" | "unavailable"> => {
+    // A credential travels only to the fixed private Django binding, never to a
+    // product URL, another origin, a cache, or a caller-supplied redirect.
+    const headers = new Headers({ Authorization: authorization });
+    const delegatedSubject = verifiedApiUserId ?? (workerSecret ? subject : undefined);
+    if (delegatedSubject && workerSecret) {
+      headers.set("X-Worker-Secret", workerSecret);
+      headers.set("X-ReaderPod-Api-User-Id", delegatedSubject);
+    }
+    try {
+      const check = new Request(new URL(OWNER_SESSION_PATH, request.url), {
+        headers,
+        redirect: "manual",
+        signal,
+      });
+      const reply = await fetchPairedDiscoverBackend(env, check);
+      if (reply?.status === 401 || reply?.status === 403) {
+        if (subject) invalidateProductAdmissionCache(subject);
+        return "denied";
+      }
+      if (hasExistingOwnerReceipt(reply)) {
+        if (!bypassCache && subject) {
+          writePositiveProductAdmissionCache(subject, releasePairMode, expectedArtifact);
+        }
+        return "active";
+      }
+    } catch {
+      // Unavailable authority is not an anonymous product fallback.
+    }
+    return "unavailable";
+  };
+
+  if (bypassCache || !subject || request.signal?.aborted) {
+    const signal = request.signal
+      ? AbortSignal.any([request.signal, AbortSignal.timeout(8000)])
+      : AbortSignal.timeout(8000);
+    return runCheck(signal);
+  }
+
+  // Coalesce concurrent cold-cache admission checks for the exact same credential + artifact
+  // so 15-20 simultaneous avatar/image requests issue only 1 Django product-session lookup.
+  const inflightKey = `${subject}\u0000${releasePairMode}\u0000${expectedArtifact}\u0000${authorization}`;
+  let shared = inFlightProductAdmissions.get(inflightKey);
+  if (!shared) {
+    shared = runCheck(AbortSignal.timeout(8000)).finally(() => {
+      if (inFlightProductAdmissions.get(inflightKey) === shared) {
+        inFlightProductAdmissions.delete(inflightKey);
+      }
     });
-    const reply = await fetchPairedDiscoverBackend(env, check);
-    if (reply?.status === 401 || reply?.status === 403) return "denied";
-    if (hasExistingOwnerReceipt(reply)) return "active";
-  } catch {
-    // Unavailable authority is not an anonymous product fallback.
+    inFlightProductAdmissions.set(inflightKey, shared);
   }
-  return "unavailable";
+  return shared;
 }
 
 export async function verifyOptionalEdgeAuth(
@@ -2603,10 +2717,25 @@ function createPrivateBypassTranslationPlan(blocks: TranslationBlockInput[]): Tr
   };
 }
 
+interface RouteQuotaContext {
+  readonly userId?: string;
+  readonly clientIp?: string;
+  readonly fallbackInputTokens: number;
+}
+
+function estimateTranslationTokensForBlocks(blocks: readonly TranslationBlockInput[]): number {
+  let totalChars = 0;
+  for (const b of blocks) {
+    totalChars += (b.text || "").length;
+  }
+  return Math.max(512, Math.ceil(totalChars / 3));
+}
+
 export async function handleLiveBlockTranslationStream(
   request: Request,
   env: Env,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+  quotaContext?: RouteQuotaContext
 ): Promise<Response> {
   let body: {
     target_lang?: string;
@@ -2642,6 +2771,22 @@ export async function handleLiveBlockTranslationStream(
     encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
 
   if (blocks.length === 0) {
+    if (quotaContext) {
+      const emptyGate = await enforceEdgeUserQuota({
+        env,
+        userId: quotaContext.userId,
+        clientIp: quotaContext.clientIp,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        estimatedUnits: quotaContext.fallbackInputTokens,
+        estimatedOutputUnits: quotaContext.fallbackInputTokens,
+      });
+      if (!emptyGate.allowed) return emptyGate.response;
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(emptyGate, { succeeded: true, actualMicroUsd: 0 })
+      );
+    }
     const emptyStream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(
@@ -2662,6 +2807,7 @@ export async function handleLiveBlockTranslationStream(
         "Cache-Control": bypassSharedCache ? "private, no-store, no-transform" : "no-cache, no-transform",
         "X-Accel-Buffering": "no",
         "X-ReaderPod-Cache": bypassSharedCache ? "BYPASS" : "HIT",
+        "X-ReaderPod-Cost-MicroUSD": "0",
         ...(bypassSharedCache ? { Vary: "Authorization" } : {}),
       },
     });
@@ -2681,11 +2827,44 @@ export async function handleLiveBlockTranslationStream(
         contentFormat,
       });
 
+  const isFullR2Hit =
+    !bypassSharedCache &&
+    plan.missBlocks.length === 0 &&
+    plan.coalescedWaiters.length === 0 &&
+    plan.r2HitLocators.length > 0;
+
+  // Enforce user quota ONLY when there are actual cache misses (or private Zone B/C bypass).
+  // 100% R2 cache hits trigger 0 quota reservations and 0 RevenueCat lookups.
+  let quotaGate: EdgeQuotaGateHandle | null = null;
+  if (quotaContext && !isFullR2Hit) {
+    const potentialMissBlocks =
+      plan.missBlocks.length > 0
+        ? [...plan.missBlocks, ...plan.coalescedWaiters.map((w) => w.block)]
+        : plan.coalescedWaiters.map((w) => w.block);
+    const estMissTokens = estimateTranslationTokensForBlocks(
+      potentialMissBlocks.length > 0 ? potentialMissBlocks : blocks
+    );
+    const gateResult = await enforceEdgeUserQuota({
+      env,
+      userId: quotaContext.userId,
+      clientIp: quotaContext.clientIp,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      estimatedUnits: estMissTokens,
+      estimatedOutputUnits: estMissTokens,
+    });
+    if (!gateResult.allowed) {
+      releaseRemainingOwnedInFlight(plan.ownedInFlight);
+      return gateResult.response;
+    }
+    quotaGate = gateResult;
+  }
+
   const bucket = bypassSharedCache ? undefined : env.CONTENT_BUCKET;
   const providerModel = translationModelId(env);
   const initialCacheHeader = bypassSharedCache
     ? "BYPASS"
-    : plan.missBlocks.length === 0 && plan.coalescedWaiters.length === 0 && plan.r2HitLocators.length > 0
+    : isFullR2Hit
       ? "HIT"
       : plan.r2HitLocators.length > 0 || plan.coalescedWaiters.length > 0
         ? "PARTIAL"
@@ -2693,6 +2872,15 @@ export async function handleLiveBlockTranslationStream(
 
   const upstreamAbort = new AbortController();
   let closed = false;
+  let quotaReconciled = false;
+  const finalizeStreamQuota = (succeeded: boolean, actualMicroUsd?: number) => {
+    if (!quotaGate || quotaReconciled) return;
+    quotaReconciled = true;
+    void scheduleR2Write(
+      ctx,
+      reconcileEdgeUserQuota(quotaGate, { succeeded, actualMicroUsd })
+    );
+  };
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -2905,8 +3093,10 @@ export async function handleLiveBlockTranslationStream(
             cache_misses: cacheMisses,
           })
         );
+        finalizeStreamQuota(true, cacheMisses === 0 ? 0 : undefined);
         safeClose();
       } catch (err) {
+        finalizeStreamQuota(false, 0);
         safeEnqueue(
           sseLine({
             type: "error",
@@ -2915,12 +3105,14 @@ export async function handleLiveBlockTranslationStream(
         );
         safeClose();
       } finally {
+        finalizeStreamQuota(false, 0);
         releaseRemainingOwnedInFlight(plan.ownedInFlight);
       }
     },
     cancel() {
       closed = true;
       upstreamAbort.abort();
+      finalizeStreamQuota(false, 0);
       releaseRemainingOwnedInFlight(plan.ownedInFlight);
     },
   });
@@ -2932,6 +3124,7 @@ export async function handleLiveBlockTranslationStream(
       "Cache-Control": bypassSharedCache ? "private, no-store, no-transform" : "no-cache, no-transform",
       "X-Accel-Buffering": "no",
       "X-ReaderPod-Cache": initialCacheHeader,
+      ...(isFullR2Hit ? { "X-ReaderPod-Cost-MicroUSD": "0" } : {}),
       ...(bypassSharedCache ? { Vary: "Authorization" } : {}),
       "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}`,
     },
@@ -2941,9 +3134,20 @@ export async function handleLiveBlockTranslationStream(
 export async function handleLiveBlockTranslation(
   request: Request,
   env: Env,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+  quotaContext?: RouteQuotaContext
 ): Promise<Response> {
   const startedAt = Date.now();
+  let quotaGate: EdgeQuotaGateHandle | null = null;
+  let quotaReconciled = false;
+  const finalizeQuota = async (succeeded: boolean, actualMicroUsd?: number) => {
+    if (!quotaGate || quotaReconciled) return;
+    quotaReconciled = true;
+    await scheduleR2Write(
+      ctx,
+      reconcileEdgeUserQuota(quotaGate, { succeeded, actualMicroUsd })
+    );
+  };
   try {
     const body = (await request.json()) as {
       target_lang?: string;
@@ -2967,6 +3171,22 @@ export async function handleLiveBlockTranslation(
     const providerModel = translationModelId(env);
 
     if (blocks.length === 0) {
+      if (quotaContext) {
+        const emptyGate = await enforceEdgeUserQuota({
+          env,
+          userId: quotaContext.userId,
+          clientIp: quotaContext.clientIp,
+          skuId: "google_vertex_ai:gemini-3.8-flash",
+          capability: "translation",
+          estimatedUnits: quotaContext.fallbackInputTokens,
+          estimatedOutputUnits: quotaContext.fallbackInputTokens,
+        });
+        if (!emptyGate.allowed) return emptyGate.response;
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(emptyGate, { succeeded: true, actualMicroUsd: 0 })
+        );
+      }
       return Response.json(
         {
           target_lang: targetLang,
@@ -2983,9 +3203,15 @@ export async function handleLiveBlockTranslation(
                 "Cache-Control": "private, no-store",
                 Vary: "Authorization",
                 "X-ReaderPod-Cache": "BYPASS",
+                "X-ReaderPod-Cost-MicroUSD": "0",
               },
             }
-          : undefined
+          : {
+              headers: {
+                "X-ReaderPod-Cache": "HIT",
+                "X-ReaderPod-Cost-MicroUSD": "0",
+              },
+            }
       );
     }
 
@@ -3044,6 +3270,24 @@ export async function handleLiveBlockTranslation(
 
       const cacheMisses = pendingMissBlocks.length;
       const pendingR2Writes: Promise<unknown>[] = [];
+
+      // Enforce user quota ONLY when there are actual cache misses (0 quota & 0 RC calls on 100% cache hit).
+      if (quotaContext && cacheMisses > 0) {
+        const estMissTokens = estimateTranslationTokensForBlocks(pendingMissBlocks);
+        const gateResult = await enforceEdgeUserQuota({
+          env,
+          userId: quotaContext.userId,
+          clientIp: quotaContext.clientIp,
+          skuId: "google_vertex_ai:gemini-3.8-flash",
+          capability: "translation",
+          estimatedUnits: estMissTokens,
+          estimatedOutputUnits: estMissTokens,
+        });
+        if (!gateResult.allowed) {
+          return gateResult.response;
+        }
+        quotaGate = gateResult;
+      }
 
       const recordVerified = (block: TranslationBlockInput, text: string): void => {
         verified.set(block.locator_id, text);
@@ -3154,6 +3398,8 @@ export async function handleLiveBlockTranslation(
       }
 
       const totalMs = Math.max(0, Date.now() - startedAt);
+      const isFullHit = !bypassSharedCache && cacheMisses === 0 && cacheHits > 0;
+      await finalizeQuota(true, cacheMisses === 0 ? 0 : undefined);
       return Response.json(
         {
           target_lang: targetLang,
@@ -3168,11 +3414,12 @@ export async function handleLiveBlockTranslation(
           headers: {
             "X-ReaderPod-Cache": bypassSharedCache
               ? "BYPASS"
-              : cacheMisses === 0 && cacheHits > 0
+              : isFullHit
                 ? "HIT"
                 : cacheHits > 0
                   ? "PARTIAL"
                   : "MISS",
+            ...(isFullHit ? { "X-ReaderPod-Cost-MicroUSD": "0" } : {}),
             ...(bypassSharedCache ? { "Cache-Control": "private, no-store", Vary: "Authorization" } : {}),
             "Server-Timing": `cache;dur=${plan.cacheLookupMs.toFixed(1)}, total;dur=${totalMs.toFixed(1)}`,
           },
@@ -3182,6 +3429,7 @@ export async function handleLiveBlockTranslation(
       releaseRemainingOwnedInFlight(plan.ownedInFlight);
     }
   } catch (err) {
+    await finalizeQuota(false, 0);
     if (err instanceof EdgeBudgetAdmissionError) {
       return Response.json(
         { code: err.reason.toUpperCase(), message: err.message, sku_id: err.skuId },
@@ -3230,7 +3478,8 @@ export async function handleLiveCoReaderAsk(
   env: Env,
   forceSummaryMode: boolean = false,
   ctx?: Pick<ExecutionContext, "waitUntil">,
-  authenticatedUserId?: string
+  authenticatedUserId?: string,
+  summaryQuotaContext?: RouteQuotaContext
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -3365,7 +3614,7 @@ export async function handleLiveCoReaderAsk(
                     grounding_sources: [],
                     cached: true,
                   },
-                  { headers: { "X-ReaderPod-Cache": "HIT" } }
+                  { headers: { "X-ReaderPod-Cache": "HIT", "X-ReaderPod-Cost-MicroUSD": "0" } }
                 );
               }
             }
@@ -3375,21 +3624,78 @@ export async function handleLiveCoReaderAsk(
         }
       }
 
-      const summaryInstruction = buildSummarySystemInstruction(languageDirective);
-      if (wantsSseStream) {
-        return handleAISummarySseStream({
+      // Enforce user quota ONLY on R2 cache misses (or private/force_refresh summary requests).
+      let summaryQuotaGate: EdgeQuotaGateHandle | null = null;
+      if (summaryQuotaContext) {
+        const estSummaryTokens = Math.max(
+          summaryQuotaContext.fallbackInputTokens,
+          Math.ceil(userPrompt.length / 3)
+        );
+        const gateResult = await enforceEdgeUserQuota({
           env,
-          ctx,
-          systemInstruction: summaryInstruction,
-          userPrompt,
-          summaryCacheKey,
+          userId: summaryQuotaContext.userId,
+          clientIp: summaryQuotaContext.clientIp,
+          skuId: "google_vertex_ai:gemini-3.8-flash",
+          capability: "folio",
+          estimatedUnits: estSummaryTokens,
+          estimatedOutputUnits: 1024,
         });
+        if (!gateResult.allowed) return gateResult.response;
+        summaryQuotaGate = gateResult;
       }
 
-      const generatedSummary = await generateArticleSummary(env, {
-        systemInstruction: summaryInstruction,
-        userPrompt,
-      });
+      const summaryInstruction = buildSummarySystemInstruction(languageDirective);
+      if (wantsSseStream) {
+        try {
+          const sseResp = handleAISummarySseStream({
+            env,
+            ctx,
+            systemInstruction: summaryInstruction,
+            userPrompt,
+            summaryCacheKey,
+          });
+          if (summaryQuotaGate) {
+            await scheduleR2Write(
+              ctx,
+              reconcileEdgeUserQuota(summaryQuotaGate, {
+                succeeded: sseResp.ok,
+                actualMicroUsd: sseResp.ok ? undefined : 0,
+              })
+            );
+          }
+          return sseResp;
+        } catch (err) {
+          if (summaryQuotaGate) {
+            await scheduleR2Write(
+              ctx,
+              reconcileEdgeUserQuota(summaryQuotaGate, { succeeded: false, actualMicroUsd: 0 })
+            );
+          }
+          throw err;
+        }
+      }
+
+      let generatedSummary: Awaited<ReturnType<typeof generateArticleSummary>>;
+      try {
+        generatedSummary = await generateArticleSummary(env, {
+          systemInstruction: summaryInstruction,
+          userPrompt,
+        });
+      } catch (err) {
+        if (summaryQuotaGate) {
+          await scheduleR2Write(
+            ctx,
+            reconcileEdgeUserQuota(summaryQuotaGate, { succeeded: false, actualMicroUsd: 0 })
+          );
+        }
+        throw err;
+      }
+      if (summaryQuotaGate) {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(summaryQuotaGate, { succeeded: true })
+        );
+      }
       const groundedCitations: Array<{ locator_id: string; quoted_text?: string }> = [];
       const answerMarkdown = generatedSummary.answerMarkdown;
 
@@ -5664,14 +5970,33 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       (request.method === "POST" && endpointPath === "/v1/articles/classify");
     const productOperator = hasValidWorkerSecret(request, env) &&
       isProductOperatorRequest(request.method, endpointPath, url);
+    const isErasureOrRevocation = isAccountErasureOrRevocationRoute(request.method, endpointPath);
     if (isSignedProductRoute(request.method, endpointPath) && !productOperator) {
       const access = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
       if (!access.ok) return access.response;
       if (!access.userId) {
         return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
       }
-      if (!isStaticRetirement) {
-        const admission = await checkExistingProductOwner(request, env, verifiedApiUserId);
+      if (isErasureOrRevocation) {
+        invalidateProductAdmissionCache(access.userId);
+      }
+      const ordinaryReleaseMode =
+        env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
+      const requiresEdgeMembershipPrefetch =
+        revenueCatV2Enabled(env) && needsDjangoMembership(request.method, endpointPath);
+      const skipDirectProxyPreflight =
+        ordinaryReleaseMode &&
+        !isErasureOrRevocation &&
+        !requiresEdgeMembershipPrefetch &&
+        isDirectDjangoProxyRoute(request.method, endpointPath);
+      if (!isStaticRetirement && !skipDirectProxyPreflight) {
+        const admission = await checkExistingProductOwner(
+          request,
+          env,
+          verifiedApiUserId,
+          access.userId,
+          { bypassCache: isErasureOrRevocation }
+        );
         if (admission === "denied") {
           return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
         }
@@ -5680,8 +6005,37 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       productSubject = access.userId;
     }
 
+    const resolveRouteAuth = (routeEnv: Env = env, requireSigned = false) => {
+      if (productSubject) {
+        return Promise.resolve({
+          ok: true as const,
+          trustedWorker: false,
+          userId: productSubject,
+          authType: (verifiedApiUserId ? "personal_api_token" : "bearer") as
+            | "personal_api_token"
+            | "bearer",
+        });
+      }
+      return verifyOptionalEdgeAuth(request, routeEnv, verifiedApiUserId, requireSigned);
+    };
+
+    const configuredWorkerSecret = getConfiguredWorkerSecret(env);
+    const delegatedDjangoSubject =
+      verifiedApiUserId ??
+      (configuredWorkerSecret &&
+      productSubject &&
+      shouldForwardVerifiedSubjectToDjango(endpointPath)
+        ? productSubject
+        : undefined);
+
     if (retiredIntegrationPath) return retiredIntegration();
-    if (endpointPath === EXPORT_DIRECTORY) return activeExportDirectory(request,env,verifiedApiUserId);
+    if (endpointPath === EXPORT_DIRECTORY) {
+      const exportResp = await activeExportDirectory(request, env, verifiedApiUserId);
+      if ((exportResp.status === 401 || exportResp.status === 403) && productSubject) {
+        invalidateProductAdmissionCache(productSubject);
+      }
+      return exportResp;
+    }
 
     if (request.method === "GET" && url.pathname === "/v1/email/preview") {
       const requestedTemplate = url.searchParams.get("template") || "welcome";
@@ -5717,7 +6071,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           { status: 401, headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" } }
         );
       }
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await resolveRouteAuth();
       if (!auth.ok) return auth.response;
 
       if (!env.DJANGO_BACKEND && !containerFetchOverride) {
@@ -5732,11 +6086,20 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
 
       const forwarded = buildContainerForwardRequest(request, {
         pathname: "/v1/library/items",
-        verifiedApiUserId: auth.authType === "personal_api_token" ? auth.userId : undefined,
-        workerSecret: getConfiguredWorkerSecret(env),
+        verifiedApiUserId:
+          auth.authType === "personal_api_token"
+            ? auth.userId
+            : configuredWorkerSecret && auth.userId
+              ? auth.userId
+              : undefined,
+        workerSecret: configuredWorkerSecret,
       });
       try {
-        return await fetchDjangoContainer(env, forwarded);
+        const libraryResp = await fetchDjangoContainer(env, forwarded);
+        if ((libraryResp.status === 401 || libraryResp.status === 403) && productSubject) {
+          invalidateProductAdmissionCache(productSubject);
+        }
+        return libraryResp;
       } catch (err) {
         return Response.json(
           {
@@ -5762,6 +6125,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         stub,
         userId: productSubject,
         allowShortNonProCache: !forceQuotaRefresh,
+        forceRefresh: forceQuotaRefresh,
       });
       const statusPath = paidTier === null ? EXISTING_TRIAL_STATUS_PATH : "/status";
       const statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
@@ -5808,21 +6172,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         512,
         Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
       );
-      const quotaGate = await enforceEdgeUserQuota({
-        env,
+      return handleLiveBlockTranslationStream(request, env, ctx, {
         userId: productSubject,
-        skuId: "google_vertex_ai:gemini-3.8-flash",
-        capability: "translation",
-        estimatedUnits: estInputTokens,
-        estimatedOutputUnits: estInputTokens,
+        clientIp: getClientIp(request),
+        fallbackInputTokens: estInputTokens,
       });
-      if (!quotaGate.allowed) return quotaGate.response;
-      const resp = await handleLiveBlockTranslationStream(request, env, ctx);
-      await scheduleR2Write(
-        ctx,
-        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
-      );
-      return resp;
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
       const limited = checkEdgeRateLimit(request, env, "translation");
@@ -5831,21 +6185,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         512,
         Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
       );
-      const quotaGate = await enforceEdgeUserQuota({
-        env,
+      return handleLiveBlockTranslation(request, env, ctx, {
         userId: productSubject,
-        skuId: "google_vertex_ai:gemini-3.8-flash",
-        capability: "translation",
-        estimatedUnits: estInputTokens,
-        estimatedOutputUnits: estInputTokens,
+        clientIp: getClientIp(request),
+        fallbackInputTokens: estInputTokens,
       });
-      if (!quotaGate.allowed) return quotaGate.response;
-      const resp = await handleLiveBlockTranslation(request, env, ctx);
-      await scheduleR2Write(
-        ctx,
-        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
-      );
-      return resp;
     }
     if (
       request.method === "POST" &&
@@ -5933,7 +6277,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (limited) return limited;
       const authHeader = request.headers.get("Authorization");
       const workerSecret = getConfiguredWorkerSecret(env);
-      const forwardedUserId = verifiedApiUserId ?? (workerSecret ? productSubject : undefined);
+      // Strictly never forward X-ReaderPod-Api-User-Id for Clerk Bearer sessions on /v1/mcp;
+      // Personal API Tokens retain verifiedApiUserId because Django validates PATs via Edge delegation.
+      const forwardedUserId = verifiedApiUserId;
       const hasBackend = Boolean(env.DJANGO_BACKEND || containerFetchOverride);
       const fetchBackend = hasBackend
         ? (backendReq: Request) => {
@@ -5983,21 +6329,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         512,
         Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
       );
-      const quotaGate = await enforceEdgeUserQuota({
-        env,
+      return handleLiveCoReaderAsk(request, env, true, ctx, productSubject, {
         userId: productSubject,
-        skuId: "google_vertex_ai:gemini-3.8-flash",
-        capability: "folio",
-        estimatedUnits: estInputTokens,
-        estimatedOutputUnits: 1024,
+        clientIp: getClientIp(request),
+        fallbackInputTokens: estInputTokens,
       });
-      if (!quotaGate.allowed) return quotaGate.response;
-      const resp = await handleLiveCoReaderAsk(request, env, true, ctx);
-      await scheduleR2Write(
-        ctx,
-        reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
-      );
-      return resp;
     }
     if (request.method === "GET" && url.pathname === "/v1/hn/lookup") {
       const limited = checkEdgeRateLimit(request, env, "hn");
@@ -6007,16 +6343,72 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     if (request.method === "POST" && url.pathname === "/v1/hn/digest") {
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
+      const rawBody = await request.text();
+      let parsedDigestBody: { hn_id?: unknown; target_lang?: unknown; force_refresh?: unknown } | null = null;
+      try {
+        const candidate = JSON.parse(rawBody);
+        if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+          parsedDigestBody = candidate as { hn_id?: unknown; target_lang?: unknown; force_refresh?: unknown };
+        }
+      } catch {
+        parsedDigestBody = null;
+      }
+      const hnId =
+        typeof parsedDigestBody?.hn_id === "number" &&
+        Number.isSafeInteger(parsedDigestBody.hn_id) &&
+        parsedDigestBody.hn_id > 0
+          ? parsedDigestBody.hn_id
+          : null;
+      if (hnId !== null && parsedDigestBody?.force_refresh !== true && env.CONTENT_BUCKET) {
+        const rawLang = typeof parsedDigestBody?.target_lang === "string" ? parsedDigestBody.target_lang.trim() : "";
+        const targetLang =
+          rawLang && /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(rawLang) ? rawLang : "zh-Hans";
+        const digestKey = `cache/hn/v1/digest-${hnId}-${targetLang}-${HN_DIGEST_PROMPT_VERSION}.json`;
+        try {
+          const cachedObj = await env.CONTENT_BUCKET.get(digestKey);
+          if (cachedObj) {
+            const cachedRecord = (await cachedObj.json()) as {
+              cached_at?: string;
+              digest?: Record<string, unknown>;
+            };
+            const cachedAtMs = cachedRecord?.cached_at ? Date.parse(cachedRecord.cached_at) : NaN;
+            if (
+              cachedRecord?.digest &&
+              Number.isFinite(cachedAtMs) &&
+              Date.now() - cachedAtMs < HN_DIGEST_CACHE_TTL_MS
+            ) {
+              return Response.json(
+                { ...cachedRecord.digest, cached: true },
+                {
+                  status: 200,
+                  headers: {
+                    "X-ReaderPod-Cache": "HIT",
+                    "X-ReaderPod-Cost-MicroUSD": "0",
+                  },
+                }
+              );
+            }
+          }
+        } catch {
+          // Fall through to quota + live HN digest on R2 read error
+        }
+      }
       const quotaGate = await enforceEdgeUserQuota({
         env,
         userId: productSubject,
+        clientIp: getClientIp(request),
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: 3000,
         estimatedOutputUnits: 1200,
       });
       if (!quotaGate.allowed) return quotaGate.response;
-      const resp = await handleHNDigest(request, env, ctx);
+      const rebuiltRequest = new Request(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: rawBody,
+      });
+      const resp = await handleHNDigest(rebuiltRequest, env, ctx);
       const isZeroCostHit =
         resp.headers.get("X-ReaderPod-Cache") === "HIT" ||
         resp.headers.get("X-ReaderPod-Cost-MicroUSD") === "0";
@@ -6032,20 +6424,111 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     if (request.method === "POST" && url.pathname === "/v1/hn/translate-comments") {
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
+      const rawBody = await request.text();
+      let parsedTranslateBody: { hn_id?: unknown; comment_ids?: unknown; target_lang?: unknown } | null = null;
+      try {
+        const candidate = JSON.parse(rawBody);
+        if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+          parsedTranslateBody = candidate as { hn_id?: unknown; comment_ids?: unknown; target_lang?: unknown };
+        }
+      } catch {
+        parsedTranslateBody = null;
+      }
+      const hnId =
+        typeof parsedTranslateBody?.hn_id === "number" &&
+        Number.isSafeInteger(parsedTranslateBody.hn_id) &&
+        parsedTranslateBody.hn_id > 0
+          ? parsedTranslateBody.hn_id
+          : null;
+      const rawLang =
+        typeof parsedTranslateBody?.target_lang === "string" ? parsedTranslateBody.target_lang.trim() : "";
+      const targetLang =
+        rawLang && /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(rawLang) ? rawLang : "";
+      const requestedIds: number[] = [];
+      if (Array.isArray(parsedTranslateBody?.comment_ids)) {
+        const seen = new Set<number>();
+        for (const rawId of parsedTranslateBody.comment_ids) {
+          if (typeof rawId === "number" && Number.isSafeInteger(rawId) && rawId > 0 && !seen.has(rawId)) {
+            seen.add(rawId);
+            requestedIds.push(rawId);
+            if (requestedIds.length >= HN_MAX_TRANSLATE_BATCH) break;
+          }
+        }
+      }
+      if (hnId !== null && targetLang && requestedIds.length > 0 && env.CONTENT_BUCKET) {
+        const tCacheKey = `cache/hn/v1/translations-${hnId}-${targetLang}.json`;
+        try {
+          const cachedObj = await env.CONTENT_BUCKET.get(tCacheKey);
+          if (cachedObj) {
+            const cachedRecord = (await cachedObj.json()) as {
+              prompt_version?: string;
+              updated_at?: string;
+              translations?: Record<string, string>;
+            };
+            const updatedAtMs = cachedRecord?.updated_at ? Date.parse(cachedRecord.updated_at) : NaN;
+            if (
+              cachedRecord &&
+              cachedRecord.prompt_version === HN_COMMENT_TRANSLATION_PROMPT_VERSION &&
+              Number.isFinite(updatedAtMs) &&
+              Date.now() - updatedAtMs < HN_TRANSLATION_CACHE_TTL_MS &&
+              cachedRecord.translations
+            ) {
+              const hitTranslations: Record<string, string> = {};
+              let allCached = true;
+              for (const id of requestedIds) {
+                const key = String(id);
+                const text = cachedRecord.translations[key];
+                if (typeof text === "string" && text.trim().length > 0) {
+                  hitTranslations[key] = text;
+                } else {
+                  allCached = false;
+                  break;
+                }
+              }
+              if (allCached) {
+                return Response.json(
+                  {
+                    hn_id: hnId,
+                    target_lang: targetLang,
+                    translations: hitTranslations,
+                    cached_count: requestedIds.length,
+                    translated_count: 0,
+                  },
+                  {
+                    status: 200,
+                    headers: {
+                      "X-ReaderPod-Cache": "HIT",
+                      "X-ReaderPod-Cost-MicroUSD": "0",
+                    },
+                  }
+                );
+              }
+            }
+          }
+        } catch {
+          // Fall through to quota + live HN comment translation on R2 read error
+        }
+      }
       const estInputTokens = Math.max(
         512,
-        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+        Math.ceil(Math.max(rawBody.length, Number(request.headers.get("Content-Length") || 4096)) / 3)
       );
       const quotaGate = await enforceEdgeUserQuota({
         env,
         userId: productSubject,
+        clientIp: getClientIp(request),
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: estInputTokens,
         estimatedOutputUnits: estInputTokens,
       });
       if (!quotaGate.allowed) return quotaGate.response;
-      const resp = await handleHNTranslateComments(request, env, ctx);
+      const rebuiltRequest = new Request(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: rawBody,
+      });
+      const resp = await handleHNTranslateComments(rebuiltRequest, env, ctx);
       const isZeroCostHit =
         resp.headers.get("X-ReaderPod-Cache") === "HIT" ||
         resp.headers.get("X-ReaderPod-Cost-MicroUSD") === "0";
@@ -6133,7 +6616,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleAuthorColdStartRun(request, ctx, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/authors/enrich") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await resolveRouteAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "authors");
       if (limited) return limited;
@@ -6180,28 +6663,28 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handlePublisherAssetServe(request, assetKey, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/publishers/brand/enrich") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await resolveRouteAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "publishers");
       if (limited) return limited;
       return handlePublisherBrandEnrichPost(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/entities/resolve") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await resolveRouteAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "entities");
       if (limited) return limited;
       return handleEntityResolve(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/extract") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await resolveRouteAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "extract");
       if (limited) return limited;
       return handleWebExtract(request, env, ctx);
     }
     if (request.method === "POST" && url.pathname === "/v1/feeds/fetch") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await resolveRouteAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "feeds");
       if (limited) return limited;
@@ -6225,14 +6708,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleFeedDirectoryRefreshPost(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/feeds/resolve") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await resolveRouteAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "feeds");
       if (limited) return limited;
       return handleFeedResolvePost(request, env);
     }
     if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/v1/media/image") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
+      const auth = await resolveRouteAuth(env, true);
       if (!auth.ok) return auth.response;
       const effectiveUserId = productSubject || auth.userId;
       if (!effectiveUserId) {
@@ -6253,7 +6736,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleMediaImageProxy(request, { authenticatedUserId: effectiveUserId });
     }
     if (request.method === "POST" && url.pathname === "/v1/articles/classify") {
-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      const auth = await resolveRouteAuth();
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "classify");
       if (limited) return limited;
@@ -6268,7 +6751,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const isPublicOAuthCallback =
         request.method === "GET" && normalizedPath === "/v1/integrations/gmail/callback";
       if (!isPublicOAuthCallback) {
-        const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+        const auth = await resolveRouteAuth();
         if (!auth.ok) return auth.response;
       }
       const limited = checkEdgeRateLimit(request, env, "integrations");
@@ -6472,7 +6955,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleDiscoverSectionPage(effectiveRequest, slug, env, ctx, completion);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/reading-events") {
-      return handleReadingEvent(request, env, verifiedApiUserId);
+      return handleReadingEvent(request, env, verifiedApiUserId ?? productSubject);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
       const signalUserId = productSubject;
@@ -6625,7 +7108,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         env.CLERK_JWKS_URL || env.CLERK_ISSUER
           ? Object.assign(Object.create(env) as Env, { EDGE_REQUIRE_AUTH: "true" })
           : env;
-      const auth = await verifyOptionalEdgeAuth(request, sttAuthEnv, verifiedApiUserId);
+      const auth = await resolveRouteAuth(sttAuthEnv);
       if (!auth.ok) return auth.response;
       const limited = checkEdgeRateLimit(request, env, "stt");
       if (limited) return limited;
@@ -6640,12 +7123,13 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         )
       );
     }
-    if (request.method === "POST" && endpointPath === "/v1/sync/billing/webhooks/revenuecat") {
-      invalidateShortPaidTierCache();
-    }
     const forwardWithTimeoutResponse = async (forwarded: Request): Promise<Response> => {
       try {
-        return await fetchDjangoContainer(env, forwarded);
+        const resp = await fetchDjangoContainer(env, forwarded);
+        if (productSubject && (isErasureOrRevocation || resp.status === 401 || resp.status === 403)) {
+          invalidateProductAdmissionCache(productSubject);
+        }
+        return resp;
       } catch (error) {
         if (isUpstreamTimeoutError(error)) {
           return Response.json(
@@ -6659,14 +7143,57 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         throw error;
       }
     };
+    if (request.method === "POST" && endpointPath === "/v1/sync/billing/webhooks/revenuecat") {
+      const rawWebhookBody = await request.text();
+      const webhookResp = await forwardWithTimeoutResponse(
+        buildContainerForwardRequest(request, {
+          workerSecret: configuredWorkerSecret,
+          bodyOverride: rawWebhookBody,
+        })
+      );
+      if (webhookResp.ok) {
+        invalidateShortPaidTierCache();
+        try {
+          const parsed = JSON.parse(rawWebhookBody) as {
+            event?: {
+              app_user_id?: unknown;
+              original_app_user_id?: unknown;
+              aliases?: unknown;
+              transferred_to?: unknown;
+              transferred_from?: unknown;
+            };
+          };
+          const event = parsed?.event;
+          const userIds = new Set<string>();
+          const addUserId = (candidate: unknown) => {
+            if (typeof candidate === "string" && candidate.trim()) {
+              userIds.add(candidate.trim());
+            }
+          };
+          if (event && typeof event === "object") {
+            addUserId(event.app_user_id);
+            addUserId(event.original_app_user_id);
+            if (Array.isArray(event.aliases)) event.aliases.forEach(addUserId);
+            if (Array.isArray(event.transferred_to)) event.transferred_to.forEach(addUserId);
+            if (Array.isArray(event.transferred_from)) event.transferred_from.forEach(addUserId);
+          }
+          if (userIds.size > 0) {
+            await Promise.all([...userIds].map((uid) => invalidateQuotaTierCache(env, uid)));
+          }
+        } catch {
+          // Ignore malformed webhook JSON; isolate cache already invalidated above.
+        }
+      }
+      return webhookResp;
+    }
     // Only billing-sensitive Django routes need a fresh membership verdict.
     if (productSubject && needsDjangoMembership(request.method, endpointPath)) {
-      invalidateShortPaidTierCache(productSubject, revenueCatPurchaseEnvironment(env));
+      await invalidateQuotaTierCache(env, productSubject);
     }
     const revenueCatReadKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
     if (revenueCatV2Enabled(env) &&
         productSubject && needsDjangoMembership(request.method, endpointPath)) {
-      const workerSecret = getConfiguredWorkerSecret(env);
+      const workerSecret = configuredWorkerSecret;
       const membership = workerSecret && revenueCatReadKey ? await verifiedRevenueCatMembership(
         productSubject,
         revenueCatReadKey,
@@ -6688,8 +7215,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     // Route /v1/* and all backend paths to the Django Cloudflare Container
     return forwardWithTimeoutResponse(
       buildContainerForwardRequest(request, {
-        verifiedApiUserId,
-        workerSecret: getConfiguredWorkerSecret(env),
+        verifiedApiUserId: delegatedDjangoSubject,
+        workerSecret: configuredWorkerSecret,
       })
     );
   },
