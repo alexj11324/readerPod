@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (70 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (73 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="${READERPOD_GUARD_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -2112,6 +2112,79 @@ for path in app_swift_files + ext_swift_files:
             static_item_hits[0],
             f"Detected {len(static_item_hits)} hardcoded FeedDirectoryItemDTO literals in production app file; static publication catalogs are forbidden (AGENTS.md D9)."
         )
+
+# Rule 73: TOAST_MUST_SUPPORT_SWIPE_DISMISS — every bottom dark toast surface and Toast View primitive
+# under ReaderPodApp MUST wire the canonical `.toastSwipeToDismiss(` modifier so users can always
+# swipe down 1:1 to dismiss (unless explicitly annotated `// toast-non-dismissible-loading:` for
+# transient in-flight progress indicators).
+r73_toast_view_decl_re = re.compile(r"\bstruct\s+([A-Za-z0-9_]*Toast[A-Za-z0-9_]*)\s*:\s*[^{]*\bView\b")
+r73_type_boundary_re = re.compile(r"^\s*(?:(?:public|internal|private|fileprivate|final)\s+)*(?:struct|class|enum|actor|extension)\b")
+for path in app_swift_files:
+    base = os.path.basename(path)
+    if base in ("DesignTokens.swift", "ToastSwipeDismiss.swift"):
+        continue
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    reported_lines = set()
+
+    # Check A: Every `DesignTokens.Colors.toastSurface(` usage must wire `.toastSwipeToDismiss(` in its enclosing toast block.
+    for idx, (raw, code) in enumerate(zip(raw_lines, code_lines), 1):
+        if "DesignTokens.Colors.toastSurface(" not in code:
+            continue
+        start_i = max(0, idx - 26)
+        for scan_i in range(idx - 2, start_i - 1, -1):
+            if r73_type_boundary_re.match(code_lines[scan_i]):
+                start_i = scan_i
+                break
+        end_i = min(len(raw_lines), idx + 45)
+        for scan_i in range(idx, end_i):
+            if r73_type_boundary_re.match(code_lines[scan_i]):
+                end_i = scan_i
+                break
+        window_raw = "".join(raw_lines[start_i:end_i])
+        window_code = "".join(code_lines[start_i:end_i])
+        if "// toast-non-dismissible-loading:" in window_raw:
+            continue
+        if ".toastSwipeToDismiss(" not in window_code:
+            reported_lines.add(idx)
+            emit(
+                "TOAST_MUST_SUPPORT_SWIPE_DISMISS",
+                path,
+                idx,
+                "Toast surface (`DesignTokens.Colors.toastSurface`) must wire `.toastSwipeToDismiss(...)` (or annotate pure in-flight progress indicators with `// toast-non-dismissible-loading:`)."
+            )
+
+    # Check B: Every custom `*Toast*` SwiftUI `View` struct (including dark/tap-only banners) must wire `.toastSwipeToDismiss(`.
+    i = 0
+    while i < len(raw_lines):
+        m_toast = r73_toast_view_decl_re.search(code_lines[i])
+        if not m_toast:
+            i += 1
+            continue
+        struct_name = m_toast.group(1)
+        start_line = i + 1
+        depth = 0
+        opened = False
+        j = i
+        while j < len(raw_lines):
+            depth += code_lines[j].count("{") - code_lines[j].count("}")
+            if "{" in code_lines[j]:
+                opened = True
+            if opened and depth <= 0:
+                break
+            j += 1
+        end_idx = min(len(raw_lines), j + 1)
+        block_raw = "".join(raw_lines[i:end_idx])
+        block_code = "".join(code_lines[i:end_idx])
+        already_flagged = any(start_line <= ln <= end_idx for ln in reported_lines)
+        if not already_flagged and "// toast-non-dismissible-loading:" not in block_raw and ".toastSwipeToDismiss(" not in block_code:
+            emit(
+                "TOAST_MUST_SUPPORT_SWIPE_DISMISS",
+                path,
+                start_line,
+                f"Toast view `{struct_name}` must wire `.toastSwipeToDismiss(...)` instead of tap-only or non-swipeable dismissal."
+            )
+        i = end_idx
 PYEOF
 )
 
@@ -2143,7 +2216,7 @@ while IFS= read -r hit; do
 done < <(grep -rnE '\.confirmationDialog\(' "${ALL_IOS_DIRS[@]}" || true)
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (72 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (73 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

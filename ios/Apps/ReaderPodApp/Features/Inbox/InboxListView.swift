@@ -329,8 +329,13 @@ public struct InboxListView: View {
                         UndoToastBar(
                             message: undo.actionLabel,
                             onUndo: { store.performUndo() },
-                            onDismiss: { store.dismissUndo() }
+                            onDismiss: {
+                                if store.undoSnapshot?.id == undo.id {
+                                    store.dismissUndo()
+                                }
+                            }
                         )
+                        .id(undo.id)
                     } else if let statusToastMessage {
                         if let actionTitle = statusToastActionTitle, let action = statusToastAction {
                             DiscoverDarkToastBar(
@@ -342,12 +347,31 @@ public struct InboxListView: View {
                                     self.statusToastActionTitle = nil
                                     self.statusToastAction = nil
                                     action()
+                                },
+                                onDismiss: {
+                                    if self.statusToastMessage == statusToastMessage {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            self.statusToastMessage = nil
+                                            self.statusToastActionTitle = nil
+                                            self.statusToastAction = nil
+                                        }
+                                    }
                                 }
                             )
+                            .id(statusToastMessage)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         } else {
-                            DarkStatusToast(message: statusToastMessage)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                            DarkStatusToast(message: statusToastMessage) {
+                                if self.statusToastMessage == statusToastMessage {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        self.statusToastMessage = nil
+                                        self.statusToastActionTitle = nil
+                                        self.statusToastAction = nil
+                                    }
+                                }
+                            }
+                            .id(statusToastMessage)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
 

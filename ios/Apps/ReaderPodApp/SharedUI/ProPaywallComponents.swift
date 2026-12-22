@@ -174,9 +174,17 @@ struct PaywallPlanTileContentView: View {
 struct PaywallRedemptionToastBanner: View {
     let message: String
     let onTap: () -> Void
+    @State private var isDraggingToast: Bool = false
+    @State private var lastDragEndedAt: ContinuousClock.Instant? = nil
 
     var body: some View {
-        Button(action: onTap) {
+        Button {
+            guard !isDraggingToast,
+                  lastDragEndedAt.map({ ContinuousClock.now - $0 > .milliseconds(250) }) ?? true else {
+                return
+            }
+            onTap()
+        } label: {
             HStack(spacing: DesignTokens.Spacing.sm) {
                 Image(systemName: "checkmark.circle.fill")
                     .font(DesignTokens.Typography.subheadlineSemibold)
@@ -200,6 +208,16 @@ struct PaywallRedemptionToastBanner: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .toastSwipeToDismiss(
+            resetID: AnyHashable(message),
+            onDragChanged: { dragging in
+                isDraggingToast = dragging
+                if !dragging {
+                    lastDragEndedAt = ContinuousClock.now
+                }
+            },
+            onDismiss: onTap
+        )
         .padding(.horizontal, DesignTokens.Spacing.xl)
         .accessibilityLabel(message)
         .accessibilityIdentifier("paywall_offer_code_confirmation_banner")
