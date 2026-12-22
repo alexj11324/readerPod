@@ -1,30 +1,29 @@
 /**
- * Serverless Run-and-Stop Cloudflare Container for Open-Source RSSHub (Layer 1 Author Discovery)
+ * Serverless Cloudflare Container for Open-Source RSSHub (Layer 1 Author Discovery & Feed Fetch)
  *
- * Cost-control architecture:
- *   - `sleepAfter = "15s"` acts strictly as a crash-safety backstop.
- *   - On every normal request, `RssHubContainer.fetch()` forwards to port 1200,
- *     fully buffers the upstream response body (`await upstream.arrayBuffer()`) so no
- *     unread stream lingers against the container, decrements `activeRequests`, and
- *     immediately triggers `this.stop()` via `ctx.waitUntil(...)` unless the caller
- *     explicitly sets `X-RssHub-Keep-Warm: 1` for a tight queue batch.
- *   - Multi-request batches (such as `queue()` `author_enrich` batches) pass
- *     `keepWarm: true` and explicitly call `stopRssHubContainer(env)` (`POST /__internal/stop`)
- *     in a `finally` block so zero idle compute is billed after the batch finishes.
+ * Reliability & cost-control architecture:
+ *   - Interactive single requests rely on Cloudflare Containers' built-in idle sleep
+ *     (`sleepAfter = "60s"`) instead of immediately invoking `this.stop()` after every request.
+ *     This prevents mid-shutdown `500 -> 502` races and repeated ~10s cold starts on retries.
+ *   - `RssHubContainer.fetch()` forwards to port 1200 and fully buffers the upstream response
+ *     body (`await upstream.arrayBuffer()`) so zero unread ReadableStream handles linger open.
+ *   - Multi-request background batches (such as `queue()` `author_enrich` batches and directory
+ *     sync) still explicitly call `stopRssHubContainer(env)` (`POST /__internal/stop`) in a
+ *     `finally` block to tear down an idle container immediately once the batch finishes.
  */
 
 import { Container } from "@cloudflare/containers";
 import type { Env } from "./index";
 
 export const RSSHUB_CONTAINER_PORT = 1200;
-export const RSSHUB_CONTAINER_SLEEP_AFTER = "15s";
+export const RSSHUB_CONTAINER_SLEEP_AFTER = "60s";
 export const RSSHUB_CONTAINER_INSTANCE_NAME = "primary";
 export const RSSHUB_KEEP_WARM_HEADER = "X-RssHub-Keep-Warm";
 export const RSSHUB_INTERNAL_STOP_PATH = "/__internal/stop";
+export const DEFAULT_CONTAINER_FETCH_TIMEOUT_MS = 28_000;
 
 const RSSHUB_INTERNAL_ORIGIN = "http://rsshub.internal";
 const DEFAULT_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
-const DEFAULT_CONTAINER_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_STOP_TIMEOUT_MS = 5_000;
 
 export interface RssHubContainerStub {
@@ -54,36 +53,48 @@ export interface RssHubContainerStopOptions {
   timeoutMs?: number;
 }
 
+export type RssHubContainerFetchFailureReason =
+  | "unconfigured"
+  | "invalid_path"
+  | "timeout"
+  | "unavailable";
+
+export type RssHubContainerFetchResult =
+  | { ok: true; response: Response }
+  | { ok: false; reason: RssHubContainerFetchFailureReason };
+
+function isTimeoutOrAbortError(err: unknown): boolean {
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    return (
+      err.name === "AbortError" ||
+      err.name === "TimeoutError" ||
+      msg.includes("abort") ||
+      msg.includes("timeout")
+    );
+  }
+  if (typeof DOMException !== "undefined" && err instanceof DOMException) {
+    return err.name === "AbortError" || err.name === "TimeoutError";
+  }
+  return false;
+}
+
 export class RssHubContainer extends Container<Env> {
   defaultPort = RSSHUB_CONTAINER_PORT;
   sleepAfter = RSSHUB_CONTAINER_SLEEP_AFTER;
   #activeRequests = 0;
-  #doCtx: DurableObjectState;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.#doCtx = ctx;
     this.envVars = {
       NODE_ENV: "production",
       PORT: String(RSSHUB_CONTAINER_PORT),
       LISTEN_INADDR_ANY: "1",
       CACHE_TYPE: "memory",
       CACHE_EXPIRE: "300",
-      REQUEST_TIMEOUT: "12000",
+      REQUEST_TIMEOUT: "24000",
       DISALLOW_ROBOT: "true",
     };
-  }
-
-  #scheduleImmediateStop(): void {
-    let stopPromise: Promise<void>;
-    try {
-      stopPromise = Promise.resolve(this.stop()).catch(() => {});
-    } catch {
-      stopPromise = Promise.resolve();
-    }
-    if (typeof this.#doCtx?.waitUntil === "function") {
-      this.#doCtx.waitUntil(stopPromise);
-    }
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -113,25 +124,38 @@ export class RssHubContainer extends Container<Env> {
       );
     }
 
-    const keepWarm = request.headers.get(RSSHUB_KEEP_WARM_HEADER) === "1";
-
     // Strip internal control header before forwarding into RSSHub.
     const forwardHeaders = new Headers(request.headers);
     forwardHeaders.delete(RSSHUB_KEEP_WARM_HEADER);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    // Link an explicit AbortController to request.signal and capture forwardRequest inside
+    // onIncomingAbort so V8 GC cannot collect forwardRequest.signal via undici's WeakRef chain.
+    const forwardController = new AbortController();
     const forwardRequest = new Request(request.url, {
       method: request.method,
       headers: forwardHeaders,
       body: hasBody ? request.body : undefined,
-      signal: request.signal,
+      signal: forwardController.signal,
     });
+    const incomingSignal = request.signal;
+    const onIncomingAbort = () => {
+      void forwardRequest.signal;
+      forwardController.abort(incomingSignal?.reason);
+    };
+    if (incomingSignal) {
+      if (incomingSignal.aborted) {
+        forwardController.abort(incomingSignal.reason);
+      } else {
+        incomingSignal.addEventListener("abort", onIncomingAbort, { once: true });
+      }
+    }
 
     this.#activeRequests += 1;
     try {
       const upstream = await this.containerFetch(forwardRequest, this.defaultPort);
 
-      // Fully buffer the upstream response body BEFORE stopping the container so
-      // zero unread ReadableStream handles linger open (Cloudflare Containers requirement).
+      // Fully buffer the upstream response body so zero unread ReadableStream handles
+      // linger open against the container (Cloudflare Containers requirement).
       const body = await upstream.arrayBuffer();
       const responseHeaders = new Headers(upstream.headers);
       responseHeaders.delete("transfer-encoding");
@@ -145,9 +169,10 @@ export class RssHubContainer extends Container<Env> {
       });
     } finally {
       this.#activeRequests = Math.max(0, this.#activeRequests - 1);
-      if (this.#activeRequests === 0 && !keepWarm) {
-        this.#scheduleImmediateStop();
-      }
+      incomingSignal?.removeEventListener("abort", onIncomingAbort);
+      // Retain Request instances across the await so WeakRef-backed signals cannot be collected early.
+      void request.signal;
+      void forwardRequest.signal;
     }
   }
 }
@@ -162,20 +187,19 @@ export function getRssHubContainerStub(
 
 /**
  * Sends a single GET request to `RssHubContainer` at `path` (e.g. `/api/radar/rules`
- * or `/twitter/user/paulg`). By default (`keepWarm: false`), `RssHubContainer` stops
- * immediately after buffering the response body; pass `keepWarm: true` during tight
- * multi-request batches and follow up with `stopRssHubContainer(env)`.
+ * or `/sspai/index`) and distinguishes request timeout (`reason: "timeout"`) from
+ * general container unavailability (`reason: "unavailable"`).
  */
-export async function fetchFromRssHubContainer(
+export async function fetchFromRssHubContainerDetailed(
   env: RssHubContainerBindingEnv | undefined,
   path: string,
   options: RssHubContainerFetchOptions = {}
-): Promise<Response | null> {
+): Promise<RssHubContainerFetchResult> {
   const binding = env?.RSSHUB_CONTAINER;
-  if (!binding) return null;
+  if (!binding) return { ok: false, reason: "unconfigured" };
 
   const trimmedPath = path.trim();
-  if (!trimmedPath) return null;
+  if (!trimmedPath) return { ok: false, reason: "invalid_path" };
   const normalizedPath = trimmedPath.startsWith("/") ? trimmedPath : `/${trimmedPath}`;
   const targetUrl = `${RSSHUB_INTERNAL_ORIGIN}${normalizedPath}`;
   const timeoutMs = options.timeoutMs ?? DEFAULT_CONTAINER_FETCH_TIMEOUT_MS;
@@ -191,21 +215,44 @@ export async function fetchFromRssHubContainer(
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const outboundRequest = new Request(targetUrl, {
+    method: "GET",
+    headers,
+    signal: controller.signal,
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    // Reference outboundRequest inside the live timer closure so V8 GC cannot collect
+    // the Request and sever undici's WeakRef-backed AbortSignal propagation chain.
+    void outboundRequest.signal;
+    controller.abort();
+  }, timeoutMs);
   try {
     const stub = getRssHubContainerStub(binding, options.instanceName);
-    return await stub.fetch(
-      new Request(targetUrl, {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-      })
-    );
-  } catch {
-    return null;
+    const response = await stub.fetch(outboundRequest);
+    return { ok: true, response };
+  } catch (err) {
+    const isTimeout = timedOut || controller.signal.aborted || isTimeoutOrAbortError(err);
+    return { ok: false, reason: isTimeout ? "timeout" : "unavailable" };
   } finally {
     clearTimeout(timer);
+    void outboundRequest.signal;
   }
+}
+
+/**
+ * Sends a single GET request to `RssHubContainer` at `path` (e.g. `/api/radar/rules`
+ * or `/twitter/user/paulg`). Interactive single requests stay warm until `sleepAfter`
+ * ("60s") elapses; batch callers should follow up with `stopRssHubContainer(env)`.
+ */
+export async function fetchFromRssHubContainer(
+  env: RssHubContainerBindingEnv | undefined,
+  path: string,
+  options: RssHubContainerFetchOptions = {}
+): Promise<Response | null> {
+  const result = await fetchFromRssHubContainerDetailed(env, path, options);
+  return result.ok ? result.response : null;
 }
 
 /**
@@ -221,16 +268,18 @@ export async function stopRssHubContainer(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const stopRequest = new Request(`${RSSHUB_INTERNAL_ORIGIN}${RSSHUB_INTERNAL_STOP_PATH}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: controller.signal,
+  });
+  const timer = setTimeout(() => {
+    void stopRequest.signal;
+    controller.abort();
+  }, timeoutMs);
   try {
     const stub = getRssHubContainerStub(binding, options.instanceName);
-    const resp = await stub.fetch(
-      new Request(`${RSSHUB_INTERNAL_ORIGIN}${RSSHUB_INTERNAL_STOP_PATH}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-      })
-    );
+    const resp = await stub.fetch(stopRequest);
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       return false;
@@ -241,5 +290,6 @@ export async function stopRssHubContainer(
     return false;
   } finally {
     clearTimeout(timer);
+    void stopRequest.signal;
   }
 }
