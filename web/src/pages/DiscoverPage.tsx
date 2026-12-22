@@ -4,12 +4,12 @@ import { AppShell } from '../components/AppShell';
 import {
   compactSourceLabel,
   getDiscoverCardKey,
-  isValidHttpImageUrl,
   nonDuplicatedSummary,
   planDiscoverSection,
   primaryAuthorLabel,
 } from '../lib/discoverLayout';
 import { getDomainMonogram, getDomainMonogramStyle } from '../lib/format';
+import { sanitizeHttpUrl } from '../lib/highlightRenderer';
 import { useApi } from '../lib/useApi';
 import type { DiscoverCard, DiscoverSection } from '../types/api';
 
@@ -24,10 +24,7 @@ function PublisherIdentity({
 }) {
   const [iconFailed, setIconFailed] = useState(false);
   const label = compactSourceLabel(card);
-  const iconUrl =
-    !iconFailed && isValidHttpImageUrl(card.publisher_icon_url)
-      ? card.publisher_icon_url
-      : null;
+  const iconUrl = !iconFailed ? sanitizeHttpUrl(card.publisher_icon_url) : null;
   const monogram = getDomainMonogram(card.source_domain, label);
   const monogramStyle = getDomainMonogramStyle(card.source_domain);
   const dim = size === 'md' ? 'h-5 w-5 text-[10px]' : 'h-4 w-4 text-[9px]';
@@ -204,6 +201,8 @@ export function DiscoverPage() {
                 {planned.leadHero && (() => {
                   const hero = planned.leadHero;
                   const heroKey = getDiscoverCardKey(hero);
+                  const heroCoverSrc = sanitizeHttpUrl(hero.cover_image_url);
+                  if (!heroCoverSrc) return null;
                   const heroSummary = nonDuplicatedSummary(hero.summary, hero.title);
                   const heroAuthor = primaryAuthorLabel(hero);
                   const heroSource = compactSourceLabel(hero);
@@ -229,7 +228,7 @@ export function DiscoverPage() {
                         <div className="overflow-hidden rounded-2xl bg-[var(--bg-subtle)] ring-1 ring-inset ring-black/6 dark:ring-white/10 lg:col-span-7">
                           <div className="aspect-[16/10] w-full overflow-hidden">
                             <img
-                              src={hero.cover_image_url!}
+                              src={heroCoverSrc}
                               alt=""
                               referrerPolicy="no-referrer"
                               onError={() => markCoverFailed(hero)}
@@ -280,6 +279,8 @@ export function DiscoverPage() {
                   >
                     {planned.visualGrid.map((card) => {
                       const key = getDiscoverCardKey(card);
+                      const coverSrc = sanitizeHttpUrl(card.cover_image_url);
+                      if (!coverSrc) return null;
                       const summary = nonDuplicatedSummary(card.summary, card.title);
                       return (
                         <article key={key} className="min-w-0">
@@ -291,7 +292,7 @@ export function DiscoverPage() {
                           >
                             <div className="aspect-[16/10] w-full overflow-hidden rounded-xl bg-[var(--bg-subtle)] ring-1 ring-inset ring-black/6 dark:ring-white/10">
                               <img
-                                src={card.cover_image_url!}
+                                src={coverSrc}
                                 alt=""
                                 referrerPolicy="no-referrer"
                                 loading="lazy"

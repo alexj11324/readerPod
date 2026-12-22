@@ -1,7 +1,7 @@
 import React from 'react';
 import { ExternalLink, Play } from 'lucide-react';
 import type { Annotation, ContentBlock } from '../types/api';
-import { buildBlockRenderSegments, sanitizeLinkHref, type RenderSegment } from '../lib/highlightRenderer';
+import { buildBlockRenderSegments, sanitizeHttpUrl, type RenderSegment } from '../lib/highlightRenderer';
 import { resolveBlockHighlights } from '../lib/utf16';
 
 interface BlockRendererProps {
@@ -212,16 +212,17 @@ export function BlockRenderer({
             );
 
           case 'image':
-          case 'cover':
+          case 'cover': {
+            const safeMediaSrc = sanitizeHttpUrl(block.media_ref);
             return (
               <figure
                 key={block.locator_id}
                 data-locator-id={block.locator_id}
                 className="my-7"
               >
-                {block.media_ref && (
+                {safeMediaSrc && (
                   <img
-                    src={block.media_ref}
+                    src={safeMediaSrc}
                     alt={block.plain_text || ''}
                     referrerPolicy="no-referrer"
                     loading="lazy"
@@ -235,6 +236,7 @@ export function BlockRenderer({
                 )}
               </figure>
             );
+          }
 
           case 'divider':
             return (
@@ -246,7 +248,7 @@ export function BlockRenderer({
             );
 
           case 'video': {
-            const safeVideoUrl = sanitizeLinkHref(block.media_ref);
+            const safeVideoUrl = sanitizeHttpUrl(block.media_ref);
             return (
               <div
                 key={block.locator_id}

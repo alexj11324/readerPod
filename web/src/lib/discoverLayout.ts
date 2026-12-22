@@ -1,4 +1,5 @@
 import type { DiscoverCard } from '../types/api';
+import { sanitizeHttpUrl } from './highlightRenderer';
 
 export interface PlannedDiscoverSection {
   leadHero: DiscoverCard | null;
@@ -11,15 +12,7 @@ export function getDiscoverCardKey(card: DiscoverCard): string {
 }
 
 export function isValidHttpImageUrl(raw?: string | null): raw is string {
-  if (!raw) return false;
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
-  } catch {
-    return false;
-  }
+  return sanitizeHttpUrl(raw) !== null;
 }
 
 export function hasValidCoverImage(

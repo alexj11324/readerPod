@@ -21,14 +21,13 @@ import { NotebookDrawer } from '../components/NotebookDrawer';
 import { SaveUrlModal } from '../components/SaveUrlModal';
 import { SelectionToolbar } from '../components/SelectionToolbar';
 import { TypographyPopover } from '../components/TypographyPopover';
-import { isValidHttpImageUrl } from '../lib/discoverLayout';
 import { useApi } from '../lib/useApi';
 import {
   estimateReadingMinutes,
   exportNotebookMarkdown,
   formatPublishDate,
 } from '../lib/format';
-import { sanitizeLinkHref } from '../lib/highlightRenderer';
+import { sanitizeHttpUrl } from '../lib/highlightRenderer';
 import { isEditableTarget, useSidebar } from '../lib/sidebar';
 import { useTheme } from '../lib/theme';
 import { useToast } from '../lib/toast';
@@ -141,6 +140,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
   } = useSidebar();
 
   const articleRef = useRef<HTMLDivElement>(null);
+  const loadSeqRef = useRef(0);
 
   const urlParam = (searchParams.get('url') || '').trim();
   const stateCard = (location.state as { discoverCard?: DiscoverCard } | null)?.discoverCard ?? null;
@@ -150,7 +150,8 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
     return readStoredDiscoverCard(urlParam);
   }, [isDiscoverPreview, stateCard, urlParam]);
 
-  const previewTargetUrl = urlParam || discoverCard?.canonical_url || '';
+  const rawPreviewTargetUrl = urlParam || discoverCard?.canonical_url || '';
+  const previewTargetUrl = sanitizeHttpUrl(rawPreviewTargetUrl) || '';
 
   // Library reader state
   const [item, setItem] = useState<LibraryItem | null>(null);
@@ -183,30 +184,44 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
   } | null>(null);
 
   const loadArticle = useCallback(async () => {
+    const reqSeq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     setHeroImageIdx(0);
 
     if (isDiscoverPreview) {
+      setItem(null);
+      setContent(null);
+      setAnnotations([]);
       if (!previewTargetUrl) {
-        setError('Missing article link to preview.');
+        setPreviewData(null);
+        setError(
+          rawPreviewTargetUrl
+            ? 'Unsupported article link. Only http:// and https:// URLs can be previewed.'
+            : 'Missing article link to preview.',
+        );
         setLoading(false);
         return;
       }
       try {
         const extracted = await api.extractArticlePreview(previewTargetUrl);
+        if (loadSeqRef.current !== reqSeq) return;
         setPreviewData(extracted);
       } catch (err) {
+        if (loadSeqRef.current !== reqSeq) return;
         setPreviewData(null);
         if (!discoverCard) {
           setError(err instanceof Error ? err.message : 'Unable to load article preview.');
         }
       } finally {
-        setLoading(false);
+        if (loadSeqRef.current === reqSeq) {
+          setLoading(false);
+        }
       }
       return;
     }
 
+    setPreviewData(null);
     if (!itemId) {
       setError('Article not found.');
       setLoading(false);
@@ -218,18 +233,25 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
         api.getArticleContent(itemId),
         api.listItemAnnotations(itemId).catch(() => ({ items: [] })),
       ]);
+      if (loadSeqRef.current !== reqSeq) return;
       setItem(itemRes);
       setContent(contentRes);
       setAnnotations(annRes.items || []);
     } catch (err) {
+      if (loadSeqRef.current !== reqSeq) return;
       setError(err instanceof Error ? err.message : 'Unable to load article.');
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === reqSeq) {
+        setLoading(false);
+      }
     }
-  }, [api, isDiscoverPreview, itemId, previewTargetUrl, discoverCard]);
+  }, [api, isDiscoverPreview, itemId, previewTargetUrl, rawPreviewTargetUrl, discoverCard]);
 
   useEffect(() => {
     void loadArticle();
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [loadArticle]);
 
   // Reading progress indicator along top bar bottom edge
@@ -439,7 +461,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
   }, [api, item, showToast]);
 
   const handleSaveDiscoverPreviewToQueue = useCallback(async () => {
-    const targetUrl = previewData?.canonical_url || previewTargetUrl;
+    const targetUrl = sanitizeHttpUrl(previewData?.canonical_url) || previewTargetUrl;
     if (!targetUrl || savingPreviewToQueue) return;
     setSavingPreviewToQueue(true);
     try {
@@ -472,7 +494,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
 
   const handleShareLink = useCallback(
     async (shareUrl: string) => {
-      const safe = sanitizeLinkHref(shareUrl);
+      const safe = sanitizeHttpUrl(shareUrl);
       if (!safe) return;
       const ok = await copyTextToClipboard(safe);
       showToast(ok ? 'Link copied' : 'Could not copy link');
@@ -696,7 +718,10 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
     [previewData?.blocks],
   );
 
-  if (loading) {
+  const isPendingLibraryLoad =
+    !isDiscoverPreview && !error && Boolean(itemId) && (!item || item.id !== itemId || !content);
+
+  if (loading || isPendingLibraryLoad) {
     return (
       <div className="min-h-screen bg-[var(--reader-canvas)] px-6 py-14">
         <div className="mx-auto max-w-[680px] space-y-5">
@@ -714,11 +739,13 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
   }
 
   if (isDiscoverPreview) {
-    if (error && !discoverCard && !previewData) {
+    if (error || (!discoverCard && !previewData)) {
       return (
         <div className="flex min-h-screen items-center justify-center bg-[var(--reader-canvas)] p-6">
           <div className="max-w-md text-center">
-            <p className="text-sm font-semibold text-[var(--text-primary)]">{error}</p>
+            <p className="text-sm font-semibold text-[var(--text-primary)]">
+              {error || 'Unable to load article preview.'}
+            </p>
             <button
               type="button"
               onClick={() => navigate('/discover')}
@@ -733,7 +760,9 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
 
     const previewTitle = previewData?.title || discoverCard?.title || 'Article Preview';
     const previewCanonicalUrl =
-      previewData?.canonical_url || discoverCard?.canonical_url || previewTargetUrl;
+      sanitizeHttpUrl(previewData?.canonical_url) ||
+      sanitizeHttpUrl(discoverCard?.canonical_url) ||
+      previewTargetUrl;
     const previewPublisher =
       previewData?.site_name ||
       discoverCard?.publisher_site_name ||
@@ -753,16 +782,17 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
     const firstBlock = previewBlocks[0];
     const firstBlockIsImage =
       firstBlock?.block_type === 'image' || firstBlock?.block_type === 'cover';
-    const firstBlockMedia = firstBlockIsImage ? firstBlock.media_ref || null : null;
+    const firstBlockMedia = firstBlockIsImage ? sanitizeHttpUrl(firstBlock.media_ref) : null;
     const heroCandidates = Array.from(
       new Set(
-        [previewData?.hero_image_url, discoverCard?.cover_image_url].filter(
-          (u): u is string => isValidHttpImageUrl(u) && u !== firstBlockMedia,
-        ),
+        [
+          sanitizeHttpUrl(previewData?.hero_image_url),
+          sanitizeHttpUrl(discoverCard?.cover_image_url),
+        ].filter((u): u is string => Boolean(u) && u !== firstBlockMedia),
       ),
     );
     const previewHeroUrl = heroCandidates[heroImageIdx] ?? null;
-    const safeCanonicalHref = sanitizeLinkHref(previewCanonicalUrl);
+    const safeCanonicalHref = sanitizeHttpUrl(previewCanonicalUrl);
     const previewSummary = previewData?.summary || discoverCard?.summary || '';
 
     return (
@@ -1056,7 +1086,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
   const readingMinutes = estimateReadingMinutes(item.article);
   const publishDate = formatPublishDate(item.article.published_at);
   const publisher = item.article.source_domain.replace(/^www\./, '');
-  const safeArticleHref = sanitizeLinkHref(item.article.canonical_url);
+  const safeArticleHref = sanitizeHttpUrl(item.article.canonical_url);
 
   return (
     <div

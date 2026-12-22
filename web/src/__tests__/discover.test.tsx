@@ -109,6 +109,40 @@ describe('Discover Editorial Magazine Layout & Discover-to-Reader Preview Flow',
     const extractCalls: Array<{ url: string; context?: string }> = [];
     const importCalls: Array<{ url: string }> = [];
 
+    const savedLibraryItem = {
+      id: 'saved-item-99',
+      article_id: 'art-hero',
+      state: 'queue',
+      queue_order: 1000,
+      is_pinned: false,
+      is_favorite: false,
+      tags: ['craft'],
+      note: '',
+      progress_ratio: 0,
+      is_completed: false,
+      read_revision: 1,
+      saved_via: 'manual',
+      import_status: 'ready',
+      saved_at: '2026-12-22T10:00:00Z',
+      article: {
+        id: 'art-hero',
+        source_type: 'web',
+        canonical_url: heroCard.canonical_url,
+        source_domain: 'example.com',
+        title: heroCard.title,
+        authors: ['Editorial Author'],
+        detected_language: 'en',
+        access_state: 'public_full',
+        word_count: 1400,
+        content_version: 1,
+      },
+    };
+
+    let resolveSavedContent!: () => void;
+    const savedContentDeferred = new Promise<void>((resolve) => {
+      resolveSavedContent = resolve;
+    });
+
     globalThis.fetch = vi.fn(async (input, init) => {
       const url = String(input);
       if (url.includes('/v1/discover/feed')) {
@@ -162,37 +196,38 @@ describe('Discover Editorial Magazine Layout & Discover-to-Reader Preview Flow',
           JSON.stringify({
             deduplicated: false,
             import_job_id: null,
-            library_item: {
-              id: 'saved-item-99',
-              article_id: 'art-hero',
-              state: 'queue',
-              queue_order: 1000,
-              is_pinned: false,
-              is_favorite: false,
-              tags: ['craft'],
-              note: '',
-              progress_ratio: 0,
-              is_completed: false,
-              read_revision: 1,
-              saved_via: 'manual',
-              import_status: 'ready',
-              saved_at: '2026-12-22T10:00:00Z',
-              article: {
-                id: 'art-hero',
-                source_type: 'web',
-                canonical_url: heroCard.canonical_url,
-                source_domain: 'example.com',
-                title: heroCard.title,
-                authors: ['Editorial Author'],
-                detected_language: 'en',
-                access_state: 'public_full',
-                word_count: 1400,
-                content_version: 1,
-              },
-            },
+            library_item: savedLibraryItem,
           }),
           { status: 201 },
         );
+      }
+      if (url.endsWith('/v1/library/items/saved-item-99/content')) {
+        await savedContentDeferred;
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            article_id: 'art-hero',
+            content_version: 1,
+            detected_language: 'en',
+            blocks: [
+              {
+                locator_id: 'blk_v1_saved_0',
+                position: 0,
+                block_type: 'paragraph',
+                level: null,
+                plain_text: 'Persisted library body with highlights unlocked.',
+                rich_spans: [],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/library/items/saved-item-99')) {
+        return new Response(JSON.stringify(savedLibraryItem), { status: 200 });
+      }
+      if (url.includes('/annotations')) {
+        return new Response(JSON.stringify({ items: [] }), { status: 200 });
       }
       return new Response(JSON.stringify({ items: [] }), { status: 200 });
     });
@@ -204,11 +239,11 @@ describe('Discover Editorial Magazine Layout & Discover-to-Reader Preview Flow',
             <MemoryRouter initialEntries={['/discover']}>
               <Routes>
                 <Route path="/discover" element={<DiscoverPage />} />
-                <Route path="/discover/read" element={<ReaderPage mode="discover-preview" />} />
                 <Route
-                  path="/item/:id"
-                  element={<div data-testid="saved-reader-route">Saved Reader</div>}
+                  path="/discover/read"
+                  element={<ReaderPage key="discover-preview" mode="discover-preview" />}
                 />
+                <Route path="/item/:id" element={<ReaderPage key="library" />} />
               </Routes>
             </MemoryRouter>
           </ToastProvider>
@@ -261,13 +296,142 @@ describe('Discover Editorial Magazine Layout & Discover-to-Reader Preview Flow',
     expect(screen.getByTestId('reader-share')).toBeInTheDocument();
     expect(screen.getByTestId('reader-save-to-queue')).toBeInTheDocument();
 
-    // Click Save to Queue inside Reader -> imports and transitions to /item/:id
+    // Click Save to Queue inside Reader -> upgrades to REAL <ReaderPage /> on /item/:id with ZERO "Article not found." flash!
     await user.click(screen.getByTestId('reader-save-to-queue'));
     await waitFor(() => {
-      expect(screen.getByTestId('saved-reader-route')).toBeInTheDocument();
+      expect(importCalls).toHaveLength(1);
     });
+    // While persisted article content is still in flight, NEVER flash "Article not found."
+    expect(screen.queryByText('Article not found.')).not.toBeInTheDocument();
+
+    resolveSavedContent();
+    await waitFor(() => {
+      expect(
+        screen.getByText('Persisted library body with highlights unlocked.'),
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Article not found.')).not.toBeInTheDocument();
+    expect(screen.getByTestId('reader-top-notebook-toggle')).toBeInTheDocument();
     expect(importCalls).toEqual([
       { url: heroCard.canonical_url, saved_via: 'manual', tags: ['craft'] },
     ]);
+  });
+
+  it('rejects non-http(s) preview targets (mailto:, javascript:, data:) without calling /v1/extract, and omits Share/Open Original for mailto: library items', async () => {
+    const extractSpy = vi.fn();
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/extract')) {
+        extractSpy(url);
+        return new Response('{}', { status: 200 });
+      }
+      if (url.endsWith('/v1/library/items/mailto-item/content')) {
+        return new Response(
+          JSON.stringify({
+            schema_version: 1,
+            article_id: 'art-m',
+            content_version: 1,
+            detected_language: 'en',
+            blocks: [
+              {
+                locator_id: 'blk_m',
+                position: 0,
+                block_type: 'paragraph',
+                plain_text: 'Body text',
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/v1/library/items/mailto-item')) {
+        return new Response(
+          JSON.stringify({
+            id: 'mailto-item',
+            article_id: 'art-m',
+            state: 'queue',
+            queue_order: 1,
+            is_pinned: false,
+            is_favorite: false,
+            tags: [],
+            note: '',
+            progress_ratio: 0,
+            is_completed: false,
+            read_revision: 1,
+            saved_via: 'manual',
+            import_status: 'ready',
+            saved_at: '2026-12-22T10:00:00Z',
+            article: {
+              id: 'art-m',
+              source_type: 'web',
+              canonical_url: 'mailto:evil@example.com',
+              source_domain: 'example.com',
+              title: 'Mailto Canonical Item',
+              authors: [],
+              detected_language: 'en',
+              access_state: 'public_full',
+              word_count: 50,
+              content_version: 1,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    });
+
+    for (const unsafeUrl of [
+      'javascript:alert(1)',
+      'mailto:evil@example.com',
+      'data:text/html,<script>alert(1)</script>',
+      'blob:https://example.com/123',
+    ]) {
+      const { unmount } = render(
+        <ThemeProvider>
+          <SidebarProvider>
+            <ToastProvider>
+              <MemoryRouter
+                initialEntries={[`/discover/read?url=${encodeURIComponent(unsafeUrl)}`]}
+              >
+                <Routes>
+                  <Route
+                    path="/discover/read"
+                    element={<ReaderPage key="discover-preview" mode="discover-preview" />}
+                  />
+                </Routes>
+              </MemoryRouter>
+            </ToastProvider>
+          </SidebarProvider>
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText(/Unsupported article link/i)).toBeInTheDocument();
+      });
+      unmount();
+    }
+
+    expect(extractSpy).not.toHaveBeenCalled();
+
+    // Library item with mailto: canonical_url must NOT render Share or Open Original controls
+    render(
+      <ThemeProvider>
+        <SidebarProvider>
+          <ToastProvider>
+            <MemoryRouter initialEntries={['/item/mailto-item']}>
+              <Routes>
+                <Route path="/item/:id" element={<ReaderPage key="library" />} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </SidebarProvider>
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('editorial-article')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('reader-share')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Open original article' })).not.toBeInTheDocument();
   });
 });
