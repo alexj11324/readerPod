@@ -1344,6 +1344,10 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         await olderPassive.value
         await store.waitForActiveDiscoverFetches()
         #expect(store.liveDiscoverSections.first?.items.first?.id == "force-v3")
+        // Verify slower older passive response did NOT overwrite newer force-v3 in memory OR disk cache!
+        #expect(service.loadCachedFeedSnapshot(allowExpired: true)?.sections.first?.cards.first?.catalogItemID == "force-v3")
+        let diskReloaded = makeGatedService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        #expect(diskReloaded.loadCachedFeedSnapshot(allowExpired: true)?.sections.first?.cards.first?.catalogItemID == "force-v3")
     }
 
     @Test("Concurrent forceRefresh calls coalesce to a single network request and survive one caller cancelling")
@@ -1539,5 +1543,89 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         await Task.yield()
         #expect(store.liveDiscoverSections.isEmpty)
         #expect(service.loadCachedFeedSnapshot(allowExpired: true) == nil)
+    }
+
+    @Test("Pre-clear cache persistence calls cannot rewrite cleared Account A snapshot back onto disk")
+    func preClearCachePersistenceCannotRewriteClearedAccountSnapshot() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let accountACard = makeCard(id: "acct-a-only", url: "https://example.com/a-only", title: "Account A Secret")
+        let secondCard = makeCard(id: "acct-a-2", url: "https://example.com/a-2", title: "Account A 2")
+        let thirdCard = makeCard(id: "acct-a-3", url: "https://example.com/a-3", title: "Account A 3")
+        let accountAFeed = makeMultiSectionFeed(topCard: accountACard, secondCard: secondCard, thirdCard: thirdCard)
+        try transport.enqueueFeedResponse(accountAFeed)
+
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        _ = await service.fetchFeedResult(forceRefresh: false)
+        try #require(FileManager.default.fileExists(atPath: cacheURL.path))
+
+        // Capture generation & clearGeneration BEFORE sign-out / cache wipe.
+        let preClearMutationGen = service.currentCacheGeneration()
+        let preClearGeneration = service.currentCacheClearGeneration()
+
+        // Sign-out / account switch / cache wipe clears memory + disk cache and bumps clearGeneration.
+        service.clearCachedFeed()
+        #expect(!FileManager.default.fileExists(atPath: cacheURL.path))
+        #expect(service.loadCachedFeedSnapshot(allowExpired: true) == nil)
+
+        // Queued non-fetch persistence calls captured before clearAll() MUST NOT resurrect discover_feed_v1.json!
+        await service.persistEnvelopeSnapshotForClearBoundaryTest(accountAFeed, expectedClearGeneration: preClearGeneration)
+        await service.persistCurrentCacheEnvelope(expectedGeneration: preClearMutationGen)
+        await service.markFeedCacheStale()
+        await service.pruneCachedFeed(removingURL: accountACard.canonicalURL, expectedGeneration: preClearMutationGen)
+
+        #expect(!FileManager.default.fileExists(atPath: cacheURL.path))
+        #expect(service.loadCachedFeedSnapshot(allowExpired: true) == nil)
+        let coldReload = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        #expect(coldReload.loadCachedFeedSnapshot(allowExpired: true) == nil)
+    }
+
+    @Test("DiscoverView error-revision deduplication prevents duplicate error toasts after restoreHiddenPicks")
+    func discoverViewInteractiveErrorRevisionPreventsDuplicateToastAfterRestoreHiddenPicks() {
+        // Interleaving A: restoreHiddenPicks handles revision 1 directly and syncs lastHandledRevision = 1,
+        // then SwiftUI's async .onChange delivers revision 1 on the next render pass -> must NOT re-present!
+        var lastHandled = 0
+        lastHandled = 1 // synced inside restoreHiddenPicks() after await fetchDiscoverFromCloud
+        let shouldShowOnAsyncOnChange = DiscoverView.consumeInteractiveErrorRevision(
+            1,
+            lastHandledRevision: &lastHandled,
+            isDiscoverVisible: true,
+            isRestoringHiddenPicks: false
+        )
+        #expect(shouldShowOnAsyncOnChange == false)
+        #expect(lastHandled == 1)
+
+        // Subsequent pull-to-refresh error (revision 2) while visible -> MUST present once!
+        let shouldShowNextError = DiscoverView.consumeInteractiveErrorRevision(
+            2,
+            lastHandledRevision: &lastHandled,
+            isDiscoverVisible: true,
+            isRestoringHiddenPicks: false
+        )
+        #expect(shouldShowNextError == true)
+        #expect(lastHandled == 2)
+
+        // Duplicate delivery of revision 2 -> suppressed!
+        #expect(
+            DiscoverView.consumeInteractiveErrorRevision(
+                2,
+                lastHandledRevision: &lastHandled,
+                isDiscoverVisible: true,
+                isRestoringHiddenPicks: false
+            ) == false
+        )
+
+        // Interleaving B: .onChange fires while isRestoringHiddenPicks == true -> consumes revision without double-toasting.
+        let shouldShowWhileRestoring = DiscoverView.consumeInteractiveErrorRevision(
+            3,
+            lastHandledRevision: &lastHandled,
+            isDiscoverVisible: true,
+            isRestoringHiddenPicks: true
+        )
+        #expect(shouldShowWhileRestoring == false)
+        #expect(lastHandled == 3)
     }
 }

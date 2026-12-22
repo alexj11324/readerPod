@@ -84,6 +84,18 @@ public struct DiscoverView: View {
     @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
     @State private var isDiscoverVisible: Bool = false
+    @State private var lastHandledInteractiveErrorRevision: Int
+
+    static func consumeInteractiveErrorRevision(
+        _ newRevision: Int,
+        lastHandledRevision: inout Int,
+        isDiscoverVisible: Bool,
+        isRestoringHiddenPicks: Bool
+    ) -> Bool {
+        guard newRevision != lastHandledRevision else { return false }
+        lastHandledRevision = newRevision
+        return isDiscoverVisible && !isRestoringHiddenPicks
+    }
 
     public init(
         store: ReaderPodAppStore,
@@ -93,6 +105,7 @@ public struct DiscoverView: View {
         self.store = store
         self.usesSplitDetailSelection = usesSplitDetailSelection
         self.forceProGatePreview = forceProGatePreview
+        self._lastHandledInteractiveErrorRevision = State(initialValue: store.discoverInteractiveErrorRevision)
     }
 
     private var isDiscoverLocked: Bool {
@@ -313,9 +326,15 @@ public struct DiscoverView: View {
                 }
             }
         }
-        .onChange(of: store.discoverInteractiveErrorRevision) { _, _ in
-            guard isDiscoverVisible, !isRestoringHiddenPicks else { return }
-            presentDiscoverErrorToastIfNeeded()
+        .onChange(of: store.discoverInteractiveErrorRevision) { _, newRevision in
+            if Self.consumeInteractiveErrorRevision(
+                newRevision,
+                lastHandledRevision: &lastHandledInteractiveErrorRevision,
+                isDiscoverVisible: isDiscoverVisible,
+                isRestoringHiddenPicks: isRestoringHiddenPicks
+            ) {
+                presentDiscoverErrorToastIfNeeded()
+            }
         }
         .onChange(of: store.discoverErrorMessage) { _, newMessage in
             if newMessage == nil, activeToast?.isError == true {
@@ -697,6 +716,7 @@ public struct DiscoverView: View {
 
         let resetSucceeded = await store.resetDiscoverHiddenPreferences()
         await store.fetchDiscoverFromCloud(forceRefresh: true)
+        lastHandledInteractiveErrorRevision = store.discoverInteractiveErrorRevision
 
         if !allVisibleCards.isEmpty,
            let errorMessage = store.discoverErrorMessage,

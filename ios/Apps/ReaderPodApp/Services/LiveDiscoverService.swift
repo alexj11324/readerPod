@@ -712,6 +712,20 @@ private final class DiscoverFeedCacheStore: Sendable {
         var markedStaleWithoutEnvelope: Bool = false
         var mutationGeneration: UInt64 = 0
         var clearGeneration: UInt64 = 0
+        var nextFetchSequence: UInt64 = 0
+        var lastStoredFetchSequence: UInt64 = 0
+    }
+
+    struct FetchToken: Sendable {
+        let mutationGeneration: UInt64
+        let clearGeneration: UInt64
+        let fetchSequence: UInt64
+    }
+
+    enum StoreFreshResult: Sendable {
+        case stored(CachedDiscoverFeedEnvelope)
+        case supersededByNewerFetch
+        case invalidatedByClear
     }
 
     private let fileURL: URL?
@@ -719,6 +733,7 @@ private final class DiscoverFeedCacheStore: Sendable {
     private let nowProvider: @Sendable () -> Date
     private let logger: Logger
     private let state = OSAllocatedUnfairLock<State>(initialState: State())
+    private let diskLock = OSAllocatedUnfairLock<Void>(initialState: ())
 
     init(
         fileURL: URL?,
@@ -773,12 +788,32 @@ private final class DiscoverFeedCacheStore: Sendable {
         state.withLock { $0.clearGeneration }
     }
 
-    func currentEnvelopeForPersistence() -> CachedDiscoverFeedEnvelope? {
-        readLockedEnvelope().envelope
+    func beginFetch() -> FetchToken {
+        state.withLock { state in
+            state.nextFetchSequence &+= 1
+            return FetchToken(
+                mutationGeneration: state.mutationGeneration,
+                clearGeneration: state.clearGeneration,
+                fetchSequence: state.nextFetchSequence
+            )
+        }
+    }
+
+    func currentEnvelopeForPersistence(
+        expectedGeneration: UInt64? = nil
+    ) -> (envelope: CachedDiscoverFeedEnvelope, clearGeneration: UInt64)? {
+        ensureLoadedFromDiskIfNeeded()
+        return state.withLock { state in
+            if let expectedGeneration, state.mutationGeneration != expectedGeneration {
+                return nil
+            }
+            guard let envelope = state.envelope else { return nil }
+            return (envelope, state.clearGeneration)
+        }
     }
 
     @discardableResult
-    func markStaleInMemory() -> CachedDiscoverFeedEnvelope? {
+    func markStaleInMemory() -> (envelope: CachedDiscoverFeedEnvelope, clearGeneration: UInt64)? {
         ensureLoadedFromDiskIfNeeded()
         return state.withLock { state in
             state.mutationGeneration &+= 1
@@ -793,7 +828,7 @@ private final class DiscoverFeedCacheStore: Sendable {
                 isStale: true
             )
             state.envelope = updated
-            return updated
+            return (updated, state.clearGeneration)
         }
     }
 
@@ -801,18 +836,18 @@ private final class DiscoverFeedCacheStore: Sendable {
         expectedGeneration: UInt64? = nil,
         matching shouldRemove: @Sendable (LiveDiscoverCard) -> Bool,
         markStale: Bool = true
-    ) -> (previous: LiveDiscoverFeedResponse?, updated: CachedDiscoverFeedEnvelope?) {
+    ) -> (previous: LiveDiscoverFeedResponse?, updated: CachedDiscoverFeedEnvelope?, clearGeneration: UInt64) {
         ensureLoadedFromDiskIfNeeded()
         return state.withLock { state in
             if let expectedGeneration, state.mutationGeneration != expectedGeneration {
-                return (nil, nil)
+                return (nil, nil, state.clearGeneration)
             }
             state.mutationGeneration &+= 1
             guard let existing = state.envelope else {
                 if markStale {
                     state.markedStaleWithoutEnvelope = true
                 }
-                return (nil, nil)
+                return (nil, nil, state.clearGeneration)
             }
             let prunedSections = existing.response.sections.compactMap { section -> LiveDiscoverSection? in
                 let remaining = section.cards.filter { !shouldRemove($0) }
@@ -838,7 +873,7 @@ private final class DiscoverFeedCacheStore: Sendable {
                 isStale: markStale || existing.isStale
             )
             state.envelope = updated
-            return (existing.response, updated)
+            return (existing.response, updated, state.clearGeneration)
         }
     }
 
@@ -868,15 +903,17 @@ private final class DiscoverFeedCacheStore: Sendable {
     func storeFreshInMemory(
         response: LiveDiscoverFeedResponse,
         topicsKey: String,
-        expectedGeneration: UInt64,
-        expectedClearGeneration: UInt64
-    ) -> CachedDiscoverFeedEnvelope? {
+        token: FetchToken
+    ) -> StoreFreshResult {
         let now = nowProvider()
         return state.withLock { state in
-            guard state.clearGeneration == expectedClearGeneration else {
-                return nil
+            guard state.clearGeneration == token.clearGeneration else {
+                return .invalidatedByClear
             }
-            let becameStaleDuringFetch = state.mutationGeneration != expectedGeneration
+            guard token.fetchSequence >= state.lastStoredFetchSequence else {
+                return .supersededByNewerFetch
+            }
+            let becameStaleDuringFetch = state.mutationGeneration != token.mutationGeneration
             if !becameStaleDuringFetch {
                 state.markedStaleWithoutEnvelope = false
             }
@@ -888,15 +925,25 @@ private final class DiscoverFeedCacheStore: Sendable {
             )
             state.loadedFromDisk = true
             state.envelope = envelope
-            return envelope
+            state.lastStoredFetchSequence = token.fetchSequence
+            return .stored(envelope)
         }
     }
 
-    func persistToDisk(_ envelope: CachedDiscoverFeedEnvelope, expectedClearGeneration: UInt64? = nil) {
+    func persistToDisk(
+        _ envelope: CachedDiscoverFeedEnvelope,
+        expectedClearGeneration: UInt64,
+        expectedFetchSequence: UInt64? = nil
+    ) {
         guard let url = fileURL else { return }
-        if let expectedClearGeneration, currentClearGeneration() != expectedClearGeneration {
-            return
+        let canPrepare = state.withLock { state -> Bool in
+            guard state.clearGeneration == expectedClearGeneration else { return false }
+            if let expectedFetchSequence, expectedFetchSequence < state.lastStoredFetchSequence {
+                return false
+            }
+            return true
         }
+        guard canPrepare else { return }
         do {
             let directory = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -907,12 +954,16 @@ private final class DiscoverFeedCacheStore: Sendable {
                 logger.warning("Skipping Discover disk cache write (\(data.count) bytes exceeds cap)")
                 return
             }
-            if let expectedClearGeneration, currentClearGeneration() != expectedClearGeneration {
-                return
-            }
-            try data.write(to: url, options: [.atomic])
-            if let expectedClearGeneration, currentClearGeneration() != expectedClearGeneration {
-                try? FileManager.default.removeItem(at: url)
+            try diskLock.withLock {
+                let canWrite = state.withLock { state -> Bool in
+                    guard state.clearGeneration == expectedClearGeneration else { return false }
+                    if let expectedFetchSequence, expectedFetchSequence < state.lastStoredFetchSequence {
+                        return false
+                    }
+                    return true
+                }
+                guard canWrite else { return }
+                try data.write(to: url, options: [.atomic])
             }
         } catch {
             logger.warning("Failed to persist Discover disk cache: \(error.localizedDescription, privacy: .public)")
@@ -926,9 +977,12 @@ private final class DiscoverFeedCacheStore: Sendable {
             state.markedStaleWithoutEnvelope = false
             state.mutationGeneration &+= 1
             state.clearGeneration &+= 1
+            state.lastStoredFetchSequence = state.nextFetchSequence
         }
         guard let url = fileURL else { return }
-        try? FileManager.default.removeItem(at: url)
+        diskLock.withLock {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     private func readLockedEnvelope() -> (envelope: CachedDiscoverFeedEnvelope?, markedStaleWithoutEnvelope: Bool) {
@@ -1102,19 +1156,33 @@ public actor LiveDiscoverService {
     /// Marks the feed cache stale in memory AND persists the staleness flag to disk
     /// WITHOUT deleting the cached snapshot payload so offline fallback remains intact.
     public func markFeedCacheStale() {
-        if let updated = cacheStore.markStaleInMemory() {
-            cacheStore.persistToDisk(updated)
+        if let marked = cacheStore.markStaleInMemory() {
+            cacheStore.persistToDisk(marked.envelope, expectedClearGeneration: marked.clearGeneration)
         }
     }
 
     /// Persists the current in-memory cache envelope atomically to disk off the main thread.
     public func persistCurrentCacheEnvelope(expectedGeneration: UInt64? = nil) {
-        if let expectedGeneration, cacheStore.currentGeneration() != expectedGeneration {
-            return
+        if let snapshot = cacheStore.currentEnvelopeForPersistence(expectedGeneration: expectedGeneration) {
+            cacheStore.persistToDisk(snapshot.envelope, expectedClearGeneration: snapshot.clearGeneration)
         }
-        if let envelope = cacheStore.currentEnvelopeForPersistence() {
-            cacheStore.persistToDisk(envelope)
-        }
+    }
+
+    internal nonisolated func currentCacheClearGeneration() -> UInt64 {
+        cacheStore.currentClearGeneration()
+    }
+
+    internal func persistEnvelopeSnapshotForClearBoundaryTest(
+        _ response: LiveDiscoverFeedResponse,
+        expectedClearGeneration: UInt64
+    ) {
+        let envelope = CachedDiscoverFeedEnvelope(
+            cachedAt: nowProvider(),
+            topicsKey: "",
+            response: response,
+            isStale: true
+        )
+        cacheStore.persistToDisk(envelope, expectedClearGeneration: expectedClearGeneration)
     }
 
     /// Removes cards matching `itemURL` (or any ID in `matchingIDs`) from every section in the
@@ -1131,7 +1199,7 @@ public actor LiveDiscoverService {
             }
             return
         }
-        let (_, updated) = cacheStore.pruneInMemory(
+        let (_, updated, clearGeneration) = cacheStore.pruneInMemory(
             expectedGeneration: expectedGeneration,
             matching: { card in
                 if !matchingIDs.isEmpty && (matchingIDs.contains(card.catalogItemID) || matchingIDs.contains(card.articleID)) {
@@ -1146,7 +1214,7 @@ public actor LiveDiscoverService {
             markStale: true
         )
         if let updated {
-            cacheStore.persistToDisk(updated)
+            cacheStore.persistToDisk(updated, expectedClearGeneration: clearGeneration)
         }
     }
 
@@ -1167,8 +1235,7 @@ public actor LiveDiscoverService {
             return .success(cached)
         }
 
-        let startGeneration = cacheStore.currentGeneration()
-        let startClearGeneration = cacheStore.currentClearGeneration()
+        let fetchToken = cacheStore.beginFetch()
         let endpoint = apiBaseURLProvider().appendingPathComponent("discover/feed")
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
             return .failure(.serverUnavailable(statusCode: nil))
@@ -1242,20 +1309,26 @@ public actor LiveDiscoverService {
                 Self.logger.warning("Live discover feed decode failed: \(error.localizedDescription, privacy: .public)")
                 return .failure(.decodeFailed)
             }
-            guard !Task.isCancelled, cacheStore.currentClearGeneration() == startClearGeneration else {
+            guard !Task.isCancelled, cacheStore.currentClearGeneration() == fetchToken.clearGeneration else {
                 return .failure(.cancelled)
             }
             // Never poison discover_feed_v1.json with an empty-cards payload, and treat a valid
             // HTTP 200 OK with empty sections honestly instead of reporting a fake 5xx outage.
             if decoded.sections.contains(where: { !$0.cards.isEmpty }) {
-                if let envelope = cacheStore.storeFreshInMemory(
+                switch cacheStore.storeFreshInMemory(
                     response: decoded,
                     topicsKey: topicsKey,
-                    expectedGeneration: startGeneration,
-                    expectedClearGeneration: startClearGeneration
+                    token: fetchToken
                 ) {
-                    cacheStore.persistToDisk(envelope, expectedClearGeneration: startClearGeneration)
-                } else {
+                case .stored(let envelope):
+                    cacheStore.persistToDisk(
+                        envelope,
+                        expectedClearGeneration: fetchToken.clearGeneration,
+                        expectedFetchSequence: fetchToken.fetchSequence
+                    )
+                case .supersededByNewerFetch:
+                    break
+                case .invalidatedByClear:
                     return .failure(.cancelled)
                 }
             } else {
