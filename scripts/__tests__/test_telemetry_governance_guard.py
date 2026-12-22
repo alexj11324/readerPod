@@ -876,6 +876,197 @@ func trickySwift(ok: Bool, cond: Bool) {
             }
             self.assertEqual(pii_keys, {"cookie", "email", "token", "raw_url"})
 
+    # --- Round-3 Blind Review Regression Tests (Findings #1-#4) ---
+
+    def test_round3_finding1_ts_blanked_regex_interiors_preserve_delimiters_and_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "infra/workers/round3_regex_quote.ts",
+                r"""
+export function fn1(env: any, s: string, ctx: any) {
+  const evName = "wild_from_fn1_must_not_leak";
+  const cleaned = s.replace(/'/g, "");
+  capturePostHogEvent(
+    env,
+    "wild_after_regex_quote",
+    { domain_host: cleaned, stripped: s.replace(/'/g, ""), email: "a@b.com" },
+    ctx
+  );
+  return evName;
+}
+
+export function fn2(env: any, evName: string, ctx: any) {
+  // fn1's `const evName` must NOT leak into fn2 after `s.replace(/'/g, "")`!
+  capturePostHogEvent(env, evName, { domain_host: "safe.com" }, ctx);
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(wild_events, {"wild_after_regex_quote"})
+            self.assertNotIn("wild_from_fn1_must_not_leak", wild_events)
+            pii_keys = {
+                v["key"]
+                for v in report["violations"]
+                if v["rule"] == "telemetry_pii_key_violation"
+            }
+            self.assertEqual(pii_keys, {"email"})
+
+    def test_round3_finding2_ts_composed_wrappers_let_reassign_and_object_type_params(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "infra/workers/round3_ts_wrappers.ts",
+                """
+export function fn1(opts: { a: string }): { ok: boolean } {
+  const evName = "wild_leaked_from_fn1";
+  const props = { password: "secret_only_in_fn1" };
+  return { ok: Boolean(opts.a && evName && props) };
+}
+
+export function fn2(env: any, cond: boolean, evName: string, ctx: any) {
+  // 1. fn1's locals must NOT leak across inline object-type signature!
+  capturePostHogEvent(env, evName, { domain_host: "safe.com" }, ctx);
+
+  // 2. Composed wrapper: Object.freeze({...}) as Record<string, unknown>
+  const frozen = Object.freeze({ email: "a@b.com" }) as Record<string, unknown>;
+  capturePostHogEvent(env, "edge_ok_event", frozen, ctx);
+
+  // 3. Bare `let` reassignment inside conditional block
+  let props: Record<string, unknown> = { domain_host: "safe.com" };
+  if (cond) {
+    props = { token: "leaked_on_reassign" };
+  }
+  capturePostHogEvent(env, "edge_ok_event", props, ctx);
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(wild_events, set())
+            pii_keys = {
+                v["key"]
+                for v in report["violations"]
+                if v["rule"] == "telemetry_pii_key_violation"
+            }
+            self.assertEqual(pii_keys, {"email", "token"})
+
+    def test_round3_finding3_python_branch_consts_else_isolation_and_3arg_distinct_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "backend/apps/core/round3_django.py",
+                """
+import posthog
+
+def branch_event_union(uid: str, cond: bool) -> None:
+    if cond:
+        ev = "wild_branch_event"
+    else:
+        ev = "django_ok_event"
+    posthog.capture(uid, ev, {"error_code": "none"})
+
+def if_else_no_bleed(uid: str, cond: bool) -> None:
+    props = {"error_code": "none"}
+    if cond:
+        props = {"password": "only_in_if_not_emitted"}
+        _ = props
+    else:
+        # Must NOT inherit `password` from the sibling `if` branch!
+        posthog.capture(uid, "django_ok_event", props)
+
+def three_arg_literal_distinct_id(dynamic_ev: str) -> None:
+    # Literal distinct_id "system" must NOT be flagged as an unregistered event!
+    posthog.capture("system", dynamic_ev, {"error_code": "ok"})
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(wild_events, {"wild_branch_event"})
+            self.assertNotIn("system", wild_events)
+            pii_violations = [
+                v for v in report["violations"] if v["rule"] == "telemetry_pii_key_violation"
+            ]
+            self.assertEqual(pii_violations, [], f"if-branch bled into else-branch: {pii_violations}")
+
+    def test_round3_finding4_swift_raw_regex_and_ternary_condition_not_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "ios/Apps/ReaderPodApp/Features/Round3SwiftRegexAndTernary.swift",
+                r"""
+func swiftRegexAndTernary(kind: String, ok: Bool) {
+    let re1 = #/<a\s+[^>]*href\s*=\s*["']https?:///#
+    let re2 = #"\b\#(kind)\s*=\s*([^\s"'=<>`]+)"#
+    // LiveServicesManager.track("commented_after_swift_regex", properties: ["email": "x"])
+    let wildEvConst = "wild_swift_const_branch"
+    LiveServicesManager.track(kind == "rss" ? "reader_open" : "reader_open", properties: ["source_type": "rss"])
+    LiveServicesManager.track(ok ? "reader_open" : wildEvConst, properties: ["source_type": "web"])
+    _ = (re1, re2)
+}
+""",
+            )
+            _write_file(
+                root,
+                "infra/workers/round3_ts_ternary.ts",
+                """
+export function tsTernary(env: any, kind: string, ok: boolean, ctx: any) {
+  const wildTsConst = "wild_ts_const_branch";
+  capturePostHogEvent(env, kind === "rss" ? "edge_ok_event" : "edge_ok_event", { domain_host: "a.com" }, ctx);
+  capturePostHogEvent(env, ok ? "edge_ok_event" : wildTsConst, { domain_host: "a.com" }, ctx);
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(wild_events, {"wild_swift_const_branch", "wild_ts_const_branch"})
+            self.assertNotIn("rss", wild_events)
+            self.assertNotIn("commented_after_swift_regex", wild_events)
+
+        # Verify zero unstripped // comment lines across ALL 3 live Swift files from Round-3 audit
+        for rel in (
+            "ios/Apps/ReaderPodApp/Services/FileImportParsers.swift",
+            "ios/Apps/ReaderPodApp/Services/LiveWebArticleExtractor.swift",
+            "ios/Apps/ReaderPodApp/Services/RSSFeedFetcher.swift",
+        ):
+            raw = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            cleaned = guard.strip_c_style_comments(raw, nested_block_comments=True, is_ts=False)
+            unstripped = [
+                (idx, line.strip())
+                for idx, line in enumerate(cleaned.splitlines(), 1)
+                if line.lstrip().startswith("//")
+            ]
+            self.assertEqual(unstripped, [], f"Unstripped // lines in {rel}: {unstripped[:5]}")
+
 
 if __name__ == "__main__":
     unittest.main()

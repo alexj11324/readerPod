@@ -314,7 +314,8 @@ def strip_c_style_comments(
             continue
 
         if is_ts and ch == "/" and _can_start_js_regex(prev_token):
-            # Scan JS/TS regex literal `/pattern/flags` so quotes inside regexes never open string mode
+            # Scan JS/TS regex literal `/pattern/flags` and blank its interior with spaces so
+            # downstream delimiter/scope scanners never see stray quotes or braces inside regexes.
             out.append("/")
             i += 1
             in_char_class = False
@@ -325,25 +326,84 @@ def strip_c_style_comments(
                     out.append("\n")
                     i += 1
                     break
-                out.append(rc)
                 if rc == "\\" and i + 1 < n and source[i + 1] != "\n":
-                    out.append(source[i + 1])
+                    out.append("  ")
                     i += 2
                     continue
                 if rc == "[" and not in_char_class:
                     in_char_class = True
+                    out.append(" ")
                 elif rc == "]" and in_char_class:
                     in_char_class = False
+                    out.append(" ")
                 elif rc == "/" and not in_char_class:
+                    out.append("/")
                     i += 1
                     # Consume regex flags (g, i, m, s, u, v, y, d)
                     while i < n and source[i].isalpha():
                         out.append(source[i])
                         i += 1
                     break
+                else:
+                    out.append(" ")
                 i += 1
             prev_token = "<regex>"
             continue
+
+        if not is_ts and ch == "#":
+            # Swift extended regex `#/.../#` (or `##/.../##`) and extended raw strings `#"..."#` / `#"""..."""#`
+            h_end = i
+            while h_end < n and source[h_end] == "#":
+                h_end += 1
+            hashes = source[i:h_end]
+            if h_end < n and source[h_end] == "/":
+                # Swift extended regex literal `#/.../#` — blank interior with spaces, preserve newlines
+                close_seq = "/" + hashes
+                out.append(hashes + "/")
+                i = h_end + 1
+                while i < n:
+                    if source[i : i + len(close_seq)] == close_seq:
+                        out.append(close_seq)
+                        i += len(close_seq)
+                        break
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+                prev_token = "<regex>"
+                continue
+            if h_end + 3 <= n and source[h_end : h_end + 3] == '"""':
+                # Swift extended multiline raw string `#"""..."""#`
+                close_seq = '"""' + hashes
+                out.append(hashes + '"""')
+                i = h_end + 3
+                while i < n:
+                    if source[i : i + len(close_seq)] == close_seq:
+                        out.append(close_seq)
+                        i += len(close_seq)
+                        break
+                    c = source[i]
+                    out.append("\n" if c == "\n" else (" " if c in ('"', "'", "`") else c))
+                    i += 1
+                prev_token = "<str>"
+                continue
+            if h_end < n and source[h_end] == '"':
+                # Swift extended raw string `#"..."#`
+                close_seq = '"' + hashes
+                out.append(hashes + '"')
+                i = h_end + 1
+                while i < n:
+                    if source[i] == "\n":
+                        out.append("\n")
+                        i += 1
+                        break
+                    if source[i : i + len(close_seq)] == close_seq:
+                        out.append(close_seq)
+                        i += len(close_seq)
+                        break
+                    c = source[i]
+                    out.append(" " if c in ('"', "'", "`") else c)
+                    i += 1
+                prev_token = "<str>"
+                continue
 
         if not is_ts and source[i : i + 3] == '"""':
             in_str = '"""'
@@ -351,7 +411,7 @@ def strip_c_style_comments(
             i += 3
             continue
 
-        if ch in ('"', "'", "`"):
+        if (is_ts and ch in ('"', "'", "`")) or (not is_ts and ch == '"'):
             in_str = ch
             out.append(ch)
             i += 1
@@ -507,15 +567,119 @@ def extract_string_literals(expr: str) -> list[str]:
     return results
 
 
+def _split_top_level_ternary(expr: str) -> tuple[str, str] | None:
+    """Split `cond ? trueExpr : falseExpr` at top level and return `(trueExpr, falseExpr)`."""
+    paren = brace = bracket = 0
+    in_str: str | None = None
+    q_idx = -1
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        nxt = expr[i + 1] if i + 1 < n else ""
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "?" and paren == 0 and brace == 0 and bracket == 0:
+            # Ignore optional chaining `?.`, nullish coalescing `??`, and Swift `as?`
+            prev_word = expr[:i].rstrip()
+            if nxt in ("?", ".") or prev_word.endswith("as"):
+                i += 2 if nxt in ("?", ".") else 1
+                continue
+            q_idx = i
+            break
+        i += 1
+
+    if q_idx == -1:
+        return None
+
+    # Find matching `:` for the `?` at q_idx, respecting nested ternaries
+    nested_q = 0
+    paren = brace = bracket = 0
+    in_str = None
+    i = q_idx + 1
+    while i < n:
+        ch = expr[i]
+        nxt = expr[i + 1] if i + 1 < n else ""
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif paren == 0 and brace == 0 and bracket == 0:
+            if ch == "?":
+                prev_word = expr[:i].rstrip()
+                if nxt in ("?", ".") or prev_word.endswith("as"):
+                    i += 2 if nxt in ("?", ".") else 1
+                    continue
+                nested_q += 1
+            elif ch == ":":
+                if nested_q == 0:
+                    return expr[q_idx + 1 : i].strip(), expr[i + 1 :].strip()
+                nested_q -= 1
+        i += 1
+    return None
+
+
 def _strip_ts_type_wrappers(expr: str) -> str:
     """Strip outer parentheses, `Object.freeze(...)`, and trailing `as ...` / `satisfies ...`."""
     cur = expr.strip()
     while True:
         prev = cur
-        if cur.startswith("(") and find_matching_delimiter(cur, 0, "(", ")") == len(cur) - 1:
-            cur = cur[1:-1].strip()
-        if cur.startswith("Object.freeze(") and find_matching_delimiter(cur, len("Object.freeze"), "(", ")") == len(cur) - 1:
-            cur = cur[len("Object.freeze(") : -1].strip()
+        if cur.startswith("("):
+            end_p = find_matching_delimiter(cur, 0, "(", ")")
+            if end_p == len(cur) - 1:
+                cur = cur[1:-1].strip()
+            elif end_p != -1 and re.match(r"^(?:as|satisfies)\b", cur[end_p + 1 :].strip()):
+                cur = cur[: end_p + 1].strip()
+        if cur.startswith("Object.freeze("):
+            end_p = find_matching_delimiter(cur, len("Object.freeze"), "(", ")")
+            if end_p == len(cur) - 1:
+                cur = cur[len("Object.freeze(") : -1].strip()
+            elif end_p != -1 and re.match(r"^(?:as|satisfies)\b", cur[end_p + 1 :].strip()):
+                cur = cur[: end_p + 1].strip()
+        elif cur.startswith("Object.assign("):
+            end_p = find_matching_delimiter(cur, len("Object.assign"), "(", ")")
+            if end_p != -1 and end_p < len(cur) - 1 and re.match(
+                r"^(?:as|satisfies)\b", cur[end_p + 1 :].strip()
+            ):
+                cur = cur[: end_p + 1].strip()
         if cur.startswith("{"):
             end_brace = find_matching_delimiter(cur, 0, "{", "}")
             if end_brace != -1 and end_brace < len(cur) - 1:
@@ -789,63 +953,197 @@ def _find_ts_statement_end(text: str, start_idx: int) -> int:
     return n
 
 
+TS_CONTROL_FLOW_KEYWORDS = frozenset(
+    {
+        "if",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "with",
+        "else",
+        "try",
+        "do",
+        "return",
+        "throw",
+        "new",
+        "await",
+        "typeof",
+        "case",
+        "delete",
+        "void",
+    }
+)
+
+
+def _find_ts_body_brace_after_params(text: str, paren_close: int, limit: int) -> int:
+    """Find the function body `{` after parameter list `)` while skipping TS return-type object literals."""
+    i = paren_close + 1
+    n = min(len(text), limit)
+    paren = bracket = angle = 0
+    in_str: str | None = None
+    in_return_type = False
+
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "<" and in_return_type:
+            angle += 1
+        elif ch == ">" and in_return_type and angle > 0:
+            angle -= 1
+        elif paren == 0 and bracket == 0 and angle == 0:
+            if ch == ";":
+                return -1
+            if ch == ":" and not in_return_type:
+                in_return_type = True
+            elif ch == "{":
+                if not in_return_type:
+                    return i
+                # Distinguish inline object return type `: { a: string } {` from function body `{`
+                before = text[paren_close + 1 : i].rstrip()
+                end_b = find_matching_delimiter(text, i, "{", "}")
+                if end_b == -1:
+                    return -1
+                after = text[end_b + 1 : n].lstrip()
+                if before and before[-1] in (":", "|", "&") and after and after[0] in ("{", "|", "&", "["):
+                    i = end_b + 1
+                    continue
+                return i
+        i += 1
+    return -1
+
+
+def _iter_ts_function_body_spans(text: str, limit: int | None = None) -> list[tuple[int, int]]:
+    """Find `(body_open, body_close)` spans for JS/TS functions, arrows, classes, and methods."""
+    end_limit = len(text) if limit is None else min(len(text), limit)
+    spans: list[tuple[int, int]] = []
+    seen_opens: set[int] = set()
+
+    # 1) `function name?<T>(...) (: ReturnType)? { ... }`
+    for m in re.finditer(r"\bfunction\b", text[:end_limit]):
+        p_open = text.find("(", m.end(), end_limit)
+        if p_open == -1:
+            continue
+        # Ensure no `;` or `{` before `(` outside generics `<...>`
+        between = text[m.end() : p_open]
+        if ";" in between or "{" in between:
+            continue
+        p_close = find_matching_delimiter(text, p_open, "(", ")")
+        if p_close == -1 or p_close >= end_limit:
+            continue
+        b_open = _find_ts_body_brace_after_params(text, p_close, end_limit)
+        if b_open != -1 and b_open not in seen_opens:
+            b_close = find_matching_delimiter(text, b_open, "{", "}")
+            if b_close != -1:
+                seen_opens.add(b_open)
+                spans.append((b_open, b_close))
+
+    # 2) Arrow functions `=> { ... }`
+    for m in re.finditer(r"=>\s*\{", text[:end_limit]):
+        b_open = m.end() - 1
+        if b_open not in seen_opens:
+            b_close = find_matching_delimiter(text, b_open, "{", "}")
+            if b_close != -1:
+                seen_opens.add(b_open)
+                spans.append((b_open, b_close))
+
+    # 3) Class declarations `class Name ... { ... }`
+    for m in re.finditer(r"\bclass\s+[A-Za-z_$][A-Za-z0-9_$]*", text[:end_limit]):
+        b_open = text.find("{", m.end(), end_limit)
+        if b_open != -1 and ";" not in text[m.end() : b_open] and b_open not in seen_opens:
+            b_close = find_matching_delimiter(text, b_open, "{", "}")
+            if b_close != -1:
+                seen_opens.add(b_open)
+                spans.append((b_open, b_close))
+
+    # 4) Method definitions `name(...) (: Ret)? { ... }` (excluding control-flow keywords)
+    for m in re.finditer(r"(?:^|[\n;{])\s*(?:(?:public|private|protected|static|async|get|set)\s+)*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(", text[:end_limit]):
+        name = m.group(1)
+        if name in TS_CONTROL_FLOW_KEYWORDS or name == "function":
+            continue
+        p_open = m.end() - 1
+        p_close = find_matching_delimiter(text, p_open, "(", ")")
+        if p_close == -1 or p_close >= end_limit:
+            continue
+        b_open = _find_ts_body_brace_after_params(text, p_close, end_limit)
+        if b_open != -1 and b_open not in seen_opens:
+            b_close = find_matching_delimiter(text, b_open, "{", "}")
+            if b_close != -1:
+                seen_opens.add(b_open)
+                spans.append((b_open, b_close))
+
+    spans.sort(key=lambda sp: sp[0])
+    return spans
+
+
 def _mask_ts_non_enclosing_function_bodies(text: str, start: int, end: int) -> str:
-    """Return text[start:end] with inner `function ... { ... }` and `=> { ... }` bodies blanked out."""
+    """Return text[start:end] with inner function/arrow/class bodies closing before `end` blanked out."""
     segment = text[start:end]
     chars = list(segment)
-    # Mask bodies of nested `function ... { ... }` or `=> { ... }` or `class ... { ... }`
-    # that close strictly within `segment` (not enclosing `end`).
-    fn_re = re.compile(r"(?:\bfunction\b[^{;]*|=>\s*|\bclass\b[^{;]*)\{")
-    pos = 0
     seg_len = len(segment)
-    while pos < seg_len:
-        m = fn_re.search(segment, pos)
-        if not m:
-            break
-        brace_open = m.end() - 1
-        brace_close = find_matching_delimiter(segment, brace_open, "{", "}")
-        if brace_close != -1 and brace_close < seg_len:
-            for k in range(brace_open + 1, brace_close):
+    for b_open, b_close in _iter_ts_function_body_spans(segment, seg_len):
+        if b_close < seg_len:
+            for k in range(b_open + 1, b_close):
                 if chars[k] != "\n":
                     chars[k] = " "
-            pos = brace_close + 1
-        else:
-            pos = brace_open + 1
     return "".join(chars)
 
 
 def _find_enclosing_ts_function_bodies(text: str, call_pos: int) -> list[tuple[int, int]]:
     """Return outer-to-inner `(body_open, body_close)` spans for functions/methods enclosing call_pos."""
-    enclosing: list[tuple[int, int]] = []
-    # Match `function name(...) {`, `(...) => {`, and class/object methods `name(...) {`
-    fn_open_re = re.compile(
-        r"(?:\bfunction\b[^{;]*|=>\s*|\b(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\)\s*(?::[^{;]+)?)\{"
-    )
-    for m in fn_open_re.finditer(text[:call_pos]):
-        b_open = m.end() - 1
-        b_close = find_matching_delimiter(text, b_open, "{", "}")
-        if b_close != -1 and b_open < call_pos < b_close:
-            enclosing.append((b_open, b_close))
+    enclosing = [
+        (b_open, b_close)
+        for b_open, b_close in _iter_ts_function_body_spans(text, call_pos)
+        if b_open < call_pos < b_close
+    ]
     enclosing.sort(key=lambda sp: sp[0])
     return enclosing
 
 
 def _collect_ts_bindings_from_segment(
     segment: str,
-    str_consts: dict[str, str],
+    str_consts: dict[str, list[str]],
     obj_vars: dict[str, list[str]],
     obj_exprs: dict[str, str],
 ) -> None:
-    """Scan a TS scope segment in source order for string/object bindings and mutations."""
+    """Scan a TS scope segment in source order for string/object bindings, reassignments, and mutations."""
     token_re = re.compile(
-        r"\b(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]{1,120})?=(?!=)"
+        r"\b(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]{1,120})?=(?!=|>)"
         r"|\bObject\.assign\s*\("
-        r"|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)"
-        r"|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([\"'])([^\"'\\\n]+)\5\s*\]\s*=(?!=)"
+        r"|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=|>)"
+        r"|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([\"'])([^\"'\\\n]+)\5\s*\]\s*=(?!=|>)"
+        r"|(?<![.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=|>)"
     )
     for m in token_re.finditer(segment):
-        if m.group(1) is not None:
-            var_name = m.group(1)
+        if m.group(1) is not None or m.group(7) is not None:
+            is_decl = m.group(1) is not None
+            var_name = m.group(1) if is_decl else m.group(7)
+            if not is_decl:
+                if var_name in TS_CONTROL_FLOW_KEYWORDS or var_name in ("const", "let", "var", "return"):
+                    continue
+                # Skip property-like or parameter-default contexts; only track known bindings or object/string reassignments
+                prev_non_ws = segment[: m.start()].rstrip()
+                if prev_non_ws.endswith((".", "const", "let", "var")):
+                    continue
             rhs_start = m.end()
             while rhs_start < len(segment) and segment[rhs_start].isspace():
                 rhs_start += 1
@@ -853,28 +1151,38 @@ def _collect_ts_bindings_from_segment(
             rhs = segment[rhs_start:rhs_end].strip()
             if not rhs:
                 continue
+            unwrapped = _strip_ts_type_wrappers(rhs)
             # Plain string literal assignment (including non-interpolated backtick)
             str_m = re.fullmatch(
                 r"(?:\"([^\"\\\n]+)\"|'([^'\\\n]+)'|`([^`\\\n$]+)`)",
-                _strip_ts_type_wrappers(rhs),
+                unwrapped,
             )
             if str_m:
                 val = next((g for g in str_m.groups() if g is not None), None)
                 if val is not None:
-                    str_consts[var_name] = val
+                    existing_strs = list(str_consts.get(var_name, [])) if not is_decl else []
+                    existing_strs.append(val)
+                    str_consts[var_name] = list(dict.fromkeys(existing_strs))
                 continue
-            unwrapped = _strip_ts_type_wrappers(rhs)
             if unwrapped.startswith("{") and unwrapped.endswith("}"):
-                obj_vars[var_name] = extract_ts_object_keys(unwrapped, obj_vars)
+                new_keys = extract_ts_object_keys(unwrapped, obj_vars)
+                if not is_decl and var_name in obj_vars:
+                    merged_keys = list(obj_vars[var_name]) + new_keys
+                    obj_vars[var_name] = list(dict.fromkeys(merged_keys))
+                else:
+                    obj_vars[var_name] = list(dict.fromkeys(new_keys))
                 obj_exprs[var_name] = unwrapped
             elif unwrapped.startswith("Object.assign(") and unwrapped.endswith(")"):
                 oa_args = split_top_level_args(unwrapped[len("Object.assign(") : -1])
-                merged: list[str] = []
+                merged: list[str] = list(obj_vars.get(var_name, [])) if not is_decl else []
                 for oa_arg in oa_args:
                     merged.extend(_extract_ts_props_arg(oa_arg, obj_vars))
                 obj_vars[var_name] = list(dict.fromkeys(merged))
             elif unwrapped in obj_vars:
-                obj_vars[var_name] = list(obj_vars[unwrapped])
+                if not is_decl and var_name in obj_vars:
+                    obj_vars[var_name] = list(dict.fromkeys(list(obj_vars[var_name]) + obj_vars[unwrapped]))
+                else:
+                    obj_vars[var_name] = list(obj_vars[unwrapped])
                 if unwrapped in obj_exprs:
                     obj_exprs[var_name] = obj_exprs[unwrapped]
         elif m.group(0).startswith("Object.assign"):
@@ -916,9 +1224,9 @@ def _collect_ts_bindings_from_segment(
 
 def _resolve_ts_scope_bindings(
     cleaned: str, call_pos: int
-) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
+) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, str]]:
     """Resolve module-level + enclosing-function bindings visible at call_pos without cross-function bleed."""
-    str_consts: dict[str, str] = {}
+    str_consts: dict[str, list[str]] = {}
     obj_vars: dict[str, list[str]] = {}
     obj_exprs: dict[str, str] = {}
 
@@ -940,7 +1248,7 @@ def _resolve_ts_scope_bindings(
 
 def _parse_ts_posthog_capture_object(
     obj_literal: str,
-    str_consts: dict[str, str],
+    str_consts: dict[str, list[str]],
     obj_vars: dict[str, list[str]],
 ) -> tuple[list[str], list[str]]:
     event_names: list[str] = []
@@ -1106,15 +1414,25 @@ def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[Property
     return emitted, prop_sites
 
 
-def _resolve_ts_event_expr(expr: str, str_consts: dict[str, str]) -> list[str]:
+def _resolve_ts_event_expr(expr: str, str_consts: dict[str, list[str]]) -> list[str]:
     stripped = _strip_ts_type_wrappers(expr)
-    if stripped.startswith("{"):
+    if not stripped or stripped.startswith("{"):
         return []
-    lits = extract_string_literals(stripped)
-    if lits:
-        return lits
+    ternary = _split_top_level_ternary(stripped)
+    if ternary is not None:
+        true_branch, false_branch = ternary
+        return list(
+            dict.fromkeys(
+                _resolve_ts_event_expr(true_branch, str_consts)
+                + _resolve_ts_event_expr(false_branch, str_consts)
+            )
+        )
+    str_m = re.fullmatch(r'(?:"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'|`([^`\\$]*(?:\\.[^`\\$]*)*)`)', stripped)
+    if str_m:
+        val = next((g for g in str_m.groups() if g is not None), None)
+        return [val] if val is not None else []
     if stripped in str_consts:
-        return [str_consts[stripped]]
+        return list(str_consts[stripped])
     return []
 
 
@@ -1178,7 +1496,7 @@ def scan_django_backend(repo_root: Path) -> tuple[list[EmittedCall], list[Proper
 
 def _scan_py_expr_calls(
     expr: ast.AST | None,
-    local_consts: dict[str, str],
+    local_consts: dict[str, list[str]],
     local_dict_keys: dict[str, list[str]],
     rel_path: str,
     imports_posthog: bool,
@@ -1232,37 +1550,64 @@ def _merge_py_dict_binding(
         local_dict_keys[var_name] = list(dict.fromkeys(new_keys))
 
 
+def _merge_py_const_binding(
+    local_consts: dict[str, list[str]], var_name: str, values: list[str], in_branch: bool
+) -> None:
+    if in_branch:
+        merged = list(local_consts.get(var_name, []))
+        merged.extend(values)
+        local_consts[var_name] = list(dict.fromkeys(merged))
+    else:
+        local_consts[var_name] = list(dict.fromkeys(values))
+
+
+def _union_py_maps(
+    target: dict[str, list[str]],
+    branch_maps: list[dict[str, list[str]]],
+) -> None:
+    for bm in branch_maps:
+        for k, vals in bm.items():
+            merged = list(target.get(k, []))
+            merged.extend(vals)
+            target[k] = list(dict.fromkeys(merged))
+
+
 def _scan_py_scope(
     stmts: list[ast.stmt],
-    parent_consts: dict[str, str],
+    parent_consts: dict[str, list[str]],
     parent_dict_keys: dict[str, list[str]],
     rel_path: str,
     imports_posthog: bool,
     emitted: list[EmittedCall],
     prop_sites: list[PropertyDictSite],
     in_branch: bool = False,
-) -> tuple[dict[str, str], dict[str, list[str]]]:
-    """Traverse Python statements in exact source order, isolating nested function/class scopes."""
-    local_consts = dict(parent_consts)
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """Traverse Python statements in exact source order, isolating nested scopes and sibling branches."""
+    local_consts = {k: list(v) for k, v in parent_consts.items()}
     local_dict_keys = {k: list(v) for k, v in parent_dict_keys.items()}
 
-    def scan_nested_body(body: list[ast.stmt]) -> None:
-        nonlocal local_consts, local_dict_keys
-        child_consts, child_dicts = _scan_py_scope(
-            stmts=body,
-            parent_consts=local_consts,
-            parent_dict_keys=local_dict_keys,
-            rel_path=rel_path,
-            imports_posthog=imports_posthog,
-            emitted=emitted,
-            prop_sites=prop_sites,
-            in_branch=True,
-        )
-        local_consts.update(child_consts)
-        for dk, dv in child_dicts.items():
-            merged = list(local_dict_keys.get(dk, []))
-            merged.extend(dv)
-            local_dict_keys[dk] = list(dict.fromkeys(merged))
+    def scan_parallel_branches(branch_bodies: list[list[ast.stmt]]) -> None:
+        pre_consts = {k: list(v) for k, v in local_consts.items()}
+        pre_dicts = {k: list(v) for k, v in local_dict_keys.items()}
+        result_consts: list[dict[str, list[str]]] = []
+        result_dicts: list[dict[str, list[str]]] = []
+        for body in branch_bodies:
+            if not body:
+                continue
+            cc, cd = _scan_py_scope(
+                stmts=body,
+                parent_consts=pre_consts,
+                parent_dict_keys=pre_dicts,
+                rel_path=rel_path,
+                imports_posthog=imports_posthog,
+                emitted=emitted,
+                prop_sites=prop_sites,
+                in_branch=True,
+            )
+            result_consts.append(cc)
+            result_dicts.append(cd)
+        _union_py_maps(local_consts, result_consts)
+        _union_py_maps(local_dict_keys, result_dicts)
 
     for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -1299,8 +1644,9 @@ def _scan_py_scope(
             if len(stmt.targets) == 1:
                 target = stmt.targets[0]
                 if isinstance(target, ast.Name):
-                    if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-                        local_consts[target.id] = stmt.value.value
+                    ev_vals = _resolve_py_event_node(stmt.value, local_consts)
+                    if ev_vals:
+                        _merge_py_const_binding(local_consts, target.id, ev_vals, in_branch)
                     else:
                         dkeys = _extract_py_dict_keys(stmt.value, local_dict_keys)
                         if dkeys:
@@ -1320,8 +1666,9 @@ def _scan_py_scope(
                 stmt.value, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
             )
             if stmt.value is not None and isinstance(stmt.target, ast.Name):
-                if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
-                    local_consts[stmt.target.id] = stmt.value.value
+                ev_vals = _resolve_py_event_node(stmt.value, local_consts)
+                if ev_vals:
+                    _merge_py_const_binding(local_consts, stmt.target.id, ev_vals, in_branch)
                 else:
                     dkeys = _extract_py_dict_keys(stmt.value, local_dict_keys)
                     if dkeys:
@@ -1366,27 +1713,21 @@ def _scan_py_scope(
             _scan_py_expr_calls(
                 stmt.test, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
             )
-            scan_nested_body(stmt.body)
-            if stmt.orelse:
-                scan_nested_body(stmt.orelse)
+            scan_parallel_branches([stmt.body, stmt.orelse])
             continue
 
         if isinstance(stmt, (ast.For, ast.AsyncFor)):
             _scan_py_expr_calls(
                 stmt.iter, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
             )
-            scan_nested_body(stmt.body)
-            if stmt.orelse:
-                scan_nested_body(stmt.orelse)
+            scan_parallel_branches([stmt.body, stmt.orelse])
             continue
 
         if isinstance(stmt, ast.While):
             _scan_py_expr_calls(
                 stmt.test, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
             )
-            scan_nested_body(stmt.body)
-            if stmt.orelse:
-                scan_nested_body(stmt.orelse)
+            scan_parallel_branches([stmt.body, stmt.orelse])
             continue
 
         if isinstance(stmt, (ast.With, ast.AsyncWith)):
@@ -1400,25 +1741,22 @@ def _scan_py_scope(
                     emitted,
                     prop_sites,
                 )
-            scan_nested_body(stmt.body)
+            scan_parallel_branches([stmt.body])
             continue
 
         if isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
-            scan_nested_body(stmt.body)
-            for handler in stmt.handlers:
-                scan_nested_body(handler.body)
+            scan_parallel_branches([stmt.body] + [h.body for h in stmt.handlers])
             if stmt.orelse:
-                scan_nested_body(stmt.orelse)
+                scan_parallel_branches([stmt.orelse])
             if stmt.finalbody:
-                scan_nested_body(stmt.finalbody)
+                scan_parallel_branches([stmt.finalbody])
             continue
 
         if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
             _scan_py_expr_calls(
                 stmt.subject, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
             )
-            for case in stmt.cases:
-                scan_nested_body(case.body)
+            scan_parallel_branches([case.body for case in stmt.cases])
             continue
 
         # Any other statement (Return, Raise, Assert, etc.) — scan embedded expressions for calls
@@ -1456,15 +1794,20 @@ def _classify_py_telemetry_call(call: ast.Call, imports_posthog: bool) -> str | 
     return None
 
 
-def _resolve_py_event_node(node: ast.AST | None, consts: dict[str, str]) -> list[str]:
+def _resolve_py_event_node(node: ast.AST | None, consts: dict[str, list[str]]) -> list[str]:
     if node is None:
         return []
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return [node.value]
     if isinstance(node, ast.Name) and node.id in consts:
-        return [consts[node.id]]
+        return list(consts[node.id])
     if isinstance(node, ast.IfExp):
-        return _resolve_py_event_node(node.body, consts) + _resolve_py_event_node(node.orelse, consts)
+        return list(
+            dict.fromkeys(
+                _resolve_py_event_node(node.body, consts)
+                + _resolve_py_event_node(node.orelse, consts)
+            )
+        )
     return []
 
 
@@ -1485,7 +1828,7 @@ def _looks_like_py_dict_expr(node: ast.AST, local_dict_keys: dict[str, list[str]
 
 
 def _extract_py_event_and_props(
-    call: ast.Call, consts: dict[str, str], local_dict_keys: dict[str, list[str]]
+    call: ast.Call, consts: dict[str, list[str]], local_dict_keys: dict[str, list[str]]
 ) -> tuple[list[str], ast.AST | None]:
     kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg}
     props_node: ast.AST | None = kw_map.get("properties")
@@ -1499,25 +1842,19 @@ def _extract_py_event_and_props(
                 if _looks_like_py_dict_expr(arg, local_dict_keys):
                     props_node = arg
                     break
-    elif len(call.args) >= 2 and "distinct_id" not in kw_map:
-        # Either (distinct_id, event, properties?) OR 2-arg (event, properties)
-        c1 = _resolve_py_event_node(call.args[1], consts)
-        if c1 and not _looks_like_py_dict_expr(call.args[1], local_dict_keys):
-            ev_names = c1
-            if props_node is None and len(call.args) >= 3:
-                props_node = call.args[2]
-        elif _looks_like_py_dict_expr(call.args[1], local_dict_keys):
+    elif len(call.args) >= 3 and "distinct_id" not in kw_map:
+        # 3-arg positional `(distinct_id, event, properties)`: args[0] is distinct_id, NEVER event!
+        ev_names = _resolve_py_event_node(call.args[1], consts)
+        if props_node is None:
+            props_node = call.args[2]
+    elif len(call.args) == 2 and "distinct_id" not in kw_map:
+        # Either `(event, properties)` OR `(distinct_id, event)`
+        if _looks_like_py_dict_expr(call.args[1], local_dict_keys):
             ev_names = _resolve_py_event_node(call.args[0], consts)
             if props_node is None:
                 props_node = call.args[1]
         else:
-            # Dynamic event in arg[1] with props in arg[2], or fallback to arg[0]
-            ev_names = _resolve_py_event_node(call.args[0], consts)
-            if props_node is None:
-                if len(call.args) >= 3:
-                    props_node = call.args[2]
-                else:
-                    props_node = call.args[1]
+            ev_names = _resolve_py_event_node(call.args[1], consts)
     elif len(call.args) >= 1:
         ev_names = _resolve_py_event_node(call.args[0], consts)
         if props_node is None and len(call.args) >= 2:
@@ -1958,26 +2295,39 @@ def _parse_reliability_emitter_methods(
     return methods, spans
 
 
-def _resolve_local_swift_string_consts(text: str, call_pos: int) -> dict[str, str]:
+def _resolve_local_swift_string_consts(text: str, call_pos: int) -> dict[str, list[str]]:
     """Resolve `let`/`var` string literal bindings in the enclosing Swift function up to call_pos."""
     window_start = _find_enclosing_swift_func_start(text, call_pos)
     snippet = text[window_start:call_pos]
-    consts: dict[str, str] = {}
+    consts: dict[str, list[str]] = {}
     for sm in re.finditer(
         r'\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*String\??)?\s*=\s*"([^"\\\n]+)"',
         snippet,
     ):
-        consts[sm.group(1)] = sm.group(2)
+        existing = consts.setdefault(sm.group(1), [])
+        if sm.group(2) not in existing:
+            existing.append(sm.group(2))
     return consts
 
 
-def _resolve_swift_event_expr(expr: str, local_consts: dict[str, str]) -> list[str]:
+def _resolve_swift_event_expr(expr: str, local_consts: dict[str, list[str]]) -> list[str]:
     cleaned = _strip_swift_type_casts(expr)
-    lits = extract_string_literals(cleaned)
-    if lits:
-        return lits
+    if not cleaned:
+        return []
+    ternary = _split_top_level_ternary(cleaned)
+    if ternary is not None:
+        true_branch, false_branch = ternary
+        return list(
+            dict.fromkeys(
+                _resolve_swift_event_expr(true_branch, local_consts)
+                + _resolve_swift_event_expr(false_branch, local_consts)
+            )
+        )
+    str_m = re.fullmatch(r'"([^"\\]*(?:\\.[^"\\]*)*)"', cleaned)
+    if str_m:
+        return [str_m.group(1)]
     if cleaned in local_consts:
-        return [local_consts[cleaned]]
+        return list(local_consts[cleaned])
     return []
 
 
