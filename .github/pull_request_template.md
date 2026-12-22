@@ -34,6 +34,18 @@ Related Issue: `#`
 
 ---
 
+## Capacity & Complexity Checklist (Pillar 6 — ADR-0926)
+
+<!-- Mandatory for any PR touching Edge Workers (`infra/workers/`), Django backend (`backend/`), migrations, or data pipelines. See docs/adr/ADR-0926-root-cause-perf-architecture-and-ci-gates.md and specs/010-perf-engineering-and-root-cause-arch/spec.md. -->
+
+- [ ] **10× Scale Cliff Checked**: Verified behavior at 10× volume (e.g., 1,000 Discover sources, 5,000 catalog items, 500 library articles, 100 sync mutations, 200 bulk ops) — bounded subrequests/CPU/memory; no unbounded in-RAM `list(qs)` or full-table scans. Notes: `...`
+- [ ] **Max SQL / R2 / HTTP Budget Declared**: Worst-case per-request budget (`SQL: _`, `R2: _`, `Django/HTTP/RC hops: _`); zero N+1 loops, zero loop `.save()`/`.create()`, shared R2 client singleton (`get_r2_client()`), and `CanonicalArticle.content_json` deferred unless explicitly required.
+- [ ] **Zero External I/O in DB Transactions**: Confirmed zero R2/S3/HTTP calls or multi-MB binary parsing inside `transaction.atomic()` / `select_for_update()` (uses 3-phase state machine, `transaction.on_commit()`, or durable outbox/queue).
+- [ ] **Cache-Before-Quota Invariant**: Any metered Edge AI/translation/HN/TTS route enforces Auth + Zone C ownership -> R2 cache check -> quota/RevenueCat (`withCacheThenQuota()`), guaranteeing `0` quota charge and `0` RevenueCat calls on 100% cache hits.
+- [ ] **N/A** (pure docs / copy / non-runtime change)
+
+---
+
 ## Replacing a Live Path? (Otherwise N/A)
 
 - **Cutover and retirement:** Name the one live path and the old routes, writers, jobs, or flags this change disables/removes. If a verified caller forces a temporary exception, link the cleanup issue and name its owner and removal date.
