@@ -20,6 +20,7 @@
  *   + `v2-domain-index.json`).
  */
 
+import { IsolateSingleFlightCoordinator } from "./single-flight";
 import {
   loadRssHubRadarRules,
   matchRssHubRadarRoute,
@@ -202,13 +203,14 @@ interface IsolateDirectoryCacheState {
   snapshot?: { value: LiveDirectorySnapshot; cachedAtMs: number };
   domainIndex?: { value: Map<string, string>; cachedAtMs: number };
   searchIndex?: { value: LiveSearchIndexEntry[]; cachedAtMs: number };
-  inFlightSwr: Promise<void> | null;
+  swrInFlightUntilMs: number;
 }
 
+const DIRECTORY_SWR_FLIGHT_LEASE_MS = 120_000;
 const isolateCacheByBucket = new WeakMap<R2Bucket, Map<string, IsolateDirectoryCacheState>>();
 const bucketCacheIds = new WeakMap<R2Bucket, number>();
 let nextBucketCacheId = 1;
-const inFlightBootstrapPromises = new Map<string, Promise<LiveDirectorySnapshot>>();
+const bootstrapDirectoryFlight = new IsolateSingleFlightCoordinator<LiveDirectorySnapshot>(60_000);
 
 function resolveEnvironmentCacheName(env: FeedDirectoryEnv | undefined): string {
   return (env?.READERPOD_ENVIRONMENT || "production").trim().toLowerCase() || "production";
@@ -235,7 +237,7 @@ function getIsolateCacheState(env: FeedDirectoryEnv | undefined): IsolateDirecto
   }
   let state = byEnv.get(envName);
   if (!state) {
-    state = { inFlightSwr: null };
+    state = { swrInFlightUntilMs: 0 };
     byEnv.set(envName, state);
   }
   return state;
@@ -623,7 +625,7 @@ function scheduleBackgroundSwrRefresh(
   const bucket = env.CONTENT_BUCKET;
   if (!bucket || isStagingDirectoryEnv(env)) return;
   const cacheState = getIsolateCacheState(env);
-  if (cacheState?.inFlightSwr) return;
+  if (cacheState && cacheState.swrInFlightUntilMs > Date.now()) return;
 
   const nowMs = options.now.getTime();
   const registrySyncedAtMs =
@@ -661,13 +663,13 @@ function scheduleBackgroundSwrRefresh(
     } finally {
       await releaseDirectorySyncLock(bucket, lock.holderId);
       if (cacheState) {
-        cacheState.inFlightSwr = null;
+        cacheState.swrInFlightUntilMs = 0;
       }
     }
   })();
 
   if (cacheState) {
-    cacheState.inFlightSwr = swrTask;
+    cacheState.swrInFlightUntilMs = Date.now() + DIRECTORY_SWR_FLIGHT_LEASE_MS;
   }
   options.ctx.waitUntil(swrTask);
 }
@@ -724,9 +726,9 @@ export async function handleFeedDirectoryGet(
   } else {
     const langKey = langs ? [...langs].sort().join(",") : "all";
     const flightKey = `${getSingleFlightBucketKey(env)}|${langKey}`;
-    let bootstrapPromise = inFlightBootstrapPromises.get(flightKey);
-    if (!bootstrapPromise) {
-      bootstrapPromise = (async (): Promise<LiveDirectorySnapshot> => {
+    snapshot = await bootstrapDirectoryFlight.run(
+      flightKey,
+      async (): Promise<LiveDirectorySnapshot> => {
         const bootstrap = await syncLiveFeedDirectory(env, {
           mode: "fast_bootstrap",
           langs,
@@ -739,15 +741,9 @@ export async function handleFeedDirectoryGet(
           writeSnapshotToIsolateCache(env, bootstrap.snapshot, nowMs);
         }
         return bootstrap.snapshot;
-      })();
-      inFlightBootstrapPromises.set(flightKey, bootstrapPromise);
-      bootstrapPromise.finally(() => {
-        if (inFlightBootstrapPromises.get(flightKey) === bootstrapPromise) {
-          inFlightBootstrapPromises.delete(flightKey);
-        }
-      });
-    }
-    snapshot = await bootstrapPromise;
+      },
+      { ctx: options?.ctx }
+    );
   }
 
   const allSnapshotItems = sanitizeServingDirectoryItems(snapshot.items ?? []);

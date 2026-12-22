@@ -453,5 +453,27 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       false,
       "LiquidGlassModifiers.swift must not retain dead interactive glass modifiers"
     );
+
+    // 6. Workers must never store raw cross-request Promise instances in module-level Maps/Sets/vars
+    // (causes `This promise was created by a request that has since ended` 500/502 under compatibility_date 2026-12-01).
+    const workerTsFiles = fs
+      .readdirSync(WORKERS_DIR)
+      .filter((name) => name.endsWith(".ts") && name !== "single-flight.ts");
+    const rawPromiseStoreViolations = [];
+    for (const fileName of workerTsFiles) {
+      const fileSrc = fs.readFileSync(path.join(WORKERS_DIR, fileName), "utf8");
+      if (
+        /^(?:export\s+)?(?:const|let|var)\s+\w+[^\n=]*=\s*new\s+(?:Map|WeakMap|Set)\s*<[^\n>]*\bPromise\b/m.test(fileSrc) ||
+        /^(?:export\s+)?(?:const|let|var)\s+\w+\s*:\s*Promise\s*</m.test(fileSrc) ||
+        /\binFlightSwr\s*:\s*Promise\s*</.test(fileSrc)
+      ) {
+        rawPromiseStoreViolations.push(fileName);
+      }
+    }
+    assert.deepEqual(
+      rawPromiseStoreViolations,
+      [],
+      `Workers must coordinate cross-request work via single-flight.ts instead of storing raw Promises (${rawPromiseStoreViolations.join(", ")})`
+    );
   });
 });

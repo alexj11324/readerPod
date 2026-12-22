@@ -1,4 +1,5 @@
 import { rssOnly, rssOnlyOrigins } from "./rss-only";
+import { IsolateKeyMutex } from "./single-flight";
 import { storedArticleDigests, storedArticleUrl } from "./public-reading";
 import { archiveStartPage, authorFetch, authorDeadlineReached, withAuthorBudget, currentAuthorDeadline } from "./author-budget";
 // Author Registry V2 Edge Worker Orchestrator
@@ -3576,16 +3577,10 @@ interface GoogleNewsCandidateLedger {
   candidates: GoogleNewsCandidateLedgerEntry[];
 }
 
-const googleNewsCandidateLedgerLocks = new Map<string, Promise<unknown>>();
+const googleNewsCandidateLedgerMutex = new IsolateKeyMutex(60_000);
 
 async function withGoogleNewsCandidateLedgerLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
-  const previous = googleNewsCandidateLedgerLocks.get(key) || Promise.resolve();
-  const next = previous.catch(() => undefined).then(fn);
-  googleNewsCandidateLedgerLocks.set(
-    key,
-    next.catch(() => undefined)
-  );
-  return next;
+  return googleNewsCandidateLedgerMutex.run(key, fn);
 }
 
 async function googleNewsCandidateLedgerKey(authorName: string): Promise<string> {

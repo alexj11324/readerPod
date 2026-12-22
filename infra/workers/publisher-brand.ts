@@ -34,6 +34,7 @@ import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import { resolveFirecrawlTransport, type FirecrawlEnv } from "./author-firecrawl";
 import { detectImageMagicBytes } from "./author-registry";
 import { scheduleR2Write } from "./r2-cache";
+import { IsolateSingleFlightCoordinator } from "./single-flight";
 
 export const PUBLISHER_BRAND_SCHEMA_VERSION = 1 as const;
 export const PUBLISHER_BRAND_LOCK_TTL_MS = 15 * 60 * 1000; // 15 minutes
@@ -1004,20 +1005,23 @@ export async function mirrorPublisherAssetToR2(
 // Edge Worker SVG -> Retina PNG Rasterization (`@resvg/resvg-wasm`)
 // ============================================================================
 
-let resvgInitPromise: Promise<void> | null = null;
+let resvgInitialized = false;
+const resvgInitFlight = new IsolateSingleFlightCoordinator<void>(10_000);
 
 async function ensureResvgInitialized(): Promise<void> {
-  if (!resvgInitPromise) {
-    resvgInitPromise = initWasm(resvgWasm).catch((err) => {
+  if (resvgInitialized) return;
+  await resvgInitFlight.run("resvg-wasm-init", async () => {
+    if (resvgInitialized) return;
+    try {
+      await initWasm(resvgWasm);
+    } catch (err) {
       // `@resvg/resvg-wasm` throws if already initialized in the same isolate; tolerate idempotently
-      if (err instanceof Error && /already\s+initialized/i.test(err.message)) {
-        return;
+      if (!(err instanceof Error && /already\s+initialized/i.test(err.message))) {
+        throw err;
       }
-      resvgInitPromise = null;
-      throw err;
-    });
-  }
-  await resvgInitPromise;
+    }
+    resvgInitialized = true;
+  });
 }
 
 /**

@@ -1,5 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+  IsolateDeferredCoordinator,
+  IsolateSingleFlightCoordinator,
+  type DeferredFlightHandle,
+} from "./single-flight";
+import {
   DJANGO_MEMBERSHIP_HEADER, needsDjangoMembership, revenueCatPurchaseEnvironment,
   revenueCatV2Enabled, verifiedRevenueCatMembership, type MembershipSnapshot,
 } from "./revenuecat-membership";
@@ -436,12 +441,14 @@ export {
 
 type ContainerFetchHook = (request: Request, env: Env) => Promise<Response>;
 let containerFetchOverride: ContainerFetchHook | null = null;
-const inFlightProductAdmissions = new Map<string, Promise<"active" | "denied" | "unavailable">>();
+const productAdmissionFlight = new IsolateSingleFlightCoordinator<"active" | "denied" | "unavailable">(
+  26_000
+);
 
 export function setContainerFetchForTests(fetcher: ContainerFetchHook | null): void {
   containerFetchOverride = fetcher;
   resetProductAdmissionCacheForTests();
-  inFlightProductAdmissions.clear();
+  productAdmissionFlight.clear();
 }
 
 
@@ -714,7 +721,7 @@ async function checkExistingProductOwner(
   env: Env,
   verifiedApiUserId: string | undefined,
   verifiedSubject?: string,
-  options?: { bypassCache?: boolean }
+  options?: { bypassCache?: boolean; ctx?: Pick<ExecutionContext, "waitUntil"> }
 ): Promise<"active" | "denied" | "unavailable"> {
   const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
   if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
@@ -769,18 +776,23 @@ async function checkExistingProductOwner(
   }
 
   // Coalesce concurrent cold-cache admission checks for the exact same credential + artifact
-  // so 15-20 simultaneous avatar/image requests issue only 1 Django product-session lookup.
+  // using request-local waiter Promises so client cancellation cannot poison future callers.
   const inflightKey = `${subject}\u0000${releasePairMode}\u0000${expectedArtifact}\u0000${authorization}`;
-  let shared = inFlightProductAdmissions.get(inflightKey);
-  if (!shared) {
-    shared = runCheck(composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS)).finally(() => {
-      if (inFlightProductAdmissions.get(inflightKey) === shared) {
-        inFlightProductAdmissions.delete(inflightKey);
+  try {
+    return await productAdmissionFlight.run(
+      inflightKey,
+      () => runCheck(composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS)),
+      {
+        ctx: options?.ctx,
+        maxFlightMs: OWNER_SESSION_COLD_START_TIMEOUT_MS + 1_000,
+        callerSignal: request.signal,
+        onFollowerTimeout: () =>
+          runCheck(composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS, request.signal)),
       }
-    });
-    inFlightProductAdmissions.set(inflightKey, shared);
+    );
+  } catch {
+    return "unavailable";
   }
-  return shared;
 }
 
 export async function verifyOptionalEdgeAuth(
@@ -3300,31 +3312,12 @@ interface TranslationBlockInput {
   text: string;
 }
 
-interface DeferredTranslationEntry {
-  promise: Promise<string | null>;
-  settle: (value: string | null) => void;
-}
-
-const inFlightBlockTranslations = new Map<string, Promise<string | null>>();
+const inFlightBlockTranslations = new IsolateDeferredCoordinator<string>(
+  90_000
+);
 
 export function resetInFlightTranslationsForTests(): void {
   inFlightBlockTranslations.clear();
-}
-
-function createDeferredTranslation(): DeferredTranslationEntry {
-  let resolved = false;
-  let resolveFn: ((value: string | null) => void) | null = null;
-  const promise = new Promise<string | null>((resolve) => {
-    resolveFn = resolve;
-  });
-  return {
-    promise,
-    settle(value: string | null) {
-      if (resolved) return;
-      resolved = true;
-      resolveFn?.(value);
-    },
-  };
 }
 
 function translationModelId(env: Pick<Env, "AI_GATEWAY_MODEL">): string {
@@ -3821,9 +3814,12 @@ interface TranslationCachePlan {
   blockWriteKeys: Map<string, string>;
   verified: Map<string, string>;
   r2HitLocators: string[];
-  coalescedWaiters: Array<{ block: TranslationBlockInput; promise: Promise<string | null> }>;
+  coalescedWaiters: Array<{
+    block: TranslationBlockInput;
+    wait: (callerSignal?: AbortSignal) => Promise<string | null>;
+  }>;
   missBlocks: TranslationBlockInput[];
-  ownedInFlight: Map<string, DeferredTranslationEntry>;
+  ownedInFlight: Map<string, DeferredFlightHandle<string>>;
   cacheLookupMs: number;
 }
 
@@ -3842,9 +3838,9 @@ async function resolveTranslationCacheAndSingleFlight(params: {
   const blockWriteKeys = new Map<string, string>();
   const verified = new Map<string, string>();
   const r2HitLocators: string[] = [];
-  const coalescedWaiters: Array<{ block: TranslationBlockInput; promise: Promise<string | null> }> = [];
+  const coalescedWaiters: TranslationCachePlan["coalescedWaiters"] = [];
   const missBlocks: TranslationBlockInput[] = [];
-  const ownedInFlight = new Map<string, DeferredTranslationEntry>();
+  const ownedInFlight = new Map<string, DeferredFlightHandle<string>>();
 
   if (bypassSharedCache) {
     return {
@@ -3895,14 +3891,12 @@ async function resolveTranslationCacheAndSingleFlight(params: {
       r2HitLocators.push(entry.block.locator_id);
       continue;
     }
-    const existingFlight = inFlightBlockTranslations.get(entry.v2Key);
-    if (existingFlight) {
-      coalescedWaiters.push({ block: entry.block, promise: existingFlight });
+    const flight = inFlightBlockTranslations.acquireOrJoin(entry.v2Key);
+    if (!flight.leader) {
+      coalescedWaiters.push({ block: entry.block, wait: flight.wait });
       continue;
     }
-    const deferred = createDeferredTranslation();
-    inFlightBlockTranslations.set(entry.v2Key, deferred.promise);
-    ownedInFlight.set(entry.v2Key, deferred);
+    ownedInFlight.set(entry.v2Key, flight.handle);
     missBlocks.push(entry.block);
   }
 
@@ -3918,28 +3912,33 @@ async function resolveTranslationCacheAndSingleFlight(params: {
 }
 
 function settleOwnedInFlight(
-  ownedInFlight: Map<string, DeferredTranslationEntry>,
+  ownedInFlight: Map<string, DeferredFlightHandle<string>>,
   r2Key: string | undefined,
   value: string | null
 ): void {
   if (!r2Key) return;
-  const entry = ownedInFlight.get(r2Key);
-  if (!entry) return;
+  const handle = ownedInFlight.get(r2Key);
+  if (!handle) return;
   ownedInFlight.delete(r2Key);
-  if (inFlightBlockTranslations.get(r2Key) === entry.promise) {
-    inFlightBlockTranslations.delete(r2Key);
-  }
-  entry.settle(value);
+  handle.settle(value);
 }
 
-function releaseRemainingOwnedInFlight(ownedInFlight: Map<string, DeferredTranslationEntry>): void {
-  for (const [r2Key, entry] of ownedInFlight.entries()) {
-    if (inFlightBlockTranslations.get(r2Key) === entry.promise) {
-      inFlightBlockTranslations.delete(r2Key);
-    }
-    entry.settle(null);
+function releaseRemainingOwnedInFlight(ownedInFlight: Map<string, DeferredFlightHandle<string>>): void {
+  for (const handle of ownedInFlight.values()) {
+    handle.settle(null);
   }
   ownedInFlight.clear();
+}
+
+function promoteFallbackBlockToOwnedFlight(
+  ownedInFlight: Map<string, DeferredFlightHandle<string>>,
+  r2Key: string | undefined
+): void {
+  if (!r2Key || ownedInFlight.has(r2Key)) return;
+  const flight = inFlightBlockTranslations.acquireOrJoin(r2Key);
+  if (flight.leader) {
+    ownedInFlight.set(r2Key, flight.handle);
+  }
 }
 
 async function translateBlocksOnce(
@@ -4017,7 +4016,7 @@ function createPrivateBypassTranslationPlan(blocks: TranslationBlockInput[]): Tr
     r2HitLocators: [],
     coalescedWaiters: [],
     missBlocks: blocks,
-    ownedInFlight: new Map<string, DeferredTranslationEntry>(),
+    ownedInFlight: new Map<string, DeferredFlightHandle<string>>(),
     cacheLookupMs: 0,
   };
 }
@@ -4362,7 +4361,7 @@ export async function handleLiveBlockTranslationStream(
           const settled = await Promise.all(
             plan.coalescedWaiters.map(async (waiter) => ({
               block: waiter.block,
-              text: await waiter.promise,
+              text: await waiter.wait(upstreamAbort.signal),
             }))
           );
           for (const item of settled) {
@@ -4382,12 +4381,10 @@ export async function handleLiveBlockTranslationStream(
               }
             }
             // Leader failed or cancelled before producing this block: fall back cleanly to translating it here.
-            const r2Key = plan.blockWriteKeys.get(item.block.locator_id);
-            if (r2Key && !inFlightBlockTranslations.has(r2Key)) {
-              const deferred = createDeferredTranslation();
-              inFlightBlockTranslations.set(r2Key, deferred.promise);
-              plan.ownedInFlight.set(r2Key, deferred);
-            }
+            promoteFallbackBlockToOwnedFlight(
+              plan.ownedInFlight,
+              plan.blockWriteKeys.get(item.block.locator_id)
+            );
             pendingMissBlocks.push(item.block);
           }
         }
@@ -4798,12 +4795,25 @@ export async function handleLiveBlockTranslation(
     try {
       // Wait for any single-flight coalesced blocks first (0 duplicate LLM calls!)
       if (plan.coalescedWaiters.length > 0) {
-        const settled = await Promise.all(
-          plan.coalescedWaiters.map(async (waiter) => ({
-            block: waiter.block,
-            text: await waiter.promise,
-          }))
-        );
+        const waiterAbort = new AbortController();
+        const onReqAbort = () => waiterAbort.abort();
+        if (request.signal?.aborted) {
+          waiterAbort.abort();
+        } else {
+          request.signal?.addEventListener("abort", onReqAbort, { once: true });
+        }
+        let settled: Array<{ block: TranslationBlockInput; text: string | null }>;
+        try {
+          settled = await Promise.all(
+            plan.coalescedWaiters.map(async (waiter) => ({
+              block: waiter.block,
+              text: await waiter.wait(waiterAbort.signal),
+            }))
+          );
+        } finally {
+          waiterAbort.abort();
+          request.signal?.removeEventListener("abort", onReqAbort);
+        }
         for (const item of settled) {
           if (item.text) {
             const validated = resolveValidatedTranslation(
@@ -4818,12 +4828,10 @@ export async function handleLiveBlockTranslation(
               continue;
             }
           }
-          const r2Key = plan.blockWriteKeys.get(item.block.locator_id);
-          if (r2Key && !inFlightBlockTranslations.has(r2Key)) {
-            const deferred = createDeferredTranslation();
-            inFlightBlockTranslations.set(r2Key, deferred.promise);
-            plan.ownedInFlight.set(r2Key, deferred);
-          }
+          promoteFallbackBlockToOwnedFlight(
+            plan.ownedInFlight,
+            plan.blockWriteKeys.get(item.block.locator_id)
+          );
           pendingMissBlocks.push(item.block);
         }
       }
@@ -7638,7 +7646,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           env,
           verifiedApiUserId,
           access.userId,
-          { bypassCache: isErasureOrRevocation }
+          { bypassCache: isErasureOrRevocation, ctx }
         );
         if (admission === "denied") {
           return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});

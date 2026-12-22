@@ -12,6 +12,7 @@
  * - Privacy-safe `X-Request-Id`: validates client request IDs strictly against `^[A-Za-z0-9_-]{8,64}$`.
  */
 
+import { IsolateSingleFlightCoordinator } from "./single-flight";
 import {
   FEED_PARSER_VERSION,
   isSafePublicHttpUrl,
@@ -646,7 +647,7 @@ type RssHubLiveFetchResult =
     };
 
 const SOFT_TIMEOUT_SENTINEL = Symbol("rsshub_soft_timeout");
-const inFlightRssHubRefreshes = new Map<string, Promise<RssHubLiveFetchResult>>();
+const rssHubRefreshFlight = new IsolateSingleFlightCoordinator<RssHubLiveFetchResult>(60_000);
 
 export async function buildRssHubFeedCacheKey(canonicalRssHubUrl: string): Promise<string> {
   const hash = await sha256Hex(canonicalRssHubUrl.toLowerCase());
@@ -1096,22 +1097,14 @@ function getOrStartRssHubRefresh(
   env: FeedFetchEnv | undefined,
   ctx: ExecutionContext | undefined
 ): Promise<RssHubLiveFetchResult> {
-  const flightKey = route.canonicalUrl;
-  const existing = inFlightRssHubRefreshes.get(flightKey);
-  if (existing) return existing;
-
-  const created = fetchAndCacheRssHubRoute(route, env).finally(() => {
-    if (inFlightRssHubRefreshes.get(flightKey) === created) {
-      inFlightRssHubRefreshes.delete(flightKey);
+  return rssHubRefreshFlight.run(
+    route.canonicalUrl,
+    () => fetchAndCacheRssHubRoute(route, env),
+    {
+      ctx,
+      onFollowerTimeout: () => fetchAndCacheRssHubRoute(route, env),
     }
-  });
-  inFlightRssHubRefreshes.set(flightKey, created);
-  // Anchor the flight creator's IoContext synchronously before yielding so client disconnect or
-  // early soft-timeout return cannot abort shared DO/R2 I/O while a concurrent joiner awaits it.
-  if (typeof ctx?.waitUntil === "function") {
-    ctx.waitUntil(created.then(() => undefined, () => undefined));
-  }
-  return created;
+  );
 }
 
 async function raceWithSoftTimeout<T>(
