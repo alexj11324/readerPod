@@ -93,6 +93,9 @@ public struct SubscriptionsView: View {
             return String(localized: "\(kind.singularLabel) · Couldn't refresh")
         } else if let latestItemDate {
             return "\(kind.singularLabel) · \(EditorialDateFormatter.shortLabel(for: latestItemDate))"
+        } else if let lastPolledAt = subscription.lastPolledAt,
+                  let syncedText = CloudFeedSyncCopy.lastSyncedLabel(date: lastPolledAt) {
+            return "\(kind.singularLabel) · \(syncedText)"
         } else {
             return "\(kind.singularLabel) · \(subscription.siteDomain)"
         }
@@ -190,6 +193,16 @@ public struct SubscriptionsView: View {
                 } else {
                     VStack(alignment: .leading, spacing: 14) {
                         filterChipsBar
+
+                        if LiveServicesManager.isFeatureEnabled(.feedsCloudSyncOnly),
+                           let latestSyncDate = store.lastFeedsCloudSyncedAt ?? subscriptions.compactMap(\.lastPolledAt).max(),
+                           let syncedText = CloudFeedSyncCopy.lastSyncedLabel(date: latestSyncDate) {
+                            Text(syncedText)
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .padding(.horizontal, 16)
+                                .accessibilityIdentifier("subscriptions.lastSyncedLabel")
+                        }
 
                         if visibleFollowing.isEmpty && visibleGmailSenders.isEmpty {
                             ContentUnavailableView {
@@ -575,6 +588,20 @@ public struct SubscriptionsView: View {
     private func refreshFollowingFeeds() async {
         if store.isRefreshingFeeds {
             showToast(String(localized: "Already refreshing feeds…"))
+            return
+        }
+        if LiveServicesManager.isFeatureEnabled(.feedsCloudSyncOnly) {
+            if store.isOfflineMode {
+                showToast(String(localized: "You're offline · Showing saved sources"))
+                return
+            }
+            let added = await store.syncFeedsFromCloud(trigger: "following_pull_to_refresh")
+            guard !Task.isCancelled else { return }
+            if added > 0 {
+                showToast(String(localized: "\(added) new articles added"))
+            } else {
+                showToast(String(localized: "Up to date"))
+            }
             return
         }
         let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })

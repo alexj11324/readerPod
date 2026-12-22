@@ -913,10 +913,16 @@ public struct InboxListView: View {
             return
         }
 
+        let useCloudSyncOnly = LiveServicesManager.isFeatureEnabled(.feedsCloudSyncOnly)
+        if useCloudSyncOnly && store.isOfflineMode && !hasGmail && !hasForwarding {
+            showStatusToast(String(localized: "You're offline · Showing saved articles"))
+            return
+        }
+
         let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
         let gmailAccessToken = hasGmail ? (IntegrationCredentialStore.load(.gmailAccessToken) ?? "") : ""
         let gmailRefreshToken = hasGmail ? IntegrationCredentialStore.load(.gmailRefreshToken) : nil
-        let shouldHydrateCloudSubs = store.isAuthenticated && LiveServicesManager.isSignedIn
+        let shouldHydrateCloudSubs = !useCloudSyncOnly && store.isAuthenticated && LiveServicesManager.isSignedIn
 
         async let hydrateTask: Void = hydrateCloudSubscriptionsIfAllowed(shouldHydrateCloudSubs)
 
@@ -947,17 +953,28 @@ public struct InboxListView: View {
             }
         }()
 
-        let rssAdded = hasRSS ? await store.refreshAllRSSFeeds() : 0
+        let rssAdded: Int
+        if hasRSS {
+            if useCloudSyncOnly {
+                rssAdded = await store.syncFeedsFromCloud(trigger: "inbox_pull_to_refresh")
+            } else {
+                rssAdded = await store.refreshAllRSSFeeds()
+            }
+        } else {
+            rssAdded = 0
+        }
         await hydrateTask
         let gmailOutcome = await gmailResult
         let forwardingOutcome = await forwardingResult
 
         guard !Task.isCancelled else { return }
 
-        let newlyFailedRSS = store.subscriptions.filter { sub in
-            sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
-                && (store.isOfflineMode || sub.hasVisibleRefreshIssue)
-        }
+        let newlyFailedRSS: [FeedSubscriptionItem] = useCloudSyncOnly
+            ? []
+            : store.subscriptions.filter { sub in
+                sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
+                    && (store.isOfflineMode || sub.hasVisibleRefreshIssue)
+            }
 
         var gmailAdded = 0
         var gmailFailed = false

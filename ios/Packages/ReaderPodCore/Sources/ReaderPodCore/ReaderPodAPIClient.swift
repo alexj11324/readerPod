@@ -413,6 +413,123 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         )
     }
 
+    /// Fetches authoritative articles attributed to a followed `FeedSubscription` via server-side
+    /// `FeedSourceArticle` foreign-key links (`GET /v1/feeds/subscriptions/{subscription_id}/articles`).
+    public func fetchFeedSubscriptionArticles(
+        subscriptionID: String,
+        limit: Int = 50
+    ) async throws -> FeedSubscriptionArticlesResponseDTO {
+        let escaped = Self.escapePathComponent(subscriptionID)
+        let clampedLimit = min(max(limit, 1), 100)
+        return try await sendJSON(
+            method: "GET",
+            path: "/feeds/subscriptions/\(escaped)/articles",
+            queryItems: [URLQueryItem(name: "limit", value: String(clampedLimit))],
+            expectedStatuses: [200]
+        )
+    }
+
+    /// Triggers an optional Pro single-source manual feed refresh (`POST /v1/feeds/subscriptions/{subscription_id}/refresh`),
+    /// decoding `202 Accepted`, `429 RATE_LIMITED` (with `Retry-After` / `next_allowed_at`),
+    /// `402 TIER_REQUIRED`, `404 FEATURE_DISABLED` / `NOT_FOUND`, and `503 SERVICE_UNAVAILABLE`.
+    public func triggerManualFeedRefresh(
+        subscriptionID: String
+    ) async throws -> ManualFeedRefreshOutcome {
+        struct ManualRefreshErrorPayload: Decodable {
+            let code: String?
+            let message: String?
+            let retryAfterSeconds: Int?
+            let nextAllowedAt: Date?
+
+            enum CodingKeys: String, CodingKey {
+                case code
+                case message
+                case retryAfterSeconds = "retry_after_seconds"
+                case nextAllowedAt = "next_allowed_at"
+            }
+        }
+
+        let escaped = Self.escapePathComponent(subscriptionID)
+        let request = try await buildRequest(
+            method: "POST",
+            path: "/feeds/subscriptions/\(escaped)/refresh"
+        )
+        let (data, response) = try await transport.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ReaderPodAPIError.invalidHTTPResponse
+        }
+
+        let decoder = Self.makeDecoder()
+        switch http.statusCode {
+        case 202:
+            do {
+                let accepted = try decoder.decode(ManualFeedRefreshAcceptedDTO.self, from: data)
+                return .queued(accepted)
+            } catch {
+                throw ReaderPodAPIError.decodingFailed(String(describing: error))
+            }
+        case 429:
+            let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
+            let headerRetryAfter = http.value(forHTTPHeaderField: "Retry-After")
+                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            let retryAfter = max(1, payload?.retryAfterSeconds ?? headerRetryAfter ?? 900)
+            let nextAllowedAt = payload?.nextAllowedAt ?? Date().addingTimeInterval(TimeInterval(retryAfter))
+            let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "This source was refreshed recently. Please try again later."
+            return .rateLimited(
+                retryAfterSeconds: retryAfter,
+                nextAllowedAt: nextAllowedAt,
+                message: message
+            )
+        case 402:
+            let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
+            let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "Manual source refresh requires an active Pro plan."
+            return .tierRequired(message: message)
+        case 404:
+            let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
+            let code = payload?.code?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "Feed subscription not found."
+            if code == "FEATURE_DISABLED" {
+                return .featureDisabled(message: message)
+            }
+            return .notFound(message: message)
+        case 503:
+            let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
+            let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "Manual refresh is temporarily unavailable."
+            return .serviceUnavailable(message: message)
+        default:
+            _ = try validateStatus(data: data, response: response, expectedStatuses: [202])
+            throw ReaderPodAPIError.unexpectedStatusCode(
+                statusCode: http.statusCode,
+                body: String(data: data, encoding: .utf8) ?? ""
+            )
+        }
+    }
+
+    // MARK: - Delta Sync
+
+    /// Pulls incremental cloud sync deltas (`GET /v1/sync/pull`).
+    public func pullSyncChanges(
+        cursor: Int64,
+        deviceID: String,
+        limit: Int = 100
+    ) async throws -> SyncPullResponseDTO {
+        let clampedLimit = min(max(limit, 1), 200)
+        return try await sendJSON(
+            method: "GET",
+            path: "/sync/pull",
+            queryItems: [
+                URLQueryItem(name: "cursor", value: String(max(0, cursor))),
+                URLQueryItem(name: "device_id", value: deviceID),
+                URLQueryItem(name: "limit", value: String(clampedLimit))
+            ],
+            expectedStatuses: [200]
+        )
+    }
+
     // MARK: - Folio Reading Memory (`MEMORY.md`)
 
     public func getFolioMemory() async throws -> FolioMemoryDocumentDTO {

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import ReaderPodCore
 @testable import ReaderPod
 import XCTest
@@ -1883,5 +1884,494 @@ final class FeedReaderReliabilityTests: XCTestCase {
         let davidMetrics = try XCTUnwrap(metrics[davidWriterSub.id])
         XCTAssertEqual(davidMetrics.unreadCount, 1, "Writer subscription must strictly count only David Brooks and never Derek Thompson")
         XCTAssertEqual(davidMetrics.latestItemDate, day(3))
+    }
+
+    // MARK: - Spec 011 Phase 2 & Phase 4: Pure Cloud-Sync, Golden Multi-Author Conservation & Pro Manual Refresh
+
+    private final class Spec011StubTransport: HTTPTransport, Sendable {
+        typealias Handler = @Sendable (URLRequest) throws -> (Data, HTTPURLResponse)
+
+        private let handler: Handler
+        private let recorded = OSAllocatedUnfairLock<[URLRequest]>(initialState: [])
+
+        init(handler: @escaping Handler) {
+            self.handler = handler
+        }
+
+        var requests: [URLRequest] {
+            recorded.withLock { $0 }
+        }
+
+        func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+            recorded.withLock { $0.append(request) }
+            return try handler(request)
+        }
+    }
+
+    func testSyncFeedsFromCloudMakesZeroFeedsFetchCallsUpdatesServerHealthAndFailsClosedOfflineAndSignedOut() async throws {
+        LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: true)
+        defer { LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: nil) }
+
+        let subUUID = "11111111-1111-1111-1111-111111111111"
+        let sourceUUID = "22222222-2222-2222-2222-222222222222"
+        let baseDate = Date(timeIntervalSince1970: 1_766_200_000)
+
+        let subscriptionsJSON = """
+        {
+          "subscriptions": [
+            {
+              "id": "\(subUUID)",
+              "feed_url": "rsshub://sspai/index",
+              "title": "少数派",
+              "status": "active",
+              "last_error_code": null,
+              "feed_source_id": "\(sourceUUID)",
+              "site_url": "https://sspai.com",
+              "route_kind": "rsshub",
+              "poll_cadence_tier": "pro",
+              "poll_interval_minutes": 120,
+              "last_polled_at": "2026-12-22T18:00:00Z",
+              "next_poll_at": "2026-12-22T20:00:00Z",
+              "consecutive_failures": 0
+            }
+          ]
+        }
+        """
+
+        let inboxJSON = """
+        {
+          "items": [
+            {
+              "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1",
+              "article_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1",
+              "state": "inbox",
+              "queue_order": 0,
+              "is_pinned": false,
+              "is_favorite": false,
+              "tags": ["cloud"],
+              "note": "",
+              "progress_locator_id": null,
+              "progress_ratio": 0.0,
+              "saved_via": "rss",
+              "import_status": "ready",
+              "saved_at": "2026-12-22T18:05:00Z",
+              "article": {
+                "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1",
+                "source_type": "web",
+                "canonical_url": "https://sspai.com/post/9001",
+                "source_domain": "sspai.com",
+                "title": "冷启动去重文章",
+                "authors": ["Matrix机器人"],
+                "published_at": "2026-12-22T17:50:00Z",
+                "detected_language": "zh-Hans",
+                "access_state": "public_full",
+                "fallback_reason": null,
+                "word_count": 1100,
+                "duration_seconds": null,
+                "content_version": 1
+              }
+            },
+            {
+              "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2",
+              "article_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb2",
+              "state": "inbox",
+              "queue_order": 0,
+              "is_pinned": false,
+              "is_favorite": false,
+              "tags": [],
+              "note": "",
+              "progress_locator_id": null,
+              "progress_ratio": 0.0,
+              "saved_via": "rss",
+              "import_status": "ready",
+              "saved_at": "2026-12-22T18:06:00Z",
+              "article": {
+                "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb2",
+                "source_type": "web",
+                "canonical_url": "https://sspai.com/post/9002",
+                "source_domain": "sspai.com",
+                "title": "云端全新推送文章",
+                "authors": ["Ventuss"],
+                "published_at": "2026-12-22T18:00:00Z",
+                "detected_language": "zh-Hans",
+                "access_state": "public_full",
+                "fallback_reason": null,
+                "word_count": 950,
+                "duration_seconds": null,
+                "content_version": 1
+              }
+            }
+          ],
+          "next_cursor": null
+        }
+        """
+
+        let transport = Spec011StubTransport { request in
+            let path = request.url?.path ?? ""
+            let body: String
+            if path.hasSuffix("/feeds/subscriptions") {
+                body = subscriptionsJSON
+            } else if path.hasSuffix("/library/items") {
+                body = inboxJSON
+            } else {
+                XCTFail("Unexpected endpoint called during pure cloud sync: \(request.httpMethod ?? "?") \(path)")
+                body = "{}"
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (Data(body.utf8), response)
+        }
+
+        let db = try ReaderPodDatabase.inMemory()
+        let existingLocalColdSub = FeedSubscriptionItem(
+            id: "local-cold-sub-1",
+            feedURL: "rsshub://sspai/index",
+            title: "少数派",
+            siteDomain: "sspai.com",
+            status: .error,
+            lastErrorCode: "old_local_timeout",
+            consecutiveFailures: 3,
+            sourceKind: .feed
+        )
+        let localColdItem = LibraryItemViewModel(
+            id: "rss-local-9001",
+            articleID: "feed-local-9001",
+            sourceType: .web,
+            canonicalURL: "http://www.sspai.com/post/9001/?utm_source=rss",
+            sourceDomain: "sspai.com",
+            title: "冷启动去重文章",
+            authors: ["Matrix机器人"],
+            summary: "Local summary",
+            state: .queue,
+            queueOrder: 42,
+            isPinned: true,
+            isFavorite: true,
+            tags: ["localtag"],
+            note: "Local curated note",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 5,
+            publishedAt: baseDate,
+            savedAt: baseDate,
+            progressLocatorID: "blk_v1_0003",
+            progressRatio: 0.72,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .full
+        )
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [localColdItem],
+            subscriptions: [existingLocalColdSub],
+            apiBaseURL: nil
+        )
+        store.cloudFeedAPIClientOverride = ReaderPodAPIClient(
+            baseURL: URL(string: "https://api.example.test/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "valid-token"),
+            transport: transport
+        )
+
+        // 1. Fail-closed when signed out (no admission override) -> 0 requests, lastFeedsCloudSyncedAt == nil.
+        let signedOutAdded = await store.syncFeedsFromCloud(trigger: "test_signed_out")
+        XCTAssertEqual(signedOutAdded, 0)
+        XCTAssertNil(store.lastFeedsCloudSyncedAt)
+        XCTAssertTrue(transport.requests.isEmpty)
+
+        // 2. Fail-closed when offline -> 0 requests, zero mutation to status/consecutiveFailures.
+        store.cloudFeedSessionAdmissionOverride = {
+            CloudFeedSessionAdmission(userID: "user_spec011", isStillAdmitted: { true })
+        }
+        store.isOfflineMode = true
+        let offlineAdded = await store.syncFeedsFromCloud(trigger: "test_offline")
+        XCTAssertEqual(offlineAdded, 0)
+        XCTAssertNil(store.lastFeedsCloudSyncedAt)
+        XCTAssertEqual(store.subscriptions[0].status, .error)
+        XCTAssertEqual(store.subscriptions[0].consecutiveFailures, 3)
+        XCTAssertTrue(transport.requests.isEmpty)
+
+        // 3. Online + admitted under feeds_cloud_sync_only == true -> 0 calls to /feeds/fetch,
+        //    updates authoritative server health metadata, deduplicates cold item with 0 duplicates,
+        //    preserves local curated state, and updates lastFeedsCloudSyncedAt.
+        store.isOfflineMode = false
+        let added = await store.syncFeedsFromCloud(trigger: "test_pull_to_refresh")
+        XCTAssertEqual(added, 1, "Only post/9002 is brand new; post/9001 must merge into existing local item")
+        XCTAssertNotNil(store.lastFeedsCloudSyncedAt)
+        XCTAssertFalse(
+            transport.requests.contains { ($0.url?.path ?? "").contains("/feeds/fetch") },
+            "Pure cloud sync MUST make 0 calls to POST /v1/feeds/fetch"
+        )
+        XCTAssertTrue(transport.requests.contains { ($0.url?.path ?? "").hasSuffix("/feeds/subscriptions") })
+        XCTAssertTrue(transport.requests.contains { ($0.url?.path ?? "").hasSuffix("/library/items") })
+
+        // Verify authoritative server health metadata replaced stale local client error.
+        XCTAssertEqual(store.subscriptions.count, 1)
+        let syncedSub = store.subscriptions[0]
+        XCTAssertEqual(syncedSub.id, subUUID)
+        XCTAssertEqual(syncedSub.status, .active)
+        XCTAssertNil(syncedSub.lastErrorCode)
+        XCTAssertEqual(syncedSub.consecutiveFailures, 0)
+        XCTAssertEqual(syncedSub.feedSourceID, sourceUUID)
+        XCTAssertEqual(syncedSub.routeKind, .rsshub)
+        XCTAssertEqual(syncedSub.pollCadenceTier, .pro)
+        XCTAssertEqual(syncedSub.pollIntervalMinutes, 120)
+        XCTAssertNotNil(syncedSub.lastPolledAt)
+        XCTAssertNotNil(syncedSub.nextPollAt)
+
+        // Verify 0 duplicates and preserved user state on merged post/9001.
+        XCTAssertEqual(store.items.count, 2)
+        let mergedItem = try XCTUnwrap(store.items.first { $0.id == "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1" })
+        XCTAssertEqual(mergedItem.state, .queue)
+        XCTAssertEqual(mergedItem.progressRatio, 0.72, accuracy: 0.001)
+        XCTAssertEqual(mergedItem.progressLocatorID, "blk_v1_0003")
+        XCTAssertEqual(mergedItem.note, "Local curated note")
+        XCTAssertTrue(mergedItem.isFavorite)
+        XCTAssertTrue(mergedItem.isPinned)
+        XCTAssertEqual(Set(mergedItem.tags), Set(["localtag", "cloud"]))
+
+        // Running syncFeedsFromCloud a second time remains idempotent (0 duplicates, 0 added).
+        let secondAdded = await store.syncFeedsFromCloud(trigger: "test_second_pull")
+        XCTAssertEqual(secondAdded, 0)
+        XCTAssertEqual(store.items.count, 2)
+    }
+
+    func testGoldenMultiAuthorSspaiEndToEndConservationAcrossSyncFeedDetailAndSubscriptions() async throws {
+        LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: true)
+        defer { LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: nil) }
+
+        let subUUID = "11111111-1111-1111-1111-111111111111"
+        let sourceUUID = "22222222-2222-2222-2222-222222222222"
+        let baseDate = Date(timeIntervalSince1970: 1_766_200_000)
+
+        // 10 multi-author sspai entries across 6 distinct real authors.
+        let goldenEntries: [(index: Int, title: String, author: String)] = [
+            (1, "社区速递 171｜苹果生态效率指南", "Matrix机器人"),
+            (2, "App+1｜lil babel 跨语种阅读笔记", "Ventuss"),
+            (3, "年度回顾 2026｜工作流与设备演进", "PiEgg"),
+            (4, "派早报｜开源阅读器生态新进展", "少数派编辑部"),
+            (5, "派评｜近期值得关注的十款独立工具", "manman"),
+            (6, "桌面改造计划｜极简双屏阅读角落", "大大大K"),
+            (7, "社区速递 172｜RSS 订阅源整理方法", "Matrix机器人"),
+            (8, "App+1｜本地优先知识库设计拆解", "Ventuss"),
+            (9, "深度体验｜墨水屏与平板协同阅读", "PiEgg"),
+            (10, "派早报｜年末效率应用盘点", "少数派编辑部")
+        ]
+        let expectedAuthors = Set(goldenEntries.map(\.author))
+        XCTAssertEqual(expectedAuthors.count, 6)
+
+        let isoFormatter = ISO8601DateFormatter()
+        let libraryItemDTOs: [LibraryItemDTO] = goldenEntries.map { entry in
+            // Newest-first: entry 10 is newest (base + 10h), entry 1 is oldest (base + 1h).
+            let pubDate = baseDate.addingTimeInterval(TimeInterval(entry.index * 3600))
+            return LibraryItemDTO(
+                id: "10000000-0000-0000-0000-0000000000\(String(format: "%02d", entry.index))",
+                articleID: "20000000-0000-0000-0000-0000000000\(String(format: "%02d", entry.index))",
+                state: .inbox,
+                queueOrder: 0,
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                progressLocatorID: nil,
+                progressRatio: 0.0,
+                savedVia: .rss,
+                importStatus: .ready,
+                savedAt: pubDate,
+                article: ArticleSummaryDTO(
+                    id: "20000000-0000-0000-0000-0000000000\(String(format: "%02d", entry.index))",
+                    sourceType: .web,
+                    canonicalURL: "https://sspai.com/post/\(120_000 + entry.index)",
+                    sourceDomain: "sspai.com",
+                    title: entry.title,
+                    authors: [entry.author],
+                    publishedAt: pubDate,
+                    detectedLanguage: "zh-Hans",
+                    accessState: .publicFull,
+                    wordCount: 1400,
+                    contentVersion: 1
+                )
+            )
+        }
+
+        let cloudAttributedRows: [FeedSubscriptionArticleDTO] = libraryItemDTOs.map { dto in
+            FeedSubscriptionArticleDTO(
+                article: dto.article,
+                feedSourceID: sourceUUID,
+                publishedAt: dto.article.publishedAt,
+                discoveredAt: dto.savedAt,
+                libraryItemID: dto.id,
+                state: .inbox,
+                importStatus: .ready,
+                savedAt: dto.savedAt,
+                isCompleted: false
+            )
+        }
+
+        let subsResponse = FeedSubscriptionListResponseDTO(subscriptions: [
+            FeedSubscriptionDTO(
+                id: subUUID,
+                feedURL: "rsshub://sspai/index",
+                title: "少数派",
+                status: .active,
+                feedSourceID: sourceUUID,
+                siteURL: "https://sspai.com",
+                routeKind: .rsshub,
+                pollCadenceTier: .pro,
+                pollIntervalMinutes: 120,
+                lastPolledAt: baseDate.addingTimeInterval(37_000),
+                nextPollAt: baseDate.addingTimeInterval(44_200),
+                consecutiveFailures: 0
+            )
+        ])
+        let itemsResponse = LibraryItemListResponseDTO(items: libraryItemDTOs, nextCursor: nil)
+        let articlesResponse = FeedSubscriptionArticlesResponseDTO(
+            subscriptionID: subUUID,
+            feedSourceID: sourceUUID,
+            feedURL: "rsshub://sspai/index",
+            title: "少数派",
+            articles: cloudAttributedRows
+        )
+
+        let encoder = ReaderPodAPIClient.makeEncoder()
+        let subsData = try encoder.encode(subsResponse)
+        let itemsData = try encoder.encode(itemsResponse)
+        let articlesData = try encoder.encode(articlesResponse)
+
+        let transport = Spec011StubTransport { request in
+            let path = request.url?.path ?? ""
+            let payload: Data
+            if path.hasSuffix("/feeds/subscriptions/\(subUUID)/articles") {
+                payload = articlesData
+            } else if path.hasSuffix("/feeds/subscriptions") {
+                payload = subsData
+            } else if path.hasSuffix("/library/items") {
+                payload = itemsData
+            } else {
+                XCTFail("Unexpected path: \(path)")
+                payload = Data("{}".utf8)
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (payload, response)
+        }
+
+        let db = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(database: db, apiBaseURL: nil)
+        store.cloudFeedAPIClientOverride = ReaderPodAPIClient(
+            baseURL: URL(string: "https://api.example.test/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "valid-token"),
+            transport: transport
+        )
+        store.cloudFeedSessionAdmissionOverride = {
+            CloudFeedSessionAdmission(userID: "user_sspai_golden", isStillAdmitted: { true })
+        }
+
+        // 1. Run pure cloud sync twice to confirm 10/10 conservation & 0 duplicates.
+        let firstAdded = await store.syncFeedsFromCloud(trigger: "golden_first_sync")
+        XCTAssertEqual(firstAdded, 10)
+        XCTAssertEqual(store.items.count, 10)
+        let repeatAdded = await store.syncFeedsFromCloud(trigger: "golden_repeat_sync")
+        XCTAssertEqual(repeatAdded, 0)
+        XCTAssertEqual(store.items.count, 10)
+
+        let sspaiSub = try XCTUnwrap(store.subscriptions.first { $0.id == subUUID })
+
+        // 2. Fetch strong Folo/Sip server-attributed FeedDetailView list and verify 10/10 exact parity.
+        let attributed = try await store.fetchCloudFeedSubscriptionArticles(subscriptionID: sspaiSub.id, limit: 50)
+        let target = FeedSubscriptionMatchTarget(subscription: sspaiSub)
+        let built = FeedDetailCloudArticlesConverter.buildUnifiedList(
+            target: target,
+            libraryItems: store.items,
+            cloudArticles: attributed.articles
+        )
+
+        XCTAssertEqual(built.rows.count, 10, "FeedDetailView must conserve all 10/10 multi-author sspai articles")
+        XCTAssertEqual(built.matchedLibraryItems.count, 10, "All 10 articles must hydrate to their local library items")
+        XCTAssertEqual(Set(built.rows.map(\.id)).count, 10, "Zero duplicate rows")
+
+        // Newest-first order check (entry 10 -> entry 1).
+        for idx in 0..<(built.rows.count - 1) {
+            XCTAssertGreaterThanOrEqual(
+                built.rows[idx].sortDate,
+                built.rows[idx + 1].sortDate,
+                "Rows must be strictly newest-first"
+            )
+        }
+        XCTAssertEqual(built.rows.first?.title, goldenEntries.last?.title)
+        XCTAssertEqual(built.rows.last?.title, goldenEntries.first?.title)
+
+        // All 6 distinct authors preserved verbatim (0 lost authors).
+        let preservedAuthors = Set(built.matchedLibraryItems.flatMap(\.authors))
+        XCTAssertEqual(preservedAuthors, expectedAuthors)
+
+        // 3. SubscriptionsView metrics must report unreadCount == 10 and latest date == entry 10.
+        let metrics = SubscriptionsView.computeMetrics(for: [sspaiSub], items: store.items)
+        let sspaiMetrics = try XCTUnwrap(metrics[sspaiSub.id])
+        XCTAssertEqual(sspaiMetrics.unreadCount, 10)
+        XCTAssertEqual(
+            isoFormatter.string(from: try XCTUnwrap(sspaiMetrics.latestItemDate)),
+            isoFormatter.string(from: baseDate.addingTimeInterval(10 * 3600))
+        )
+    }
+
+    func testProManualFeedRefreshCooldownAndRetryAfterHandling() async throws {
+        let subUUID = "11111111-1111-1111-1111-111111111111"
+        let now = Date(timeIntervalSince1970: 1_766_200_000)
+        let futureCooldown = now.addingTimeInterval(840) // 14 minutes
+
+        // Verify pure cooldown state formatting and expiration boundary.
+        XCTAssertTrue(CloudFeedSyncCopy.isInCooldown(nextAllowedAt: futureCooldown, now: now))
+        XCTAssertEqual(CloudFeedSyncCopy.remainingCooldownSeconds(nextAllowedAt: futureCooldown, now: now), 840)
+        XCTAssertNotNil(CloudFeedSyncCopy.manualRefreshCooldownLabel(nextAllowedAt: futureCooldown, now: now))
+        XCTAssertFalse(CloudFeedSyncCopy.isInCooldown(nextAllowedAt: now.addingTimeInterval(-1), now: now))
+        XCTAssertNil(CloudFeedSyncCopy.manualRefreshCooldownLabel(nextAllowedAt: now.addingTimeInterval(-1), now: now))
+
+        // Verify store.triggerManualFeedRefresh decodes 429 RATE_LIMITED + Retry-After cleanly.
+        let isoNext = ISO8601DateFormatter().string(from: futureCooldown)
+        let transport = Spec011StubTransport { request in
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 429,
+                httpVersion: nil,
+                headerFields: [
+                    "Content-Type": "application/json",
+                    "Retry-After": "840"
+                ]
+            )!
+            let body = """
+            {"code":"RATE_LIMITED","message":"Cooldown active","retry_after_seconds":840,"next_allowed_at":"\(isoNext)"}
+            """
+            return (Data(body.utf8), response)
+        }
+
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        store.cloudFeedAPIClientOverride = ReaderPodAPIClient(
+            baseURL: URL(string: "https://api.example.test/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "valid-token"),
+            transport: transport
+        )
+        store.cloudFeedSessionAdmissionOverride = {
+            CloudFeedSessionAdmission(userID: "user_pro", isStillAdmitted: { true })
+        }
+
+        let outcome = try await store.triggerManualFeedRefresh(subscriptionID: subUUID)
+        guard case .rateLimited(let retryAfter, let nextAllowed, _) = outcome else {
+            XCTFail("Expected .rateLimited, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(retryAfter, 840)
+        XCTAssertNotNil(nextAllowed)
+        XCTAssertTrue(CloudFeedSyncCopy.isInCooldown(nextAllowedAt: nextAllowed, now: now))
     }
 }

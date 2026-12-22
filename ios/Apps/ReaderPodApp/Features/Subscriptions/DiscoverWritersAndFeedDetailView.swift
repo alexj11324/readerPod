@@ -485,16 +485,20 @@ struct FeedDetailView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var feedErrorAlertMessage: String?
-    @State private var localToastMessage: String?
-    @State private var localToastUndoAction: (() -> Void)?
-    @State private var localToastDismissTask: Task<Void, Never>?
+    @State var localToastMessage: String?
+    @State var localToastUndoAction: (() -> Void)?
+    @State var localToastDismissTask: Task<Void, Never>?
     @State private var feedState = FeedStaleWhileRevalidateState<RSSFeedEntry>()
     @State private var isRetryingFeed: Bool = false
     @State private var resolvedFeedURL: String?
     @State private var resolvedFeedTitle: String?
     @State private var isResolvingFollow: Bool = false
-    @State private var activeReaderItem: LibraryItemViewModel? = nil
+    @State var activeReaderItem: LibraryItemViewModel? = nil
     @State private var derivedSnapshot: DerivedFeedSnapshot? = nil
+    @State var cloudAttributedArticles: [FeedSubscriptionArticleDTO] = []
+    @State var isLoadingCloudArticles: Bool = false
+    @State var isTriggeringManualRefresh: Bool = false
+    @State var manualRefreshNextAllowedAt: Date? = nil
 
     private struct DerivedFeedKey: Equatable {
         let feedURL: String
@@ -503,6 +507,7 @@ struct FeedDetailView: View {
         let authorID: String?
         let itemsDigest: Int
         let previewDigest: Int
+        let cloudArticlesDigest: Int
     }
 
     private struct DerivedFeedSnapshot {
@@ -540,8 +545,8 @@ struct FeedDetailView: View {
         self.onToast = onToast
     }
 
-    private var effectiveFeedURL: String { resolvedFeedURL ?? target.feedURL }
-    private var effectiveTitle: String {
+    var effectiveFeedURL: String { resolvedFeedURL ?? target.feedURL }
+    var effectiveTitle: String {
         if let directoryItem, !directoryItem.title.isEmpty {
             return directoryItem.title
         }
@@ -594,7 +599,17 @@ struct FeedDetailView: View {
     }
 
     private var isFollowing: Bool { activeSubscription != nil }
-    private var isLoadingPreview: Bool { feedState.phase == .loading }
+    private var usesCloudSyncForFollowedFeed: Bool {
+        isFollowing && LiveServicesManager.isFeatureEnabled(.feedsCloudSyncOnly)
+    }
+    private var showProManualRefreshButton: Bool {
+        usesCloudSyncForFollowedFeed
+            && LiveServicesManager.isFeatureEnabled(.proManualFeedRefreshEnabled)
+            && store.hasProAccess
+    }
+    private var isLoadingPreview: Bool {
+        usesCloudSyncForFollowedFeed ? isLoadingCloudArticles : (feedState.phase == .loading)
+    }
     private var previewEntries: [RSSFeedEntry] { feedState.entries }
 
     private var currentDerivedKey: DerivedFeedKey {
@@ -623,6 +638,13 @@ struct FeedDetailView: View {
             ph.combine(entry.coverImageURL)
             ph.combine(entry.publishedAt?.timeIntervalSinceReferenceDate)
         }
+        var ch = Hasher()
+        ch.combine(cloudAttributedArticles.count)
+        for row in cloudAttributedArticles {
+            ch.combine(row.article.id)
+            ch.combine(row.libraryItemID)
+            ch.combine(row.publishedAt?.timeIntervalSinceReferenceDate)
+        }
         let matchTarget = resolvedMatchTarget
         return DerivedFeedKey(
             feedURL: effectiveFeedURL,
@@ -630,7 +652,8 @@ struct FeedDetailView: View {
             sourceKind: matchTarget.sourceKind,
             authorID: matchTarget.authorID,
             itemsDigest: ih.finalize(),
-            previewDigest: ph.finalize()
+            previewDigest: ph.finalize(),
+            cloudArticlesDigest: ch.finalize()
         )
     }
 
@@ -642,7 +665,7 @@ struct FeedDetailView: View {
         return computeDerivedSnapshot(for: key)
     }
 
-    private func rebuildDerivedSnapshotIfNeeded() {
+    func rebuildDerivedSnapshotIfNeeded() {
         let key = currentDerivedKey
         guard derivedSnapshot?.key != key else { return }
         derivedSnapshot = computeDerivedSnapshot(for: key)
@@ -705,6 +728,14 @@ struct FeedDetailView: View {
     /// and `FeedDetailArticleListBuilder` (hydrating live entries with library items and eliminating
     /// split inverted-chronology sections).
     private func computeDerivedSnapshot(for key: DerivedFeedKey) -> DerivedFeedSnapshot {
+        if usesCloudSyncForFollowedFeed && !cloudAttributedArticles.isEmpty {
+            let built = FeedDetailCloudArticlesConverter.buildUnifiedList(
+                target: resolvedMatchTarget,
+                libraryItems: store.items,
+                cloudArticles: cloudAttributedArticles
+            )
+            return DerivedFeedSnapshot(key: key, unifiedRows: built.rows)
+        }
         let built = FeedDetailArticleListBuilder.build(
             target: resolvedMatchTarget,
             libraryItems: store.items,
@@ -715,6 +746,13 @@ struct FeedDetailView: View {
 
     /// Single source of truth for feed status errors — never contradicts a fresh successful load.
     private var unifiedFeedError: String? {
+        if usesCloudSyncForFollowedFeed {
+            guard let sub = activeSubscription, sub.hasVisibleRefreshIssue else {
+                return nil
+            }
+            let code = sub.lastErrorCode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (code?.isEmpty == false) ? code : String(localized: "Couldn't refresh this feed on the server.")
+        }
         if feedState.phase == .fresh || feedState.phase == .empty || feedState.phase == .loading {
             return nil
         }
@@ -848,6 +886,18 @@ struct FeedDetailView: View {
                     .disabled(isResolvingFollow)
                     .accessibilityIdentifier("feed.detail.followButton")
 
+                    if usesCloudSyncForFollowedFeed, let sub = activeSubscription {
+                        FeedDetailCloudSyncControlsView(
+                            lastSyncedDate: sub.lastPolledAt ?? store.lastFeedsCloudSyncedAt,
+                            showManualRefreshButton: showProManualRefreshButton,
+                            isTriggeringManualRefresh: isTriggeringManualRefresh,
+                            manualRefreshNextAllowedAt: manualRefreshNextAllowedAt,
+                            onTriggerManualRefresh: {
+                                Task { @MainActor in await handleProManualRefresh(for: sub) }
+                            }
+                        )
+                    }
+
                     if let feedError = unifiedFeedError, !isLoadingPreview {
                         FeedDetailErrorBanner(
                             message: feedError,
@@ -856,7 +906,11 @@ struct FeedDetailView: View {
                             Task {
                                 isRetryingFeed = true
                                 defer { isRetryingFeed = false }
-                                await loadLiveFeedPreview(trigger: "manual_retry", isRetry: true)
+                                if usesCloudSyncForFollowedFeed, let sub = activeSubscription {
+                                    await syncFollowedFeedFromCloud(subscription: sub, trigger: "manual_retry")
+                                } else {
+                                    await loadLiveFeedPreview(trigger: "manual_retry", isRetry: true)
+                                }
                             }
                         }
                     }
@@ -926,7 +980,11 @@ struct FeedDetailView: View {
             .accessibilityIdentifier("feed.detail.scrollView")
             .readerPodSoftScrollEdges()
             .refreshable {
-                await loadLiveFeedPreview(trigger: "pull_to_refresh", isRetry: false)
+                if usesCloudSyncForFollowedFeed, let sub = activeSubscription {
+                    await syncFollowedFeedFromCloud(subscription: sub, trigger: "feed_detail_pull_to_refresh")
+                } else {
+                    await loadLiveFeedPreview(trigger: "pull_to_refresh", isRetry: false)
+                }
             }
             .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
 
@@ -973,7 +1031,11 @@ struct FeedDetailView: View {
                 let id = sub.authorID ?? AuthorIdentityMatcher.deterministicAuthorID(domain: sub.siteDomain, authorName: sub.title)
                 _ = await AuthorDirectory.hydrateWritersBatch([AuthorBatchLookupItem(authorID: id, domain: sub.siteDomain, authorName: sub.title)])
             }
-            await loadLiveFeedPreview(trigger: "initial_open", isRetry: false)
+            if usesCloudSyncForFollowedFeed, let sub = activeSubscription {
+                await loadCloudFeedSubscriptionArticles(for: sub)
+            } else {
+                await loadLiveFeedPreview(trigger: "initial_open", isRetry: false)
+            }
         }
         .alert(
             "Unable to Follow Feed",
@@ -1083,96 +1145,6 @@ struct FeedDetailView: View {
                 isRetry: isRetry,
                 requestID: rssErr?.requestID
             )
-        }
-    }
-
-    private func openLibraryItem(_ item: LibraryItemViewModel) {
-        if usesSplitDetailSelection, store.item(for: item.id) != nil {
-            store.selectedArticleID = item.id
-        } else {
-            activeReaderItem = item
-        }
-    }
-
-    private func previewMetadataLine(for entry: RSSFeedEntry) -> String {
-        var parts: [String] = []
-        if let author = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
-            parts.append(author)
-        }
-        if let pubDate = entry.publishedAt {
-            parts.append(EditorialDateFormatter.shortLabel(for: pubDate))
-        }
-        let mins = entry.estimatedReadingMinutes
-        if mins > 0 {
-            parts.append(String(localized: "\(mins) min"))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func isPreviewEntrySaved(_ entry: RSSFeedEntry, index: Int) -> Bool {
-        if !entry.link.isEmpty {
-            return store.isCanonicalURLSaved(entry.link)
-        }
-        return store.isArticleIDSaved("feed-\(target.domain)-\(index)")
-    }
-
-    private func makePreviewCard(for entry: RSSFeedEntry, index: Int) -> DiscoverCardItem {
-        let blocks = entry.contentBlocks(idPrefix: "feed-\(index)")
-        let coverImageURL = entry.coverImageURL ?? entry.blocks.first(where: { $0.blockType == "image" })?.mediaRef
-        let author = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedAuthor = (author?.isEmpty == false) ? author! : effectiveTitle
-        let stableID = entry.link.isEmpty ? "feed-\(target.domain)-\(index)" : "feed-\(entry.link)"
-        return DiscoverCardItem(
-            id: stableID,
-            articleID: stableID,
-            canonicalURL: entry.link,
-            sourceName: effectiveTitle,
-            sourceDomain: target.domain,
-            authors: [resolvedAuthor],
-            title: entry.title,
-            summary: entry.summary,
-            detectedLanguage: "en",
-            translatedTitle: nil,
-            translatedSummary: nil,
-            readingTimeMinutes: entry.estimatedReadingMinutes,
-            coverImageURL: coverImageURL,
-            editorialTone: .slate,
-            topics: [],
-            reasonKind: .favoriteAuthor,
-            reasonLabel: String(localized: "From \(effectiveTitle)"),
-            publishedAt: entry.publishedAt ?? .distantPast,
-            blocks: blocks,
-            bodyCompleteness: entry.bodyCompleteness,
-            contentVersion: entry.contentVersion
-        )
-    }
-
-    private func quickSavePreviewEntry(_ entry: RSSFeedEntry, index: Int) {
-        let card = makePreviewCard(for: entry, index: index)
-        let saved = store.toggleDiscoverCardInQueue(card)
-        showLocalToast(saved ? String(localized: "Saved to Queue") : String(localized: "Removed from Queue"))
-    }
-
-    private func openPreviewEntry(_ entry: RSSFeedEntry, index: Int) {
-        let card = makePreviewCard(for: entry, index: index)
-        let preview = store.makePreviewItem(from: card)
-        openLibraryItem(preview)
-    }
-
-    private func showLocalToast(_ message: String, undoAction: (() -> Void)? = nil) {
-        localToastDismissTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.2)) {
-            localToastMessage = message
-            localToastUndoAction = undoAction
-        }
-        let duration: Duration = undoAction != nil ? .seconds(3.5) : .seconds(2.4)
-        localToastDismissTask = Task { @MainActor in
-            try? await Task.sleep(for: duration)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.2)) {
-                localToastMessage = nil
-                localToastUndoAction = nil
-            }
         }
     }
 }

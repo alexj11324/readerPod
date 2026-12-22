@@ -2,6 +2,14 @@ import Foundation
 import os
 import ReaderPodCore
 
+/// Encapsulates fail-closed session admission for Spec 011 pure cloud-sync feed operations.
+/// In production this wraps `LiveServicesManager.requireProductAdmission()` and re-verifies
+/// `LiveServicesManager.hasProductAdmission(lease)` + matching `currentUserID` before commit.
+internal struct CloudFeedSessionAdmission: Sendable {
+    let userID: String
+    let isStillAdmitted: @MainActor () -> Bool
+}
+
 private let subscriptionSyncLogger = Logger(
     subsystem: "app.readerpod.ios",
     category: "SubscriptionSync"
@@ -257,14 +265,22 @@ public extension ReaderPodAppStore {
     /// Hydrates cloud RSS/Atom feed subscriptions, optionally bypassing the short freshness cooldown
     /// (for explicit pull-to-refresh).
     func hydrateCloudFeedSubscriptions(force: Bool) async {
-        guard isAuthenticated, LiveServicesManager.isSignedIn, !isOfflineMode else {
-            return
+        _ = await hydrateCloudFeedSubscriptionsWithResult(force: force)
+    }
+
+    @discardableResult
+    internal func hydrateCloudFeedSubscriptionsWithResult(force: Bool) async -> Bool {
+        guard !isOfflineMode else {
+            return false
+        }
+        guard let admission = await resolveCloudFeedSessionAdmission() else {
+            return false
         }
 
-        let currentUserID = LiveServicesManager.currentUserID
+        let currentUserID = admission.userID
         let tracker = SubscriptionCloudSyncTracker.shared.entry(for: self)
         guard !tracker.isHydrating else {
-            return
+            return false
         }
 
         let localStoreWasWiped = subscriptions.isEmpty && tracker.lastKnownSubscriptionCount > 0
@@ -273,33 +289,32 @@ public extension ReaderPodAppStore {
            tracker.lastHydratedUserID == currentUserID,
            let lastHydratedAt = tracker.lastHydratedAt,
            Date().timeIntervalSince(lastHydratedAt) < Self.cloudSubscriptionHydrationCooldownSeconds {
-            return
+            return true
         }
 
         let fetchEpoch = tracker.mutationEpoch
         tracker.isHydrating = true
         defer { tracker.isHydrating = false }
 
-        let client = SubscriptionCloudSyncTransport.makeAPIClient(interactive: force)
+        guard let client = resolvedCloudFeedAPIClient(interactive: force) else {
+            return false
+        }
         let remoteSubscriptions: [FeedSubscriptionDTO]
         do {
             remoteSubscriptions = try await client.listFeedSubscriptions()
         } catch {
             if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
-                return
+                return false
             }
             subscriptionSyncLogger.warning(
                 "Failed to hydrate cloud RSS subscriptions: \(error.localizedDescription, privacy: .public)"
             )
-            return
+            return false
         }
 
         // Fail-closed: verify user did not sign out or switch accounts while the request was in flight.
-        guard !Task.isCancelled,
-              isAuthenticated,
-              LiveServicesManager.isSignedIn,
-              LiveServicesManager.currentUserID == currentUserID else {
-            return
+        guard !Task.isCancelled, admission.isStillAdmitted() else {
+            return false
         }
 
         let addedCount = mergeCloudFeedSubscriptions(remoteSubscriptions, fetchedAtEpoch: fetchEpoch)
@@ -311,6 +326,388 @@ public extension ReaderPodAppStore {
                 "Hydrated \(addedCount, privacy: .public) cloud RSS subscriptions"
             )
         }
+        return true
+    }
+
+    /// Spec 011 (T015 / FR-009): Pure cloud-sync Feeds pull-to-refresh.
+    /// Executes `GET /v1/feeds/subscriptions` and cloud inbox sync (`GET /v1/sync/pull` +
+    /// `GET /v1/library/items?state=inbox`) concurrently with fail-closed session & offline guards,
+    /// making **0** calls to `refreshAllRSSFeeds()` or `POST /v1/feeds/fetch`.
+    @discardableResult
+    func syncFeedsFromCloud(trigger: String = "pull_to_refresh") async -> Int {
+        guard !isOfflineMode else {
+            return 0
+        }
+        guard !isRefreshingFeeds else {
+            return 0
+        }
+        guard let admission = await resolveCloudFeedSessionAdmission() else {
+            return 0
+        }
+        guard let client = resolvedCloudFeedAPIClient(interactive: true) else {
+            return 0
+        }
+
+        isRefreshingFeeds = true
+        defer { isRefreshingFeeds = false }
+
+        let timer = ReliabilityOperationTimer()
+        let activeSubCount = subscriptions.filter { $0.status != .paused }.count
+
+        async let subsSuccessTask: Bool = hydrateCloudFeedSubscriptionsWithResult(force: true)
+        async let inboxResultTask: Result<[LibraryItemDTO], Error> = fetchCloudInboxItems(
+            using: client,
+            admission: admission
+        )
+
+        let subsSucceeded = await subsSuccessTask
+        let inboxResult = await inboxResultTask
+
+        // Fail-closed: verify user did not sign out or switch accounts while in flight.
+        guard !Task.isCancelled, !isOfflineMode, admission.isStillAdmitted() else {
+            return 0
+        }
+
+        var newlyAddedCount = 0
+        var inboxSucceeded = false
+        var errorCategory: ReliabilityErrorCategory = .none
+
+        switch inboxResult {
+        case .success(let remoteInboxDTOs):
+            inboxSucceeded = true
+            newlyAddedCount = mergeCloudInboxItems(remoteInboxDTOs)
+        case .failure(let error):
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                return 0
+            }
+            errorCategory = ReliabilityErrorCategory.fromFeedCategory(
+                FeedRefreshErrorCategory.classify(error, isDeviceOffline: isOfflineMode)
+            )
+            subscriptionSyncLogger.warning(
+                "Cloud inbox sync failed: \(error.localizedDescription, privacy: .public)"
+            )
+        }
+
+        let overallSucceeded = subsSucceeded || inboxSucceeded
+        if overallSucceeded {
+            lastFeedsCloudSyncedAt = Date()
+        }
+
+        let resultState: ReliabilityResult = {
+            if subsSucceeded && inboxSucceeded { return .success }
+            if subsSucceeded || inboxSucceeded { return .partial }
+            return .failure
+        }()
+        LiveServicesManager.reliabilityTelemetry.recordFeedRefreshCompleted(
+            operationID: timer.operationID,
+            sourceType: .rss,
+            result: resultState,
+            errorCategory: errorCategory,
+            durationMS: timer.elapsedMilliseconds(),
+            feedCount: max(activeSubCount, subscriptions.count),
+            failedCount: overallSucceeded ? 0 : 1,
+            itemsAdded: newlyAddedCount,
+            cacheHit: .network,
+            networkState: ReliabilityNetworkState(isOffline: isOfflineMode),
+            parserPath: "cloud_sync",
+            syncMode: "cloud_sync",
+            trigger: trigger
+        )
+        return newlyAddedCount
+    }
+
+    /// Fetches authoritative articles attributed to a followed subscription via server-side
+    /// `FeedSourceArticle` foreign-key links (`GET /v1/feeds/subscriptions/{subscription_id}/articles`).
+    func fetchCloudFeedSubscriptionArticles(
+        subscriptionID: String,
+        limit: Int = 50
+    ) async throws -> FeedSubscriptionArticlesResponseDTO {
+        guard !isOfflineMode else {
+            throw URLError(.notConnectedToInternet)
+        }
+        guard let admission = await resolveCloudFeedSessionAdmission() else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        guard let client = resolvedCloudFeedAPIClient(interactive: true) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let response = try await client.fetchFeedSubscriptionArticles(
+            subscriptionID: subscriptionID,
+            limit: limit
+        )
+        guard !Task.isCancelled, admission.isStillAdmitted() else {
+            throw CancellationError()
+        }
+        return response
+    }
+
+    /// Triggers optional Phase 4 Pro single-source manual feed refresh with server-enforced
+    /// 15-minute cooldown (`POST /v1/feeds/subscriptions/{subscription_id}/refresh`).
+    func triggerManualFeedRefresh(
+        subscriptionID: String
+    ) async throws -> ManualFeedRefreshOutcome {
+        guard !isOfflineMode else {
+            throw URLError(.notConnectedToInternet)
+        }
+        guard let admission = await resolveCloudFeedSessionAdmission() else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        guard let client = resolvedCloudFeedAPIClient(interactive: true) else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        let outcome = try await client.triggerManualFeedRefresh(subscriptionID: subscriptionID)
+        guard !Task.isCancelled, admission.isStillAdmitted() else {
+            throw CancellationError()
+        }
+        return outcome
+    }
+
+    /// Reconciles cloud `LibraryItemDTO` inbox rows against local `items` using deterministic
+    /// `CloudLocalInboxDeduplicator` (`serverID`, `articleID`, `CanonicalURLNormalizer.normalizedKey`),
+    /// producing **0 duplicates** while preserving reading progress, curated state, tags, notes, and GRDB state.
+    @discardableResult
+    internal func mergeCloudInboxItems(_ remoteDTOs: [LibraryItemDTO]) -> Int {
+        guard !remoteDTOs.isEmpty else { return 0 }
+
+        let filteredDTOs = remoteDTOs.filter { dto in
+            dto.savedVia != .fileImport && dto.article.sourceType != .pdf && dto.article.sourceType != .epub
+        }
+        guard !filteredDTOs.isEmpty else { return 0 }
+
+        let localSnapshots: [CloudLocalInboxItemSnapshot] = items.map { item in
+            CloudLocalInboxItemSnapshot(
+                id: item.id,
+                articleID: item.articleID,
+                canonicalURL: item.canonicalURL,
+                state: item.state,
+                progressRatio: item.progressRatio,
+                progressLocatorID: item.progressLocatorID,
+                isFavorite: item.isFavorite,
+                isPinned: item.isPinned,
+                tags: item.tags,
+                note: item.note,
+                queueOrder: item.queueOrder,
+                savedAt: item.savedAt,
+                isProtectedPrivateOrAuthorized: Self.isProtectedPrivateOrAuthorizedItem(item)
+            )
+        }
+
+        let plan = CloudLocalInboxDeduplicator.reconcile(
+            localItems: localSnapshots,
+            cloudItems: filteredDTOs
+        )
+
+        var merged = items
+        var recordsToPersist: [LibraryItemViewModel] = []
+        var localIDsToDeleteFromDB: [String] = []
+        var didMutate = false
+        var addedCount = 0
+
+        for update in plan.matchedUpdates {
+            let existing = merged[update.localIndex]
+            let dto = filteredDTOs[update.cloudIndex]
+            var updated = makeViewModel(
+                from: dto,
+                blocks: existing.blocks,
+                fallbackSummary: existing.summary
+            )
+            if Self.isPoisonedGmailLoginItem(updated) {
+                continue
+            }
+            if updated.authors.isEmpty && !existing.authors.isEmpty {
+                updated.authors = existing.authors
+            }
+            if updated.estimatedMinutes == 0 && existing.estimatedMinutes > 0 {
+                updated.estimatedMinutes = existing.estimatedMinutes
+            }
+            if updated.blocks.isEmpty && !existing.blocks.isEmpty {
+                updated.blocks = existing.blocks
+            }
+            if !existing.transcriptSegments.isEmpty && updated.transcriptSegments.isEmpty {
+                updated.transcriptSegments = existing.transcriptSegments
+                updated.transcriptMetadata = existing.transcriptMetadata
+            }
+            if existing.bodyCompleteness == .full && !existing.blocks.isEmpty && updated.bodyCompleteness != .full {
+                updated.bodyCompleteness = .full
+            }
+            updated.state = update.preservedUserState.state
+            updated.progressRatio = update.preservedUserState.progressRatio
+            updated.progressLocatorID = update.preservedUserState.progressLocatorID
+            updated.isFavorite = update.preservedUserState.isFavorite
+            updated.isPinned = update.preservedUserState.isPinned
+            updated.tags = update.preservedUserState.tags
+            updated.note = update.preservedUserState.note
+            updated.queueOrder = update.preservedUserState.queueOrder
+            updated.savedAt = update.preservedUserState.savedAt
+
+            if existing.id != updated.id {
+                localIDsToDeleteFromDB.append(existing.id)
+            }
+            merged[update.localIndex] = updated
+            recordsToPersist.append(updated)
+            didMutate = true
+        }
+
+        for freshIndex in plan.freshCloudIndices {
+            let dto = filteredDTOs[freshIndex]
+            let freshVM = makeViewModel(from: dto, blocks: [])
+            if Self.isPoisonedGmailLoginItem(freshVM) {
+                continue
+            }
+            merged.append(freshVM)
+            recordsToPersist.append(freshVM)
+            addedCount += 1
+            didMutate = true
+        }
+
+        if didMutate {
+            items = merged
+            for staleID in localIDsToDeleteFromDB {
+                deletePersistedItem(id: staleID)
+            }
+            for item in recordsToPersist {
+                persist(item, includeContent: false)
+            }
+        }
+        return addedCount
+    }
+
+    private func resolveCloudFeedSessionAdmission() async -> CloudFeedSessionAdmission? {
+        if let override = cloudFeedSessionAdmissionOverride {
+            return await override()
+        }
+        guard isAuthenticated, LiveServicesManager.isSignedIn else {
+            return nil
+        }
+        guard let lease = try? await LiveServicesManager.requireProductAdmission() else {
+            return nil
+        }
+        guard LiveServicesManager.hasProductAdmission(lease) else {
+            return nil
+        }
+        let userID = lease.subject
+        return CloudFeedSessionAdmission(
+            userID: userID,
+            isStillAdmitted: { [weak self] in
+                guard let self else { return false }
+                return self.isAuthenticated
+                    && LiveServicesManager.isSignedIn
+                    && LiveServicesManager.hasProductAdmission(lease)
+                    && LiveServicesManager.currentUserID == userID
+            }
+        )
+    }
+
+    private func resolvedCloudFeedAPIClient(interactive: Bool) -> ReaderPodAPIClient? {
+        if let override = cloudFeedAPIClientOverride {
+            return override
+        }
+        if cloudFeedSessionAdmissionOverride != nil, let configured = cloudFeedDefaultAPIClient {
+            return configured
+        }
+        return SubscriptionCloudSyncTransport.makeAPIClient(interactive: interactive)
+    }
+
+    private func fetchCloudInboxItems(
+        using client: ReaderPodAPIClient,
+        admission: CloudFeedSessionAdmission
+    ) async -> Result<[LibraryItemDTO], Error> {
+        do {
+            // Check incremental /v1/sync/pull cursor first when initialized so unchanged cycles
+            // skip full inbox pagination cleanly; fetch /v1/library/items?state=inbox when cold,
+            // resyncRequired, or when library_item deltas arrived.
+            let storedCursor = try? cloudFeedDatabase?.fetchSyncCursor()
+            let deviceID = storedCursor?.deviceID ?? Self.cloudSyncDeviceID()
+            var shouldFetchInboxPages = (storedCursor == nil || storedCursor?.resyncRequired == true || (storedCursor?.lastSyncedCursor ?? 0) <= 0)
+            var latestCursorRecord = storedCursor
+
+            if let existingCursor = storedCursor,
+               existingCursor.lastSyncedCursor > 0,
+               !existingCursor.resyncRequired {
+                do {
+                    let pullResp = try await client.pullSyncChanges(
+                        cursor: existingCursor.lastSyncedCursor,
+                        deviceID: deviceID,
+                        limit: 200
+                    )
+                    guard !Task.isCancelled, admission.isStillAdmitted() else {
+                        throw CancellationError()
+                    }
+                    let hasLibraryDeltas = pullResp.resyncRequired
+                        || pullResp.changes.contains { $0.entityType == .libraryItem }
+                    shouldFetchInboxPages = hasLibraryDeltas
+                    latestCursorRecord = LocalSyncCursorRecord(
+                        id: "singleton",
+                        deviceID: deviceID,
+                        lastSyncedCursor: max(existingCursor.lastSyncedCursor, pullResp.nextCursor),
+                        minValidCursor: pullResp.minValidCursor,
+                        resyncRequired: false,
+                        lastSyncedAt: Date(),
+                        updatedAt: Date()
+                    )
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    // Fall back cleanly to direct inbox pagination if delta endpoint is unavailable.
+                    shouldFetchInboxPages = true
+                }
+            }
+
+            guard shouldFetchInboxPages else {
+                if let latestCursorRecord {
+                    try? cloudFeedDatabase?.saveSyncCursor(latestCursorRecord)
+                }
+                return .success([])
+            }
+
+            var collected: [LibraryItemDTO] = []
+            var seenIDs = Set<String>()
+            var seenCursors = Set<String>()
+            var nextCursor: String? = nil
+            var pageCount = 0
+            let maxPages = 5
+            let maxItems = 250
+
+            while pageCount < maxPages, collected.count < maxItems {
+                try Task.checkCancellation()
+                let page = try await client.listLibraryItems(
+                    query: LibraryItemsQuery(state: .inbox, cursor: nextCursor)
+                )
+                guard !Task.isCancelled, admission.isStillAdmitted() else {
+                    throw CancellationError()
+                }
+                pageCount += 1
+                for dto in page.items {
+                    guard collected.count < maxItems else { break }
+                    if seenIDs.insert(dto.id).inserted {
+                        collected.append(dto)
+                    }
+                }
+                guard let cursor = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !cursor.isEmpty,
+                      seenCursors.insert(cursor).inserted else {
+                    break
+                }
+                nextCursor = cursor
+            }
+
+            if let latestCursorRecord {
+                try? cloudFeedDatabase?.saveSyncCursor(latestCursorRecord)
+            }
+            return .success(collected)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func cloudSyncDeviceID() -> String {
+        let key = "readerpod.sync.device_id.v1"
+        if let existing = UserDefaults.standard.string(forKey: key), existing.count >= 8 {
+            return existing
+        }
+        let generated = "ios-\(UUID().uuidString.lowercased())"
+        UserDefaults.standard.set(generated, forKey: key)
+        return generated
     }
 
     /// Clears cached cloud hydration timestamps when signed out so a subsequent sign-in hydrates immediately.
@@ -377,28 +774,66 @@ public extension ReaderPodAppStore {
                 }
             }
 
-            let siteDomain = AuthorIdentityMatcher.normalizedDomain(from: trimmedFeedURL)
+            let resolvedSiteDomain: String = {
+                if let siteURL = remote.siteURL?.trimmingCharacters(in: .whitespacesAndNewlines), !siteURL.isEmpty {
+                    let domainFromSite = AuthorIdentityMatcher.normalizedDomain(from: siteURL)
+                    if !domainFromSite.isEmpty {
+                        return domainFromSite
+                    }
+                }
+                return AuthorIdentityMatcher.normalizedDomain(from: trimmedFeedURL)
+            }()
             let cleanedRemoteTitle = remote.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedTitle: String = {
                 if !cleanedRemoteTitle.isEmpty {
                     return cleanedRemoteTitle
                 }
-                if !siteDomain.isEmpty {
-                    return siteDomain
+                if !resolvedSiteDomain.isEmpty {
+                    return resolvedSiteDomain
                 }
                 return trimmedFeedURL
             }()
             let mappedStatus = Self.mapRemoteFeedStatus(remote.status)
 
             if let existingIndex = indexByID[idKey] ?? indexByFeedKey[normalizedFeedKey] {
-                let existingTitle = merged[existingIndex].title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let existing = merged[existingIndex]
+                let existingTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let existingIsPlaceholderTitle = existingTitle.isEmpty
-                    || existingTitle.caseInsensitiveCompare(merged[existingIndex].siteDomain) == .orderedSame
+                    || existingTitle.caseInsensitiveCompare(existing.siteDomain) == .orderedSame
                 let remoteIsMeaningfulTitle = !cleanedRemoteTitle.isEmpty
                     && cleanedRemoteTitle.caseInsensitiveCompare(trimmedFeedURL) != .orderedSame
-                    && cleanedRemoteTitle.caseInsensitiveCompare(siteDomain) != .orderedSame
-                if existingIsPlaceholderTitle && remoteIsMeaningfulTitle {
-                    merged[existingIndex].title = cleanedRemoteTitle
+                    && cleanedRemoteTitle.caseInsensitiveCompare(resolvedSiteDomain) != .orderedSame
+                let finalTitle = (existingIsPlaceholderTitle && remoteIsMeaningfulTitle) ? cleanedRemoteTitle : existing.title
+                let finalSiteDomain = existing.siteDomain.isEmpty ? resolvedSiteDomain : existing.siteDomain
+                let adoptsServerID = existing.id.caseInsensitiveCompare(trimmedID) != .orderedSame
+                    && UUID(uuidString: trimmedID) != nil
+                let finalID = adoptsServerID ? trimmedID : existing.id
+
+                // Apply authoritative server health & Spec 011 cloud-sync metadata cleanly.
+                let updated = FeedSubscriptionItem(
+                    id: finalID,
+                    feedURL: existing.feedURL,
+                    title: finalTitle,
+                    siteDomain: finalSiteDomain,
+                    status: mappedStatus,
+                    lastErrorCode: remote.lastErrorCode,
+                    consecutiveFailures: remote.consecutiveFailures,
+                    unreadInboxCount: existing.unreadInboxCount,
+                    sourceKind: existing.sourceKind,
+                    authorID: existing.authorID,
+                    feedID: existing.feedID,
+                    authorAvatarURL: existing.authorAvatarURL,
+                    feedSourceID: remote.feedSourceID ?? existing.feedSourceID,
+                    siteURL: remote.siteURL ?? existing.siteURL,
+                    routeKind: remote.routeKind ?? existing.routeKind,
+                    pollCadenceTier: remote.pollCadenceTier ?? existing.pollCadenceTier,
+                    pollIntervalMinutes: remote.pollIntervalMinutes ?? existing.pollIntervalMinutes,
+                    lastPolledAt: remote.lastPolledAt ?? existing.lastPolledAt,
+                    nextPollAt: remote.nextPollAt ?? existing.nextPollAt
+                )
+                if updated != existing {
+                    merged[existingIndex] = updated
+                    indexByID[finalID.lowercased()] = existingIndex
                     didMutate = true
                 }
                 continue
@@ -408,9 +843,17 @@ public extension ReaderPodAppStore {
                 id: trimmedID,
                 feedURL: trimmedFeedURL,
                 title: resolvedTitle,
-                siteDomain: siteDomain,
+                siteDomain: resolvedSiteDomain,
                 status: mappedStatus,
-                lastErrorCode: remote.lastErrorCode
+                lastErrorCode: remote.lastErrorCode,
+                consecutiveFailures: remote.consecutiveFailures,
+                feedSourceID: remote.feedSourceID,
+                siteURL: remote.siteURL,
+                routeKind: remote.routeKind,
+                pollCadenceTier: remote.pollCadenceTier,
+                pollIntervalMinutes: remote.pollIntervalMinutes,
+                lastPolledAt: remote.lastPolledAt,
+                nextPollAt: remote.nextPollAt
             )
             let newIndex = merged.count
             merged.append(newItem)
