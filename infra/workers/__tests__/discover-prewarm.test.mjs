@@ -309,7 +309,7 @@ test("Runtime outbound spy: Discover cron, queues, feed/sections/related/signals
     }
     if (pathname === "/v1/library/imports/existing-readable") {
       // Fresh imports have no existing readable row for this owner.
-      return new Response(null, { status: 404 });
+      return Response.json({ code: "not_found" }, { status: 404, headers: { "X-ReaderPod-Import-Lookup": "miss" } });
     }
     if (pathname === "/v1/library/imports" || pathname === "/v1/library/imports/") {
       return Response.json({ id: "lib-1", status: "ready" }, { status: 201 });

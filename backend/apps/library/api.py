@@ -12,6 +12,7 @@ from uuid import UUID
 from django.db import transaction
 from django.db.models import Case, F, FloatField, Max, Q, Value, When
 from django.db.models.functions import Cast
+from django.http import HttpResponse
 from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
@@ -37,13 +38,16 @@ from apps.extraction.security import (
     detect_source_type,
 )
 from apps.library.import_processing import (
+    EXTENSION_IMPORT_PROVIDERS,
     article_has_stored_content,
+    article_stored_content_filter,
+    bound_import_item,
     finish_unreadable_web_import,
-    has_readable_text_blocks,
     mark_import_job_extracted,
+    matching_import_items,
     record_bodyless_web_verdict,
-    stored_body_matches_article_edition,
-    unreadable_web_import_status,
+    reserve_import_job,
+    unreadable_import_status,
 )
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import (
@@ -55,11 +59,21 @@ from apps.library.reading import (
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
+    article_deletions_on_commit,
     assert_can_read_article,
+    build_r2_markdown_key,
+    build_r2_sidecar_key,
     content_store,
-    is_storage_read_error,
+    effective_article_metadata,
+    is_failed_fetch,
 )
-from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
+from apps.sync.service import (
+    append_direct_progress,
+    delete_item_and_orphan_private_article,
+    lock_change_stream,
+    reading_projection,
+    retry_private_deletion,
+)
 
 router = Router(tags=["library"])
 
@@ -286,6 +300,29 @@ class ArticleContentPayloadSchema(Schema):
 CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
 
 
+def _has_verified_worker_secret(request: Any) -> bool:
+    """Require an explicitly configured and matching Worker secret (fail closed)."""
+    expected_secret = _get_worker_shared_secret()
+    if not expected_secret:
+        return False
+    provided_secret = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+    return bool(provided_secret) and hmac.compare_digest(provided_secret, expected_secret)
+
+
+def _is_reuse_provider(provider_used: str, reuse_provider: str) -> bool:
+    return provider_used == reuse_provider or provider_used.startswith(f"{reuse_provider}:")
+
+
+def _reuse_bound_item_id(provider_used: str, reuse_provider: str) -> UUID | None:
+    prefix = f"{reuse_provider}:"
+    if not provider_used.startswith(prefix):
+        return None
+    try:
+        return UUID(hex=provider_used[len(prefix) :])
+    except ValueError:
+        return None
+
+
 def _can_trust_preextracted_content(request: Any) -> bool:
     """Only accept pre-extracted Zone A content from trusted Edge Worker calls when a shared secret is configured."""
     expected_secret = _get_worker_shared_secret()
@@ -354,6 +391,7 @@ def _serialize_rich_spans(raw_spans: Any) -> list[RichSpanSchema]:
     return result
 
 
+@transaction.atomic
 def _apply_preextracted_content(
     article: CanonicalArticle,
     item: LibraryItem,
@@ -361,13 +399,18 @@ def _apply_preextracted_content(
     preextracted: PreextractedContentSchema,
 ) -> bool:
     """Persist canonical Edge-extracted Markdown/blocks directly into DB & R2 (ADR-0019 SSOT)."""
+    article.refresh_from_db(from_queryset=CanonicalArticle.objects.select_for_update())
+    if article_has_stored_content(article):
+        return False
     terminal_empty_block_states = (
         CanonicalArticle.AccessState.PAYWALL_PREVIEW,
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
-        CanonicalArticle.AccessState.FETCH_FAILED,
     )
+
     def retain_unreadable_attempt(blocks: list[dict[str, Any]]) -> bool:
-        outcome = unreadable_web_import_status(article.source_type, preextracted.access_state, blocks)
+        outcome = unreadable_import_status(
+            article.source_type, preextracted.access_state, blocks, preextracted.fallback_reason
+        )
         if outcome is None:
             return False
         record_bodyless_web_verdict(
@@ -387,6 +430,8 @@ def _apply_preextracted_content(
     if preextracted.access_state in (
         CanonicalArticle.AccessState.METADATA_ONLY,
         CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+        CanonicalArticle.AccessState.FETCH_FAILED,
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
     ) and retain_unreadable_attempt([]):
         return True
 
@@ -520,16 +565,10 @@ def _apply_preextracted_content(
         ]
     )
 
-    is_failed = preextracted.access_state == CanonicalArticle.AccessState.FETCH_FAILED
-    is_fallback = preextracted.access_state in (
+    if preextracted.access_state in (
         CanonicalArticle.AccessState.PAYWALL_PREVIEW,
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
-    )
-    if is_failed:
-        item.import_status = LibraryItem.ImportStatus.FAILED
-        job.status = ImportJob.Status.FAILED
-        job.error_category = (preextracted.fallback_reason or "fetch_failed")[:64]
-    elif is_fallback:
+    ):
         item.import_status = LibraryItem.ImportStatus.FALLBACK
         job.status = ImportJob.Status.FALLBACK
     else:
@@ -594,25 +633,39 @@ def _normalize_authors(raw_authors: Any) -> list[str]:
     return result
 
 
-def _serialize_article(article: CanonicalArticle) -> ArticleSummarySchema:
+def _failed_json_ids(items: list[LibraryItem]) -> set[UUID]:
+    # List and detail defer content_json. Batch the presence check without loading any bodies.
+    ambiguous = [
+        item.article_id for item in items
+        if is_failed_fetch(item.article.access_state, item.article.fallback_reason)
+        and not (item.article.r2_markdown_key or item.article.r2_content_key)
+    ]
+    return set(
+        CanonicalArticle.objects.filter(pk__in=ambiguous, content_json__isnull=False)
+        .values_list("pk", flat=True)
+    )
+
+
+def _serialize_article(article: CanonicalArticle, json_ids: set[UUID] | None = None) -> ArticleSummarySchema:
+    metadata = effective_article_metadata(article, json_ids)
     return ArticleSummarySchema(
         id=article.id,
         source_type=article.source_type,  # type: ignore[arg-type]
         canonical_url=article.canonical_url,
         source_domain=article.source_domain,
-        title=article.title,
-        authors=_normalize_authors(article.authors),
-        published_at=article.published_at,
-        detected_language=article.detected_language,
+        title=metadata.title,
+        authors=_normalize_authors(metadata.authors),
+        published_at=metadata.published_at,
+        detected_language=metadata.detected_language,
         access_state=article.access_state,  # type: ignore[arg-type]
         fallback_reason=article.fallback_reason or None,
-        word_count=article.word_count,
+        word_count=metadata.word_count,
         duration_seconds=article.duration_seconds,
         content_version=article.content_version,
     )
 
 
-def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
+def _serialize_library_item(item: LibraryItem, json_ids: set[UUID] | None = None) -> LibraryItemSchema:
     return LibraryItemSchema(
         id=item.id,
         article_id=item.article_id,
@@ -625,10 +678,10 @@ def _serialize_library_item(item: LibraryItem) -> LibraryItemSchema:
         progress_locator_id=item.progress_locator_id,
         progress_ratio=item.progress_ratio,
         **completion_fields(item),
-        saved_via=item.saved_via,  # type: ignore[arg-type]
+        saved_via=item.client_saved_via,  # type: ignore[arg-type]
         import_status=item.import_status,  # type: ignore[arg-type]
         saved_at=item.saved_at,
-        article=_serialize_article(item.article),
+        article=_serialize_article(item.article, json_ids),
     )
 
 
@@ -669,9 +722,10 @@ def _estimated_minutes(article: CanonicalArticle) -> float:
     return article.word_count / float(READING_WPM)
 
 
-def _matches_query(item: LibraryItem, query_lower: str) -> bool:
+def _matches_query(item: LibraryItem, query_lower: str, json_ids: set[UUID]) -> bool:
     article = item.article
-    if query_lower in (article.title or "").lower():
+    metadata = effective_article_metadata(article, json_ids)
+    if query_lower in (metadata.title or "").lower():
         return True
     if query_lower in (article.source_domain or "").lower():
         return True
@@ -679,20 +733,7 @@ def _matches_query(item: LibraryItem, query_lower: str) -> bool:
         return True
     if any(query_lower in tag.lower() for tag in (item.tags or [])):
         return True
-    return any(query_lower in author.lower() for author in _normalize_authors(article.authors))
-
-
-def _delete_item_and_orphan_private_article(item: LibraryItem, user: UserProfile) -> None:
-    article = item.article
-    is_owned_private = (
-        article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
-        and article.owner_user_id == user.id
-    )
-    item.delete()
-
-    if is_owned_private and not LibraryItem.objects.filter(article=article).exists():
-        article_content_repo.delete_article_objects(article)
-        article.delete()
+    return any(query_lower in author.lower() for author in _normalize_authors(metadata.authors))
 
 
 @router.post(
@@ -703,15 +744,18 @@ def _delete_item_and_orphan_private_article(item: LibraryItem, user: UserProfile
 )
 def find_existing_readable_import(request: Any,
     payload: ImportRequestSchema,
+    response: HttpResponse,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
-    """Only the Edge importer may reuse a verified same-owner readable copy."""
+    """Return a verified save receipt without reading an article or contacting its publisher."""
     missing = Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
     secret = _get_worker_shared_secret()
     supplied = _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
     purpose = _extract_header(request, "X-ReaderPod-Import-Replay", "HTTP_X_READERPOD_IMPORT_REPLAY")
     if not secret or not supplied or not hmac.compare_digest(secret, supplied) or purpose != "1":
         return missing
+    response["Cache-Control"] = "private, no-store"
+    response["X-ReaderPod-Import-Lookup"] = "stored"
     if payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
         return missing
     if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
@@ -720,39 +764,89 @@ def find_existing_readable_import(request: Any,
     try:
         safe_url = validate_safe_public_url(payload.url, resolve_dns=False)
         canonical_url, url_hash = canonicalize_url(safe_url)
+        submitted_url = canonical_url
+        if payload.original_url:
+            safe_original_url = validate_safe_public_url(payload.original_url, resolve_dns=False)
+            submitted_url, _ = canonicalize_url(safe_original_url)
     except UnsafeURLError:
         return missing
-    job = ImportJob.objects.filter(user=user, idempotency_key=idempotency_key.strip()).first()
-    if job is not None and job.submitted_url != canonical_url:
+    idem_key = idempotency_key.strip()
+    job = ImportJob.objects.filter(user=user, idempotency_key=idem_key).first()
+    if job is None and bound_import_item(user, idem_key) is not None:
         return missing
-    item = (
-        LibraryItem.objects.select_related("article")
-        .filter(
-            user=user,
-            article__url_hash=url_hash,
-            article__canonical_url=canonical_url,
-            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-            article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
-            import_status=LibraryItem.ImportStatus.READY,
+    if job is not None and (
+        job.submitted_url != submitted_url or job.provider_used in EXTENSION_IMPORT_PROVIDERS
+    ):
+        return missing
+    # 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+    # Only an affirmative miss may authorize Edge acquisition. An unavailable stored
+    # body or a save belonging to another reader must go through the ordinary owner gate.
+    if job is None and not CanonicalArticle.objects.filter(
+        article_stored_content_filter(), visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        url_hash=url_hash,
+    ).exists():
+        response["X-ReaderPod-Import-Lookup"] = "miss"
+        return missing
+    if job is not None:
+        if job.provider_used.startswith("existing_"):
+            return missing
+        bound_qs = (
+            LibraryItem.objects.select_related("article")
+            .defer("article__content_json")
+            .filter(
+                user=user,
+                idempotency_key=idem_key,
+                saved_via=payload.saved_via,
+                article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                article__owner_user=None,
+                article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+                article__content_format=CONTENT_FORMAT_MARKDOWN_V1,
+                article__content_json__isnull=False,
+                article__word_count__gt=0,
+                import_status=LibraryItem.ImportStatus.READY,
+            )
         )
-        .first()
+        if submitted_url != canonical_url:
+            bound_qs = bound_qs.filter(
+                article__canonical_url=canonical_url, article__url_hash=url_hash,
+            )
+        item = bound_qs.first()
+    else:
+        item = (
+            matching_import_items(user, canonical_url, url_hash, private=False)
+            .defer("article__content_json")
+            .filter(
+                article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+                article__content_format=CONTENT_FORMAT_MARKDOWN_V1,
+                article__content_json__isnull=False,
+                article__word_count__gt=0,
+                import_status=LibraryItem.ImportStatus.READY,
+            )
+            .first()
+        )
+    if item is None:
+        return missing
+    # Legacy or incomplete evidence falls back to the authenticated Django route,
+    # never to an origin check. A key alone cannot prove that prose was published.
+    receipt = job or (
+        ImportJob.objects.filter(
+            user=user, idempotency_key=item.idempotency_key,
+        ).first()
+        if item.idempotency_key
+        else None
     )
-    if item is None or (job is not None and item.idempotency_key != idempotency_key.strip()):
-        return missing
-    try:
-        document = article_content_repo.read_article_content(
-            item.article, requesting_user_id=user.id
-        )
-    except TenantIsolationError:
-        return missing
-    except Exception as exc:
-        if not is_storage_read_error(exc):
-            raise
-        return missing
     if (
-        not document
-        or not stored_body_matches_article_edition(item.article, document)
-        or not has_readable_text_blocks(document.get("blocks") or [])
+        not receipt or receipt.status != ImportJob.Status.COMPLETED
+        or not receipt.completed_at or receipt.error_category or receipt.provider_used in EXTENSION_IMPORT_PROVIDERS
+        or receipt.provider_used.startswith("existing_")
+    ):
+        return missing
+    article = item.article
+    edition = dict(article_id=article.id, content_version=article.content_version, visibility_zone="public")
+    if (
+        len(article.content_sha256) != 64
+        or article.r2_markdown_key != build_r2_markdown_key(**edition)
+        or article.r2_sidecar_key != build_r2_sidecar_key(**edition)
     ):
         return missing
     return Status(
@@ -789,35 +883,76 @@ def import_content_url(
     try:
         safe_url = validate_safe_public_url(payload.url, resolve_dns=False)
         canonical_url, url_hash = canonicalize_url(safe_url)
+        submitted_url = canonical_url
+        if (
+            payload.original_url
+            and payload.saved_via != LibraryItem.SavedVia.AUTHORIZED_WEB
+            and _has_verified_worker_secret(request)
+        ):
+            safe_original_url = validate_safe_public_url(payload.original_url, resolve_dns=False)
+            submitted_url, _ = canonicalize_url(safe_original_url)
     except UnsafeURLError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_url", message=str(exc)))
 
     source_type = detect_source_type(canonical_url)
     normalized_tags = _normalize_tags(payload.tags)
+    reuse_provider = f"existing_{payload.saved_via}"
+    is_private = payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB
 
     with transaction.atomic():
-        existing_job = ImportJob.objects.filter(user=user, idempotency_key=idem_key).first()
-        if existing_job is not None:
-            existing_item = (
-                LibraryItem.objects.select_related("article")
-                .filter(user=user, idempotency_key=idem_key)
-                .first()
-            )
-            if existing_item is None:
-                existing_item = (
-                    LibraryItem.objects.select_related("article")
-                    .filter(user=user, article__url_hash=url_hash)
-                    .first()
-                )
+        job, claimed = reserve_import_job(user, idem_key, submitted_url, source_type)
+        if not claimed:
+            existing_item = None
+            if job.submitted_url == submitted_url and job.provider_used not in EXTENSION_IMPORT_PROVIDERS:
+                if _is_reuse_provider(job.provider_used, reuse_provider) and job.completed_at:
+                    bound_id = _reuse_bound_item_id(job.provider_used, reuse_provider)
+                    if bound_id is not None:
+                        if not is_private:
+                            bound_qs = LibraryItem.objects.select_related("article").filter(
+                                pk=bound_id,
+                                user=user,
+                                saved_at__lte=job.completed_at,
+                                article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                                article__owner_user=None,
+                            )
+                            if submitted_url != canonical_url:
+                                bound_qs = bound_qs.filter(
+                                    article__canonical_url=canonical_url, article__url_hash=url_hash,
+                                )
+                            existing_item = bound_qs.first()
+                    else:
+                        matching = matching_import_items(user, canonical_url, url_hash, private=is_private)
+                        existing_item = matching.filter(saved_at__lte=job.completed_at).first()
+                elif not job.provider_used.startswith("existing_"):
+                    bound_qs = LibraryItem.objects.select_related("article").filter(
+                        user=user,
+                        idempotency_key=idem_key,
+                        saved_via=payload.saved_via,
+                        article__visibility_zone=(
+                            CanonicalArticle.VisibilityZone.PRIVATE
+                            if is_private
+                            else CanonicalArticle.VisibilityZone.PUBLIC
+                        ),
+                        article__owner_user=user if is_private else None,
+                    )
+                    if is_private or submitted_url != canonical_url:
+                        bound_qs = bound_qs.filter(
+                            article__canonical_url=canonical_url, article__url_hash=url_hash,
+                        )
+                    existing_item = bound_qs.first()
             if existing_item is not None:
                 return Status(
                     200,
                     ImportResponseSchema(
                         deduplicated=True,
-                        import_job_id=existing_job.id,
+                        import_job_id=None if _is_reuse_provider(job.provider_used, reuse_provider) else job.id,
                         library_item=_serialize_library_item(existing_item),
                     ),
                 )
+            transaction.set_rollback(True)
+            return Status(400, ErrorResponseSchema(
+                code="invalid_idempotency_key", message="This key does not match an existing save.",
+            ))
 
         if payload.saved_via == LibraryItem.SavedVia.AUTHORIZED_WEB:
             visibility_zone = CanonicalArticle.VisibilityZone.PRIVATE
@@ -859,41 +994,66 @@ def import_content_url(
             .first()
         )
         if existing_item is not None:
-            return Status(
-                200,
-                ImportResponseSchema(
-                    deduplicated=True,
-                    import_job_id=None,
-                    library_item=_serialize_library_item(existing_item),
-                ),
+            # Bind this explicit request while preserving the original save and its idempotency key.
+            job.provider_used = (
+                f"{reuse_provider}:{existing_item.id.hex}"
+                if submitted_url != canonical_url
+                else reuse_provider
             )
+            job.status = ImportJob.Status.COMPLETED
+            job.completed_at = timezone.now()
+            job.save(update_fields=["provider_used", "status", "completed_at"])
+            attempt = None
+            if (
+                existing_item.import_status in {LibraryItem.ImportStatus.FAILED, LibraryItem.ImportStatus.FALLBACK}
+                and article.source_type == CanonicalArticle.SourceType.WEB
+                and article.access_state not in {
+                    CanonicalArticle.AccessState.PUBLIC_FULL, CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                }
+                and not article_has_stored_content(article)
+            ):
+                attempt = ImportJob.objects.select_for_update().filter(
+                    user=user, idempotency_key=existing_item.idempotency_key,
+                    submitted_url__in={canonical_url, submitted_url},
+                    status__in=[ImportJob.Status.FAILED, ImportJob.Status.FALLBACK],
+                ).first()
+            if attempt is None:
+                return Status(
+                    200,
+                    ImportResponseSchema(
+                        deduplicated=True,
+                        import_job_id=None,
+                        library_item=_serialize_library_item(existing_item),
+                    ),
+                )
 
-        max_order = (
-            LibraryItem.objects.filter(user=user, state=LibraryItem.State.QUEUE)
-            .aggregate(max_order=Max("queue_order"))
-            .get("max_order")
-        )
-        next_order = (max_order if max_order is not None else 0.0) + 1000.0
+            item, job = existing_item, attempt
+            job.retry_count += 1
+            job.status = ImportJob.Status.FETCHING
+            job.processing_started_at = timezone.now()
+            job.completed_at = None
+            job.error_category = ""
+            job.save(update_fields=["retry_count", "status", "processing_started_at", "completed_at", "error_category"])
+        else:
+            max_order = (
+                LibraryItem.objects.filter(user=user, state=LibraryItem.State.QUEUE)
+                .aggregate(max_order=Max("queue_order"))
+                .get("max_order")
+            )
+            next_order = (max_order if max_order is not None else 0.0) + 1000.0
 
-        job = ImportJob.objects.create(
-            user=user,
-            idempotency_key=idem_key,
-            submitted_url=canonical_url,
-            source_type=source_type,
-            status=ImportJob.Status.QUEUED,
-        )
-        item = LibraryItem.objects.create(
-            user=user,
-            article=article,
-            state=LibraryItem.State.QUEUE,
-            queue_order=next_order,
-            tags=normalized_tags,
-            note=payload.note,
-            saved_via=payload.saved_via,
-            import_status=LibraryItem.ImportStatus.QUEUED,
-            idempotency_key=idem_key,
-        )
-        item.article = article
+            item = LibraryItem.objects.create(
+                user=user,
+                article=article,
+                state=LibraryItem.State.QUEUE,
+                queue_order=next_order,
+                tags=normalized_tags,
+                note=payload.note,
+                saved_via=payload.saved_via,
+                import_status=LibraryItem.ImportStatus.QUEUED,
+                idempotency_key=idem_key,
+            )
+            item.article = article
 
     # ADR-0019 Single Source of Truth (SSOT): When the Cloudflare Edge Gateway has already
     # extracted canonical content via Defuddle/Readability/FxTwitter, persist it directly
@@ -920,10 +1080,7 @@ def import_content_url(
     # READY. An unreadable stored pointer never starts a second extraction.
     # A real miss keeps the existing live-only extraction fallback.
     has_stored_content = _article_has_stored_content(article)
-    if not persisted_from_edge and (
-        (has_stored_content and article.source_type == CanonicalArticle.SourceType.WEB)
-        or (not has_stored_content and not os.environ.get("PYTEST_CURRENT_TEST"))
-    ):
+    if not persisted_from_edge and (has_stored_content or not os.environ.get("PYTEST_CURRENT_TEST")):
         try:
             mark_import_job_extracted(article=article, item=item, job=job)
         except Exception as exc:
@@ -935,10 +1092,10 @@ def import_content_url(
             )
 
     return Status(
-        201,
+        200 if existing_item is not None else 201,
         ImportResponseSchema(
-            deduplicated=False,
-            import_job_id=job.id,
+            deduplicated=existing_item is not None,
+            import_job_id=None if existing_item is not None else job.id,
             library_item=_serialize_library_item(item),
         ),
     )
@@ -1036,6 +1193,7 @@ def list_library_items(
 
         rows = list(ordered_qs[offset : offset + limit + 1])
         page = rows[:limit]
+        json_ids = _failed_json_ids(page)
         next_cursor = _encode_cursor(offset + limit) if len(rows) > limit else None
     else:
         items = list(qs)
@@ -1048,10 +1206,11 @@ def list_library_items(
             target_tag = tag.strip().lower()
             items = [item for item in items if target_tag in [t.lower() for t in (item.tags or [])]]
 
+        json_ids = _failed_json_ids(items)
         if has_query_filter:
             assert q is not None
             query_lower = q.strip().lower()
-            items = [item for item in items if _matches_query(item, query_lower)]
+            items = [item for item in items if _matches_query(item, query_lower, json_ids)]
 
         if sort == "manual":
             items.sort(key=lambda i: (not i.is_pinned, i.queue_order, -i.saved_at.timestamp(), i.id))
@@ -1083,7 +1242,7 @@ def list_library_items(
     return Status(
         200,
         LibraryItemListResponseSchema(
-            items=[_serialize_library_item(item) for item in page],
+            items=[_serialize_library_item(item, json_ids) for item in page],
             next_cursor=next_cursor,
         ),
     )
@@ -1118,8 +1277,11 @@ def bulk_update_library_items(request: Any, payload: BulkLibraryActionRequestSch
                 item.archived_at = None
                 item.save(update_fields=["state", "archived_at"])
         elif payload.action == "delete":
-            for item in items:
-                _delete_item_and_orphan_private_article(item, user)
+            with article_deletions_on_commit() as pending:
+                for missing_id in set(payload.item_ids) - {item.pk for item in items}:
+                    retry_private_deletion(user, missing_id, pending=pending)
+                for item in items:
+                    delete_item_and_orphan_private_article(item, user, pending=pending)
         elif payload.action == "add_tags":
             for item in items:
                 merged = _normalize_tags(list(item.tags or []) + normalized_tags)
@@ -1157,7 +1319,7 @@ def get_library_item(request: Any, item_id: UUID):
         )
     except TenantIsolationError:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
-    return Status(200, _serialize_library_item(item))
+    return Status(200, _serialize_library_item(item, _failed_json_ids([item])))
 
 
 @router.patch(
@@ -1241,10 +1403,12 @@ def delete_library_item(request: Any, item_id: UUID):
     user = _get_current_user(request)
     item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
     if item is None:
+        if retry_private_deletion(user, item_id):
+            return Status(204, None)
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 
     with transaction.atomic():
-        _delete_item_and_orphan_private_article(item, user)
+        delete_item_and_orphan_private_article(item, user)
 
     return Status(204, None)
 

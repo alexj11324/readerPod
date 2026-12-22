@@ -376,7 +376,7 @@ def test_translated_tts_r2_fix_and_folio_grounding_on_markdown_article(users):
     assert search_res["hits"][0]["article_id"] == article.id
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_zone_c_privacy_isolation_and_gdpr_erasure_purges_markdown_in_local_r2_dir(
     users, tmp_path, monkeypatch
 ):

@@ -441,20 +441,14 @@ def review_inventory_page(
 
 
 def reading_candidate_page(payload: ReadingCandidateRequest) -> ReadingCandidatePage:
-    """Verification and discovery share the same fail-closed eligibility checks."""
+    """The Worker excludes admitted work before requesting first-publication checks."""
+    # 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
     if payload.purpose == "revocations":
-        # Omission is not withdrawal. Read only explicit terminal states for
-        # the exact bounded IDs being considered for physical edition pruning.
-        rows = CatalogItem.objects.filter(pk__in=payload.ids, source__isnull=False).filter(
-            Q(source__is_withdrawn=True)
-            | Q(rights_state__in=[CatalogItem.RightsState.WITHDRAWN, CatalogItem.RightsState.PARTIAL_PREVIEW])
-            | Q(article__access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW)
-        ).order_by("pk")
-        return _public_page(rows, set(), limit=len(payload.ids), paged=False)
+        raise ValueError("Scheduled article review has been retired.")
     now = timezone.now()
     cutoff = now - timedelta(days=7)
     # A preview can still be reviewed as public metadata during acquisition.
-    # Final publication and hourly revalidation must respect any downgrade.
+    # A preview cannot authorize first publication of a full article.
     if payload.purpose == "metadata":
         rows, excluded = _public_reading_rows(payload, now, metadata=True)
     else:

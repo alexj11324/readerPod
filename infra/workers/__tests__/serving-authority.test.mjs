@@ -1,9 +1,8 @@
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { DjangoBackendContainer, buildContainerForwardRequest, setClerkJwtVerifierForTests,
+import worker, { buildContainerForwardRequest, setClerkJwtVerifierForTests,
   setContainerFetchForTests } from "../index.ts";
-import { Container } from "@cloudflare/containers";
 import { revalidateArticles } from "../reading-catalog.ts";
 import { READING_VERIFY_TRACE } from "../reading-verify-observation.ts";
 import { PUBLISHED_READING_KEY, readingDigest, readingKey } from "../public-reading.ts";
@@ -16,9 +15,13 @@ const bearer = { Authorization:"Bearer clerk-local-fixture" };
 const urls = data => (data.sections?.flatMap(section => section.cards) ?? data.cards)
   .map(card => card.canonical_url);
 
-// Durable approval, current source and reader preferences are three separate
-// decisions. Change just the second one and retain every old projection,
-// body object and published URL, without triggering the scheduled sweep.
+// Keep backend candidates and stale overlays independent of the official edition.
+function withdraw(f, urls) {
+  const removed = new Set(urls);
+  f.snapshot.items = f.snapshot.items.filter(row => !removed.has(row.canonical_url));
+  f.snapshot.item_count = f.snapshot.items.length;
+  f.snapshot.withdrawn_article_digests = [...removed].map(readingDigest);
+}
 function mounted(t, count = 5) {
   const now = Date.now(), at = new Date(now).toISOString();
   const items = Array.from({length:count}, (_,i) => {
@@ -41,15 +44,18 @@ function mounted(t, count = 5) {
   const markdown_body = blocks.map(b => b.plain_text).join("\n\n");
   const texts = new Map(items.map(({canonical_url}) => [readingKey(canonical_url),
     {canonical_url, markdown_body, blocks, access_state:"public_full", quality_signals:{word_count:288}}]));
+  const probes = [];
   const bucket = {
     async get(key) {
       const data = key === PUBLISHED_READING_KEY ? snapshot : texts.get(key);
       return data ? { key, uploaded:new Date(now), size:JSON.stringify(data).length, json:async () => structuredClone(data) } : null;
     },
     async head(key) {
+      probes.push(key);
       return texts.has(key) ? { key, uploaded:new Date(now) } : null;
     },
     async list({prefix}) {
+      probes.push(prefix);
       return { objects:[...texts.keys()].filter(key => key.startsWith(prefix)).map(key => ({key,uploaded:new Date(now)})),
         truncated:false };
     },
@@ -93,6 +99,7 @@ function mounted(t, count = 5) {
   t.after(() => {
     setContainerFetchForTests(null);
     setClerkJwtVerifierForTests(null);
+    assert.deepEqual(probes,[],"display and opens never probe stored articles");
     assert.equal(f.unexpected,0,"checking a cached body never starts a new origin/provider call");
   });
   f.request = async (path,headers = bearer,body) => {
@@ -115,11 +122,13 @@ test("current authority gates guest, signed and overlaid cards and reserve, not 
   assert.equal(guest.status,401);
   assert.equal(guest.data.item_count,undefined);
   assert.equal((await f.request(home,bearer)).data.item_count,5);
-  // Withdrawal, same-host source replacement, changed content, partial access.
+  // A changed directory is not an administrator withdrawal.
   f.grant.rows.shift();
   f.grant.rows[0].source_id = f.grant.rows[1].source_id;
   f.grant.rows[1].title += " (changed)";
   f.grant.rows.splice(2,1);
+  assert.equal((await f.request(home,bearer)).data.item_count,5);
+  withdraw(f, bad);
   for (const headers of [bearer]) {
     for (const path of [home, "discover/sections/top_picks?limit=8","discover/sections/for_you?limit=8",
       "discover/related?topics=science"]) {
@@ -133,7 +142,8 @@ test("current authority gates guest, signed and overlaid cards and reserve, not 
       }
     }
   }
-  assert.equal(f.snapshot.items.length,5);
+  assert.equal(f.snapshot.items.length,1);
+  assert.deepEqual(f.grant.calls,[]);
   assert.equal(f.texts.size,5);
 });
 
@@ -149,7 +159,7 @@ test("trusted public prose is never copied, re-fetched or admitted as a new visi
     assert.equal(active.headers.get("X-Discover-Reading"),"verified");
     assert.equal(active.data.blocks.length,3);
   }
-  f.grant.rows.shift();
+  withdraw(f,[url]);
   for (const context of ["discover","reader","import",undefined]) {
     const denied = await f.request("extract",bearer,{url,context});
     assert.equal(denied.status,404);
@@ -163,39 +173,33 @@ test("trusted public prose is never copied, re-fetched or admitted as a new visi
   assert.equal(f.writes.length,1,"do not erase or replay accepted history");
 });
 
-test("offline, stale, malformed and unrelated authority answers cannot renew an approval",async t => {
+test("a failed publication read never uses a stale grant, while candidate outages have no effect", async t => {
   const f = mounted(t);
   const url = f.items[0].canonical_url;
-  const payload = {items:[f.grant.rows[0]],scanned:1,next_cursor:""};
-  for (const failure of [
-    () => { throw Error("unreachable"); },
-    () => new Response(null,{status:503}),
-    () => Response.json(payload,{headers:{Age:"7"}}),
-    () => Response.json({...payload,items:[f.grant.rows[1]]}),
-    () => Response.json({items:[...payload.items,...payload.items],scanned:2,next_cursor:""}),
-    () => new Response("broken"),
-  ]) {
-    f.check = failure;
-    for (const context of ["discover",undefined]) {
-      const r = await f.request("extract",bearer,{url,context});
-      assert.equal(r.status,503);
-      assert.equal(r.headers.get("X-Discover-Reading"),"withheld");
-      assert.equal(r.data.blocks,undefined);
-    }
-    assert.equal((await f.save(url)).status,503);
-    assert.equal((await f.event(url)).status,503);
+  f.check = () => { assert.fail("never contact the old verification service"); };
+  const open = () => f.request("extract",bearer,{url});
+  assert.equal((await open()).status,200);
+  const get = f.env.CONTENT_BUCKET.get;
+  for (const kind of ["outage", "malformed", "withdrawal", "absent"]) {
+    f.env.CONTENT_BUCKET.get = async key => {
+      if (key !== PUBLISHED_READING_KEY) return get(key);
+      if (kind === "outage") throw Error("unavailable");
+      if (kind === "absent") return null;
+      return { key, json:async () => kind === "malformed" ? { automated:true, items:null } :
+        { ...f.snapshot, withdrawn_article_digests:[readingDigest(url)] } };
+    };
+    const status = kind === "withdrawal" ? 404 : 503;
+    assert.equal((await open()).status,status);
+    assert.equal((await f.save(url)).status,status);
+    assert.equal((await f.event(url)).status,kind === "withdrawal" ? 409 : 503);
   }
-  f.check = () => new Response(null,{status:503});
-  assert.equal((await f.request(home,{})).status,401);
-  assert.equal((await f.request(home,bearer)).status,503);
-  f.check = f.grant.verify;
-  assert.equal((await f.request("extract",bearer,{url})).status,200);
+  f.env.CONTENT_BUCKET.get = get;
+  assert.equal((await open()).status,200);
   delete f.items[0].catalog_source_id;
-  const before = f.grant.calls.length;
-  assert.equal((await f.request("extract",bearer,{url})).status,404);
-  assert.equal(f.grant.calls.length,before,"no lookup by host for a legacy unbound body");
-  assert.equal(f.copies.length,0);
-  assert.equal(f.writes.length,0);
+  assert.equal((await open()).status,404,"a record without source identity is not a grant");
+  assert.deepEqual(f.grant.calls,[]);
+  assert.deepEqual(f.copies,[]);
+  assert.deepEqual(f.writes,[]);
 });
 
 test("a revoked first cohort advances by examined candidates, checks bounded authority and never leaks through old overlays", async t => {
@@ -204,189 +208,93 @@ test("a revoked first cohort advances by examined candidates, checks bounded aut
   assert.equal(first.status,200);
   const initial = new Set(f.projected[0]);
   assert.equal(initial.size,96);
-  f.grant.rows = f.grant.rows.filter(row => !initial.has(readingDigest(row.canonical_url)));
+  withdraw(f, f.items.filter(row => initial.has(readingDigest(row.canonical_url))).map(i => i.canonical_url));
   const blocked = await f.request(home,{...bearer,[scan]:"start"});
   assert.equal(blocked.status,200);
   assert.equal(blocked.data.home_scan.state,"more");
-  assert.deepEqual(urls(blocked.data),[]);
-  assert.deepEqual(blocked.data.top_pick_refill,{order:[],cards:[]});
+  assert.ok(urls(blocked.data).length > 0);
   const next = await f.request(home,{...bearer,[scan]:blocked.data.home_scan.next_cursor});
   assert.equal(next.status,200);
   assert.ok(urls(next.data).length > 0);
-  for (const url of [...urls(next.data),...next.data.top_pick_refill.order]) assert.ok(!initial.has(readingDigest(url)));
-  assert.deepEqual(f.grant.calls,[96,96,96],"never verify the full 213-item inventory for one signed window");
+  for (const response of [blocked,next])
+    for (const url of [...urls(response.data),...response.data.top_pick_refill.order]) assert.ok(!initial.has(readingDigest(url)));
+  assert.deepEqual(f.grant.calls,[],"no per-card verification in either page");
 });
 
-test("foreground verification traces one primary RPC without accepting a caller marker or changing authority", async t => {
-  const f = mounted(t, 2);
-  delete f.env.BACKEND_ORIGIN;
-  const events = t.mock.method(console, "info", () => {});
+test("foreground reads never issue a verification RPC and forwarded requests strip forged trace markers", async t => {
+  const f = mounted(t,2);
+  const events = t.mock.method(console,"info",()=>{});
   const forged = "12345678901234567890123456789012";
-  const observed = [];
-  const fixed = new DjangoBackendContainer({}, f.env);
-  // The shared test loader supplies a lightweight Container. Simulate its
-  // existing one start hook and one target request, not a second transport.
-  const prototype = Container.prototype;
-  const restore = (name, previous) => previous
-    ? Object.defineProperty(prototype, name, previous) : delete prototype[name];
-  const previousFetch = Object.getOwnPropertyDescriptor(prototype, "fetch");
-  const previousStart = Object.getOwnPropertyDescriptor(prototype, "onStart");
-  t.after(() => { restore("fetch", previousFetch); restore("onStart", previousStart); });
-  prototype.onStart = function() {};
-  prototype.fetch = async function(req) {
-    const body = await req.text();
-    observed.push({ marker: req.headers.get(READING_VERIFY_TRACE), body: JSON.parse(body) });
-    if (observed.length === 1) await this.onStart();
-    return f.check(f.grant.env.BACKEND_ORIGIN + new URL(req.url).pathname, {
-      method: req.method, redirect: req.redirect, headers:{"X-Worker-Secret": req.headers.get("X-Worker-Secret")}, body,
-    });
-  };
-  f.env.DJANGO_BACKEND = { __fetch:req => fixed.fetch(req) };
-  const header = { [READING_VERIFY_TRACE]: forged, [READING_VERIFY_TRACE.replaceAll("-", "_")]: forged };
-  const forwarded = buildContainerForwardRequest(new Request("https://reader.invalid/health", {headers:header}));
+  const header = { [READING_VERIFY_TRACE]:forged, [READING_VERIFY_TRACE.replaceAll("-","_")]:forged };
+  const forwarded = buildContainerForwardRequest(new Request("https://reader.invalid/health",{headers:header}));
   for (const name of Object.keys(header)) assert.equal(forwarded.headers.get(name),null);
-  assert.equal((await f.request(home,{...bearer,...header})).data.item_count, 2);
-  assert.equal(observed.length,1);
-  assert.notEqual(observed[0].marker,forged);
-  assert.match(observed[0].marker,/^[0-9a-f]{32}$/);
-  assert.deepEqual(observed[0].body.ids,f.items.map(row => row.id));
-  const taken = events.mock.calls.map(call => call.arguments[0]);
-  assert.deepEqual(taken.map(e => [e.stage,e.outcome]),[
-    ["worker","enter"],["container","enter"],["container","port_ready"],["container","reply"],["worker","reply"],
-  ]);
-  for (const e of taken) {
-    assert.equal(e.event,"readerpod_reading_verify");
-    assert.equal(e.trace,observed[0].marker);
-    assert.ok(e.elapsed_ms >= 0);
-    assert.deepEqual(Object.keys(e).sort(),["elapsed_ms","event","outcome","stage","trace",
-      ...(e.outcome === "reply" ? ["status"] : [])].sort());
-  }
-  assert.ok(!JSON.stringify(taken).includes(f.items[0].id));
-  assert.ok(!JSON.stringify(taken).includes(f.items[0].canonical_url));
-
-  // Scheduled verification uses the same RPC but does not add diagnostics.
-  assert.equal((await revalidateArticles(f.env, f.snapshot.daily_run_date, f.items)).size,2);
-  assert.equal(observed.length,2);
-  assert.equal(observed[1].marker,null);
-  assert.equal(events.mock.calls.length,5);
+  assert.equal((await f.request(home,{...bearer,...header})).data.item_count,2);
+  assert.deepEqual(f.grant.calls,[]);
+  assert.equal(events.mock.calls.length,0);
+  const pending = structuredClone(f.items);
   f.grant.rows.length = 0;
-  const revoked = await f.request(home);
-  assert.equal(revoked.status,200);
-  assert.equal(revoked.data.item_count,0);
-  assert.notEqual(observed[2].marker,observed[0].marker);
-  assert.equal(revoked.headers.get(READING_VERIFY_TRACE),null);
-
-  f.env.DJANGO_BACKEND = { __fetch:() => Promise.reject(Error("private fixture error text")) };
-  const unavailable = await f.request(home);
-  assert.equal(unavailable.status,503);
-  const last = events.mock.calls.at(-1).arguments[0];
-  assert.deepEqual([last.stage,last.outcome],["worker","failed"]);
-  assert.ok(!JSON.stringify(last).includes("private fixture error text"));
+  assert.equal((await revalidateArticles(f.env,f.snapshot.daily_run_date,pending)).size,0,
+    "unpublished candidates still require positive membership");
+  assert.deepEqual(f.grant.calls,[2]);
+  const unchanged = await f.request(home);
+  assert.equal(unchanged.status,200);
+  assert.equal(unchanged.data.item_count,2);
+  assert.equal(unchanged.headers.get(READING_VERIFY_TRACE),null);
+  assert.deepEqual(f.grant.calls,[2]);
 });
 
-
-test("physical retraction requires a typed current exact source+article revocation, not a normal omission", async t => {
-  const { explicitlyRevokedArticles } = await import("../reading-catalog.ts");
-  const f = mounted(t, 3);
+test("an authenticated first-admission reply must be bound to the exact source, article and uncached request", async t => {
+  const f = mounted(t,3);
   const [a,b,c] = f.grant.rows;
-  const page = items => ({items, scanned:items.length, next_cursor:""});
-  f.check = () => Response.json(page([a])); // older/unnegotiated service
-  assert.equal((await explicitlyRevokedArticles(f.env,f.items)).size,0);
-  f.check = () => new Response("unsupported", {status:422});
-  assert.equal((await explicitlyRevokedArticles(f.env,f.items)).size,0);
-  const headers = {"X-ReaderPod-Reading-Revocations":"v1","Cache-Control":"private, no-store"};
+  const page = items => ({items,scanned:items.length,next_cursor:""});
+  const verify = () => revalidateArticles(f.env,f.snapshot.daily_run_date,f.items);
   f.check = (_,init) => {
-    assert.equal(JSON.parse(init.body).purpose,"revocations");
-    return Response.json(page([a,{...b,source_id:c.source_id},{...c,canonical_url:a.canonical_url}]),{headers});
+    assert.equal(JSON.parse(init.body).purpose,undefined);
+    return Response.json(page([a,{...b,source_id:c.source_id},{...c,canonical_url:a.canonical_url}]));
   };
-  const revoked = await explicitlyRevokedArticles(f.env,f.items);
-  assert.deepEqual([...revoked],[f.items[0]]);
-  f.check = () => Response.json(page([a]),{headers:{...headers,Age:"10"}});
-  await assert.rejects(() => explicitlyRevokedArticles(f.env,f.items), /invalid_reading_catalog_verification/);
+  assert.deepEqual([...await verify()],[a.canonical_url]);
+  for (const failure of [
+    () => { throw Error("unreachable"); },
+    () => new Response(null,{status:503}),
+    () => Response.json(page([a]),{headers:{Age:"10"}}),
+    () => Response.json(page([a,a])),
+    () => Response.json(page([{...a,id:"6cf9353e-9013-4287-ab73-31f0673bb379"}])),
+    () => new Response("broken"),
+  ]) {
+    f.check = failure;
+    await assert.rejects(verify);
+  }
 });
 
-test("servingAuthority shares one rss-only R2 read across mixed imported and daily lanes", async t => {
+test("mixed imported and daily articles use only the stored admission, including after an old assessment", async t => {
   const { servingAuthority } = await import("../serving-authority.ts");
-  const { DISCOVER_CATALOG_R2_KEY } = await import("../discover-metadata.ts");
-  const { sourceStateDigest } = await import("../discover.ts");
-  const f = mounted(t, 2);
-  const dailyItem = f.items[1];
-  delete dailyItem.catalog_source_id;
-  const feedUrl = `https://${dailyItem.source_domain}/feed.xml`;
-  const sourceRow = {
-    slug: dailyItem.source_slug,
-    name: dailyItem.source_name,
-    domain: dailyItem.source_domain,
-    feed_url: feedUrl,
-    adapter: "rss",
-    source_category: "independent_blog",
-    topics: ["science"],
-    is_active: true,
-    is_withdrawn: false,
-  };
-  dailyItem.daily_feed_key = sourceStateDigest({
-    slug: sourceRow.slug,
-    name: sourceRow.name,
-    domain: sourceRow.domain,
-    feedUrl,
-    adapter: "rss",
-    isActive: true,
-  });
-  let rssOnlyReads = 0;
-  const origGet = f.env.CONTENT_BUCKET.get;
-  f.env.CONTENT_BUCKET.get = async key => {
-    if (key === "discover/rss-only/v1.json") {
-      rssOnlyReads += 1;
-      return { key, etag: '"e1"', json: async () => [] };
-    }
-    if (key === DISCOVER_CATALOG_R2_KEY) {
-      return {
-        key,
-        etag: '"raw-1"',
-        version: "v1",
-        size: 100,
-        uploaded: new Date(),
-        json: async () => ({
-          version: 1,
-          generated_at: f.snapshot.generated_at,
-          run_completed_at: f.snapshot.run_completed_at,
-          daily_run_date: f.snapshot.daily_run_date,
-          items: [dailyItem],
-        }),
-      };
-    }
-    return origGet(key);
-  };
-  const origCheck = f.check;
-  f.check = (input, init) => {
-    if (String(input).endsWith("/v1/discover/catalog/source-directory")) {
-      return Response.json({ ok: true, sources: [sourceRow] });
-    }
-    return origCheck(input, init);
-  };
-  globalThis.fetch = async (input, init) => {
-    const url = String(input);
-    if (url.endsWith("/v1/discover/catalog/reading-candidates") || url.endsWith("/v1/discover/catalog/source-directory")) {
-      return f.check(input, init);
-    }
-    f.unexpected++;
-    throw Error("Unexpected fetch: " + url);
-  };
-  const check = await servingAuthority(f.env, f.snapshot, f.items);
-  assert.ok(check);
-  assert.equal(check(f.items[0]), true);
-  assert.equal(check(f.items[1]), true);
-  assert.equal(rssOnlyReads, 1, "mixed imported + daily authority lanes must share one per-request rss-only read");
+  const f = mounted(t,2);
+  const daily = f.items[1];
+  delete daily.catalog_source_id;
+  daily.daily_feed_key = readingDigest("fixture-feed");
+  const prior = new Date(Date.now() - 35 * 86400000).toISOString();
+  for (const row of f.items) row.jev_assessed_at = prior;
+  const reads = [];
+  const get = f.env.CONTENT_BUCKET.get;
+  f.env.CONTENT_BUCKET.get = async key => { reads.push(key); return get(key); };
+  const check = await servingAuthority(f.env,f.snapshot,f.items);
+  assert.ok(check && f.items.every(check));
+  assert.deepEqual(reads,[]);
+  assert.equal((await f.request(home,bearer)).data.item_count,2);
+  assert.ok(reads.includes(PUBLISHED_READING_KEY));
+  assert.equal(reads.some(key => key.includes("catalog") || key.startsWith("cache/discover-public/")),false);
+  for (const row of f.items) assert.equal((await f.request("extract",bearer,{url:row.canonical_url})).status,200);
+  assert.deepEqual(f.grant.calls,[]);
 });
 
-test("signed-in Discover refresh succeeds via traced verify POST, invalid token fails 401 before catalog POST, and signed-out #307 init denies 401", async t => {
+test("signed-in Discover refresh needs no verify POST, invalid token fails 401 before catalog POST, and signed-out #307 init denies 401", async t => {
   const f = mounted(t, 4);
   const signedRefresh = await f.request("discover/feed?limit_per_section=8&refresh=1", bearer);
   assert.equal(signedRefresh.status, 200);
   assert.equal(signedRefresh.data.home_read_policy, "completed-v3");
   assert.equal(signedRefresh.headers.get("Cache-Control"), "private, no-store");
   assert.equal(signedRefresh.headers.get("Vary"), "Authorization");
-  assert.equal(f.grant.calls.length, 1);
+  assert.equal(f.grant.calls.length, 0);
 
   let deniedBackendCalls = 0;
   setContainerFetchForTests(async () => {

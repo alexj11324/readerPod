@@ -8,6 +8,7 @@ import secrets
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -30,14 +31,35 @@ from apps.extended.models import (
     GmailConnection,
     NewsletterAlias,
 )
+from apps.extraction.models import ImportJob
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
+from apps.library.import_processing import (
+    ARTICLE_EXTRACTION_UPDATE_FIELDS,
+    article_has_stored_content,
+    has_readable_text_blocks,
+    matching_import_items,
+    reserve_import_job,
+)
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import build_r2_content_key, content_store
+from apps.library.storage import (
+    article_content_repo,
+    build_r2_content_key,
+    content_store,
+    effective_article_metadata,
+)
 
 PDF_MAX_BYTES = 50 * 1024 * 1024
 EPUB_MAX_BYTES = 100 * 1024 * 1024
 AI_PODCAST_MONTHLY_LIMIT = 20
 NEWSLETTER_DOMAIN = os.environ.get("READERPOD_NEWSLETTER_DOMAIN", "mail.readerpod.example")
+
+
+class InvalidAuthorizedCaptureError(ValueError):
+    """An authorized web capture cannot create a save without readable text."""
+
+
+class InvalidExtensionKeyError(ValueError):
+    """A prior import owns this key, even if its save has since been removed."""
 
 
 class DocumentSizeLimitError(ValueError):
@@ -753,23 +775,36 @@ def import_from_browser_extension(
     safe_url = assert_safe_public_url(url, resolve_dns=False)
     canonical_url, url_hash = canonicalize_url(safe_url)
 
-    existing_item = (
-        LibraryItem.objects.select_related("article")
-        .filter(user=user, idempotency_key=idempotency_key)
-        .first()
-    )
-    if existing_item is not None:
-        return existing_item, True
-
     is_private = capture_mode == "authorized_dom"
+    matching = matching_import_items(user, canonical_url, url_hash, private=is_private)
+    blocks = _extract_newsletter_blocks(dom_html, None) if is_private and dom_html else []
     visibility = (
         CanonicalArticle.VisibilityZone.PRIVATE
         if is_private
         else CanonicalArticle.VisibilityZone.PUBLIC
     )
-    with transaction.atomic():
+    with transaction.atomic(), ExitStack() as unpublished:
+        # The unique (user, key) row serializes retries, including requests for different URLs.
+        receipt, claimed = reserve_import_job(
+            user, idempotency_key, canonical_url, CanonicalArticle.SourceType.WEB, provider=capture_mode,
+        )
+        if not claimed:
+            if (
+                receipt.submitted_url == canonical_url and receipt.provider_used == capture_mode
+                and receipt.status == ImportJob.Status.COMPLETED and receipt.completed_at
+            ):
+                current = matching.filter(saved_at__lte=receipt.completed_at).first()
+                if current is not None:
+                    return current, True
+            raise InvalidExtensionKeyError("Idempotency-Key does not match a current extension save.")
+        if is_private and not has_readable_text_blocks(blocks):
+            if existing_item := matching.first():
+                # No capture was accepted. A corrected submission can retry the same key.
+                transaction.set_rollback(True)
+                return existing_item, True
+            raise InvalidAuthorizedCaptureError("Authorized web capture requires readable article text.")
         if is_private:
-            article, _ = CanonicalArticle.objects.get_or_create(
+            article, _ = CanonicalArticle.objects.select_for_update().get_or_create(
                 visibility_zone=visibility,
                 owner_user=user,
                 url_hash=url_hash,
@@ -778,32 +813,9 @@ def import_from_browser_extension(
                     "canonical_url": canonical_url,
                     "source_domain": urlsplit(canonical_url).hostname or "",
                     "title": page_title or canonical_url,
-                    "access_state": CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                    "access_state": CanonicalArticle.AccessState.METADATA_ONLY,
                 },
             )
-            if dom_html:
-                from apps.library.storage import article_content_repo
-
-                blocks = _extract_newsletter_blocks(dom_html, None)
-                article.word_count = sum(len(b["plain_text"].split()) for b in blocks)
-                article_content_repo.write_article_content(
-                    article,
-                    blocks=blocks,
-                    detected_language=article.detected_language,
-                    save_article=False,
-                )
-                article.save(
-                    update_fields=[
-                        "r2_content_key",
-                        "content_json",
-                        "content_format",
-                        "r2_markdown_key",
-                        "r2_sidecar_key",
-                        "content_sha256",
-                        "word_count",
-                        "updated_at",
-                    ]
-                )
         else:
             article, _ = CanonicalArticle.objects.get_or_create(
                 visibility_zone=visibility,
@@ -818,20 +830,48 @@ def import_from_browser_extension(
                 },
             )
 
-        item, created = LibraryItem.objects.get_or_create(
+        item, created = LibraryItem.objects.select_for_update().get_or_create(
             user=user,
             article=article,
             defaults={
                 "state": LibraryItem.State.QUEUE,
                 "tags": _normalize_tags(tags),
                 "note": note,
-                "saved_via": "browser_extension",
+                "saved_via": LibraryItem.SavedVia.AUTHORIZED_WEB if is_private else LibraryItem.SavedVia.SHARE_EXTENSION,
                 "import_status": LibraryItem.ImportStatus.READY
-                if dom_html
+                if is_private
                 else LibraryItem.ImportStatus.QUEUED,
                 "idempotency_key": idempotency_key,
             },
         )
+        # 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+        accepted = article.access_state in {
+            CanonicalArticle.AccessState.AUTHORIZED_FULL, CanonicalArticle.AccessState.PUBLIC_FULL,
+        } and article_has_stored_content(article)
+        if is_private and not accepted:
+            previous = effective_article_metadata(article)
+            if article_has_stored_content(article):
+                article.content_version += 1
+            article.title = (page_title or "").strip() or previous.title
+            article.authors = previous.authors
+            article.published_at = previous.published_at
+            article.detected_language = previous.detected_language
+            article.word_count = sum(len(b["plain_text"].split()) for b in blocks)
+            # Compensate only the unpublished edition, before the article lock is released.
+            unpublished.callback(article_content_repo.discard_unpublished_edition, article)
+            article_content_repo.write_article_content(
+                article, blocks=blocks, detected_language=article.detected_language, save_article=False,
+            )
+            article.access_state = CanonicalArticle.AccessState.AUTHORIZED_FULL
+            article.fallback_reason = None
+            article.save(update_fields=[*ARTICLE_EXTRACTION_UPDATE_FIELDS, "content_version", "published_at"])
+            if not created:
+                item.import_status = LibraryItem.ImportStatus.READY
+                item.save(update_fields=["import_status"])
+        receipt.status = ImportJob.Status.COMPLETED
+        receipt.completed_at = timezone.now()
+        receipt.save(update_fields=["status", "completed_at"])
+        unpublished.pop_all()
         return item, (not created)
 
 

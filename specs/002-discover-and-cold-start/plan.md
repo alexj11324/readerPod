@@ -196,3 +196,7 @@ Use one reusable integer selector and canonical publisher identity at the curren
 ### Author column collection (#12)
 
 Use the complete byte-bounded feed parser before limiting matches. Carry original per-work credits and evidence through archive pagination. Screen the identity once, then filter individual works in order using a single lookup for historical credits. Skip destructive reconciliation for partial inputs.
+
+### FR-021 · Preserve the first publication
+
+Use [the existing official publication and body](first-publication.md) to distinguish admitted work from raw capture and provisional extraction. Filter completed work before assessment, metadata enrichment, eligibility lookup and dispatch. Replayed consumers and publication must also honor prior admissions. Continue source polling for new work. Remove the hourly article sweep and age-based deletion of reading bodies. Keep the existing publication compare-and-swap, apply administrator withdrawals there, and keep presentation ranking independent of stored eligibility. Serve the stored edition without a new raw-catalog, directory, classifier or publisher decision. Keep interactive account checks and fail closed on missing data.

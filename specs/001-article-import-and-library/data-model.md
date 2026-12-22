@@ -39,7 +39,7 @@ User (clerk_user_id) (1) ────< (N) LibraryItem (N) >──── (1) Can
 | `authors` | `JSONB` | Default `[]` | Array of `{ "name": string, "url"?: string }` |
 | `published_at` | `TIMESTAMPTZ` | NULL | Parsed publish date if available |
 | `detected_language` | `VARCHAR(16)` | NOT NULL | BCP-47 tag (e.g., `en`, `zh-Hans`, `ja`) |
-| `content_version` | `INTEGER` | Default `1` | Incremented on re-extraction |
+| `content_version` | `INTEGER` | Default `1` | Fixed after the first successful save. Only a reviewed administrative correction can publish a successor. |
 | `access_state` | `VARCHAR(24)` | NOT NULL | `public_full` \| `authorized_full` \| `paywall_preview` \| `partial_extraction` \| `fetch_failed` \| `unsupported_format` |
 | `fallback_reason` | `VARCHAR(64)` | NULL | `paywall_401_403` \| `http200_incomplete` \| `unsupported_mime` \| `parse_failed` \| `timeout` |
 | `r2_content_key` | `TEXT` | NULL | Legacy rollback key (`public-catalog/<id>/v<n>.json` or `private/<user_id>/<id>/v<n>.json`) |

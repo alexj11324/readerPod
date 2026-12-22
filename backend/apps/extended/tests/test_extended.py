@@ -1,8 +1,11 @@
 import hashlib
 import io
 import zipfile
+from uuid import UUID
 
+import httpx
 import pytest
+from django.test import Client
 
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
@@ -16,17 +19,487 @@ from apps.extended.service import (
     document_binary_store,
     document_upload_key,
     format_export_payload,
+    import_from_browser_extension,
     resolve_cfi_to_locator,
     resolve_locator_to_cfi,
 )
+from apps.extraction.models import ImportJob
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import content_store
+from apps.library.storage import article_content_repo, content_store
 
 
 def _auth(token: str, **extra: str) -> dict[str, str]:
     headers = {"Authorization": f"Bearer {token}"}
     headers.update(extra)
     return headers
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", [403, 500])
+@pytest.mark.parametrize("stored", [False, True])
+def test_authorized_capture_replaces_only_the_owners_failed_edition(
+    ext_client, ext_users, monkeypatch, status, stored,
+):
+    url = "https://members.example.org/essay"
+    client = Client()
+    headers = {"HTTP_AUTHORIZATION": "Bearer tok-alice"}
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(httpx.Client, "get", lambda *_: httpx.Response(status, text="<p>Error</p>"))
+    sibling = client.post(
+        "/v1/library/imports", data={"url": url, "saved_via": "manual"},
+        content_type="application/json", HTTP_IDEMPOTENCY_KEY="public-sibling", **headers,
+    ).json()["library_item"]
+    LibraryItem.objects.filter(pk=sibling["id"]).update(id=UUID(int=1))
+    response = client.post(
+        "/v1/library/imports", data={"url": url, "saved_via": "authorized_web"},
+        content_type="application/json", HTTP_IDEMPOTENCY_KEY="authorized-failed", **headers,
+    )
+    assert response.status_code == 201
+    item = LibraryItem.objects.get(pk=response.json()["library_item"]["id"])
+    assert item.article.owner_user == ext_users["alice"]
+    if stored:
+        article_content_repo.write_article_content(item.article, markdown_body="Old upstream error page.")
+    previous_key = item.article.r2_markdown_key
+    path = f"/v1/library/items/{item.pk}/content"
+    assert client.get(path, **headers).status_code == 404
+    issued = ext_client.post(
+        "/extensions/tokens", json={"browser": "safari", "label": "Reader"}, headers=_auth("tok-alice")
+    )
+    token = issued.json()["access_token"]
+
+    def capture(key, html):
+        return ext_client.post(
+            "/extensions/imports",
+            json={"url": url, "capture_mode": "authorized_dom", "page_title": "Recovered", "dom_html": html},
+            headers={"Authorization": f"Bearer {token}", "Idempotency-Key": key},
+        )
+
+    expected = "fallback" if status == 403 else "failed"
+    empty = capture("invalid-retry", "<head><title>Empty</title></head><body><script>x</script></body>")
+    assert empty.json()["import_status"] == expected
+    item.refresh_from_db()
+    assert item.article.r2_markdown_key == previous_key
+    assert item.article.fallback_reason == ("paywall_401_403" if status == 403 else "http_500")
+    pixel = '<img src="https://example.org/pixel.gif" alt="Only an image">'
+    assert capture("only-image", pixel).json()["import_status"] == expected
+
+    retry = capture("authorized-retry", "<article><p>Owner's complete article.</p></article>")
+    assert retry.status_code == 200 and retry.json()["import_status"] == "ready"
+    item.refresh_from_db()
+    assert item.article.access_state == "authorized_full" and not item.article.fallback_reason
+    assert item.article.content_version == (2 if stored else 1)
+    if stored:
+        assert content_store.get_text(previous_key) == "Old upstream error page."
+    assert item.article.title == "Recovered"
+    assert item.article.owner_user == ext_users["alice"]
+    assert item.article.r2_markdown_key.startswith(f"private/{ext_users['alice'].id}/")
+    assert client.get(path, HTTP_AUTHORIZATION="Bearer tok-bob").status_code == 404
+    capture("authorized-retry", "<p>Replay must not replace the accepted edition.</p>")
+    capture("invalid-after-success", "<script>ignored</script>")
+    capture("only-image-after-success", pixel)
+    body = client.get(path, **headers)
+    assert body.status_code == 200 and body.json()["blocks"][0]["plain_text"] == "Owner's complete article."
+    capture("authorized-newer", "<p>Newer authorized edition.</p>")
+    capture("authorized-retry", "<p>Stale replay.</p>")
+    latest = client.get(path, **headers).json()
+    assert latest["content_version"] == item.article.content_version
+    assert latest["blocks"][0]["plain_text"] == "Owner's complete article."
+    replay = client.post(
+        "/v1/library/imports", data={"url": url, "saved_via": "authorized_web"},
+        content_type="application/json", HTTP_IDEMPOTENCY_KEY="authorized-failed", **headers,
+    ).json()["library_item"]
+    assert replay["id"] == str(item.pk) and replay["import_status"] == "ready"
+    assert replay["saved_via"] == "authorized_web"
+
+
+@pytest.mark.django_db
+def test_media_only_authorized_web_import_cannot_create_a_ready_or_link_only_save(ext_client):
+    token = ext_client.post(
+        "/extensions/tokens", json={"browser": "safari", "label": "Reader"}, headers=_auth("tok-alice")
+    ).json()["access_token"]
+    response = ext_client.post(
+        "/extensions/imports",
+        json={"url": "https://example.org/pixel", "capture_mode": "authorized_dom",
+              "dom_html": '<img src="https://example.org/pixel.gif" alt="Only an image">'},
+        headers=_auth(token, **{"Idempotency-Key": "only-a-pixel"}),
+    )
+    assert response.status_code == 400
+    assert not LibraryItem.objects.exists() and not CanonicalArticle.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize("failure", ["markdown", "sidecar", "readback", "save"])
+def test_interrupted_authorized_capture_removes_only_unpublished_files(
+    ext_users, monkeypatch, tmp_path, first, failure,
+):
+    monkeypatch.setenv("LOCAL_R2_DIR", str(tmp_path))
+    owner = ext_users["alice"]
+    prefix = f"private/{owner.pk}/"
+
+    def capture(key):
+        return import_from_browser_extension(
+            user=owner, url="https://members.example.org/interrupted", capture_mode="authorized_dom",
+            page_title="Private", dom_html=f"<p>Body of {key}.</p>", tags=[], note="", idempotency_key=key,
+        )[0]
+
+    if not first:
+        # A historical failed response can occupy v1 without ever having been a successful save.
+        previous = capture("previous")
+        CanonicalArticle.objects.filter(pk=previous.article_id).update(access_state="fetch_failed", fallback_reason="http_500")
+        LibraryItem.objects.filter(pk=previous.pk).update(import_status="failed")
+    before = {key: content_store.get_text(key) for key in content_store.list_prefix(prefix)}
+    put = content_store.put_text
+
+    def interrupted(key, *args, **kwargs):
+        if key.endswith(".md" if failure == "markdown" else ".sidecar.json"):
+            raise OSError("Interrupted write")
+        return put(key, *args, **kwargs)
+
+    with monkeypatch.context() as fault, pytest.raises(OSError):
+        if failure == "readback":
+            fault.setattr(content_store, "get_text", lambda key: None)
+        elif failure == "save":
+            save = CanonicalArticle.save
+
+            def fail_publish(article, *args, **kwargs):
+                if article.r2_markdown_key:
+                    raise OSError("Interrupted publication")
+                return save(article, *args, **kwargs)
+
+            fault.setattr(CanonicalArticle, "save", fail_publish)
+        else:
+            fault.setattr(content_store, "put_text", interrupted)
+        capture("replacement")
+
+    assert {key: content_store.get_text(key) for key in content_store.list_prefix(prefix)} == before
+    assert not ImportJob.objects.filter(user=owner, idempotency_key="replacement").exists()
+    assert CanonicalArticle.objects.count() == (0 if first else 1)
+    retry = capture("replacement")
+    assert retry.article.content_version == (1 if first else 2)
+    assert content_store.get_text(retry.article.r2_markdown_key) == "Body of replacement."
+    assert all(content_store.get_text(key) == body for key, body in before.items())
+
+
+@pytest.mark.django_db
+def test_first_successful_authorized_edition_survives_changes_in_format_and_identity(ext_users, monkeypatch):
+    owner = ext_users["alice"]
+
+    def capture(key, title, html):
+        return import_from_browser_extension(
+            user=owner, url="https://example.org/permanent", capture_mode="authorized_dom",
+            page_title=title, dom_html=html, tags=[key], note=key, idempotency_key=key,
+        )[0]
+
+    first = capture("original", "Publisher title", "<p>The first accepted edition.</p>")
+    before = CanonicalArticle.objects.values().get(pk=first.article_id)
+    paths = content_store.list_prefix(f"private/{owner.pk}/")
+    saved = {key: content_store.get_text(key) for key in paths}
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A repeat capture must not recheck or replace a successful edition.")
+
+    monkeypatch.setattr(content_store, "get_text", unexpected)
+    monkeypatch.setattr(content_store, "put_text", unexpected)
+    for key, html in (("empty-page", ""), ("late-preview", "<p>Please sign in.</p>"),
+                      ("new-layout", "<h1>Changed</h1><ul><li>Other content.</li></ul>")):
+        item = capture(key, "Different headline", html)
+        assert item.pk == first.pk and item.note == "original" and item.tags == ["original"]
+    assert CanonicalArticle.objects.values().get(pk=first.article_id) == before
+    assert content_store.list_prefix(f"private/{owner.pk}/") == paths
+    assert saved[before["r2_markdown_key"]] == "The first accepted edition."
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("original, reuse", [
+    ("manual", False), ("authorized_web", False), ("url_only", False), ("authorized_dom", False),
+    ("manual", True), ("authorized_web", True),
+])
+def test_capture_key_cannot_rebind_another_url_or_source(ext_client, original, reuse):
+    client = Client()
+    owner = {"HTTP_AUTHORIZATION": "Bearer tok-alice"}
+    token = ext_client.post(
+        "/extensions/tokens", json={"browser": "safari", "label": "Reader"}, headers=_auth("tok-alice")
+    ).json()["access_token"]
+    url = "https://example.org/first"
+
+    def submit(source, key, target):
+        if source in {"manual", "authorized_web"}:
+            return client.post(
+                "/v1/library/imports", data={"url": target, "saved_via": source},
+                content_type="application/json", HTTP_IDEMPOTENCY_KEY=key, **owner,
+            )
+        return ext_client.post(
+            "/extensions/imports", json={"url": target, "capture_mode": source, "dom_html": f"<p>{key}</p>"},
+            headers=_auth(token, **{"Idempotency-Key": key}),
+        )
+
+    if reuse:
+        assert submit(original, "existing-save", url).status_code == 201
+    assert submit(original, "reserved-key", url).status_code == (200 if reuse else 201)
+    other = "https://example.org/second"
+    conflict = submit("authorized_dom", "reserved-key", other)
+    accepted = submit("authorized_dom", "accepted-key", other)
+    replay = submit("authorized_dom", "reserved-key", other)
+    path = f"/v1/library/items/{accepted.json()['library_item_id']}/content"
+    assert client.get(path, **owner).json()["blocks"][0]["plain_text"] == "accepted-key"
+    assert conflict.status_code == replay.status_code == 400
+    assert conflict.json()["error_code"] == "invalid_idempotency_key"
+    invalid = ext_client.post(
+        "/extensions/imports", json={"url": other, "capture_mode": "authorized_dom", "dom_html": ""},
+        headers=_auth(token, **{"Idempotency-Key": "reserved-key"}),
+    )
+    assert invalid.status_code == 400 and invalid.json()["error_code"] == "invalid_idempotency_key"
+    for source in ("manual", "authorized_web", "url_only", "authorized_dom"):
+        if source != original:
+            assert submit(source, "reserved-key", url).status_code == 400
+    assert submit(original, "reserved-key", url).status_code == 200
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("legacy_mode", ["authorized_dom", "url_only"])
+@pytest.mark.parametrize("reuse_url", [True, False])
+def test_legacy_extension_key_cannot_be_claimed_by_import_or_another_mode(
+    ext_client, ext_users, legacy_mode, reuse_url, monkeypatch,
+):
+    url = "https://example.org/legacy"
+    owner = ext_users["alice"]
+    key = "legacy-extension-key"
+    token = ext_client.post(
+        "/extensions/tokens", json={"browser": "safari", "label": "Reader"}, headers=_auth("tok-alice"),
+    ).json()["access_token"]
+
+    def extension(mode):
+        return ext_client.post(
+            "/extensions/imports", json={"url": url, "capture_mode": mode, "dom_html": "<p>Original.</p>"},
+            headers=_auth(token, **{"Idempotency-Key": key}),
+        )
+
+    original = extension(legacy_mode).json()["library_item_id"]
+    LibraryItem.objects.filter(pk=original).update(saved_via="browser_extension")
+    ImportJob.objects.filter(user=owner, idempotency_key=key).delete()
+    client = Client()
+    headers = {"HTTP_AUTHORIZATION": "Bearer tok-alice"}
+
+    def ordinary(target, idem):
+        return client.post(
+            "/v1/library/imports", data={"url": target, "saved_via": "manual"},
+            content_type="application/json", HTTP_IDEMPOTENCY_KEY=idem, **headers,
+        )
+
+    if reuse_url and legacy_mode == "authorized_dom":
+        assert ordinary(url, "public-sibling").status_code == 201
+    if reuse_url:
+        public = LibraryItem.objects.get(user=owner, article__visibility_zone="public")
+        article_content_repo.write_article_content(public.article, markdown_body="Independent public save.")
+        LibraryItem.objects.filter(pk=public.pk).update(import_status="ready")
+        monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-worker-secret")
+        probe = client.post(
+            "/v1/library/imports/existing-readable", data={"url": url, "saved_via": "manual"},
+            content_type="application/json", HTTP_IDEMPOTENCY_KEY=key, HTTP_X_WORKER_SECRET="fixture-worker-secret",
+            HTTP_X_READERPOD_IMPORT_REPLAY="1", **headers,
+        )
+        assert probe.status_code == 404 and not ImportJob.objects.filter(user=owner, idempotency_key=key).exists()
+    before = set(LibraryItem.objects.values_list("pk", flat=True))
+    conflict = ordinary(url if reuse_url else url + "/other", key)
+    opposite = extension("url_only" if legacy_mode == "authorized_dom" else "authorized_dom")
+    replay = extension(legacy_mode)
+    assert replay.status_code == 200 and replay.json()["library_item_id"] == original
+    assert conflict.status_code == opposite.status_code == 400
+    assert set(LibraryItem.objects.values_list("pk", flat=True)) == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("source", ["manual", "authorized_web"])
+def test_library_binding_without_receipt_still_rejects_cross_route_reuse(ext_client, ext_users, source):
+    owner, key = ext_users["alice"], "original-library-request"
+    url = "https://example.org/legacy-library"
+    client = Client()
+
+    def submit(target):
+        return client.post(
+            "/v1/library/imports", data={"url": target, "saved_via": source}, content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=key, HTTP_AUTHORIZATION="Bearer tok-alice",
+        )
+
+    saved = submit(url).json()["library_item"]
+    ImportJob.objects.filter(user=owner, idempotency_key=key).delete()
+    token = ext_client.post(
+        "/extensions/tokens", json={"browser": "safari", "label": "Reader"}, headers=_auth("tok-alice")
+    ).json()["access_token"]
+    conflict = ext_client.post(
+        "/extensions/imports",
+        json={"url": url, "capture_mode": "url_only" if source == "manual" else "authorized_dom",
+              "dom_html": "<p>Conflicting capture.</p>"}, headers=_auth(token, **{"Idempotency-Key": key}),
+    )
+    assert conflict.status_code == 400 and submit(url + "/other").status_code == 400
+    assert submit(url).json()["library_item"]["id"] == saved["id"]
+    assert LibraryItem.objects.filter(user=owner).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_deleted_legacy_extension_key_cannot_create_a_new_edition(ext_client, ext_users):
+    owner = ext_users["alice"]
+    request = dict(
+        user=owner, url="https://example.org/legacy-delete", capture_mode="authorized_dom",
+        page_title="Private", dom_html="<p>Previous capture.</p>", tags=[], note="", idempotency_key="legacy-delete",
+    )
+    item, _ = import_from_browser_extension(**request)
+    LibraryItem.objects.filter(pk=item.pk).update(saved_via="browser_extension")
+    ImportJob.objects.filter(user=owner, idempotency_key="legacy-delete").delete()
+    assert Client().delete(
+        f"/v1/library/items/{item.pk}", HTTP_AUTHORIZATION="Bearer tok-alice",
+    ).status_code == 204
+    with pytest.raises(ValueError, match="Idempotency-Key"):
+        import_from_browser_extension(**request)
+    assert not LibraryItem.objects.exists() and not content_store.list_prefix(f"private/{owner.pk}/")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_capture_key_replay_does_not_resurrect_deleted_private_content(ext_client, ext_users):
+    client = Client()
+    token = ext_client.post(
+        "/extensions/tokens", json={"browser": "safari", "label": "Reader"}, headers=_auth("tok-alice")
+    ).json()["access_token"]
+
+    def capture(key):
+        return ext_client.post(
+            "/extensions/imports", json={"url": "https://example.org/capture", "capture_mode": "authorized_dom",
+                                         "dom_html": f"<p>{key}</p>"},
+            headers=_auth(token, **{"Idempotency-Key": key}),
+        )
+
+    initial = capture("first-key")
+    assert initial.status_code == 201 and capture("second-key").status_code == 200
+    assert client.delete(
+        f"/v1/library/items/{initial.json()['library_item_id']}", HTTP_AUTHORIZATION="Bearer tok-alice",
+    ).status_code == 204
+    assert [capture(key).status_code for key in ("first-key", "second-key")] == [400, 400]
+    assert not LibraryItem.objects.exists() and not CanonicalArticle.objects.exists()
+    assert not content_store.list_prefix(f"private/{ext_users['alice'].pk}/")
+    assert capture("fresh-key").status_code == 201
+    assert capture("second-key").status_code == 400
+    assert content_store.get_text(LibraryItem.objects.get().article.r2_markdown_key) == "fresh-key"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_capture_key_cannot_also_claim_a_library_import(ext_client, ext_users, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connection, connections
+
+    from apps.extended import service
+    from apps.library import api
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Concurrent key claims require PostgreSQL.")
+    token = ext_client.post(
+        "/extensions/tokens", json={"browser": "safari", "label": "Reader"}, headers=_auth("tok-alice")
+    ).json()["access_token"]
+    ready = Barrier(2, timeout=15)
+    canonicalize = service.canonicalize_url
+
+    def simultaneous(url):
+        result = canonicalize(url)
+        ready.wait()
+        return result
+
+    def submit(private):
+        try:
+            return Client().post(
+                "/v1/extended/extensions/imports" if private else "/v1/library/imports",
+                data={"url": "https://example.org/private", "capture_mode": "authorized_dom",
+                      "dom_html": "<p>Authorized body.</p>"} if private else
+                {"url": "https://example.org/public", "saved_via": "manual"},
+                content_type="application/json", HTTP_IDEMPOTENCY_KEY="shared-claim",
+                HTTP_AUTHORIZATION=f"Bearer {token}" if private else "Bearer tok-alice",
+            ).status_code
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(api, "canonicalize_url", simultaneous)
+    monkeypatch.setattr(service, "canonicalize_url", simultaneous)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(submit, [True, False])) == [201, 400]
+    receipt = ImportJob.objects.get(user=ext_users["alice"], idempotency_key="shared-claim")
+    assert LibraryItem.objects.get().article.canonical_url == receipt.submitted_url
+    assert CanonicalArticle.objects.count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("same_url", [True, False])
+def test_concurrent_authorized_capture_writes_one_edition(ext_users, monkeypatch, same_url):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connection, connections
+
+    from apps.extended import service
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Row-lock serialization requires PostgreSQL.")
+    ready = Barrier(2, timeout=15)
+    parse = service._extract_newsletter_blocks
+
+    def simultaneous_parse(*args):
+        blocks = parse(*args)
+        ready.wait()
+        return blocks
+
+    def capture(index):
+        try:
+            return import_from_browser_extension(
+                user=ext_users["alice"], url=f"https://members.example.org/concurrent/{0 if same_url else index}",
+                capture_mode="authorized_dom", page_title="Headline", dom_html="<p>Private article.</p>",
+                tags=[], note="", idempotency_key="concurrent-capture",
+            )[0].pk
+        except ValueError as exc:
+            assert "Idempotency-Key" in str(exc)
+            return None
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(service, "_extract_newsletter_blocks", simultaneous_parse)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(capture, range(2)))
+    assert ids.count(None) == (0 if same_url else 1)
+    assert len(set(ids) - {None}) == 1
+    article = LibraryItem.objects.get().article
+    assert article.content_version == 1
+    assert not any("/v2." in key for key in content_store.list_prefix(f"private/{ext_users['alice'].pk}/"))
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status", [200, 403, 500])
+def test_late_fetch_cannot_demote_an_authorized_capture(ext_client, monkeypatch, status):
+    url = "https://members.example.org/race"
+    token = ext_client.post(
+        "/extensions/tokens", json={"browser": "safari", "label": "Reader"}, headers=_auth("tok-alice")
+    ).json()["access_token"]
+
+    def fetch(_client, target):
+        capture = ext_client.post(
+            "/extensions/imports",
+            json={"url": target, "capture_mode": "authorized_dom", "dom_html": "<p>Newer authorized edition.</p>"},
+            headers=_auth(token, **{"Idempotency-Key": "newer-authorization"}),
+        )
+        assert capture.json()["import_status"] == "ready"
+        return httpx.Response(status, text="<p>Stale upstream response.</p>")
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(httpx.Client, "get", fetch)
+    client = Client()
+    headers = {"HTTP_AUTHORIZATION": "Bearer tok-alice"}
+    initial = client.post(
+        "/v1/library/imports", data={"url": url, "saved_via": "authorized_web"},
+        content_type="application/json", HTTP_IDEMPOTENCY_KEY="older-attempt", **headers,
+    ).json()["library_item"]
+    item = LibraryItem.objects.get(pk=initial["id"])
+    assert item.import_status == initial["import_status"] == "ready"
+    assert item.article.access_state == initial["article"]["access_state"] == "authorized_full"
+    body = client.get(f"/v1/library/items/{item.pk}/content", **headers)
+    assert body.json()["blocks"][0]["plain_text"] == "Newer authorized edition."
 
 
 def _build_sample_epub(*, encrypted: bool = False, readable: bool = True) -> bytes:
@@ -257,6 +730,26 @@ def test_gmail_oauth_and_browser_extension_token_lifecycle(ext_client, ext_users
     assert imp.status_code == 201
     assert imp.json()["visibility_zone"] == "private"
     assert imp.json()["import_status"] == "ready"
+    client = Client()
+    path = f"/v1/library/items/{imp.json()['library_item_id']}"
+    owner = {"HTTP_AUTHORIZATION": "Bearer tok-alice"}
+    assert client.get(f"{path}/content", **owner).status_code == 200
+    assert client.get(f"{path}/content", HTTP_AUTHORIZATION="Bearer tok-bob").status_code == 404
+    assert client.get(path, **owner).json()["saved_via"] == "authorized_web"
+    LibraryItem.objects.filter(pk=imp.json()["library_item_id"]).update(saved_via="browser_extension")
+    assert client.get(path, **owner).json()["saved_via"] == "authorized_web"
+    snapshot = client.get("/v1/sync/snapshot", {"entity_type": "library_item"}, **owner)
+    assert snapshot.json()["items"][0]["saved_via"] == "authorized_web"
+    public = ext_client.post(
+        "/extensions/imports",
+        json={"url": "https://members.example.com/essay-1", "capture_mode": "url_only",
+              "dom_html": "<p>Private capture must stay private.</p>"},
+        headers={"Authorization": f"Bearer {ext_token}", "Idempotency-Key": "url-only-extension"},
+    ).json()
+    assert public["visibility_zone"] == "public" and public["import_status"] == "queued"
+    public_path = f"/v1/library/items/{public['library_item_id']}"
+    assert client.get(public_path, **owner).json()["saved_via"] == "share_extension"
+    assert client.get(f"{public_path}/content", **owner).status_code == 404
 
     # Revoke token -> subsequent import returns 401
     rev = ext_client.delete(f"/extensions/tokens/{token_id}", headers=_auth("tok-alice"))

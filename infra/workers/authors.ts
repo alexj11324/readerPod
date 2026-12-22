@@ -1,4 +1,5 @@
 import { rssOnly, rssOnlyOrigins } from "./rss-only";
+import { storedArticleDigests, storedArticleUrl } from "./public-reading";
 import { archiveStartPage, authorFetch, authorDeadlineReached, withAuthorBudget, currentAuthorDeadline } from "./author-budget";
 // Author Registry V2 Edge Worker Orchestrator
 // Three-Layer Architecture (ADR-0020 & AGENTS.md D9):
@@ -1104,6 +1105,7 @@ export async function backfillMissingArticleCovers(
   articles: ResolvedAuthorArticle[],
   options: {
     maxProbes?: number;
+    bucket?: R2Bucket;
     timeoutMs?: number;
     maxBytes?: number;
     concurrency?: number;
@@ -1116,9 +1118,10 @@ export async function backfillMissingArticleCovers(
 
   if (maxProbes === 0 || articles.length === 0) return articles;
 
+  const settled = await storedArticleDigests(options.bucket);
   const targetIndices: number[] = [];
   for (let i = 0; i < articles.length && targetIndices.length < maxProbes; i += 1) {
-    if (!articles[i].cover_image_url) {
+    if (!articles[i].cover_image_url && !storedArticleUrl(settled, articles[i].url)) {
       targetIndices.push(i);
     }
   }
@@ -10258,6 +10261,7 @@ async function enrichMultiAuthorWriter(
   // 10. Bounded, fail-safe `<head>` `og:image` / `twitter:image` cover thumbnail backfill
   //     for any articles that STILL have `cover_image_url === null`
   const finalArticles = await backfillMissingArticleCovers(articles, {
+    bucket: env?.CONTENT_BUCKET,
     maxProbes: COVER_BACKFILL_MAX_PROBES,
     timeoutMs: COVER_BACKFILL_TIMEOUT_MS,
   });
@@ -11044,6 +11048,7 @@ async function enrichPersonalSiteAuthor(
 
   // Bounded `<head>` `og:image` / `twitter:image` cover thumbnail backfill for text-only feeds
   const finalArticles = await backfillMissingArticleCovers(articles, {
+    bucket: env?.CONTENT_BUCKET,
     maxProbes: COVER_BACKFILL_MAX_PROBES,
     timeoutMs: COVER_BACKFILL_TIMEOUT_MS,
   });
@@ -11199,7 +11204,9 @@ export async function enrichAuthorAndPersist(
   const requestedAuthorParam = (params.authorName || "").trim();
   const rawAuthor = sanitizeAuthorDisplayName(requestedAuthorParam, domain) || requestedAuthorParam;
   const rawHandle = params.handle ?? null;
-  const rawArticleUrl = params.articleUrl ?? null;
+  // 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+  const rawArticleUrl = params.articleUrl && !storedArticleUrl(await storedArticleDigests(env?.CONTENT_BUCKET), params.articleUrl)
+    ? params.articleUrl : null;
 
   const resumeLedgerRecord = env?.CONTENT_BUCKET
     ? (

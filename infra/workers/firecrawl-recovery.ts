@@ -13,7 +13,7 @@ import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import { inspectPublicHtml, inspectRecoveryOrigin, reviewedReadingItem } from "./discover-reading";
 import { evaluatePaywallPolicy, type WebExtractResponse } from "./extract";
 import { JEV_ARTICLE_INTEL_VERSION } from "./jev";
-import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle, isArchive, isFreshProof, recentlyVerified, validPublicText, readingDigest } from "./public-reading";
+import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle, isArchive, recentlyVerified, validPublicText, readingDigest, storedArticleDigests } from "./public-reading";
 import { readBoundedHtml } from "./url-resolver";
 
 export type FirecrawlOperatorJob =
@@ -115,6 +115,7 @@ async function previewRecovery(env: RecoveryEnv, bucket: R2Bucket, day: string) 
     }));
     return;
   }
+  const settled = await storedArticleDigests(bucket);
   const fresh = new Set<string>();
   let cursor: string | undefined;
   do {
@@ -130,7 +131,7 @@ async function previewRecovery(env: RecoveryEnv, bucket: R2Bucket, day: string) 
     const key = readingKey(item.canonical_url);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (fresh.has(key)) { cached++; continue; }
+    if (settled.has(readingDigest(item.canonical_url)) || fresh.has(key)) { cached++; continue; }
     if (!active(item, true) || evaluatePaywallPolicy(item.canonical_url, env).decision !== "open") { sourceExcluded++; continue; }
     if (item.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION) { priorVersion++; continue; }
     if (await qualifiesForRecovery(item)) {
@@ -168,10 +169,14 @@ export async function recoverScheduledArticle(env: RecoveryEnv, day: string, ent
 async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day: string, digest: string, scheduled?: ScheduledArticle) {
   const limit = dailyLimit(env);
   if (!limit) return "disabled";
+  if (!scheduled && (await storedArticleDigests(bucket)).has(digest)) return "settled";
   const key = READING_PREFIX + digest;
   const existing = await bucket.get(key);
   if (existing) {
-    if (!scheduled && isFreshProof(existing.uploaded)) return "cached";
+    if (!scheduled) {
+      const body = await existing.json<WebExtractResponse>().catch(() => null);
+      if (body?.canonical_url && readingDigest(body.canonical_url) === digest && validPublicText(body, body.canonical_url)) return "cached";
+    }
     if (!existing.etag) return "changed";
     if (scheduled && recentlyVerified(existing.uploaded) &&
         validPublicText(await existing.json<WebExtractResponse>().catch(() => null), scheduled.item.canonical_url)) {

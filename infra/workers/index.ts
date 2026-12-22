@@ -57,7 +57,6 @@ import {
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse, withheldReading } from "./extract";
-import { readingKey } from "./public-reading";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
 import { maybeRunScheduledDirectorySync } from "./directory-sync";
 import {
@@ -979,6 +978,8 @@ export async function handleLibraryImportWithEdgeSSOT(
 
   const rawUrl = typeof parsedBody.url === "string" ? parsedBody.url.trim() : "";
   const savedVia = typeof parsedBody.saved_via === "string" ? parsedBody.saved_via.trim() : "";
+  // Only a resolver observation made by this Worker can bind an import alias.
+  if (!callerIsTrustedWorker && savedVia !== "authorized_web") delete parsedBody.original_url;
   const alreadyHasPreextracted = Boolean(parsedBody.preextracted_content);
   let attachWorkerSecret = callerIsTrustedWorker && alreadyHasPreextracted;
 
@@ -996,6 +997,8 @@ export async function handleLibraryImportWithEdgeSSOT(
   // so Django persists canonical cover/image/prose blocks directly without a conflicting BS4 scrape.
   // Zone C private captures (`authorized_web`) bypass Edge pre-extraction completely.
   if (isPublicHttpUrl && savedVia !== "authorized_web" && !alreadyHasPreextracted) {
+    const hasBearer = /^Bearer [^\s]+$/i.test(request.headers.get("Authorization") || "");
+    if (!workerSecret && (verifiedApiUserId || hasBearer)) return withheldReading(null);
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
     try {
       const extractReq = new Request("https://internal.readerpod.local/v1/extract", {
@@ -1010,11 +1013,14 @@ export async function handleLibraryImportWithEdgeSSOT(
           resolve(null);
         }, EDGE_IMPORT_PREEXTRACT_TIMEOUT_MS);
       });
+      // 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
       let existingImport: Response | null = null;
-      const hasBearer = /^Bearer [^\s]+$/i.test(request.headers.get("Authorization") || "");
+      let pendingLookup = false;
       const stopBeforeOrigin = new Response(null, { status: 499 });
-      const lookup = workerSecret && (verifiedApiUserId || hasBearer) ? async () => {
+      const lookup = workerSecret && (verifiedApiUserId || hasBearer) ? async (target: string) => {
         if (fallbackStarted) return stopBeforeOrigin;
+        pendingLookup = true;
+        const candidate = target === rawUrl ? parsedBody : { ...parsedBody, url: target, original_url: parsedBody.original_url || rawUrl };
         try {
           const replay = await fetchDjangoContainer(
             env,
@@ -1022,18 +1028,32 @@ export async function handleLibraryImportWithEdgeSSOT(
               pathname: "/v1/library/imports/existing-readable",
               verifiedApiUserId,
               workerSecret,
-              bodyOverride: JSON.stringify(parsedBody),
+              bodyOverride: JSON.stringify(candidate),
               existingReadableImport: true,
               attachWorkerSecret: true,
             })
           );
           if (fallbackStarted) return stopBeforeOrigin;
-          if (replay.status !== 200) return null;
-          existingImport = replay;
-          return replay;
+          if (replay.status === 200) {
+            existingImport = replay;
+            return replay;
+          }
+          const disposition = replay.headers.get("X-ReaderPod-Import-Lookup");
+          // Only Django may attach a previously saved article to a new owner.
+          if (replay.status === 404 && disposition === "stored") {
+            Object.assign(parsedBody, candidate);
+            attachWorkerSecret = target !== rawUrl;
+            return stopBeforeOrigin;
+          }
+          if (replay.status === 404 && disposition === "miss" &&
+              (await replay.json() as {code?: string}).code === "not_found") {
+            pendingLookup = false;
+            return fallbackStarted ? stopBeforeOrigin : null;
+          }
         } catch {
-          return fallbackStarted ? stopBeforeOrigin : null;
+          // An unavailable owner lookup cannot authorize a second extraction.
         }
+        return withheldReading(null);
       } : undefined;
       const extractResp = await Promise.race<Response | null>([
         handleWebExtract(extractReq, env, ctx, lookup, () => fallbackStarted),
@@ -1041,16 +1061,7 @@ export async function handleLibraryImportWithEdgeSSOT(
       ]);
       if (extractResp && extractResp === existingImport) return extractResp;
 
-      if (!extractResp && env.DISCOVER_PUBLIC_READING === "true" &&
-          env.DISCOVER_AUTOMATIC_READING === "true" && env.CONTENT_BUCKET) {
-        // An unfinished cache check must not be mistaken for an ordinary
-        // cache miss. Only an actual miss may use the old import fallback.
-        try {
-          if (await env.CONTENT_BUCKET.head(readingKey(rawUrl))) return withheldReading(null);
-        } catch {
-          return withheldReading(null);
-        }
-      }
+      if (!extractResp && (pendingLookup || env.DISCOVER_AUTOMATIC_READING === "true")) return withheldReading(null);
       if (extractResp?.headers.get("X-Discover-Reading") === "withheld") {
         // Do not transform a denial into either trusted preextracted text
         // or a second unverified server-side extraction.
@@ -1068,6 +1079,7 @@ export async function handleLibraryImportWithEdgeSSOT(
               if (!parsedBody.original_url) {
                 parsedBody.original_url = rawUrl;
               }
+              attachWorkerSecret = true;
             }
           } catch {
             // Keep rawUrl if canonical_url is malformed

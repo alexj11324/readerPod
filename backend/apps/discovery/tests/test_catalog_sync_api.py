@@ -2059,38 +2059,23 @@ def test_foreground_reading_verify_logs_only_authenticated_bounded_trace(catalog
     assert all(candidate_id not in event for event in events)
 
 
-def test_only_explicit_revocations_for_exact_ids_not_paused_or_transient(catalog_sync_client):
-    rows = {}
-    for case in ("active", "paused", "withdrawn", "preview", "real_hold", "temporary", "outside"):
-        host = case.replace("_", "-") + ".example.org"
-        url = f"https://{host}/reports/synthetic-{case}"
-        payload = _unassessed_catalog_payload(url)
-        payload["sync_key"] = case
-        payload["sources"][0].update(feed_url=f"https://{host}/rss", domain=host)
-        payload["items"][0].update(source_domain=host, source_name=host, external_guid=case)
-        assert catalog_sync_client.post(_BATCH, headers=_AUTH, json=payload).json()["items_upserted"] == 1
-        item = CatalogItem.objects.get(canonical_url=url)
-        rows[case] = str(item.pk)
-        if case in ("paused", "withdrawn"):
-            DiscoverySource.objects.filter(pk=item.source_id).update(is_active=False, is_withdrawn=case == "withdrawn")
-        if case in ("preview", "temporary", "real_hold", "outside"):
-            CatalogItem.objects.filter(pk=item.pk).update(rights_state={
-                "preview": CatalogItem.RightsState.PARTIAL_PREVIEW,
-                "real_hold": CatalogItem.RightsState.WITHDRAWN,
-                "outside": CatalogItem.RightsState.WITHDRAWN,
-                "temporary": CatalogItem.RightsState.TRANSIENT_ERROR,
-            }[case])
+def test_hourly_revocation_request_is_retired_without_a_catalog_query(
+    catalog_sync_client, django_assert_num_queries,
+):
     endpoint = "/discover/catalog/reading-candidates"
-    request = {"lane": "verify", "purpose": "revocations", "ids": list(rows.values())[:-1]}
-    assert catalog_sync_client.post(endpoint, json=request).status_code == 401
-    result = catalog_sync_client.post(endpoint, headers=_AUTH, json=request)
-    assert result.status_code == 200
-    assert result.headers["X-ReaderPod-Reading-Revocations"] == "v1"
-    assert result.headers["Cache-Control"] == "private, no-store"
-    assert {str(row["id"]) for row in result.json()["items"]} == {
-        rows[case] for case in ("withdrawn", "preview", "real_hold")
+    request = {
+        "lane": "verify", "purpose": "revocations",
+        "ids": ["00000000-0000-4000-8000-000000000001"],
     }
-    assert catalog_sync_client.post(endpoint, headers=_AUTH, json={**request, "lane":"archive"}).status_code == 422
+    assert catalog_sync_client.post(endpoint, json=request).status_code == 401
+    with django_assert_num_queries(0):
+        for _ in range(2):
+            result = catalog_sync_client.post(endpoint, headers=_AUTH, json=request)
+            assert result.status_code == 410
+            assert result.headers["Cache-Control"] == "private, no-store"
+            assert result.json()["code"] == "reading_revocations_retired"
+            assert "items" not in result.json()
+    assert catalog_sync_client.post(endpoint, headers=_AUTH, json={**request, "lane": "archive"}).status_code == 422
 
 
 @pytest.mark.parametrize("case", ["empty_dispositions", "bound_304", "failed", "unattempted", "truncated_parse", "mixed_old"])

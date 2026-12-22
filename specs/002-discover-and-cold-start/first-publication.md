@@ -1,0 +1,9 @@
+# First publication is durable
+
+This decision applies [ADR-0291](../../docs/adr/ADR-0291-durable-unbounded-discover-intake.md) to [FR-021](spec.md#fr-021--keep-the-first-accepted-article-p0). Earlier freshness and source revalidation rules now apply only before successful publication. This supersedes the previous [paused edition](paused-edition-retention.md) behavior.
+
+A daily feed can change or disappear after admission. A reader should still receive the complete version admitted at that time. The official publication owns the accepted canonical article, the original source and editorial evidence and the bound body. The recommendation slate controls display only. A raw entry, a private save, a provisional body, a tag or a queue receipt cannot publish an article.
+
+At first admission verify source, anonymous access, body, identity and editorial evidence. From then on, reuse that exact version. Continue reading feeds and processing pending work. Do not ask the publisher, model, directory or candidate service about an accepted work again. Local integrity failures withhold the work and preserve its identity. Never convert missing bytes into permission to fetch. A source pause, modified feed metadata or the passage of time cannot revoke an article.
+
+The administrator can explicitly withdraw or replace published work. An explicit withdrawal removes it from the official publication and records the digest in the same conditional write. A concurrent publisher must reload after a conflict. The digest prevents old work or feed rediscovery from restoring it. Keep user authorization, private saves, publisher restrictions, content isolation and recommendation limits independent. An operator must pair writers and readers before switching traffic. Rolling back to an older writer that ignores withdrawals is unsafe.

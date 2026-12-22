@@ -1,3 +1,4 @@
+import { storedArticleUrl, storedArticleDigests } from "./public-reading";
 import { publisherAddress } from "./article-address";
 import { fetchOriginMetadata, type ExtractEnv } from "./extract";
 import { enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
@@ -438,6 +439,7 @@ async function processOneMetadataTask(
   task: DiscoverMetadataTaskItem,
   runDate: string,
   facts: ReadonlySet<string>,
+  settled: ReadonlySet<string>,
   ctx?: ExecutionContext
 ): Promise<{ outcome: "done" | "retry" | "skipped"; retryDelaySeconds: number; reason: string }> {
   const lease = await acquireTaskLease(env, task, runDate);
@@ -453,7 +455,7 @@ async function processOneMetadataTask(
   const metadata = await fetchOriginMetadata(address, env, ctx, {
     timeoutMs: 4_000,
     maxBytes: 96 * 1024,
-    allowUrl: url => !rssOnly(url, facts) && (!address.startsWith("https:") || url.startsWith("https:")),
+    allowUrl: url => !storedArticleUrl(settled, url) && !rssOnly(url, facts) && (!address.startsWith("https:") || url.startsWith("https:")),
   });
 
   let state: DiscoverMetadataEnrichmentState;
@@ -547,6 +549,7 @@ export async function handleDiscoverMetadataEnrichQueue(
   ctx?: ExecutionContext
 ): Promise<void> {
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
+  const settled = await storedArticleDigests(env.CONTENT_BUCKET);
   for (const message of messages) {
     const body = message.body;
     if (!body || body.kind !== "discover_metadata_enrich" || !Array.isArray(body.items)) {
@@ -554,7 +557,7 @@ export async function handleDiscoverMetadataEnrichQueue(
       continue;
     }
 
-    const eligible = body.items.filter(item => !rssOnly(item.canonical_url, facts));
+    const eligible = body.items.filter(item => !storedArticleUrl(settled, item.canonical_url) && !rssOnly(item.canonical_url, facts));
     if (!eligible.length) {
       message.ack();
       continue;
@@ -566,7 +569,7 @@ export async function handleDiscoverMetadataEnrichQueue(
     // deterministic task keys + conditional R2 leases/catalog patches.
     for (const item of eligible) {
       try {
-        const result = await processOneMetadataTask(env, item, body.run_date, facts, ctx);
+        const result = await processOneMetadataTask(env, item, body.run_date, facts, settled, ctx);
         if (result.outcome === "retry") {
           shouldRetry = true;
           retryDelaySeconds = Math.max(retryDelaySeconds, result.retryDelaySeconds);

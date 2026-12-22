@@ -162,12 +162,12 @@ test("activeReadingSources enforces paywall overlay on enrolled feedUrl and rest
       const row = merged.find((s) => s.feedUrl === feedUrl);
       return { ...sample(row.domain), source_slug: row.slug, daily_feed_key: sourceStateDigest(row) };
     };
-    const whileHeld = await activeReadingSources(env, "active", new Set(), undefined, heldPolicy);
+    const whileHeld = await activeReadingSources(env, new Set(), undefined, heldPolicy);
     assert.equal(whileHeld(itemFor(activeFeedHosted.feed_url), true), false);
     assert.equal(whileHeld(itemFor(pausedFeedHosted.feed_url), true), false);
     assert.equal(whileHeld(itemFor(withdrawnFeedHosted.feed_url), true), false);
 
-    const afterRemoval = await activeReadingSources(env, "active", new Set(), undefined, removedPolicy);
+    const afterRemoval = await activeReadingSources(env, new Set(), undefined, removedPolicy);
     assert.equal(afterRemoval(itemFor(activeFeedHosted.feed_url), true), true);
     assert.equal(afterRemoval(itemFor(pausedFeedHosted.feed_url), true), false);
     assert.equal(afterRemoval(itemFor(withdrawnFeedHosted.feed_url), true), false);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { prepareReadingFilter, READING_TTL, readingKey } from "../public-reading.ts";
+import { prepareReadingFilter, READING_TTL } from "../public-reading.ts";
 
 async function article(index, now) {
   const source = "journal-" + index + ".example.org";
@@ -15,7 +15,7 @@ async function article(index, now) {
     jev_evidence_hash: Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("") };
 }
 
-test("Related scopes publication membership before reviewing the body proof window", async () => {
+test("Related uses the offered publication window without touching body storage", async () => {
   const now = new Date();
   const offered = await article(1, now);
   const episode = { canonical_url: "https://podcasts.apple.com/us/podcast/synthetic/id123?i=456",
@@ -36,18 +36,18 @@ test("Related scopes publication membership before reviewing the body proof wind
   const proof = await prepareReadingFilter(env, snapshot, undefined, input);
   assert.equal(proof.ready, true);
   assert.equal(outsideReads, 0);
-  assert.deepEqual(heads, [readingKey(offered.canonical_url)]);
+  assert.deepEqual(heads, []);
   assert.equal(proof.eligible(offered), true);
   assert.equal(proof.eligible(episode), true);
   assert.equal(proof.eligible({ ...offered, url: "https://not-matched.example.org/" }), false);
-  assert.equal(proof.freshAt(offered, now.getTime() + READING_TTL), false);
+  assert.equal(proof.freshAt(offered, now.getTime() + READING_TTL), true);
   assert.equal(proof.freshAt(episode, now.getTime()), true);
   const removed = await prepareReadingFilter(env, { ...snapshot, items: [episode] }, undefined, input);
   assert.equal(removed.eligible(offered), false);
   assert.equal(removed.eligible(episode), true);
 });
 
-test("Related windows allow at most six concurrent R2 HEADs", async () => {
+test("Related windows never issue R2 body HEADs", async () => {
   const now = new Date();
   const items = await Promise.all(Array.from({ length: 20 }, (_, index) => article(index, now)));
   const snapshot = { automated: true, run_completed_at: now.toISOString(), items };
@@ -66,7 +66,7 @@ test("Related windows allow at most six concurrent R2 HEADs", async () => {
     } };
     const proof = await prepareReadingFilter(env, snapshot, undefined, offered);
     assert.equal(proof.ready, true);
-    assert.ok(peak > 0 && peak <= 6, `window of ${size} reached ${peak} concurrent HEADs`);
+    assert.equal(peak, 0, `window of ${size} reached ${peak} concurrent HEADs`);
     assert.equal(active, 0);
     assert.deepEqual(items.filter(proof.eligible).map(item => item.canonical_url), [...offered]);
   }
@@ -99,7 +99,7 @@ test("Related revalidates a chart edition's lifetime at final response time", as
   assert.equal(proof.freshAt(episode, now.getTime() + READING_TTL), false);
 });
 
-test("every offered window proves only its published members and rechecks expiry at response time", async () => {
+test("every offered window keeps only its published members across former expiry boundaries", async () => {
   const now = new Date();
   const items = await Promise.all(Array.from({ length: 25 }, (_, index) => article(index, now)));
   for (const size of [1, 2, 5, 10, 19, 20, 21, 25]) {
@@ -119,13 +119,13 @@ test("every offered window proves only its published members and rechecks expiry
       assert.equal(heads.length, 0);
       continue;
     }
-    assert.deepEqual(heads.sort(), Array.from(expected, url => readingKey(url)).sort());
+    assert.deepEqual(heads, []);
     for (const item of items) {
       const member = expected.has(item.canonical_url);
       assert.equal(proof.eligible(item), member);
       if (member) {
         for (const delta of [-1000, -1, 0, 1, 1000]) {
-          assert.equal(proof.freshAt(item, now.getTime() + READING_TTL + delta), delta < 0);
+          assert.equal(proof.freshAt(item, now.getTime() + READING_TTL + delta), true);
         }
       }
     }

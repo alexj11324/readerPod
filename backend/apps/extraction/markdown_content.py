@@ -37,6 +37,8 @@ _LEADING_LIST_MARKER_RE = re.compile(r"^(\s*)([-+*])(\s+)")
 _LEADING_ORDERED_LIST_RE = re.compile(r"^(\s*)(\d+)([.)])(\s+)")
 _LEADING_RULE_RE = re.compile(r"^(\s*)(-{2,}|={2,})(\s*)$")
 _HTML_REMOVE_TAGS = (
+    "head",
+    "title",
     "script",
     "style",
     "noscript",

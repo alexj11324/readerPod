@@ -50,7 +50,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
     setContainerFetchForTests(async (req) => {
       const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
       if (receipt) return receipt;
-      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
+      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return Response.json({ code: "not_found" }, { status: 404, headers: { "X-ReaderPod-Import-Lookup": "miss" } });
       const bodyText = await req.text();
       capturedContainerCalls.push({
         url: req.url,
@@ -125,7 +125,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
     setContainerFetchForTests(async (req) => {
       const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
       if (receipt) return receipt;
-      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
+      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return Response.json({ code: "not_found" }, { status: 404, headers: { "X-ReaderPod-Import-Lookup": "miss" } });
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -173,7 +173,7 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
     setContainerFetchForTests(async (req) => {
       const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
       if (receipt) return receipt;
-      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return new Response(null, { status: 404 });
+      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) return Response.json({ code: "not_found" }, { status: 404, headers: { "X-ReaderPod-Import-Lookup": "miss" } });
       capturedContainerCalls.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -247,7 +247,7 @@ describe("same-owner readable replay before origin", () => {
     }
   });
 
-  it("does not begin origin after a late lookup misses and normal fallback was forwarded", async () => {
+  it("does not begin origin or forward to an unverifiable fallback after a late lookup", async () => {
     const originalFetch = globalThis.fetch;
     const originalSetTimeout = globalThis.setTimeout;
     let cutoff;
@@ -268,7 +268,7 @@ describe("same-owner readable replay before origin", () => {
       if (path.endsWith("/existing-readable")) {
         enteredLookup();
         await held;
-        return new Response(null, { status: 404 });
+        return Response.json({ code: "not_found" }, { status: 404, headers: { "X-ReaderPod-Import-Lookup": "miss" } });
       }
       return Response.json({ deduplicated: false }, { status: 201 });
     });
@@ -288,10 +288,10 @@ describe("same-owner readable replay before origin", () => {
       }
       assert.equal(typeof cutoff, "function");
       cutoff();
-      assert.equal((await pending).status, 201);
+      assert.equal((await pending).status, 503);
       releaseLookup();
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(calls, ["/v1/library/imports/existing-readable", "/v1/library/imports"]);
+      assert.deepEqual(calls, ["/v1/library/imports/existing-readable"]);
     } finally {
       releaseLookup();
       setContainerFetchForTests(null);
@@ -299,4 +299,131 @@ describe("same-owner readable replay before origin", () => {
       globalThis.setTimeout = originalSetTimeout;
     }
   });
+});
+
+it("existing import lookup needs an explicit miss before an origin request", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async () => { calls.push("origin"); throw Error("unexpected origin"); });
+  t.after(() => setContainerFetchForTests(null));
+  for (const [kind, status] of [["transport",503],["ambiguous",503],["invalid",503],["error",503],["stored",200]]) {
+    calls.length = 0;
+    setContainerFetchForTests(async req => {
+      const path = new URL(req.url).pathname;
+      calls.push(path);
+      if (path.endsWith("/existing-readable")) {
+        if (kind === "transport") throw Error("unavailable");
+        if (kind === "error") return new Response(null, {status:502});
+        return Response.json({code:kind === "invalid" ? "other" : "not_found"}, {
+          status:404, headers:kind === "ambiguous" ? {} : {"X-ReaderPod-Import-Lookup":kind === "stored" ? "stored" : "miss"},
+        });
+      }
+      return Response.json({deduplicated:true});
+    });
+    const result = await handleLibraryImportWithEdgeSSOT(new Request("https://api.example/v1/library/imports", {
+      method:"POST", headers:{Authorization:"Bearer fixture-owner","Content-Type":"application/json"},
+      body:JSON.stringify({url:"https://research.example/articles/existing", saved_via:"manual"}),
+    }), {WORKER_SHARED_SECRET:"test"}, {waitUntil(){}});
+    assert.equal(result.status,status,kind);
+    assert.deepEqual(calls, ["/v1/library/imports/existing-readable", ...(kind === "stored"?["/v1/library/imports"]:[])]);
+  }
+});
+
+it("missing replay binding cannot authorize a duplicate Bearer import", async t => {
+  let origins = 0;
+  t.mock.method(globalThis,"fetch",async () => { origins++; return new Response(null,{status:502}); });
+  setContainerFetchForTests(async () => Response.json({deduplicated:true}));
+  t.after(() => setContainerFetchForTests(null));
+  const response = await handleLibraryImportWithEdgeSSOT(new Request("https://api.example/v1/library/imports", {
+    method:"POST", headers:{Authorization:"Bearer example-owner","Content-Type":"application/json"},
+    body:JSON.stringify({url:"https://research.example/articles/existing",saved_via:"manual"}),
+  }), {}, {waitUntil(){}});
+  assert.equal(origins,0);
+  assert.equal(response.status,503);
+});
+
+it("a wrapper or HTTP redirect to a stored article stops before the publisher", async t => {
+  const target = "https://research.example/articles/wrapped";
+  const wrapper = "https://apple.news/Aj1Vhu_eaTdOYit8XfIzPpA";
+  const origins = [], lookups = [], forwarded = [];
+  const env = {WORKER_SHARED_SECRET:"test"};
+  t.mock.method(globalThis,"fetch",async input => {
+    const url = String(input);
+    origins.push(url);
+    if (url !== wrapper) return new Response(null,{status:502});
+    return new Response(null,{status:302,headers:{Location:target}});
+  });
+  setContainerFetchForTests(async req => {
+    const {url,original_url} = await req.json();
+    if (new URL(req.url).pathname.endsWith("/existing-readable")) {
+      lookups.push(url);
+      assert.equal(original_url,url === wrapper ? undefined : wrapper);
+      return Response.json({code:"not_found"},{status:404,headers:{"X-ReaderPod-Import-Lookup":url === target ? "stored" : "miss"}});
+    }
+    assert.equal(req.headers.get("X-Worker-Secret"),"test");
+    forwarded.push({url,original_url});
+    return Response.json({deduplicated:true});
+  });
+  t.after(() => setContainerFetchForTests(null));
+  const response = await handleLibraryImportWithEdgeSSOT(new Request("https://api.example/v1/library/imports", {
+    method:"POST", headers:{Authorization:"Bearer example-owner","Content-Type":"application/json"},
+    body:JSON.stringify({url:wrapper,original_url:"https://spoof.invalid/forgery",saved_via:"manual"}),
+  }),env,{waitUntil(){}});
+  assert.deepEqual(origins,[wrapper]);
+  assert.deepEqual(lookups,[wrapper,target]);
+  assert.deepEqual(forwarded,[{url:target,original_url:wrapper}]);
+  assert.equal(response.status,200);
+});
+
+it("replaying a public import from a policy-controlled publisher never refreshes even its metadata", async t => {
+  const origins = [];
+  t.mock.method(globalThis,"fetch",async input => {origins.push(String(input));return new Response(null,{status:403});});
+  setContainerFetchForTests(async req => {
+    assert.equal(new URL(req.url).pathname,"/v1/library/imports/existing-readable");
+    return Response.json({deduplicated:true});
+  });
+  t.after(() => setContainerFetchForTests(null));
+  for (const host of ["www.nytimes.com","www.wsj.com"]) {
+    const response = await handleLibraryImportWithEdgeSSOT(new Request("https://api.example/v1/library/imports", {
+      method:"POST", headers:{Authorization:"Bearer example-owner","Content-Type":"application/json"},
+      body:JSON.stringify({url:"https://"+host+"/articles/saved",saved_via:"manual"}),
+    }),{WORKER_SHARED_SECRET:"test"},{waitUntil(){}});
+    assert.equal(response.status,200);
+    assert.equal((await response.json()).deduplicated,true);
+  }
+  assert.deepEqual(origins,[]);
+});
+
+it("attaches worker secret when forwarding a resolved alias even without preextracted blocks", async t => {
+  const wrapper = "https://short.example.org/empty-redirect";
+  const target = "https://research.example/articles/empty-body";
+  const forwarded = [];
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = String(input);
+    if (url === wrapper) return new Response(null, { status: 301, headers: { Location: target } });
+    if (url === target) return new Response("<html><head><title>Empty</title></head><body></body></html>", {
+      headers: { "Content-Type": "text/html" },
+    });
+    throw Error("unexpected fetch " + url);
+  });
+  setContainerFetchForTests(async req => {
+    const pathname = new URL(req.url).pathname;
+    if (pathname.endsWith("/existing-readable")) {
+      return Response.json({ code: "not_found" }, { status: 404, headers: { "X-ReaderPod-Import-Lookup": "miss" } });
+    }
+    const payload = await req.json();
+    forwarded.push({
+      url: payload.url,
+      original_url: payload.original_url,
+      hasSecret: req.headers.get("X-Worker-Secret") === "test-secret",
+    });
+    return Response.json({ deduplicated: false }, { status: 201 });
+  });
+  t.after(() => setContainerFetchForTests(null));
+  const response = await handleLibraryImportWithEdgeSSOT(new Request("https://api.example/v1/library/imports", {
+    method: "POST",
+    headers: { Authorization: "Bearer example-owner", "Content-Type": "application/json", "Idempotency-Key": "empty-alias-001" },
+    body: JSON.stringify({ url: wrapper, saved_via: "manual" }),
+  }), { WORKER_SHARED_SECRET: "test-secret" }, { waitUntil() {} });
+  assert.equal(response.status, 201);
+  assert.deepEqual(forwarded, [{ url: target, original_url: wrapper, hasSecret: true }]);
 });

@@ -56,6 +56,7 @@ from apps.extraction.security import (
 )
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import completed_items
+from apps.library.storage import effective_article_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -216,28 +217,21 @@ def _upsert_public_catalog_item(
             article.access_state in metadata_recoverable_states
             and article_access_state == CanonicalArticle.AccessState.METADATA_ONLY
         ):
-            article.access_state = CanonicalArticle.AccessState.METADATA_ONLY
-            if title.strip():
-                article.title = title.strip()[:500]
-            if norm_authors:
-                article.authors = [a["name"] for a in norm_authors]
-            if published_at is not None:
-                article.published_at = published_at
-            article.detected_language = detected_language or "en"
-            if word_count:
-                article.word_count = word_count
-            article.save(
-                update_fields=[
-                    "access_state",
-                    "title",
-                    "authors",
-                    "published_at",
-                    "detected_language",
-                    *(["word_count"] if word_count else []),
-                    "updated_at",
-                ]
+            previous = effective_article_metadata(article)
+            # A first publication can reuse the same version as the bodyless failure.
+            # Recover only the exact observed public row, then use the winning state.
+            CanonicalArticle.objects.filter(
+                pk=article.pk, visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC, owner_user__isnull=True,
+                content_version=article.content_version, access_state=article.access_state, updated_at=article.updated_at,
+            ).update(
+                access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+                title=title.strip()[:500] or previous.title,
+                authors=[a["name"] for a in norm_authors] or previous.authors,
+                published_at=published_at or previous.published_at, detected_language=detected_language or "en",
+                word_count=word_count or previous.word_count, updated_at=timezone.now(),
             )
-        elif article.access_state not in {
+            article.refresh_from_db()
+        if article.access_state not in {
             CanonicalArticle.AccessState.PUBLIC_FULL,
             CanonicalArticle.AccessState.PAYWALL_PREVIEW,
             CanonicalArticle.AccessState.METADATA_ONLY,

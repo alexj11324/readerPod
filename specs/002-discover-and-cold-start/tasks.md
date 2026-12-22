@@ -211,3 +211,10 @@ The live cutover follows the production checks in [verification-plan.md](verific
 
 - [x] Preserve bylines, scan past the first thousand rows, and carry incomplete status to Django.
 - [x] Filter individual credits, keep coauthors and prior pages, and exercise corrections and retries.
+
+### FR-021 · Keep the first accepted article
+
+- [ ] D21a Exercise the real Worker paths with request counters and time travel in `infra/workers/__tests__/daily-reading.test.mjs` and serving fixtures. Prove failures against the previous implementation.
+- [ ] D21b Use the existing approval in `infra/workers/daily-reading.ts` and intake consumers before any repeated work. Preserve original evidence, pending retries, withdrawals and downstream acknowledgments.
+- [ ] D21c Serve the stored version in `infra/workers/public-reading.ts`, `serving-authority.ts`, `discover.ts`, `extract.ts` and `index.ts`. Cover missing data, inconsistent identities, withdrawals, duplicate imports and new admissions.
+- [ ] D21d Run the Worker suite, contract and historical regression checks. Verify the cross-layer behavior independently before release.

@@ -39,4 +39,4 @@ Per [ADR 0001](../../docs/adr/0001-cloudflare-django-postgresql-topology.md):
 
 - Normalize extracted HTML into an ordered JSON array of typed `ContentBlock` items (`heading`, `paragraph`, `blockquote`, `list_item`, `code`, `image`).
 - Compute `locator_id = "blk_v1_" + zero_padded_index + "_" + sha256(normalized_plain_text)[:8]`.
-- Store `content_version` (integer) on `CanonicalArticle`. If re-extraction changes blocks, increment `content_version` and preserve prior version snapshots for any user with existing highlights/notes until remapped.
+- Store `content_version` (integer) on `CanonicalArticle`. Keep the first successful edition without routine rechecks. For a reviewed administrative correction, increment the version and preserve previous snapshots and annotation anchors under the [stored article lifecycle](contracts/stored-article-lifecycle.md).

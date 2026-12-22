@@ -4,11 +4,16 @@ import os
 import re
 import sys
 import threading
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
+from datetime import datetime
+from itertools import batched, chain
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import UUID
 
 from django.conf import settings
+from django.db import transaction
 
 from apps.extraction.markdown_content import (
     CONTENT_FORMAT_JSON_V1,
@@ -26,6 +31,33 @@ _R2_ARTICLE_KEY_RE = re.compile(
 
 class TenantIsolationError(PermissionError):
     """Raised when a Zone C private asset is accessed without matching owner."""
+
+
+def is_failed_fetch(access_state: str | None, reason: str | None) -> bool:
+    """A successful publisher preview can have prose. An HTTP denial cannot."""
+    return access_state == "fetch_failed" or (
+        access_state == "paywall_preview" and reason in {"paywall_401_403", "http_401", "http_403"}
+    )
+
+
+class ArticleMetadata(NamedTuple):
+    title: str
+    authors: list[Any]
+    published_at: datetime | None
+    word_count: int
+    detected_language: str
+
+
+def effective_article_metadata(article: Any, json_ids: set[UUID] | None = None) -> ArticleMetadata:
+    """Only a failed document taints the byline and title. A failed request can retain feed metadata."""
+    if is_failed_fetch(article.access_state, article.fallback_reason) and (
+        article.r2_markdown_key or article.r2_content_key
+        or (article.pk in json_ids if json_ids is not None else article.content_json is not None)
+    ):
+        return ArticleMetadata(article.canonical_url, [], None, 0, "und")
+    return ArticleMetadata(
+        article.title, article.authors, article.published_at, article.word_count, article.detected_language
+    )
 
 
 def is_storage_read_error(exc: Exception) -> bool:
@@ -214,6 +246,14 @@ def assert_can_read_article(
         raise TenantIsolationError("Unauthorized access to Zone C private article")
 
 
+@contextmanager
+def article_deletions_on_commit() -> Iterator[ExitStack]:
+    """A failed purge must not prevent the remaining articles in this action from being attempted."""
+    pending = ExitStack()
+    yield pending
+    transaction.on_commit(pending.close)
+
+
 class ContentStore:
     """Cloudflare R2 text/Markdown/JSON content store with LOCAL_R2_DIR and in-memory fallbacks."""
 
@@ -368,29 +408,54 @@ class ContentStore:
         }
 
     def list_prefix(self, prefix: str) -> list[str]:
+        return sorted(self.iter_prefix(prefix))
+
+    def iter_prefix(self, prefix: str) -> Iterator[str]:
         if self._r2_enabled():
-            keys: list[str] = []
             client = self._client()
             paginator = client.get_paginator("list_objects_v2")
             for page in paginator.paginate(Bucket=settings.CLOUDFLARE_R2_BUCKET, Prefix=prefix):
                 for obj in page.get("Contents", []):
                     key = obj.get("Key")
                     if key:
-                        keys.append(str(key))
-            return sorted(keys)
+                        yield str(key)
+            return
         local_dir = self._local_dir()
         if local_dir is not None:
             safe = local_dir.resolve()
-            if not safe.exists():
-                return []
-            found: list[str] = []
-            for p in safe.rglob("*"):
+            folder = self._local_path(safe, prefix.rpartition("/")[0])
+            for p in folder.rglob("*"):
                 if p.is_file():
                     rel = p.relative_to(safe).as_posix()
                     if rel.startswith(prefix):
-                        found.append(rel)
-            return sorted(found)
-        return sorted(k for k in self._memory if k.startswith(prefix))
+                        yield rel
+            return
+        # Callers can delete objects as they iterate.
+        yield from [k for k in self._memory if k.startswith(prefix)]
+
+    def delete_objects(self, keys: Iterable[str]) -> int:
+        """Use bounded R2 multi-delete requests and surface per-object failures."""
+        count = 0
+        failure = None
+        for batch in batched(keys, 1000):
+            try:
+                if self._r2_enabled():
+                    response = self._client().delete_objects(
+                        Bucket=settings.CLOUDFLARE_R2_BUCKET,
+                        Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True},
+                    )
+                    if response.get("Errors"):
+                        raise OSError("R2 could not delete all private article objects.")
+                else:
+                    with ExitStack() as deletes:
+                        for key in batch:
+                            deletes.callback(self.delete_object, key)
+            except Exception as exc:
+                failure = failure or exc
+            count += len(batch)
+        if failure is not None:
+            raise failure
+        return count
 
     def delete_prefix(self, prefix: str) -> int:
         keys = self.list_prefix(prefix)
@@ -473,6 +538,11 @@ class ArticleContentRepository:
                 owner_user_id=article.owner_user_id,
                 requesting_user_id=requesting_user_id,
             )
+
+        # Catalog recovery can restore metadata without replacing a previously failed document.
+        state = getattr(article, "access_state", None)
+        if state == "metadata_only" or is_failed_fetch(state, getattr(article, "fallback_reason", None)):
+            return None
 
         use_md = self._prefer_markdown(prefer_markdown)
         md_key = getattr(article, "r2_markdown_key", "") or ""
@@ -831,35 +901,69 @@ class ArticleContentRepository:
             "r2_sidecar_key": sidecar_key,
         }
 
-    def delete_article_objects(self, article: Any) -> int:
-        """Delete all R2 content, Markdown, sidecar, transcript, and private translation objects for an article."""
-        keys_to_delete: list[str] = []
-        for attr in ("r2_content_key", "r2_markdown_key", "r2_sidecar_key"):
-            val = getattr(article, attr, None)
-            if val:
-                keys_to_delete.append(str(val))
+    def discard_unpublished_edition(self, article: Any) -> None:
+        """Compensate an interrupted private write while the writer still owns the article lock."""
+        self.store.delete_objects(
+            build_key(
+                article_id=article.pk, content_version=article.content_version,
+                visibility_zone="private", owner_user_id=article.owner_user_id,
+            )
+            for build_key in (build_r2_content_key, build_r2_markdown_key, build_r2_sidecar_key)
+        )
 
-        if hasattr(article, "transcripts"):
-            for transcript in article.transcripts.all():
-                if transcript.r2_transcript_key:
-                    keys_to_delete.append(str(transcript.r2_transcript_key))
+    @staticmethod
+    def private_article_artifacts(article: Any) -> list[str]:
+        """Capture only the owner's linked artifacts before their rows cascade."""
+        article_id, owner_id = article.pk, article.owner_user_id
+        if article.visibility_zone != "private" or not owner_id or not article_id:
+            raise TenantIsolationError("Private article deletion requires an owner and article ID.")
 
-        if hasattr(article, "translation_artifacts"):
-            for tr in article.translation_artifacts.all():
-                if tr.visibility_zone == "private":
-                    for attr in ("r2_translation_key", "r2_markdown_key", "r2_sidecar_key"):
-                        val = getattr(tr, attr, None)
-                        if val:
-                            keys_to_delete.append(str(val))
+        # Snapshot related keys before cascade. A stale pointer never authorizes deleting a sibling.
+        related = set()
+        transcripts = article.transcripts.filter(visibility_zone="private", owner_user_id=owner_id)
+        for key in transcripts.values_list("r2_transcript_key", flat=True):
+            if key.startswith(f"private/{owner_id}/{article_id}/transcript_v") and ".." not in key.split("/"):
+                related.add(key)
+        translations = article.translation_artifacts.filter(visibility_zone="private", owner_user_id=owner_id)
+        for keys in translations.values_list("r2_translation_key", "r2_markdown_key", "r2_sidecar_key"):
+            for key in keys:
+                if key.startswith(f"private/{owner_id}/translations/{article_id}/v") and ".." not in key.split("/"):
+                    related.add(key)
+        return sorted(related)
 
+    def delete_article_objects(self, article: Any, *, pending: ExitStack | None = None) -> int:
+        return self.delete_private_objects(
+            article.pk, article.owner_user_id, self.private_article_artifacts(article), pending=pending,
+        )
+
+    def delete_private_objects(
+        self, article_id: UUID, owner_id: UUID, related: list[str], *, pending: ExitStack | None = None,
+    ) -> int:
+        """Repeat a committed private purge using only the server's original identifiers."""
+        if not isinstance(owner_id, UUID) or not isinstance(article_id, UUID):
+            raise TenantIsolationError("A private purge requires verified IDs.")
+        allowed = (f"private/{owner_id}/{article_id}/transcript_v", f"private/{owner_id}/translations/{article_id}/v")
+        if any(not key.startswith(allowed) or ".." in key.split("/") for key in related):
+            raise TenantIsolationError("Private purge artifacts are outside the retired article.")
+        # An interrupted write can leave objects newer than the last committed version.
+        prefix = f"private/{owner_id}/{article_id}/v"
         deleted = 0
-        seen: set[str] = set()
-        for key in keys_to_delete:
-            if key in seen:
-                continue
-            seen.add(key)
-            self.store.delete_object(key)
-            deleted += 1
+
+        def editions() -> Iterator[str]:
+            for key in self.store.iter_prefix(prefix):
+                if key.startswith(prefix) and _R2_ARTICLE_KEY_RE.fullmatch(key):
+                    yield key
+
+        def purge() -> None:
+            nonlocal deleted
+            deleted = self.store.delete_objects(chain(editions(), related))
+            if next(editions(), None) is not None or any(self.store.head_object(key) is not None for key in related):
+                raise OSError("Private article editions remain after deletion.")
+
+        if pending is None:
+            transaction.on_commit(purge)
+        else:
+            pending.callback(purge)
         return deleted
 
 

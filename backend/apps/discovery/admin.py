@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from django.contrib import admin
+from django.http import HttpResponse
 
 from apps.discovery.models import (
     ArticleDecision,
@@ -22,10 +23,35 @@ from apps.discovery.models import (
     ProviderCallLedger,
     PublisherProfile,
 )
+from apps.discovery.publication_withdrawal import WithdrawalUnavailable, withdraw_publication
+
+
+class _PublicationAdmin(admin.ModelAdmin):
+    def save_model(self, request, obj, form, change):
+        # Use the locked, persisted identity, never an address supplied in this edit.
+        target = None
+        if change and self.withdraws(obj, form.changed_data):
+            target = self.model.objects.select_for_update().get(pk=obj.pk)
+        super().save_model(request, obj, form, change)
+        if target is not None:
+            withdraw_publication(target)
+
+    def changeform_view(self, request, *args, **kwargs):
+        try:
+            return super().changeform_view(request, *args, **kwargs)
+        except WithdrawalUnavailable:
+            # Catch outside Django Admin's transaction so a failed CAS rolls the edit back.
+            return HttpResponse(
+                "Could not confirm the publication withdrawal. Reload and retry the edit.",
+                status=503, content_type="text/plain",
+            )
 
 
 @admin.register(DiscoverySource)
-class DiscoverySourceAdmin(admin.ModelAdmin):
+class DiscoverySourceAdmin(_PublicationAdmin):
+    def withdraws(self, obj, changed):
+        return "is_withdrawn" in changed and obj.is_withdrawn
+
     list_display = (
         "name",
         "source_kind",
@@ -44,7 +70,19 @@ class DiscoverySourceAdmin(admin.ModelAdmin):
 
 
 @admin.register(CatalogItem)
-class CatalogItemAdmin(admin.ModelAdmin):
+class CatalogItemAdmin(_PublicationAdmin):
+    def withdraws(self, obj, changed):
+        return (
+            obj.content_kind == CatalogItem.ContentKind.ARTICLE
+            and "rights_state" in changed
+            and obj.rights_state in {
+                CatalogItem.RightsState.WITHDRAWN,
+                CatalogItem.RightsState.PARTIAL_PREVIEW,
+                CatalogItem.RightsState.ACCESS_RESTRICTED,
+                CatalogItem.RightsState.AUTHORIZED_PRIVATE_FULL,
+            }
+        )
+
     list_display = (
         "title",
         "source_domain",

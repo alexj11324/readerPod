@@ -98,6 +98,8 @@ export interface ResolveUrlOptions {
   context?: "discover" | "reader" | "import";
   /** Additional publisher restrictions for scheduled metadata. Never grants access. */
   allowUrl?: (url: string) => boolean;
+  /** Stop at a known stored article before following a new redirect. */
+  stopAtStoredTarget?: (url: string) => Promise<boolean>;
   /** Optional custom fetch function for deterministic tests. */
   fetchFn?: typeof fetch;
   /** Lower HTML capture ceiling for metadata-only callers; defaults to the full resolver cap. */
@@ -1004,6 +1006,10 @@ export async function resolveCanonicalUrl(
     if (options?.allowUrl && !options.allowUrl(currentUrl.toString())) {
       status = "blocked";
       fallbackReason = "publisher_restricted";
+      break;
+    }
+    if (hopIdx > 0 && await options?.stopAtStoredTarget?.(currentUrl.href)) {
+      status = "resolved";
       break;
     }
     const hopAdapter = matchUrlResolverAdapter(currentUrl);

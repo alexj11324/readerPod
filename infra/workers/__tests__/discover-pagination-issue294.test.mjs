@@ -51,7 +51,7 @@ function makeArticle(i, nowMs, options = {}) {
 }
 
 describe("Issue #294 • single pagination owner, bounded proofs, and request-scoped deduplication", () => {
-  it("coalesces 3 overlapping candidate windows in one request (40 slots -> 31 HEADs, 31 authority checks) without caching failures or cross-request auth", async () => {
+  it("handles 3 overlapping candidate windows (40 slots, 31 articles) without probing articles or caching grants across requests", async () => {
     const now = Date.now();
     const at = new Date(now).toISOString();
     const items = Array.from({ length: 31 }, (_, i) => makeArticle(i, now, { domains: 31 }));
@@ -130,53 +130,27 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
         assert.ok(clear);
         assert.equal(windowItems.filter(item => proof.eligible(item) && clear(item)).length, windowItems.length);
       }
-      assert.equal(headKeys.length, 31, "31 distinct keys must issue exactly 31 HEAD calls, never 40");
-      assert.equal(new Set(headKeys).size, 31);
-      assert.equal(verifiedIds.length, 31, "31 distinct credentials must be verified once, never 40");
-      assert.equal(new Set(verifiedIds).size, 31);
-
-      // Unknown / failed states must NEVER be cached or converted to empty success.
-      const retryCache = createDiscoverRequestProofCache();
-      const targetItem = items[25];
-      failHeadKey = readingKey(targetItem.canonical_url);
-      const failedHead = await prepareBoundedReadingFilter(env, snapshot, {
-        urls: new Set([targetItem.canonical_url]),
-        maxWindowSize: 200,
-        requestCache: retryCache,
-      });
-      assert.equal(failedHead.ready, false);
-      failHeadKey = null;
-      const recoveredHead = await prepareBoundedReadingFilter(env, snapshot, {
-        urls: new Set([targetItem.canonical_url]),
-        maxWindowSize: 200,
-        requestCache: retryCache,
-      });
-      assert.equal(recoveredHead.ready, true);
-      assert.equal(recoveredHead.eligible(targetItem), true);
-
+      assert.deepEqual(headKeys,[]);
+      assert.deepEqual(verifiedIds,[]);
+      // The publication is the only source of public membership across requests.
+      // Removal there wins even when an old body or Django overlay is available.
+      failHeadKey = readingKey(items[12].canonical_url);
       failVerify = true;
-      const failedAuth = await wholeWindowAuthority(env, snapshot, [targetItem], retryCache);
-      assert.equal(failedAuth, null, "authority outage must fail closed, never empty success");
-      failVerify = false;
-      const recoveredAuth = await wholeWindowAuthority(env, snapshot, [targetItem], retryCache);
-      assert.ok(recoveredAuth && recoveredAuth(targetItem));
-
-      // Request 2 (new HTTP request): revocation and R2 body deletion take effect immediately.
       grant.rows = grant.rows.filter(r => r.id !== items[10].id);
       deletedKeys.add(readingKey(items[11].canonical_url));
+      const updated = { ...snapshot, items:items.filter(i => i !== items[10]) };
       const nextRequestCache = createDiscoverRequestProofCache();
-      const freshProof = await prepareBoundedReadingFilter(env, snapshot, {
-        urls: new Set([items[10].canonical_url, items[11].canonical_url, items[12].canonical_url]),
-        maxWindowSize: 200,
-        requestCache: nextRequestCache,
+      const freshProof = await prepareBoundedReadingFilter(env, updated, {
+        urls:new Set([items[10].canonical_url,items[11].canonical_url,items[12].canonical_url]),
+        maxWindowSize:200, requestCache:nextRequestCache,
       });
-      assert.equal(freshProof.ready, true);
-      assert.equal(freshProof.eligible(items[11]), false, "deleted R2 body must fail immediately on next request");
-      assert.equal(freshProof.eligible(items[10]), true);
-      const freshAuth = await wholeWindowAuthority(env, snapshot, [items[10], items[12]], nextRequestCache);
-      assert.ok(freshAuth);
-      assert.equal(freshAuth(items[10]), false, "revoked credential must not survive across HTTP requests");
-      assert.equal(freshAuth(items[12]), true);
+      assert.equal(freshProof.ready,true);
+      assert.equal(freshProof.eligible(items[11]),true,"body availability is inspected only on actual open");
+      assert.equal(freshProof.eligible(items[10]),false);
+      const freshAuth = await wholeWindowAuthority(env,updated,[items[10],items[12]],nextRequestCache);
+      assert.ok(freshAuth && !freshAuth(items[10]) && freshAuth(items[12]));
+      assert.deepEqual(headKeys,[]);
+      assert.deepEqual(verifiedIds,[]);
     } finally {
       globalThis.fetch = realFetch;
     }
@@ -243,9 +217,8 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
       const cards = body.sections.flatMap(s => s.cards);
       assert.ok(cards.length >= 24);
       assert.equal(listCalls, 0, "Home refresh must perform zero R2 LIST scans");
-      assert.equal(headKeys.length, new Set(headKeys).size, "No R2 HEAD key may be checked twice in one request");
-      assert.ok(headKeys.length <= 60, "HEAD count must stay bounded to the rendered Home window");
-      assert.equal(verifiedIds.length, new Set(verifiedIds).size, "No visible article may be verified twice in one request");
+      assert.deepEqual(headKeys,[]);
+      assert.deepEqual(verifiedIds,[]);
     } finally {
       globalThis.fetch = realFetch;
       resetDiscoverCacheForTests();
@@ -362,9 +335,10 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
 
     let listCalls = 0;
     let headCalls = 0;
-    let failVerifyOnce = true;
+    let reads = 0;
     const bucket = {
       async get(key) {
+        if (key === PUBLISHED_READING_KEY && ++reads === 7) throw Error("publication temporarily unavailable");
         return key === PUBLISHED_READING_KEY
           ? { key, uploaded: new Date(now), json: async () => snapshot }
           : null;
@@ -387,10 +361,6 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
     globalThis.fetch = async (url, init) => {
       if (String(url).endsWith("/v1/discover/catalog/reading-candidates")) {
         verifyCount++;
-        if (verifyCount === 7 && failVerifyOnce) {
-          failVerifyOnce = false;
-          return new Response(null, { status: 503 });
-        }
       }
       return grant.verify(url, init);
     };
@@ -445,7 +415,8 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
       assert.equal(recovered503, true, "same-cursor recovery after 503 must succeed");
       assert.equal(seen.size, 500, "all 500 items must be served with zero skips");
       assert.equal(listCalls, 0, "zero R2 LIST calls across the entire traversal");
-      assert.equal(headCalls, 520, "bounded HEAD per page (500 + 20 on retried page)");
+      assert.equal(headCalls,0,"no article HEADs on any page or replay");
+      assert.equal(verifyCount,0);
     } finally {
       globalThis.fetch = realFetch;
       Date.now = realNow;
@@ -453,7 +424,7 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
     }
   });
 
-  it("uses bounded R2 HEAD (zero LIST) in sectionProjectionFilter for signed for_you pages", async () => {
+  it("uses the stored publication without article HEADs or LISTs for signed for_you pages", async () => {
     resetDiscoverCacheForTests();
     const now = Date.now();
     const at = new Date(now).toISOString();
@@ -513,7 +484,8 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
       const body = await response.json();
       assert.equal(body.cards.length, 10);
       assert.equal(listCalls, 0);
-      assert.equal(headKeys.length, 10, "only the 10 offered cards should be HEADed, never all 120");
+      assert.deepEqual(headKeys,[]);
+      assert.deepEqual(grant.calls,[]);
     } finally {
       globalThis.fetch = realFetch;
       setClerkJwtVerifierForTests(null);
@@ -523,7 +495,7 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
   });
 });
 
-it("arbitrary window overlap reuses each successful check only inside that request", async t => {
+it("arbitrary window overlap uses the published membership without per-article checks", async t => {
   const now = Date.now();
   const at = new Date(now).toISOString();
   const items = Array.from({ length: 37 }, (_, i) => makeArticle(i, now, { domains: 37 }));
@@ -559,10 +531,9 @@ it("arbitrary window overlap reuses each successful check only inside that reque
       const allowed = await wholeWindowAuthority(env, snapshot, page, requestCache);
       assert.ok(proof.ready && allowed && page.every(row => proof.eligible(row) && allowed(row)));
       for (const url of urls) distinct.add(readingKey(url));
-      assert.equal(heads.length, distinct.size);
-      assert.equal(verified.length, distinct.size);
+      assert.equal(heads.length,0);
+      assert.equal(verified.length,0);
     }
-    assert.deepEqual(new Set(heads), distinct);
-    assert.equal(new Set(verified).size, distinct.size);
+    assert.equal(distinct.size, stride <= 13 ? items.length : stride === 16 ? 31 : 13);
   }
 });

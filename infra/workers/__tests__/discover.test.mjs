@@ -3358,9 +3358,11 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     snapshot.run_completed_at = snapshot.generated_at;
     const grant = servingFixture(snapshot.items);
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snapshot));
-    if (mode === "exception" || mode === "timeout") {
-      // Simulate an unhandled Worker exception to verify terminal exception observation
-      // (R2 read failures are now caught and degraded gracefully without uncaught 500s).
+    if (mode === "failed-proof" || mode === "proof-timeout") {
+      const get = bucket.get.bind(bucket);
+      bucket.get = async key => key !== PUBLISHED_READING_KEY ? get(key) : {
+        key, json:async () => { throw new DOMException("PRIVATE-FIXTURE-publication", mode === "proof-timeout" ? "TimeoutError" : "NetworkError"); },
+      };
     }
     const objects = snapshot.items.map(row => ({
       key: readingKey(row.canonical_url), uploaded: new Date(Date.now() - 60_000),
@@ -3543,15 +3545,15 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     }
   });
 
-  it("does not turn a partial, broken or cyclic proof listing into an empty edition", async () => {
+  it("ignores interrupted, malformed, missing and old body metadata while displaying a valid edition", async () => {
     for (const mode of ["ordinary-missing", "ordinary-interrupted", "ordinary-cycle"]) {
       const result = await call(mode);
-      assert.equal(result.outcome, 503, mode);
-      assert.deepEqual(result.body, { code: "discover_selection_unavailable" });
+      assert.equal(result.outcome,200,mode);
+      assert.equal(result.body.sections.flatMap(s => s.cards).length,11);
     }
     const expired = await call("ordinary-expired");
     assert.equal(expired.outcome, 200);
-    assert.equal(expired.body.sections.flatMap(s => s.cards).length, 0);
+    assert.equal(expired.body.sections.flatMap(s => s.cards).length, 11);
     const retry = await call("ordinary");
     assert.equal(retry.outcome, 200);
     assert.equal(retry.body.sections.flatMap(s => s.cards).length, 11);
@@ -3842,7 +3844,7 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
   });
 
   it("never converts unavailable publication proof to empty, stale cursor or a successful advancement", async () => {
-    const { PUBLISHED_READING_KEY, readingKey } = await import("../public-reading.ts");
+    const { PUBLISHED_READING_KEY } = await import("../public-reading.ts");
     const snap = buildVariedSnapshot(32);
     snap.automated = true;
     // Make one exact nominated article genuinely eligible for a keyed proof read.
@@ -3850,6 +3852,11 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
     const headCalls = [];
     const bucket = makeMemoryR2Bucket();
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
+    const get = bucket.get.bind(bucket);
+    bucket.get = async key => {
+      if (key === PUBLISHED_READING_KEY) throw new Error("synthetic publication outage");
+      return get(key);
+    };
     bucket.list = async () => { throw new Error("synthetic"); };
     bucket.head = async key => {
       headCalls.push(key);
@@ -3866,9 +3873,7 @@ describe("D-A15 • private completion stays effective beyond Home and Top Picks
         const response = await worker.fetch(new Request("https://api.readerpod.app/v1/discover/" + path, signed),
           {CONTENT_BUCKET:bucket, DISCOVER_AUTOMATIC_READING:"true",DISCOVER_PUBLIC_READING:"true"}, {waitUntil(){}});
         assert.equal(response.status, 503, path);
-        if (path.startsWith("related") || path === "sections/for_you" || path.includes("cursor=")) {
-          assert.deepEqual(headCalls, [readingKey(snap.items[0].canonical_url)], path);
-        }
+        assert.deepEqual(headCalls,[],path);
         assert.equal(response.headers.get("Cache-Control"), "private, no-store");
         assert.equal(response.headers.has(policy), false);
         const error = await response.json();
@@ -4394,7 +4399,7 @@ describe("D-A02 • review is not a user-specific threshold", () => {
     assert.equal(result.distinct,0);
   });
 
-  it("honors a successful empty related result even in automatic mode; stale proof and refusal never fill a gap", async () => {
+  it("honors a successful empty related result and refusal while preserving old approved articles", async () => {
     const snapshot = reviewCases(4);
     snapshot.automated = true;
     const flags = { DISCOVER_AUTOMATIC_READING: "true", DISCOVER_PUBLIC_READING: "true" };
@@ -4409,9 +4414,9 @@ describe("D-A02 • review is not a user-specific threshold", () => {
     assert.equal(outage.status, 503);
     assert.equal(outage.visible, 0);
     const confirmed = await reviewResult(snapshot, true, path, flags, () => privateSelectionFixture({cards:snapshot.items}));
-    // First URL hidden, second proof expired, last pending, 2 eligible.
+    // The first URL is hidden and the last is pending. An old accepted body stays eligible.
     assert.equal(confirmed.status, 200);
-    assert.equal(confirmed.visible, 2);
+    assert.equal(confirmed.visible, 3);
     assert.equal(confirmed.pending, false);
     assert.equal(confirmed.first, false);
   });
@@ -4515,7 +4520,7 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       globalThis.fetch = grant.verify;
       const shelf = await editorialOnly(new Request(url + "sections/top_picks?limit=4"), env, {waitUntil(){}});
       assert.equal(shelf.status, 200);
-      assert.equal(lists, 0, "sections/top_picks must use bounded HEAD, not R2 LIST");
+      assert.equal(lists, 0, "sections/top_picks must not scan body storage");
       const card = (await shelf.json()).cards[0];
       assert.equal(card.canonical_url, article.canonical_url);
       bucket.head = async () => { throw Error("HEAD is not full body proof"); };
@@ -4562,14 +4567,13 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       await publish();
       assert.equal((await post(sample)).status,409);
       assert.equal(receipts,2);
-      for (const run_completed_at of ["", new Date(Date.now() - READING_TTL).toISOString(),
-        new Date(Date.now() + 100000).toISOString()]) {
+      for (const run_completed_at of ["", new Date(Date.now() + 100000).toISOString()]) {
         await bucket.put(PUBLISHED_READING_KEY, JSON.stringify({...snap, run_completed_at, items:[article]}));
         assert.equal((await post(sample)).status,409);
       }
       assert.equal(receipts,2);
       await publish(article);
-      for (access of ["deleted","wrong","expired","future","offline","alias","preview","personal",
+      for (access of ["deleted","wrong","future","offline","alias","preview","personal",
         "teaser","empty","few","malformed","oversized"]) {
         assert.equal((await post(sample)).status,["offline","malformed"].includes(access) ? 503 : 409);
       }
@@ -4579,6 +4583,12 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
         assert.equal((await post(sample)).status,mode === "refused" ? 409 : 503);
       }
       assert.equal(requests.length,8);
+      mode = "positive";
+      access = "expired";
+      await bucket.put(PUBLISHED_READING_KEY, JSON.stringify({...snap, run_completed_at:new Date(Date.now()-READING_TTL).toISOString(), items:[article]}));
+      assert.equal((await post(sample)).status,202);
+      assert.equal(requests.length,9);
+      assert.deepEqual(grant.calls,[]);
       assert.equal(lists,listStart);
       mode = "positive";
       const session_id = "71ea0eb4-5129-41c0-a5b3-e2904c3501e4";

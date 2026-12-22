@@ -406,7 +406,7 @@ describe("P0 Markdown-First Content Migration (markdown_v1 conformance, extracti
       const path = new URL(req.url).pathname;
       if (path === "/v1/library/imports/existing-readable") {
         assert.equal(req.headers.get("X-ReaderPod-Import-Replay"), "1");
-        return new Response(null, { status: 404 });
+        return Response.json({ code: "not_found" }, { status: 404, headers: { "X-ReaderPod-Import-Lookup": "miss" } });
       }
       assert.equal(path, "/v1/library/imports");
       capturedImports.push(JSON.parse(await req.text()));

@@ -63,7 +63,7 @@ User (1) ──── (0..1) UserDiscoveryPreference (personalization_enabled)
 | Field | Type | Constraints | Notes |
 | :--- | :--- | :--- | :--- |
 | `id` | `UUID` | PK | |
-| `article_id` | `UUID` | UNIQUE, FK -> `CanonicalArticle` | MUST reference `visibility_zone = 'public'` AND `access_state = 'public_full'` |
+| `article_id` | `UUID` | UNIQUE, FK -> `CanonicalArticle` | References a public article. Metadata and preview rows do not grant full-text access. |
 | `source_id` | `UUID` | NULL, FK -> `DiscoverySource` | Primary originating source |
 | `canonical_url` | `TEXT` | NOT NULL | Mirrored for fast projection |
 | `url_hash` | `CHAR(64)` | UNIQUE, NOT NULL | SHA-256 of `canonical_url` for Zone A dedup |
@@ -79,12 +79,12 @@ User (1) ──── (0..1) UserDiscoveryPreference (personalization_enabled)
 | `published_at` | `TIMESTAMPTZ` | NOT NULL, INDEX | Used for freshness decay |
 | `quality_score` | `FLOAT` | `0.0`..`1.0`, INDEX | Extraction completeness & editorial quality gate |
 | `is_timeless_classic` | `BOOLEAN` | Default `false`, INDEX | Eligible for `Timeless Classics` carousel |
-| `is_dead_link` | `BOOLEAN` | Default `false`, INDEX | Set `true` by dead-link probe on 404/410/paywall conversion |
+| `is_dead_link` | `BOOLEAN` | Default `false`, INDEX | Admin or intake hold. No probing after article admission. |
 | `is_suppressed` | `BOOLEAN` | Default `false`, INDEX | Manual Django Admin suppression switch |
-| `last_checked_at` | `TIMESTAMPTZ` | NULL | Last dead-link verification timestamp |
+| `last_checked_at` | `TIMESTAMPTZ` | NULL | Historical observation only. Never schedules a check. |
 | `created_at` / `updated_at` | `TIMESTAMPTZ` | NOT NULL | |
 
-**Zone A Integrity Invariant**: A database check / application guard enforces that `DiscoveryCatalogItem` can ONLY be created for `CanonicalArticle` rows where `visibility_zone = 'public'` and `access_state = 'public_full'`. If an article is later reclassified as `paywall_preview` or `fetch_failed`, `is_dead_link` / `is_suppressed` is immediately flipped to `true`.
+**Zone A integrity.** Catalog metadata can reference a public `CanonicalArticle` with `public_full`, `metadata_only` or `paywall_preview` access. A preview never authorizes full-text publication. First admission requires independent public evidence. A subsequent feed failure does not change an admitted article's status.
 
 ### `EditorialPick` (PostgreSQL: `discovery_editorial_pick` — Zone A, Django Admin Managed)
 | Field | Type | Constraints | Notes |
@@ -307,7 +307,7 @@ The public catalog retains the classifier version, timestamp, normalized evidenc
 
 ### FR-020 · Cycle state
 
-A UTC day identifies one daily cycle. Durable selection holds bounded public catalog records, independent source identity, acquisition lane and continuation. URL digests join free and recovery outcomes to the shared reservation ledger. An approved reading projection stores public metadata only. Article Markdown stays in the existing expiring public cache. Catalog history is read under Worker authentication and never changes ownership of existing records. No schema migration.
+A UTC day identifies one daily cycle. Durable selection holds bounded public catalog records, independent source identity, acquisition lane and continuation. URL digests join free and recovery outcomes to the shared reservation ledger. An approved reading projection stores public metadata only. First publication binds the existing public body to the approved article without an expiry. Catalog history is read under Worker authentication and never changes ownership of existing records. No schema migration.
 
 For author arrivals use existing source, identity, author article and catalog relationships. Append validated new metadata through the existing registry. The private R2 daily feed plan, per-feed receipt and reusable validators are independent of the serving projection.
 
@@ -329,6 +329,10 @@ Keep the existing title, summary, source, Jev version, answers and evidence hash
 
 D15. The optional internal feed_trailing_slash hint records the publisher’s own HTTPS permalink representation. Missing means use the canonical URL as before. Never persist arbitrary request targets, raw tracking strings or URL aliases in a public card or a charge receipt. No change to PostgreSQL, IDs or URL hashes.
 
+### FR-021 · Durable publication
+
+The official `discover/publication/v1/current.json` owns accepted articles and their original evidence. An optional `withdrawn_article_digests` array records explicit withdrawals using lowercase SHA-256 digests of the exact canonical URLs. Preserve it even if the final article is withdrawn. See [catalog admission and withdrawal](contracts/discovery-catalog-admission.md). No source or article status poll or database migration is required.
+
 ## Joined reading lifecycle
 
-A selection is not an eligibility catalog. The held reviewer requires durable intake and sweep cursors, atomic receipts, stable work identity, current-policy identity and an expiring decision. Personal exclusions are a private intersection. A null UserSignal.published_body_verified cannot establish that a metadata-only article was readable. Verified visits are in Spec 006, not an analytics timestamp.
+A selection is not an eligibility catalog. Before admission, the held reviewer requires durable intake and sweep cursors, atomic receipts, stable work identity, current-policy identity and an expiring decision. Personal exclusions are a private intersection. A null UserSignal.published_body_verified cannot establish that a metadata-only article was readable. Verified visits are in Spec 006, not an analytics timestamp.

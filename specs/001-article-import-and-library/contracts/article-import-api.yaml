@@ -20,6 +20,10 @@ paths:
     post:
       operationId: importContentUrl
       summary: Import a web, X, WeChat, YouTube, or Podcast URL into the user's Queue
+      description: >
+        Reuse the first successful edition within its authorized scope without
+        checking the origin again. Only an explicit administrative correction
+        or withdrawal can change it. See stored-article-lifecycle.md.
       parameters:
         - name: Idempotency-Key
           in: header
@@ -308,6 +312,9 @@ paths:
     delete:
       operationId: deleteLibraryItem
       summary: Permanently remove a library item (and user-owned Zone C artifacts if unreferenced)
+      description: >
+        Replaying a committed private deletion can finish interrupted object
+        cleanup for that owner and retired article only.
       parameters:
         - name: item_id
           in: path
@@ -462,6 +469,9 @@ paths:
     post:
       operationId: processInternalImportJob
       summary: Process one queued extraction ImportJob idempotently for Cloudflare import-job queue redelivery
+      description: >
+        A duplicate delivery reuses the saved body and never schedules a
+        publisher status check for a successful edition.
       security:
         - workerSecret: []
       responses:
