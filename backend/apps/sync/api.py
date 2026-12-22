@@ -54,7 +54,7 @@ SnapshotEntityTypeLiteral = Literal[
     "recent_read",
 ]
 OperationLiteral = Literal["upsert", "delete"]
-PlatformLiteral = Literal["ios", "ipados"]
+PlatformLiteral = Literal["ios", "ipados", "web"]
 
 
 class ErrorResponseSchema(Schema):

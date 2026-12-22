@@ -6,6 +6,8 @@ const SERVICE_WRITES = new Set([
   "/v1/authors/upsert", "/v1/publishers/upsert",
 ]);
 const ERASURE_RECEIPT = /^\/v1\/sync\/account\/erasure-requests\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const EXTENSION_HIGHLIGHT_ITEM = /^\/v1\/extended\/extensions\/highlights\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+const EXTENSION_LIBRARY_ITEM = /^\/v1\/extended\/extensions\/items\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
 export const OWNER_SESSION_PATH = "/v1/internal/accounts/product-session";
 export const OWNER_SESSION_CAPABILITY = "readerpod-existing-owner-v1";
@@ -189,16 +191,53 @@ export function isDirectDjangoProxyRoute(method: string, path: string): boolean 
   return normalized.startsWith("/v1/");
 }
 
+export function isExtensionApiPath(path: string): boolean {
+  const normalized = normalizeProductPath(path);
+  return normalized === "/v1/extended/extensions" || normalized.startsWith("/v1/extended/extensions/");
+}
+
+export function isExtensionBearerRoute(method: string, path: string): boolean {
+  const upper = method.toUpperCase();
+  const normalized = normalizeProductPath(path);
+  if (
+    upper === "POST" &&
+    (normalized === "/v1/extended/extensions/imports" ||
+      normalized === "/v1/extended/extensions/oauth/token" ||
+      normalized === "/v1/extended/extensions/oauth/revoke" ||
+      normalized === "/v1/extended/extensions/highlights")
+  ) {
+    return true;
+  }
+  if (
+    upper === "GET" &&
+    (normalized === "/v1/extended/extensions/me" ||
+      normalized === "/v1/extended/extensions/lookup" ||
+      normalized === "/v1/extended/extensions/highlights")
+  ) {
+    return true;
+  }
+  if ((upper === "PATCH" || upper === "DELETE") && EXTENSION_HIGHLIGHT_ITEM.test(normalized)) {
+    return true;
+  }
+  if (upper === "PATCH" && EXTENSION_LIBRARY_ITEM.test(normalized)) {
+    return true;
+  }
+  return false;
+}
+
 export function isSignedProductRoute(method: string, path: string): boolean {
+  const upper = method.toUpperCase();
+  if (upper === "OPTIONS") return false;
   const normalized = normalizeProductPath(path);
   if (normalized !== "/v1" && !normalized.startsWith("/v1/")) return false;
   if (PRIVATE_SERVICE_PREFIXES.some(prefix => normalized.startsWith(prefix))) return false;
-  if ((method === "GET" || method === "HEAD") &&
+  if (isExtensionBearerRoute(upper, normalized)) return false;
+  if ((upper === "GET" || upper === "HEAD") &&
       (normalized === "/v1/health" || normalized === "/v1/health/deep")) return false;
-  if (method === "GET" && (normalized === "/v1/integrations/gmail/callback" ||
+  if (upper === "GET" && (normalized === "/v1/integrations/gmail/callback" ||
       normalized === "/v1/authors/cold-start/catalog-candidates" || normalized === "/v1/authors/cold-start/run" ||
       ERASURE_RECEIPT.test(normalized))) return false;
-  return !(method === "POST" && SERVICE_WRITES.has(normalized));
+  return !(upper === "POST" && SERVICE_WRITES.has(normalized));
 }
 
 export function isRetiredCatalogRefresh(path: string, url: URL): boolean {

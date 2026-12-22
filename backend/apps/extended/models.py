@@ -90,6 +90,37 @@ class BrowserExtensionToken(models.Model):
         db_table = "accounts_browser_extension_token"
 
 
+class ExtensionOAuthCode(models.Model):
+    """Single-use short-lived OAuth 2.0 + PKCE (S256) authorization code (Zone B)."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        UserProfile, on_delete=models.CASCADE, related_name="extension_oauth_codes"
+    )
+    code_hash = models.CharField(max_length=64, unique=True)
+    client_id = models.CharField(max_length=64)
+    browser = models.CharField(
+        max_length=16,
+        choices=BrowserExtensionToken.Browser.choices,
+        default=BrowserExtensionToken.Browser.CHROME,
+    )
+    label = models.CharField(max_length=128, blank=True, default="ReaderPod Browser Extension")
+    scopes = models.JSONField(default=list)
+    code_challenge = models.CharField(max_length=128)
+    code_challenge_method = models.CharField(max_length=16, default="S256")
+    redirect_uri = models.CharField(max_length=512)
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        app_label = "extended"
+        db_table = "accounts_extension_oauth_code"
+        indexes: ClassVar[list[models.Index]] = [
+            models.Index(fields=["user", "created_at"], name="idx_ext_oauth_user_created"),
+        ]
+
+
 class ExtendedDocument(models.Model):
     """DRM-free PDF or EPUB document asset with TOC & CFI<->locator_id bridge (Zone C)."""
 

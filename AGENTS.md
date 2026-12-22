@@ -4,7 +4,7 @@ Define success and what must stay intact. Choose how to verify and deliver it wi
 
 ## 1. Product boundaries
 
-- ReaderPod is a personal reading and knowledge library for iPhone and iPad. Use one native Swift project with adaptive SwiftUI layouts. macOS is post-MVP. Other reader clients and cross-platform frameworks are out of scope.
+- ReaderPod is a personal reading and knowledge library anchored by one native Swift project with adaptive SwiftUI layouts for iPhone and iPad, complemented by the first-party **ReaderPod Web App** (`web/`, Cloudflare Workers Static Assets on `app.getreaderpod.app`) and the **Chromium MV3 extension** (`extensions/readerpod-chromium/`, pure OAuth 2.0 PKCE import + non-intrusive open-web `CSS.highlights` highlighting). macOS, Safari/Firefox extensions, Android/Windows/Linux native clients, and cross-platform mobile frameworks (Flutter, React Native, KMP, iOS WebView shells) are out of scope.
 - Keep four tabs in order. **Discover** uses editorial carousels, **Feeds** and **Queue** use vertical lists for subscriptions and saved items, and **Search** spans the catalog and library. Notebook and Archive remain secondary. Preserve the wire states `inbox` (Feeds), `queue` and `archive`.
 - Translation, original and translated audio, annotations and **Folio** belong in the reader. Name it `Folio` in copy, files, symbols and prompts. Support `en` → `zh-Hans` with language-independent contracts. Preserve offline reading, native DRM-free PDFs and article-first delivery. EPUB is P1.
 - Isolate public metadata (Zone A), private libraries (B) and authorized content (C) by user across storage, caches and APIs. Never bypass paywalls, share credentials or expose private data in discovery.

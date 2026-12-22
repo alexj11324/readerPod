@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime
 from typing import Annotated, Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from django.db import transaction
 from django.utils import timezone
@@ -37,6 +37,9 @@ router = Router(tags=["reader-audio"])
 AnnotationKindLiteral = Literal["highlight", "note", "bookmark"]
 HighlightColorLiteral = Literal["yellow", "blue", "green", "pink", "purple"]
 ViewModeLiteral = Literal["original", "translated", "bilingual"]
+HighlightTrackLiteral = Literal["original", "translation", "translated"]
+PresentationStyleLiteral = Literal["highlight", "underline"]
+SourceContextLiteral = Literal["reader", "web"]
 AudioModeLiteral = Literal["original", "translated"]
 VisibilityZoneLiteral = Literal["public", "private"]
 AudioTrackStatusLiteral = Literal["queued", "synthesizing", "partial", "ready", "failed", "cancelled"]
@@ -51,23 +54,30 @@ class ErrorResponseSchema(Schema):
 
 
 class AnnotationCreateRequestSchema(Schema):
-    id: UUID
-    kind: AnnotationKindLiteral
-    content_version: int = Field(ge=1)
-    start_locator_id: str
-    end_locator_id: str
-    start_offset: int = Field(ge=0)
-    end_offset: int = Field(ge=0)
+    id: UUID = Field(default_factory=uuid4)
+    kind: AnnotationKindLiteral = "highlight"
+    content_version: int = Field(default=1, ge=1)
+    start_locator_id: str = ""
+    end_locator_id: str = ""
+    start_offset: int = Field(default=0, ge=0)
+    end_offset: int = Field(default=0, ge=0)
     quoted_text: str = Field(default="", max_length=8000)
+    prefix_context: str = Field(default="", max_length=128)
+    suffix_context: str = Field(default="", max_length=128)
     note_body: str = Field(default="", max_length=16000)
     color: HighlightColorLiteral = "yellow"
-    view_language: str
+    view_language: str = "en"
     view_mode: ViewModeLiteral = "original"
+    track: HighlightTrackLiteral = "original"
+    presentation_style: PresentationStyleLiteral = "highlight"
+    source_context: SourceContextLiteral = "reader"
+    web_selector: dict[str, Any] | None = None
 
 
 class AnnotationUpdateRequestSchema(Schema):
     note_body: str | None = Field(default=None, max_length=16000)
     color: HighlightColorLiteral | None = None
+    presentation_style: PresentationStyleLiteral | None = None
 
 
 class AnnotationSchema(Schema):
@@ -81,10 +91,16 @@ class AnnotationSchema(Schema):
     start_offset: int
     end_offset: int
     quoted_text: str
+    prefix_context: str = ""
+    suffix_context: str = ""
     note_body: str
     color: HighlightColorLiteral
     view_language: str
     view_mode: ViewModeLiteral
+    track: HighlightTrackLiteral = "original"
+    presentation_style: PresentationStyleLiteral = "highlight"
+    source_context: SourceContextLiteral = "reader"
+    web_selector: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
 
@@ -96,6 +112,8 @@ class AnnotationListResponseSchema(Schema):
 class NotebookEntrySchema(Schema):
     annotation: AnnotationSchema
     article_title: str
+    article_url: str = ""
+    article_domain: str = ""
     source_domain: str
     tags: list[str] = Field(default_factory=list)
 
@@ -261,10 +279,16 @@ def _serialize_annotation(h: Highlight) -> AnnotationSchema:
         start_offset=h.start_offset,
         end_offset=h.end_offset,
         quoted_text=h.quoted_text or "",
+        prefix_context=h.prefix_context or "",
+        suffix_context=h.suffix_context or "",
         note_body=h.note_body or "",
         color=h.color,  # type: ignore[arg-type]
         view_language=h.view_language,
         view_mode=h.view_mode,  # type: ignore[arg-type]
+        track=h.track or "original",  # type: ignore[arg-type]
+        presentation_style=h.presentation_style or "highlight",  # type: ignore[arg-type]
+        source_context=h.source_context or "reader",  # type: ignore[arg-type]
+        web_selector=dict(h.web_selector_json or {}),
         created_at=h.created_at,
         updated_at=h.updated_at,
     )
@@ -383,10 +407,16 @@ def create_item_annotation(
             start_offset=payload.start_offset,
             end_offset=payload.end_offset,
             quoted_text=payload.quoted_text,
+            prefix_context=payload.prefix_context,
+            suffix_context=payload.suffix_context,
             note_body=payload.note_body,
             color=payload.color,
             view_language=payload.view_language,
             view_mode=payload.view_mode,
+            track=payload.track,
+            presentation_style=payload.presentation_style,
+            source_context=payload.source_context,
+            web_selector=payload.web_selector,
             idempotency_key=idem_key,
         )
     except AudioValidationError as exc:
@@ -416,6 +446,7 @@ def update_item_annotation(
             annotation_id=annotation_id,
             note_body=payload.note_body,
             color=payload.color,
+            presentation_style=payload.presentation_style,
         )
     except AudioNotFoundError as exc:
         return Status(404, ErrorResponseSchema(code="not_found", message=str(exc)))
@@ -461,6 +492,8 @@ def list_notebook_annotations(
         NotebookEntrySchema(
             annotation=_serialize_annotation(h),
             article_title=h.article.title,
+            article_url=h.article.canonical_url,
+            article_domain=h.article.source_domain,
             source_domain=h.article.source_domain,
             tags=list(h.library_item.tags or []),
         )

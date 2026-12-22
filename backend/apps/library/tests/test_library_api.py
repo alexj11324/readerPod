@@ -859,8 +859,15 @@ def test_private_delete_replay_finishes_only_the_original_owners_interrupted_pur
         assert "_retired_private_artifacts" not in retried.content.decode()
         assert "private/" not in retried.content.decode()
     delta = auth_client.get("/v1/sync/pull", {"cursor": 0, "device_id": "other-device"}, **_headers("tok-alice"))
-    assert delta.status_code == 200 and len(delta.json()["changes"]) == 1
-    assert delta.json()["changes"][0]["payload"]["article_id"] == str(old.pk)
+    assert delta.status_code == 200
+    changes = delta.json()["changes"]
+    delete_changes = [c for c in changes if c["operation"] == "delete"]
+    assert len(delete_changes) == 1
+    assert delete_changes[0]["payload"]["article_id"] == str(old.pk)
+    assert [c["payload"]["article_id"] for c in changes if c["operation"] == "upsert"] == [
+        str(old.pk),
+        str(fresh.article_id),
+    ]
     assert "_retired_private_artifacts" not in delta.content.decode() and "private/" not in delta.content.decode()
     assert content_store.get_text(fresh.article.r2_markdown_key) == "Body of new-same-url."
     assert content_store.get_text(unowned.article.r2_markdown_key) == "Body of independent-same-url."

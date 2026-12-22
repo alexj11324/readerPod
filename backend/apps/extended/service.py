@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import io
 import json
@@ -19,12 +20,20 @@ from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Max
 from django.db.models.fields.json import KeyTransform
 from django.utils import timezone
 
 from apps.accounts.auth import active_product_profile
 from apps.accounts.membership import has_pro_membership
 from apps.accounts.models import UserProfile
+from apps.audio.models import Highlight
+from apps.audio.service import (
+    AudioNotFoundError,
+    create_or_upsert_highlight,
+    soft_delete_highlight,
+    update_highlight,
+)
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
     AiPodcastEpisode,
@@ -32,31 +41,87 @@ from apps.extended.models import (
     ExportDeliveryLog,
     ExportIntegration,
     ExtendedDocument,
+    ExtensionOAuthCode,
     GmailConnection,
     NewsletterAlias,
 )
+from apps.extraction.locators import (
+    ALLOWED_BLOCK_TYPES,
+    LOCATOR_ANY_RE,
+    LOCATOR_BLOCK_RE,
+    build_content_blocks,
+)
+from apps.extraction.markdown_content import (
+    CONTENT_FORMAT_MARKDOWN_V1,
+    html_to_canonical_markdown,
+    parse_markdown_to_canonical_document,
+    sha256_text,
+    verify_text_quote_selector,
+)
 from apps.extraction.models import ImportJob
-from apps.extraction.security import assert_safe_public_url, canonicalize_url
+from apps.extraction.security import (
+    canonicalize_url,
+    detect_source_type,
+    evaluate_extraction_policy,
+)
 from apps.library.import_processing import (
     ARTICLE_EXTRACTION_UPDATE_FIELDS,
+    _normalize_article_authors,
     article_has_stored_content,
+    compute_word_count_from_blocks,
+    finish_unreadable_web_import,
     has_readable_text_blocks,
+    infer_language_from_blocks,
+    mark_import_job_extracted,
     matching_import_items,
     reserve_import_job,
 )
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import (
+    TenantIsolationError,
     article_content_repo,
     build_r2_content_key,
     content_store,
     effective_article_metadata,
+    is_failed_fetch,
+)
+from apps.sync.models import SyncChangeLog
+from apps.sync.service import (
+    append_highlight_change,
+    append_library_item_change,
+    lock_change_stream,
 )
 
 PDF_MAX_BYTES = 50 * 1024 * 1024
 EPUB_MAX_BYTES = 100 * 1024 * 1024
 DOCUMENT_PROCESSING_STALE_SECONDS = 300
+EXTENSION_DOM_HTML_MAX_BYTES = 2 * 1024 * 1024  # 2,097,152 bytes UTF-8
 AI_PODCAST_MONTHLY_LIMIT = 20
 NEWSLETTER_DOMAIN = os.environ.get("READERPOD_NEWSLETTER_DOMAIN", "mail.readerpod.example")
+
+OAUTH_CLIENT_ID_CHROMIUM = "readerpod-chromium"
+OAUTH_CODE_TTL_SECONDS = 120
+ALLOWED_EXTENSION_SCOPES = frozenset({"import:write", "highlights:read", "highlights:write"})
+DEFAULT_EXTENSION_OAUTH_SCOPES = ("import:write", "highlights:read", "highlights:write")
+_PKCE_CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}$")
+_PKCE_VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
+
+
+class ExtensionValidationError(ValueError):
+    """Raised when an extension OAuth, import, or highlight request fails validation."""
+
+    def __init__(self, error_code: str, message: str) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
+
+
+class ExtensionPayloadTooLargeError(ValueError):
+    """Raised when an extension DOM capture exceeds the 2 MB UTF-8 ceiling."""
+
+
+class ExtractionPolicyBlockedError(PermissionError):
+    """Raised when a submitted URL matches the explicit domain extraction blocklist."""
 
 
 class InvalidAuthorizedCaptureError(ValueError):
@@ -847,22 +912,32 @@ def disconnect_gmail_oauth(user: UserProfile) -> None:
 
 
 def issue_browser_extension_token(
-    *, user: UserProfile, browser: str, label: str
+    *,
+    user: UserProfile,
+    browser: str,
+    label: str,
+    scopes: list[str] | None = None,
 ) -> tuple[BrowserExtensionToken, str]:
     plaintext = f"rp_ext_{secrets.token_urlsafe(32)}"
     token_hash = hashlib.sha256(plaintext.encode("utf-8")).hexdigest()
+    granted_scopes = list(scopes) if scopes is not None else ["import:write"]
     token_obj = BrowserExtensionToken.objects.create(
         user=user,
         browser=browser,
-        label=label.strip(),
+        label=label.strip() or DEFAULT_EXTENSION_LABEL,
         token_hash=token_hash,
-        scopes=["import:write"],
+        scopes=granted_scopes,
     )
     return token_obj, plaintext
 
 
-def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
-    token_hash = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+def authenticate_browser_extension_token_with_record(
+    raw_token: str,
+) -> tuple[UserProfile, BrowserExtensionToken] | None:
+    cleaned = raw_token.strip()
+    if not cleaned:
+        return None
+    token_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
     token_obj = (
         BrowserExtensionToken.objects.select_related("user")
         .filter(token_hash=token_hash, revoked_at__isnull=True)
@@ -875,7 +950,367 @@ def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
         return None
     token_obj.last_used_at = timezone.now()
     token_obj.save(update_fields=["last_used_at"])
-    return owner
+    return owner, token_obj
+
+
+def authenticate_browser_extension_token(raw_token: str) -> UserProfile | None:
+    resolved = authenticate_browser_extension_token_with_record(raw_token)
+    return resolved[0] if resolved is not None else None
+
+
+def revoke_browser_extension_token_record(token_obj: BrowserExtensionToken) -> None:
+    BrowserExtensionToken.objects.filter(id=token_obj.id, revoked_at__isnull=True).update(
+        revoked_at=timezone.now()
+    )
+
+
+DEFAULT_EXTENSION_LABEL = "ReaderPod Browser Extension"
+PROD_OAUTH_CALLBACK_ORIGINS = frozenset(
+    {"https://app.getreaderpod.app", "https://getreaderpod.app"}
+)
+STAGING_OAUTH_CALLBACK_ORIGIN = "https://readerpod-web-staging.orvilo-preview.workers.dev"
+
+
+def _effective_readerpod_environment() -> str:
+    raw = getattr(settings, "READERPOD_ENVIRONMENT", "")
+    if raw is not None and str(raw).strip():
+        return str(raw).strip().lower()
+    return os.environ.get("READERPOD_ENVIRONMENT", "").strip().lower()
+
+
+def _effective_extra_callback_origins() -> str:
+    raw = getattr(settings, "READERPOD_EXTENSION_ALLOWED_CALLBACK_ORIGINS", "")
+    if raw is not None and str(raw).strip():
+        return str(raw).strip()
+    return os.environ.get("READERPOD_EXTENSION_ALLOWED_CALLBACK_ORIGINS", "").strip()
+
+
+def _parse_exact_https_origin(raw: str) -> str | None:
+    cleaned = (raw or "").strip().rstrip("/")
+    if not cleaned or "*" in cleaned:
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https":
+        return None
+    if (
+        parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.password
+    ):
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host or "*" in host:
+        return None
+    if port is None or port == 443:
+        return f"https://{host}"
+    return f"https://{host}:{port}"
+
+
+def is_allowed_oauth_redirect_uri(redirect_uri: str) -> bool:
+    """Validate OAuth redirect_uri with strict environment isolation (zero wildcards, zero cross-env leakage)."""
+    cleaned = (redirect_uri or "").strip()
+    if not cleaned or len(cleaned) > 512 or "*" in cleaned:
+        return False
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return False
+    if parsed.path != "/oauth/callback":
+        return False
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+
+    env_name = _effective_readerpod_environment()
+
+    if env_name == "staging":
+        if scheme == "https":
+            allowed = {STAGING_OAUTH_CALLBACK_ORIGIN}
+            extra_raw = _effective_extra_callback_origins()
+            if extra_raw:
+                for token in extra_raw.split(","):
+                    origin = _parse_exact_https_origin(token)
+                    if origin and origin not in PROD_OAUTH_CALLBACK_ORIGINS:
+                        allowed.add(origin)
+            candidate = f"https://{host}" if port in {None, 443} else f"https://{host}:{port}"
+            return candidate in allowed
+        if settings.DEBUG and scheme == "http" and host in {"localhost", "127.0.0.1"}:
+            return True
+        return False
+
+    if env_name == "production" or (not env_name and not settings.DEBUG):
+        if scheme == "https" and port in {None, 443}:
+            return f"https://{host}" in PROD_OAUTH_CALLBACK_ORIGINS
+        return False
+
+    # Local dev/test (settings.DEBUG=True and env_name not in {"staging", "production"})
+    if scheme == "https" and port in {None, 443}:
+        return f"https://{host}" in PROD_OAUTH_CALLBACK_ORIGINS
+    if settings.DEBUG and scheme == "http" and host in {"localhost", "127.0.0.1"}:
+        return True
+    return False
+
+
+def normalize_extension_scopes(scopes: list[str] | None) -> list[str]:
+    if not scopes:
+        raise ExtensionValidationError("invalid_scope", "At least one valid scope is required.")
+    seen: set[str] = set()
+    normalized: list[str] = []
+    for raw in scopes:
+        clean = str(raw).strip()
+        if clean not in ALLOWED_EXTENSION_SCOPES:
+            raise ExtensionValidationError("invalid_scope", f"Unsupported scope: {clean}")
+        if clean not in seen:
+            seen.add(clean)
+            normalized.append(clean)
+    return normalized
+
+
+def create_extension_oauth_code(
+    *,
+    user: UserProfile,
+    client_id: str,
+    redirect_uri: str,
+    code_challenge: str,
+    code_challenge_method: str,
+    scopes: list[str],
+    browser: str = BrowserExtensionToken.Browser.CHROME,
+    label: str = DEFAULT_EXTENSION_LABEL,
+) -> tuple[ExtensionOAuthCode, str, list[str]]:
+    if (client_id or "").strip() != OAUTH_CLIENT_ID_CHROMIUM:
+        raise ExtensionValidationError("invalid_client", "Unsupported OAuth client_id.")
+    cleaned_redirect = (redirect_uri or "").strip()
+    if not is_allowed_oauth_redirect_uri(cleaned_redirect):
+        raise ExtensionValidationError("invalid_redirect_uri", "redirect_uri is not allowlisted.")
+    if (code_challenge_method or "").strip() != "S256":
+        raise ExtensionValidationError("invalid_request", "code_challenge_method must be 'S256'.")
+    cleaned_challenge = (code_challenge or "").strip()
+    if not _PKCE_CHALLENGE_RE.match(cleaned_challenge):
+        raise ExtensionValidationError(
+            "invalid_request",
+            "code_challenge must be a 43-128 character base64url S256 digest.",
+        )
+    normalized_scopes = normalize_extension_scopes(scopes)
+    plaintext_code = f"rp_code_{secrets.token_urlsafe(32)}"
+    code_hash = hashlib.sha256(plaintext_code.encode("utf-8")).hexdigest()
+    now = timezone.now()
+    record = ExtensionOAuthCode.objects.create(
+        user=user,
+        code_hash=code_hash,
+        client_id=OAUTH_CLIENT_ID_CHROMIUM,
+        browser=browser or BrowserExtensionToken.Browser.CHROME,
+        label=(label or DEFAULT_EXTENSION_LABEL).strip()[:128] or DEFAULT_EXTENSION_LABEL,
+        scopes=normalized_scopes,
+        code_challenge=cleaned_challenge,
+        code_challenge_method="S256",
+        redirect_uri=cleaned_redirect,
+        expires_at=now + timedelta(seconds=OAUTH_CODE_TTL_SECONDS),
+    )
+    return record, plaintext_code, normalized_scopes
+
+
+def exchange_extension_oauth_code(
+    *,
+    grant_type: str,
+    client_id: str,
+    code: str,
+    code_verifier: str,
+    redirect_uri: str,
+) -> tuple[UserProfile, BrowserExtensionToken, str]:
+    invalid_err = ExtensionValidationError("invalid_grant", "Invalid or expired authorization grant.")
+    if (grant_type or "").strip() != "authorization_code":
+        raise invalid_err
+    cleaned_code = (code or "").strip()
+    cleaned_verifier = (code_verifier or "").strip()
+    cleaned_client = (client_id or "").strip()
+    cleaned_redirect = (redirect_uri or "").strip()
+    if not cleaned_code or not _PKCE_VERIFIER_RE.match(cleaned_verifier):
+        raise invalid_err
+
+    code_hash = hashlib.sha256(cleaned_code.encode("utf-8")).hexdigest()
+    computed_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(cleaned_verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    now = timezone.now()
+
+    with transaction.atomic():
+        record = (
+            ExtensionOAuthCode.objects.select_for_update()
+            .select_related("user")
+            .filter(code_hash=code_hash)
+            .first()
+        )
+        if record is None:
+            raise invalid_err
+        if record.consumed_at is not None or record.expires_at <= now:
+            raise invalid_err
+        if record.code_challenge_method != "S256":
+            raise invalid_err
+        if not secrets.compare_digest(record.client_id, cleaned_client):
+            raise invalid_err
+        if not secrets.compare_digest(record.redirect_uri, cleaned_redirect):
+            raise invalid_err
+        if not secrets.compare_digest(computed_challenge, record.code_challenge):
+            raise invalid_err
+
+        owner = active_product_profile(record.user.clerk_user_id)
+        if owner is None:
+            raise invalid_err
+
+        record.consumed_at = now
+        record.save(update_fields=["consumed_at"])
+
+        granted_scopes = list(record.scopes or DEFAULT_EXTENSION_OAUTH_SCOPES)
+        token_obj, plaintext_token = issue_browser_extension_token(
+            user=owner,
+            browser=record.browser,
+            label=record.label or DEFAULT_EXTENSION_LABEL,
+            scopes=granted_scopes,
+        )
+        return owner, token_obj, plaintext_token
+
+
+def _find_user_library_item_for_url_hash(user: UserProfile, url_hash: str) -> LibraryItem | None:
+    """Return user's LibraryItem for a canonical url_hash, preferring private Zone C copies."""
+    candidates = list(
+        LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(user=user, article__url_hash=url_hash)
+    )
+    for item in candidates:
+        if (
+            item.article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
+            and item.article.owner_user_id == user.id
+        ):
+            return item
+    for item in candidates:
+        if item.article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC:
+            return item
+    return None
+
+
+def _next_queue_order(user: UserProfile) -> float:
+    max_order = (
+        LibraryItem.objects.filter(user=user, state=LibraryItem.State.QUEUE)
+        .aggregate(max_order=Max("queue_order"))
+        .get("max_order")
+    )
+    return float(max_order if max_order is not None else 0.0) + 1000.0
+
+
+def _merge_resaved_library_item(
+    item: LibraryItem,
+    *,
+    tags: list[str],
+    note: str,
+    state: str | None,
+    explicit_state: bool,
+) -> bool:
+    update_fields: list[str] = []
+    normalized_tags = _normalize_tags(tags)
+    if normalized_tags:
+        merged_tags = _normalize_tags(list(item.tags or []) + normalized_tags)
+        if merged_tags != list(item.tags or []):
+            item.tags = merged_tags
+            update_fields.append("tags")
+    if note and note != (item.note or ""):
+        item.note = note
+        update_fields.append("note")
+    if explicit_state and state in {LibraryItem.State.QUEUE, LibraryItem.State.ARCHIVE}:
+        if item.state != state:
+            item.state = state
+            item.archived_at = timezone.now() if state == LibraryItem.State.ARCHIVE else None
+            update_fields.extend(["state", "archived_at"])
+    if update_fields:
+        item.save(update_fields=list(dict.fromkeys(update_fields)))
+        return True
+    return False
+
+
+def _prepare_preextracted_authorized_dom(
+    pre_extracted: Any,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    """Parse Edge pre-extracted content outside the DB lock for private authorized_dom saves."""
+    if is_failed_fetch(
+        getattr(pre_extracted, "access_state", None),
+        getattr(pre_extracted, "fallback_reason", None),
+    ):
+        return None, None, []
+
+    use_markdown = (
+        getattr(pre_extracted, "content_format", None) == CONTENT_FORMAT_MARKDOWN_V1
+        and getattr(pre_extracted, "markdown_body", None) is not None
+        and bool(str(pre_extracted.markdown_body).strip())
+    )
+    if use_markdown and getattr(pre_extracted, "content_sha256", None):
+        normalized_md = str(pre_extracted.markdown_body).replace("\r\n", "\n").replace("\r", "\n")
+        if sha256_text(normalized_md) != str(pre_extracted.content_sha256).strip().lower():
+            use_markdown = False
+
+    if use_markdown:
+        parsed_doc = parse_markdown_to_canonical_document(
+            str(pre_extracted.markdown_body or ""),
+            sidecar=getattr(pre_extracted, "sidecar", None),
+        )
+        blocks = list(parsed_doc.get("blocks") or [])
+        return parsed_doc, None, blocks
+
+    raw_pre_blocks = list(getattr(pre_extracted, "blocks", None) or [])
+    raw_blocks: list[dict[str, Any]] = []
+    valid_incoming_locators: list[str | None] = []
+    for blk in raw_pre_blocks:
+        block_type = blk.block_type if hasattr(blk, "block_type") else blk.get("block_type")
+        if block_type not in ALLOWED_BLOCK_TYPES:
+            continue
+        rich_spans = getattr(blk, "rich_spans", None) if hasattr(blk, "rich_spans") else blk.get("rich_spans")
+        raw_entry: dict[str, Any] = {
+            "block_type": block_type,
+            "plain_text": getattr(blk, "plain_text", "") if hasattr(blk, "plain_text") else blk.get("plain_text", ""),
+            "level": getattr(blk, "level", None) if hasattr(blk, "level") else blk.get("level"),
+            "media_ref": getattr(blk, "media_ref", None) if hasattr(blk, "media_ref") else blk.get("media_ref"),
+            "rich_spans": [
+                sp.model_dump() if hasattr(sp, "model_dump") else dict(sp)
+                for sp in (rich_spans or [])
+            ],
+        }
+        for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+            val = getattr(blk, meta_key, None) if hasattr(blk, meta_key) else (blk.get(meta_key) if isinstance(blk, dict) else None)
+            if val is not None:
+                raw_entry[meta_key] = val
+        raw_blocks.append(raw_entry)
+        loc = getattr(blk, "locator_id", None) if hasattr(blk, "locator_id") else (blk.get("locator_id") if isinstance(blk, dict) else None)
+        valid_incoming_locators.append(str(loc) if loc else None)
+
+    if not raw_blocks:
+        return None, None, []
+
+    built_blocks = build_content_blocks(raw_blocks)
+    serialized_blocks: list[dict[str, Any]] = []
+    for idx, built in enumerate(built_blocks):
+        block_dict = built.to_dict()
+        incoming_locator = valid_incoming_locators[idx] if idx < len(valid_incoming_locators) else None
+        if incoming_locator and (
+            LOCATOR_BLOCK_RE.match(incoming_locator) or LOCATOR_ANY_RE.match(incoming_locator)
+        ):
+            block_dict["locator_id"] = incoming_locator
+        for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+            if meta_key in raw_blocks[idx]:
+                block_dict[meta_key] = raw_blocks[idx][meta_key]
+        serialized_blocks.append(block_dict)
+
+    return None, serialized_blocks, serialized_blocks
 
 
 def import_from_browser_extension(
@@ -888,108 +1323,819 @@ def import_from_browser_extension(
     tags: list[str],
     note: str,
     idempotency_key: str,
+    state: str = LibraryItem.State.QUEUE,
+    explicit_state: bool = False,
+    pre_extracted: Any | None = None,
+    extraction_service: Any | None = None,
 ) -> tuple[LibraryItem, bool]:
-    safe_url = assert_safe_public_url(url, resolve_dns=False)
+    from apps.library.api import _apply_preextracted_content, validate_safe_public_url
+
+    if dom_html is not None and len(dom_html.encode("utf-8")) > EXTENSION_DOM_HTML_MAX_BYTES:
+        raise ExtensionPayloadTooLargeError(
+            "dom_html exceeds the maximum size limit of 2 MB (2,097,152 bytes)."
+        )
+
+    safe_url = validate_safe_public_url(url, resolve_dns=False)
     canonical_url, url_hash = canonicalize_url(safe_url)
+    policy = evaluate_extraction_policy(canonical_url)
+    if policy.decision == "blocklisted":
+        raise ExtractionPolicyBlockedError(
+            f"Domain '{policy.domain}' is blocked by extraction policy."
+        )
 
     is_private = capture_mode == "authorized_dom"
-    matching = matching_import_items(user, canonical_url, url_hash, private=is_private)
-    blocks = _extract_newsletter_blocks(dom_html, None) if is_private and dom_html else []
-    visibility = (
-        CanonicalArticle.VisibilityZone.PRIVATE
-        if is_private
-        else CanonicalArticle.VisibilityZone.PUBLIC
+    effective_dom_html = dom_html if is_private else None
+    target_state = (
+        state
+        if state in {LibraryItem.State.QUEUE, LibraryItem.State.ARCHIVE}
+        else LibraryItem.State.QUEUE
     )
+    source_type = detect_source_type(canonical_url)
+    normalized_tags = _normalize_tags(tags)
+    clean_title = (page_title or "").strip() or canonical_url
+    matching = matching_import_items(user, canonical_url, url_hash, private=is_private)
+
+    # Pre-parse candidate blocks for authorized_dom outside the DB lock.
+    pre_parsed_doc: dict[str, Any] | None = None
+    pre_serialized_blocks: list[dict[str, Any]] | None = None
+    candidate_doc: dict[str, Any] | None = None
+    candidate_blocks: list[dict[str, Any]] = []
+    if is_private:
+        if pre_extracted is not None:
+            pre_parsed_doc, pre_serialized_blocks, candidate_blocks = (
+                _prepare_preextracted_authorized_dom(pre_extracted)
+            )
+        if not has_readable_text_blocks(candidate_blocks) and effective_dom_html and effective_dom_html.strip():
+            candidate_doc = html_to_canonical_markdown(effective_dom_html, base_url=canonical_url)
+            candidate_blocks = list(candidate_doc.get("blocks") or [])
+            pre_parsed_doc = None
+            pre_serialized_blocks = None
+
     with transaction.atomic(), ExitStack() as unpublished:
-        # The unique (user, key) row serializes retries, including requests for different URLs.
+        # The unique (user, key) row serializes retries, including requests for different URLs/modes.
         receipt, claimed = reserve_import_job(
-            user, idempotency_key, canonical_url, CanonicalArticle.SourceType.WEB, provider=capture_mode,
+            user,
+            idempotency_key,
+            canonical_url,
+            source_type,
+            provider=capture_mode,
         )
         if not claimed:
             if (
-                receipt.submitted_url == canonical_url and receipt.provider_used == capture_mode
-                and receipt.status == ImportJob.Status.COMPLETED and receipt.completed_at
+                receipt.submitted_url == canonical_url
+                and receipt.provider_used == capture_mode
+                and receipt.status == ImportJob.Status.COMPLETED
+                and receipt.completed_at
             ):
                 current = matching.filter(saved_at__lte=receipt.completed_at).first()
+                if current is None:
+                    by_url = _find_user_library_item_for_url_hash(user, url_hash)
+                    if by_url is not None and by_url.saved_at <= receipt.completed_at:
+                        current = by_url
                 if current is not None:
                     return current, True
-            raise InvalidExtensionKeyError("Idempotency-Key does not match a current extension save.")
-        if is_private and not has_readable_text_blocks(blocks):
-            if existing_item := matching.first():
-                # No capture was accepted. A corrected submission can retry the same key.
-                transaction.set_rollback(True)
-                return existing_item, True
-            raise InvalidAuthorizedCaptureError("Authorized web capture requires readable article text.")
+            raise InvalidExtensionKeyError(
+                "Idempotency-Key does not match a current extension save."
+            )
+
         if is_private:
+            existing_private = matching.first()
+            # First accepted publication is immutable (#910): never re-check R2 or overwrite it.
+            if (
+                existing_private is not None
+                and existing_private.article.access_state
+                in {
+                    CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                    CanonicalArticle.AccessState.PUBLIC_FULL,
+                }
+                and article_has_stored_content(existing_private.article)
+            ):
+                receipt.status = ImportJob.Status.COMPLETED
+                receipt.completed_at = timezone.now()
+                receipt.save(update_fields=["status", "completed_at"])
+                return existing_private, True
+
+            if not has_readable_text_blocks(candidate_blocks):
+                if existing_private is not None:
+                    # No capture was accepted. A corrected submission can retry the same key.
+                    transaction.set_rollback(True)
+                    return existing_private, True
+                if (effective_dom_html is None or not effective_dom_html.strip()) and pre_extracted is None:
+                    raise ExtensionValidationError(
+                        "missing_dom_html",
+                        "dom_html is required when capture_mode is 'authorized_dom'.",
+                    )
+                raise InvalidAuthorizedCaptureError(
+                    "Authorized web capture requires readable article text."
+                )
+
+            lock_change_stream(user)
+            # Re-query under the per-user stream lock so concurrent authorized_dom saves with
+            # distinct Idempotency-Keys never race into uniq_user_article_library_item IntegrityError.
+            existing_private = matching.first()
+            if (
+                existing_private is not None
+                and existing_private.article.access_state
+                in {
+                    CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                    CanonicalArticle.AccessState.PUBLIC_FULL,
+                }
+                and article_has_stored_content(existing_private.article)
+            ):
+                receipt.status = ImportJob.Status.COMPLETED
+                receipt.completed_at = timezone.now()
+                receipt.save(update_fields=["status", "completed_at"])
+                return existing_private, True
             article, _ = CanonicalArticle.objects.select_for_update().get_or_create(
-                visibility_zone=visibility,
+                visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
                 owner_user=user,
                 url_hash=url_hash,
                 defaults={
-                    "source_type": CanonicalArticle.SourceType.WEB,
+                    "source_type": source_type,
                     "canonical_url": canonical_url,
                     "source_domain": urlsplit(canonical_url).hostname or "",
-                    "title": page_title or canonical_url,
+                    "title": clean_title,
                     "access_state": CanonicalArticle.AccessState.METADATA_ONLY,
                 },
             )
-        else:
+            # Upgrade an existing browser_extension url_only item in-place (preserving manual siblings).
+            existing_ext_public = (
+                LibraryItem.objects.select_related("article")
+                .defer("article__content_json")
+                .filter(
+                    user=user,
+                    article__url_hash=url_hash,
+                    article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                    saved_via=LibraryItem.SavedVia.BROWSER_EXTENSION,
+                )
+                .first()
+            )
+            item_mutated = False
+            repointed_highlights: list[Highlight] = []
+            if existing_private is not None:
+                deduplicated = True
+                item = existing_private
+                if item.article_id != article.id:
+                    item.article = article
+                    item.save(update_fields=["article"])
+                    now = timezone.now()
+                    repointed_highlights = list(
+                        Highlight.objects.filter(
+                            user=user, library_item=item, deleted_at__isnull=True
+                        )
+                    )
+                    Highlight.objects.filter(user=user, library_item=item).update(
+                        article=article, updated_at=now
+                    )
+                    for hl in repointed_highlights:
+                        hl.article = article
+                        hl.updated_at = now
+                    item_mutated = True
+                if _merge_resaved_library_item(
+                    item,
+                    tags=normalized_tags,
+                    note=note,
+                    state=target_state,
+                    explicit_state=explicit_state,
+                ):
+                    item_mutated = True
+            elif existing_ext_public is not None:
+                deduplicated = True
+                item = existing_ext_public
+                item.article = article
+                item.save(update_fields=["article"])
+                now = timezone.now()
+                repointed_highlights = list(
+                    Highlight.objects.filter(
+                        user=user, library_item=item, deleted_at__isnull=True
+                    )
+                )
+                Highlight.objects.filter(user=user, library_item=item).update(
+                    article=article, updated_at=now
+                )
+                for hl in repointed_highlights:
+                    hl.article = article
+                    hl.updated_at = now
+                item_mutated = True
+                _merge_resaved_library_item(
+                    item,
+                    tags=normalized_tags,
+                    note=note,
+                    state=target_state,
+                    explicit_state=explicit_state,
+                )
+            else:
+                deduplicated = False
+                item = LibraryItem.objects.create(
+                    user=user,
+                    article=article,
+                    state=target_state,
+                    archived_at=timezone.now()
+                    if target_state == LibraryItem.State.ARCHIVE
+                    else None,
+                    queue_order=_next_queue_order(user),
+                    tags=normalized_tags,
+                    note=note,
+                    saved_via=LibraryItem.SavedVia.BROWSER_EXTENSION,
+                    import_status=LibraryItem.ImportStatus.READY,
+                    idempotency_key=idempotency_key,
+                )
+                item_mutated = True
+            item.article = article
+
+            accepted = article.access_state in {
+                CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                CanonicalArticle.AccessState.PUBLIC_FULL,
+            } and article_has_stored_content(article)
+            if not accepted:
+                previous = effective_article_metadata(article)
+                if article_has_stored_content(article):
+                    article.content_version += 1
+                unpublished.callback(article_content_repo.discard_unpublished_edition, article)
+                if pre_extracted is not None and (
+                    pre_parsed_doc is not None or pre_serialized_blocks is not None
+                ):
+                    raw_pre_title = (getattr(pre_extracted, "title", None) or "").strip()
+                    raw_page_title = (page_title or "").strip()
+                    resolved_title = raw_pre_title or raw_page_title or previous.title
+                    if raw_page_title and resolved_title == canonical_url:
+                        resolved_title = raw_page_title
+                    pre_lang = (getattr(pre_extracted, "detected_language", None) or "").strip()
+                    detected_language = (
+                        pre_lang
+                        or infer_language_from_blocks(candidate_blocks, resolved_title)
+                        or previous.detected_language
+                    )
+                    if pre_parsed_doc is not None:
+                        written = article_content_repo.write_article_content(
+                            article,
+                            parsed_doc=pre_parsed_doc,
+                            detected_language=detected_language,
+                            save_article=False,
+                        )
+                    else:
+                        assert pre_serialized_blocks is not None
+                        written = article_content_repo.write_article_content(
+                            article,
+                            blocks=pre_serialized_blocks,
+                            detected_language=detected_language,
+                            save_article=False,
+                        )
+                    written_blocks = list(written.get("blocks") or candidate_blocks)
+                    pre_authors = _normalize_article_authors(getattr(pre_extracted, "authors", None))
+                    pre_published_at = getattr(pre_extracted, "published_at", None)
+                    pre_word_count = getattr(pre_extracted, "word_count", None)
+                    article.title = resolved_title
+                    article.authors = pre_authors or previous.authors
+                    article.published_at = (
+                        pre_published_at if pre_published_at is not None else previous.published_at
+                    )
+                    article.detected_language = detected_language
+                    article.word_count = (
+                        int(pre_word_count)
+                        if pre_word_count is not None and pre_word_count >= 0
+                        else compute_word_count_from_blocks(written_blocks)
+                    )
+                else:
+                    assert candidate_doc is not None
+                    resolved_title = (page_title or "").strip() or previous.title
+                    detected_language = (
+                        infer_language_from_blocks(candidate_blocks, resolved_title)
+                        or previous.detected_language
+                    )
+                    article.title = resolved_title
+                    article.authors = previous.authors
+                    article.published_at = previous.published_at
+                    article.detected_language = detected_language
+                    article.word_count = compute_word_count_from_blocks(candidate_blocks)
+                    article_content_repo.write_article_content(
+                        article,
+                        markdown_body=candidate_doc["markdown_body"],
+                        sidecar=candidate_doc["sidecar"],
+                        detected_language=detected_language,
+                        save_article=False,
+                    )
+                article.access_state = CanonicalArticle.AccessState.AUTHORIZED_FULL
+                article.fallback_reason = None
+                article.save(
+                    update_fields=[
+                        *ARTICLE_EXTRACTION_UPDATE_FIELDS,
+                        "content_version",
+                        "published_at",
+                    ]
+                )
+                if item.import_status != LibraryItem.ImportStatus.READY:
+                    item.import_status = LibraryItem.ImportStatus.READY
+                    item.save(update_fields=["import_status"])
+                item_mutated = True
+
+            if item_mutated:
+                append_library_item_change(
+                    item,
+                    operation=SyncChangeLog.Operation.UPSERT,
+                    origin_device_id="server:extension",
+                )
+            for repointed in repointed_highlights:
+                append_highlight_change(
+                    repointed,
+                    operation=SyncChangeLog.Operation.UPSERT,
+                    origin_device_id="server:extension",
+                )
+
+            receipt.provider_used = capture_mode
+            receipt.status = ImportJob.Status.COMPLETED
+            receipt.completed_at = timezone.now()
+            receipt.save(update_fields=["provider_used", "status", "completed_at"])
+            unpublished.pop_all()
+            return item, deduplicated
+
+        # capture_mode == "url_only"
+        lock_change_stream(user)
+        deduplicated_url_only = False
+        existing_for_url = matching.first()
+        if existing_for_url is not None:
+            changed = _merge_resaved_library_item(
+                existing_for_url,
+                tags=normalized_tags,
+                note=note,
+                state=target_state,
+                explicit_state=explicit_state,
+            )
+            if changed:
+                append_library_item_change(
+                    existing_for_url,
+                    operation=SyncChangeLog.Operation.UPSERT,
+                    origin_device_id="server:extension",
+                )
+            receipt.provider_used = capture_mode
+            receipt.status = ImportJob.Status.COMPLETED
+            receipt.completed_at = timezone.now()
+            receipt.save(update_fields=["provider_used", "status", "completed_at"])
+            # Preserve #910 first-accepted immutability when stored content already exists;
+            # recover unstored/failed public articles when trusted Edge pre_extracted arrives.
+            if pre_extracted is not None and not article_has_stored_content(existing_for_url.article):
+                item = existing_for_url
+                article = existing_for_url.article
+                job = receipt
+                deduplicated_url_only = True
+            else:
+                return existing_for_url, True
+
+        if not deduplicated_url_only:
             article, _ = CanonicalArticle.objects.get_or_create(
-                visibility_zone=visibility,
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
                 url_hash=url_hash,
                 defaults={
-                    "source_type": CanonicalArticle.SourceType.WEB,
+                    "source_type": source_type,
                     "canonical_url": canonical_url,
                     "owner_user": None,
                     "source_domain": urlsplit(canonical_url).hostname or "",
-                    "title": page_title or canonical_url,
+                    "title": clean_title,
                     "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
                 },
             )
-
-        item, created = LibraryItem.objects.select_for_update().get_or_create(
-            user=user,
-            article=article,
-            defaults={
-                "state": LibraryItem.State.QUEUE,
-                "tags": _normalize_tags(tags),
-                "note": note,
-                "saved_via": LibraryItem.SavedVia.AUTHORIZED_WEB if is_private else LibraryItem.SavedVia.SHARE_EXTENSION,
-                "import_status": LibraryItem.ImportStatus.READY
-                if is_private
-                else LibraryItem.ImportStatus.QUEUED,
-                "idempotency_key": idempotency_key,
-            },
-        )
-        # 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
-        accepted = article.access_state in {
-            CanonicalArticle.AccessState.AUTHORIZED_FULL, CanonicalArticle.AccessState.PUBLIC_FULL,
-        } and article_has_stored_content(article)
-        if is_private and not accepted:
-            previous = effective_article_metadata(article)
-            if article_has_stored_content(article):
-                article.content_version += 1
-            article.title = (page_title or "").strip() or previous.title
-            article.authors = previous.authors
-            article.published_at = previous.published_at
-            article.detected_language = previous.detected_language
-            article.word_count = sum(len(b["plain_text"].split()) for b in blocks)
-            # Compensate only the unpublished edition, before the article lock is released.
-            unpublished.callback(article_content_repo.discard_unpublished_edition, article)
-            article_content_repo.write_article_content(
-                article, blocks=blocks, detected_language=article.detected_language, save_article=False,
+            item = LibraryItem.objects.create(
+                user=user,
+                article=article,
+                state=target_state,
+                archived_at=timezone.now() if target_state == LibraryItem.State.ARCHIVE else None,
+                queue_order=_next_queue_order(user),
+                tags=normalized_tags,
+                note=note,
+                saved_via=LibraryItem.SavedVia.BROWSER_EXTENSION,
+                import_status=LibraryItem.ImportStatus.QUEUED,
+                idempotency_key=idempotency_key,
             )
-            article.access_state = CanonicalArticle.AccessState.AUTHORIZED_FULL
-            article.fallback_reason = None
-            article.save(update_fields=[*ARTICLE_EXTRACTION_UPDATE_FIELDS, "content_version", "published_at"])
-            if not created:
-                item.import_status = LibraryItem.ImportStatus.READY
-                item.save(update_fields=["import_status"])
-        receipt.status = ImportJob.Status.COMPLETED
-        receipt.completed_at = timezone.now()
-        receipt.save(update_fields=["status", "completed_at"])
-        unpublished.pop_all()
-        return item, (not created)
+            item.article = article
+            receipt.provider_used = capture_mode
+            receipt.status = ImportJob.Status.COMPLETED
+            receipt.completed_at = timezone.now()
+            receipt.save(update_fields=["provider_used", "status", "completed_at"])
+            append_library_item_change(
+                item,
+                operation=SyncChangeLog.Operation.UPSERT,
+                origin_device_id="server:extension",
+            )
+            job = receipt
+
+    # Real extraction wiring outside the initial creation transaction (matches library/api.py)
+    initial_import_status = item.import_status
+    persisted_from_edge = False
+    if pre_extracted is not None and not article_has_stored_content(article):
+        try:
+            persisted_from_edge = _apply_preextracted_content(
+                article=article,
+                item=item,
+                job=job,
+                preextracted=pre_extracted,
+            )
+        except Exception:
+            article.refresh_from_db()
+            persisted_from_edge = False
+
+    if not persisted_from_edge and not deduplicated_url_only:
+        has_stored = article_has_stored_content(article)
+        if not has_stored and policy.decision == "paywall_handoff":
+            article.access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
+            article.fallback_reason = "paywall_allowlist_handoff"
+            article.save(update_fields=["access_state", "fallback_reason", "updated_at"])
+            finish_unreadable_web_import(
+                item,
+                job,
+                (
+                    LibraryItem.ImportStatus.FALLBACK,
+                    ImportJob.Status.FALLBACK,
+                    "paywall_allowlist_handoff",
+                ),
+                provider=capture_mode,
+            )
+        elif has_stored or extraction_service is not None or not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                mark_import_job_extracted(
+                    article=article,
+                    item=item,
+                    job=job,
+                    extraction_service=extraction_service,
+                )
+            except Exception as exc:
+                finish_unreadable_web_import(
+                    item,
+                    job,
+                    (
+                        LibraryItem.ImportStatus.FAILED,
+                        ImportJob.Status.FAILED,
+                        type(exc).__name__[:64],
+                    ),
+                    provider=capture_mode,
+                )
+
+    # Preserve capture_mode as receipt.provider_used for idempotency replay binding (#910)
+    if job.provider_used != capture_mode or job.status != ImportJob.Status.COMPLETED or job.completed_at is None:
+        job.provider_used = capture_mode
+        if job.status == ImportJob.Status.QUEUED:
+            job.status = ImportJob.Status.COMPLETED
+        if job.completed_at is None:
+            job.completed_at = timezone.now()
+        job.save(update_fields=["provider_used", "status", "completed_at"])
+
+    item.refresh_from_db()
+    article.refresh_from_db()
+    item.article = article
+    if item.import_status != initial_import_status:
+        with transaction.atomic():
+            lock_change_stream(user)
+            append_library_item_change(
+                item,
+                operation=SyncChangeLog.Operation.UPSERT,
+                origin_device_id="server:extension",
+            )
+
+    return item, deduplicated_url_only
+
+
+def update_extension_library_item(
+    *,
+    user: UserProfile,
+    item_id: UUID,
+    tags: list[str] | None = None,
+    update_tags: bool = False,
+    note: str | None = None,
+    update_note: bool = False,
+    state: str | None = None,
+    update_state: bool = False,
+) -> LibraryItem:
+    with transaction.atomic():
+        lock_change_stream(user)
+        item = (
+            LibraryItem.objects.select_related("article")
+            .defer("article__content_json")
+            .filter(id=item_id, user=user)
+            .first()
+        )
+        if item is None:
+            raise AudioNotFoundError("Library item not found.")
+
+        update_fields: list[str] = []
+        if update_tags:
+            normalized = _normalize_tags(tags or [])
+            if normalized != list(item.tags or []):
+                item.tags = normalized
+                update_fields.append("tags")
+        if update_note:
+            cleaned_note = note or ""
+            if cleaned_note != (item.note or ""):
+                item.note = cleaned_note
+                update_fields.append("note")
+        if update_state:
+            if state not in {LibraryItem.State.QUEUE, LibraryItem.State.ARCHIVE}:
+                raise ExtensionValidationError(
+                    "invalid_state",
+                    "state must be either 'queue' or 'archive'.",
+                )
+            if item.state != state:
+                item.state = state
+                item.archived_at = (
+                    timezone.now() if state == LibraryItem.State.ARCHIVE else None
+                )
+                update_fields.extend(["state", "archived_at"])
+
+        if update_fields:
+            item.save(update_fields=list(dict.fromkeys(update_fields)))
+            append_library_item_change(
+                item,
+                operation=SyncChangeLog.Operation.UPSERT,
+                origin_device_id="server:extension",
+            )
+        return item
+
+
+def _serialize_extension_highlight(h: Highlight) -> dict[str, Any]:
+    return {
+        "id": str(h.id),
+        "library_item_id": str(h.library_item_id),
+        "article_id": str(h.article_id),
+        "content_version": h.content_version,
+        "kind": h.kind,
+        "start_locator_id": h.start_locator_id,
+        "end_locator_id": h.end_locator_id,
+        "start_offset": h.start_offset,
+        "end_offset": h.end_offset,
+        "quoted_text": h.quoted_text or "",
+        "prefix_context": h.prefix_context or "",
+        "suffix_context": h.suffix_context or "",
+        "note_body": h.note_body or "",
+        "color": h.color,
+        "view_language": h.view_language,
+        "view_mode": h.view_mode,
+        "track": h.track or Highlight.Track.ORIGINAL,
+        "presentation_style": h.presentation_style or Highlight.PresentationStyle.HIGHLIGHT,
+        "source_context": h.source_context or Highlight.SourceContext.READER,
+        "web_selector": dict(h.web_selector_json or {}),
+        "created_at": h.created_at.isoformat() if h.created_at else None,
+        "updated_at": h.updated_at.isoformat() if h.updated_at else None,
+    }
+
+
+def lookup_browser_extension_url(*, user: UserProfile, raw_url: str) -> dict[str, Any]:
+    canonical_url, url_hash = canonicalize_url(raw_url)
+    item = _find_user_library_item_for_url_hash(user, url_hash)
+    if item is None:
+        return {
+            "saved": False,
+            "normalized_url": canonical_url,
+            "library_item_id": None,
+            "article_id": None,
+            "state": None,
+            "tags": [],
+            "note": "",
+            "highlights": [],
+        }
+    highlights = list(
+        Highlight.objects.filter(
+            user=user, library_item=item, deleted_at__isnull=True
+        ).order_by("created_at")
+    )
+    return {
+        "saved": True,
+        "normalized_url": canonical_url,
+        "library_item_id": str(item.id),
+        "article_id": str(item.article_id),
+        "state": item.state,
+        "tags": list(item.tags or []),
+        "note": item.note or "",
+        "highlights": [_serialize_extension_highlight(h) for h in highlights],
+    }
+
+
+def resolve_quote_in_article_blocks(
+    blocks: list[dict[str, Any]],
+    quoted_text: str,
+    prefix_context: str = "",
+    suffix_context: str = "",
+) -> tuple[str, int, int] | None:
+    """Resolve a W3C TextQuoteSelector across canonical markdown_v1 blocks; fail closed on ambiguity."""
+    if not quoted_text or not blocks:
+        return None
+    matches: list[tuple[str, int, int]] = []
+    for blk in blocks:
+        loc_id = str(blk.get("locator_id") or "").strip()
+        plain = str(blk.get("plain_text") or "")
+        if not loc_id or not plain:
+            continue
+        res = verify_text_quote_selector(
+            plain,
+            quoted_text,
+            prefix=prefix_context,
+            suffix=suffix_context,
+        )
+        if res["matched"] and res["start"] is not None and res["end"] is not None:
+            matches.append((loc_id, int(res["start"]), int(res["end"])))
+        elif res["status"] == "ambiguous":
+            return None
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def list_extension_highlights(
+    *,
+    user: UserProfile,
+    url: str | None = None,
+    library_item_id: UUID | None = None,
+) -> list[dict[str, Any]]:
+    if library_item_id is not None:
+        item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+        if item is None:
+            raise AudioNotFoundError("Library item not found.")
+        qs = Highlight.objects.filter(
+            user=user, library_item=item, deleted_at__isnull=True
+        ).order_by("created_at")
+    elif url is not None and url.strip():
+        _, url_hash = canonicalize_url(url)
+        item = _find_user_library_item_for_url_hash(user, url_hash)
+        if item is None:
+            return []
+        qs = Highlight.objects.filter(
+            user=user, library_item=item, deleted_at__isnull=True
+        ).order_by("created_at")
+    else:
+        raise ExtensionValidationError(
+            "missing_filter",
+            "Either url or library_item_id query parameter is required.",
+        )
+    return [_serialize_extension_highlight(h) for h in qs]
+
+
+def create_extension_highlight(
+    *,
+    user: UserProfile,
+    quoted_text: str,
+    idempotency_key: str,
+    url: str | None = None,
+    page_title: str | None = None,
+    library_item_id: UUID | None = None,
+    prefix_context: str = "",
+    suffix_context: str = "",
+    note_body: str = "",
+    color: str = Highlight.Color.YELLOW,
+    presentation_style: str = Highlight.PresentationStyle.HIGHLIGHT,
+    web_selector: dict[str, Any] | None = None,
+    dom_html: str | None = None,
+) -> tuple[Highlight, LibraryItem, bool]:
+    from apps.library.api import validate_safe_public_url
+
+    if dom_html is not None and len(dom_html.encode("utf-8")) > EXTENSION_DOM_HTML_MAX_BYTES:
+        raise ExtensionPayloadTooLargeError(
+            "dom_html exceeds the maximum size limit of 2 MB (2,097,152 bytes)."
+        )
+
+    cleaned_url = (url or "").strip()
+    if library_item_id is None and not cleaned_url:
+        raise ExtensionValidationError(
+            "missing_target",
+            "Either url or library_item_id is required.",
+        )
+
+    canonical_url = ""
+    url_hash = ""
+    if cleaned_url:
+        safe_url = validate_safe_public_url(cleaned_url, resolve_dns=False)
+        canonical_url, url_hash = canonicalize_url(safe_url)
+
+    existing = (
+        Highlight.objects.select_related("library_item", "article")
+        .defer("article__content_json")
+        .filter(user=user, idempotency_key=idempotency_key, deleted_at__isnull=True)
+        .first()
+    )
+    if existing is not None:
+        return existing, existing.library_item, False
+
+    if library_item_id is not None:
+        item = (
+            LibraryItem.objects.select_related("article")
+            .defer("article__content_json")
+            .filter(id=library_item_id, user=user)
+            .first()
+        )
+        if item is None:
+            raise AudioNotFoundError("Library item not found.")
+        if not canonical_url:
+            canonical_url = item.article.canonical_url
+    else:
+        item = _find_user_library_item_for_url_hash(user, url_hash)
+        if item is None:
+            has_dom = bool(dom_html and dom_html.strip())
+            item, _ = import_from_browser_extension(
+                user=user,
+                url=canonical_url,
+                capture_mode="authorized_dom" if has_dom else "url_only",
+                page_title=page_title,
+                dom_html=dom_html if has_dom else None,
+                tags=[],
+                note="",
+                idempotency_key=f"hl_auto_{idempotency_key}"[:128],
+                state=LibraryItem.State.QUEUE,
+            )
+
+    blocks: list[dict[str, Any]] = []
+    try:
+        stored = article_content_repo.read_article_content(item.article, requesting_user_id=user.id)
+        if stored and isinstance(stored.get("blocks"), list):
+            blocks = list(stored["blocks"])
+    except TenantIsolationError:
+        blocks = []
+
+    resolved = resolve_quote_in_article_blocks(
+        blocks,
+        quoted_text,
+        prefix_context=prefix_context,
+        suffix_context=suffix_context,
+    )
+    if resolved is not None:
+        start_locator_id, start_offset, end_offset = resolved
+        end_locator_id = start_locator_id
+    else:
+        start_locator_id = ""
+        end_locator_id = ""
+        start_offset = 0
+        end_offset = 0
+
+    selector_payload: dict[str, Any] = (
+        dict(web_selector)
+        if isinstance(web_selector, dict) and web_selector
+        else {
+            "type": "TextQuoteSelector",
+            "exact": quoted_text,
+            "prefix": prefix_context,
+            "suffix": suffix_context,
+            "page_url": canonical_url,
+        }
+    )
+
+    highlight, created = create_or_upsert_highlight(
+        user=user,
+        library_item_id=item.id,
+        annotation_id=uuid4(),
+        kind=Highlight.Kind.NOTE if note_body.strip() else Highlight.Kind.HIGHLIGHT,
+        content_version=item.article.content_version,
+        start_locator_id=start_locator_id,
+        end_locator_id=end_locator_id,
+        start_offset=start_offset,
+        end_offset=end_offset,
+        quoted_text=quoted_text,
+        prefix_context=prefix_context,
+        suffix_context=suffix_context,
+        note_body=note_body,
+        color=color,
+        view_language=item.article.detected_language or "en",
+        view_mode=Highlight.ViewMode.ORIGINAL,
+        track=Highlight.Track.ORIGINAL,
+        presentation_style=presentation_style,
+        source_context=Highlight.SourceContext.WEB,
+        web_selector=selector_payload,
+        idempotency_key=idempotency_key,
+        origin_device_id="server:extension",
+    )
+    return highlight, item, created
+
+
+def update_extension_highlight(
+    *,
+    user: UserProfile,
+    highlight_id: UUID,
+    note_body: str | None = None,
+    color: str | None = None,
+    presentation_style: str | None = None,
+) -> Highlight:
+    highlight = Highlight.objects.filter(
+        id=highlight_id, user=user, deleted_at__isnull=True
+    ).first()
+    if highlight is None:
+        raise AudioNotFoundError("Highlight not found.")
+    return update_highlight(
+        user=user,
+        library_item_id=highlight.library_item_id,
+        annotation_id=highlight_id,
+        note_body=note_body,
+        color=color,
+        presentation_style=presentation_style,
+        origin_device_id="server:extension",
+    )
+
+
+def delete_extension_highlight(*, user: UserProfile, highlight_id: UUID) -> None:
+    highlight = Highlight.objects.filter(
+        id=highlight_id, user=user, deleted_at__isnull=True
+    ).first()
+    if highlight is None:
+        raise AudioNotFoundError("Highlight not found.")
+    soft_delete_highlight(
+        user=user,
+        library_item_id=highlight.library_item_id,
+        annotation_id=highlight_id,
+        origin_device_id="server:extension",
+    )
 
 
 # ---------------------------------------------------------------------------

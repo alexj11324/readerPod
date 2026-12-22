@@ -29,6 +29,19 @@ class Highlight(models.Model):
         TRANSLATED = "translated", "Translated"
         BILINGUAL = "bilingual", "Bilingual"
 
+    class Track(models.TextChoices):
+        ORIGINAL = "original", "Original"
+        TRANSLATION = "translation", "Translation"
+        TRANSLATED = "translated", "Translated"
+
+    class PresentationStyle(models.TextChoices):
+        HIGHLIGHT = "highlight", "Highlight"
+        UNDERLINE = "underline", "Underline"
+
+    class SourceContext(models.TextChoices):
+        READER = "reader", "Reader"
+        WEB = "web", "Open Web"
+
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     user = models.ForeignKey(UserProfile, on_delete=models.CASCADE, related_name="highlights")
     library_item = models.ForeignKey(
@@ -39,17 +52,27 @@ class Highlight(models.Model):
     )
     content_version = models.PositiveIntegerField(default=1)
     kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.HIGHLIGHT)
-    start_locator_id = models.CharField(max_length=48, db_index=True)
-    end_locator_id = models.CharField(max_length=48)
+    start_locator_id = models.CharField(max_length=48, blank=True, default="", db_index=True)
+    end_locator_id = models.CharField(max_length=48, blank=True, default="")
     start_offset = models.PositiveIntegerField(default=0)
     end_offset = models.PositiveIntegerField(default=0)
     quoted_text = models.TextField(blank=True, default="")
+    prefix_context = models.CharField(max_length=128, blank=True, default="")
+    suffix_context = models.CharField(max_length=128, blank=True, default="")
     note_body = models.TextField(blank=True, default="")
     color = models.CharField(max_length=16, choices=Color.choices, default=Color.YELLOW)
     view_language = models.CharField(max_length=16, default="en")
     view_mode = models.CharField(
         max_length=16, choices=ViewMode.choices, default=ViewMode.ORIGINAL
     )
+    track = models.CharField(max_length=16, choices=Track.choices, default=Track.ORIGINAL)
+    presentation_style = models.CharField(
+        max_length=16, choices=PresentationStyle.choices, default=PresentationStyle.HIGHLIGHT
+    )
+    source_context = models.CharField(
+        max_length=16, choices=SourceContext.choices, default=SourceContext.READER
+    )
+    web_selector_json = models.JSONField(default=dict, blank=True)
     idempotency_key = models.CharField(max_length=128, null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

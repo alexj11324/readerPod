@@ -1189,6 +1189,72 @@ def append_direct_progress(item: LibraryItem, before: dict[str, Any]) -> None:
         )
 
 
+def append_library_item_change(
+    item: LibraryItem,
+    *,
+    operation: str = SyncChangeLog.Operation.UPSERT,
+    origin_device_id: str = "server:extension",
+) -> SyncChangeLog:
+    """Append a library_item change log entry inside the caller's locked atomic transaction."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Library item sync delta requires an atomic transaction")
+    return SyncChangeLog.objects.create(
+        user_id=item.user_id,
+        entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
+        entity_id=item.pk,
+        operation=operation,
+        payload_json=_serialize_library_item_sync(item),
+        origin_device_id=origin_device_id,
+        mutation_id=uuid4(),
+    )
+
+
+def append_highlight_change(
+    highlight: Any,
+    *,
+    operation: str = SyncChangeLog.Operation.UPSERT,
+    origin_device_id: str = "server:annotations",
+) -> SyncChangeLog:
+    """Append an audio.Highlight change log entry inside the caller's locked atomic transaction."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("Highlight sync delta requires an atomic transaction")
+    payload = {
+        "id": str(highlight.id),
+        "library_item_id": str(highlight.library_item_id),
+        "article_id": str(highlight.article_id),
+        "content_version": int(getattr(highlight, "content_version", 1)),
+        "kind": str(getattr(highlight, "kind", "highlight")),
+        "locator_id": str(getattr(highlight, "start_locator_id", "")),
+        "start_locator_id": str(getattr(highlight, "start_locator_id", "")),
+        "end_locator_id": str(getattr(highlight, "end_locator_id", "")),
+        "start_offset": int(getattr(highlight, "start_offset", 0)),
+        "end_offset": int(getattr(highlight, "end_offset", 0)),
+        "quoted_text": str(getattr(highlight, "quoted_text", "") or ""),
+        "prefix_context": str(getattr(highlight, "prefix_context", "") or ""),
+        "suffix_context": str(getattr(highlight, "suffix_context", "") or ""),
+        "note_body": str(getattr(highlight, "note_body", "") or ""),
+        "color": str(getattr(highlight, "color", "yellow")),
+        "view_language": str(getattr(highlight, "view_language", "en")),
+        "view_mode": str(getattr(highlight, "view_mode", "original")),
+        "track": str(getattr(highlight, "track", "original")),
+        "presentation_style": str(getattr(highlight, "presentation_style", "highlight")),
+        "source_context": str(getattr(highlight, "source_context", "reader")),
+        "web_selector": dict(getattr(highlight, "web_selector_json", None) or {}),
+        "created_at": highlight.created_at.isoformat() if highlight.created_at else None,
+        "updated_at": highlight.updated_at.isoformat() if highlight.updated_at else None,
+        "deleted_at": highlight.deleted_at.isoformat() if highlight.deleted_at else None,
+    }
+    return SyncChangeLog.objects.create(
+        user_id=highlight.user_id,
+        entity_type=SyncChangeLog.EntityType.HIGHLIGHT,
+        entity_id=highlight.pk,
+        operation=operation,
+        payload_json=payload,
+        origin_device_id=origin_device_id,
+        mutation_id=uuid4(),
+    )
+
+
 def push_sync_mutations(
     *,
     user: UserProfile,
@@ -2577,6 +2643,7 @@ def _purge_extended_app_rows_if_present(user_id: UUID) -> dict[str, int]:
             ExportDeliveryLog,
             ExportIntegration,
             ExtendedDocument,
+            ExtensionOAuthCode,
             GmailConnection,
             NewsletterAlias,
         )
@@ -2588,6 +2655,7 @@ def _purge_extended_app_rows_if_present(user_id: UUID) -> dict[str, int]:
         ("extended_export_integration", ExportIntegration, "user_id"),
         ("extended_ai_podcast", AiPodcastEpisode, "user_id"),
         ("extended_document", ExtendedDocument, "user_id"),
+        ("extended_oauth_code", ExtensionOAuthCode, "user_id"),
         ("extended_browser_token", BrowserExtensionToken, "user_id"),
         ("extended_gmail_connection", GmailConnection, "user_id"),
         ("extended_newsletter_alias", NewsletterAlias, "user_id"),
