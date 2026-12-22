@@ -351,6 +351,55 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /library/items/{item_id}/reextract:
+    post:
+      operationId: reextractLibraryItem
+      summary: Explicitly re-extract a public web or X post library item and persist a new immutable R2 + PostgreSQL edition
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [markdown_v1, json_v1]
+      responses:
+        '200':
+          description: Re-extracted library item and new immutable content edition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibraryItemReextractResponse'
+        '403':
+          description: Direct untrusted caller without verified Edge Worker secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Library item not found or unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Item ineligible, paywalled/withheld, or invalid extracted payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '502':
+          description: Upstream extraction or R2 persistence failed; existing edition untouched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /feeds/subscriptions:
     get:
       operationId: listFeedSubscriptions
@@ -799,6 +848,19 @@ components:
           enum: [active, paused, error]
         last_error_code:
           type: string
+          nullable: true
+
+    LibraryItemReextractResponse:
+      type: object
+      required: [library_item, content]
+      properties:
+        library_item:
+          $ref: '#/components/schemas/LibraryItem'
+        content:
+          $ref: '#/components/schemas/ArticleContentPayload'
+        hero_image_url:
+          type: string
+          format: uri
           nullable: true
 
     ErrorResponse:
