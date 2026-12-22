@@ -858,18 +858,91 @@ export default defineBackground(() => {
     }
 
     const idempotencyKey = createIdempotencyKey('ext_hl');
+    let resolvedLibraryItemId = data.library_item_id ?? null;
+    if (!resolvedLibraryItemId) {
+      const cached = await getCachedLookup(check.normalizedUrl);
+      if (cached?.library_item_id) {
+        resolvedLibraryItemId = cached.library_item_id;
+      }
+    }
+
+    // Ensure unsaved public URLs go through POST /v1/extended/extensions/imports (Edge Defuddle SSOT)
+    // BEFORE creating the highlight so canonical markdown_v1 blocks exist in R2 even when
+    // DISABLE_DJANGO_PUBLIC_WEB_SCRAPING=true, enabling exact locator anchoring.
+    const importBody = !resolvedLibraryItemId
+      ? {
+          url: check.normalizedUrl,
+          capture_mode: 'url_only' as const,
+          page_title: data.page_title ?? null,
+        }
+      : null;
+
+    if (importBody) {
+      const saveKey = createIdempotencyKey('ext_hl_save');
+      try {
+        const saved = await submitExtensionImport(session.access_token, importBody, saveKey);
+        resolvedLibraryItemId = saved.data.library_item_id;
+        await putCachedLookup({
+          normalized_url: check.normalizedUrl,
+          library_item_id: saved.data.library_item_id,
+          article_id: saved.data.article_id,
+          state: saved.data.state ?? 'queue',
+          visibility_zone: saved.data.visibility_zone,
+          tags: [],
+          note: '',
+          highlights: [],
+          updated_at: Date.now(),
+        });
+      } catch (err) {
+        if (err instanceof ApiError && err.isAuthError) {
+          const failure = await handleApiFailure(err);
+          return { ok: false, authExpired: failure.authExpired, error: failure.message };
+        }
+        if (err instanceof ApiError && err.isRetryable) {
+          const queuedBody = {
+            ...data,
+            url: check.normalizedUrl,
+            color: data.color ?? ('yellow' as const),
+          };
+          await enqueueRetryItem({ kind: 'import', body: importBody }, saveKey, err.retryAfterMs);
+          await enqueueRetryItem(
+            { kind: 'highlight_create', body: queuedBody },
+            idempotencyKey,
+            err.retryAfterMs,
+          );
+          return { ok: true, queued: true };
+        }
+        // Non-fatal fallback: continue to /highlights if pre-save failed with a non-auth/non-retryable error
+      }
+    }
+
     const body = {
       ...data,
       url: check.normalizedUrl,
+      ...(resolvedLibraryItemId ? { library_item_id: resolvedLibraryItemId } : {}),
       color: data.color ?? ('yellow' as const),
     };
 
     try {
       const res = await createExtensionHighlight(session.access_token, body, idempotencyKey);
-      await updateCachedHighlights(check.normalizedUrl, (prev) => [
-        ...prev.filter((h) => h.id !== res.data.highlight.id),
-        res.data.highlight,
-      ]);
+      const existingCache = await getCachedLookup(check.normalizedUrl);
+      if (existingCache) {
+        await updateCachedHighlights(check.normalizedUrl, (prev) => [
+          ...prev.filter((h) => h.id !== res.data.highlight.id),
+          res.data.highlight,
+        ]);
+      } else {
+        await putCachedLookup({
+          normalized_url: check.normalizedUrl,
+          library_item_id: res.data.library_item_id,
+          article_id: res.data.article_id,
+          state: 'queue',
+          tags: [],
+          note: '',
+          highlights: [res.data.highlight],
+          updated_at: Date.now(),
+        });
+      }
 
       return {
         ok: true,

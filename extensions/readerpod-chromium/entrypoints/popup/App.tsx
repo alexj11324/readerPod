@@ -562,16 +562,16 @@ export function App() {
     <main class="p-3.5 flex flex-col gap-3" data-testid="popup-saved">
       {/* Status Banner */}
       <section class="rounded-2xl bg-white dark:bg-[#1C1C1E] p-3.5 ring-1 ring-black/[0.08] dark:ring-white/[0.12] space-y-2.5">
-        <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <span
             data-testid="save-status-banner"
-            class={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium ${bannerMeta.bgClass}`}
+            class={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium whitespace-nowrap shrink-0 ${bannerMeta.bgClass}`}
           >
-            <span class={`w-2 h-2 rounded-full ${bannerMeta.dotClass}`} />
+            <span class={`w-2 h-2 shrink-0 rounded-full ${bannerMeta.dotClass}`} />
             <span>{bannerMeta.label}</span>
           </span>
 
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-1.5 shrink-0">
             {isStagingMode() && (
               <span class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold uppercase tracking-wide bg-amber-500/15 text-amber-800 dark:text-amber-300">
                 Staging

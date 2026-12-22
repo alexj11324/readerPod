@@ -2391,7 +2391,7 @@ async function verifyExtensionImportTokenBeforeEdgeWork(
   if (reqId) {
     verifyHeaders.set("X-Request-Id", reqId);
   }
-  const verifyReq = new Request("https://internal.readerpod.local/v1/extended/extensions/me", {
+  const verifyReq = new Request(new URL("/v1/extended/extensions/me", request.url), {
     method: "GET",
     headers: verifyHeaders,
   });
@@ -2452,7 +2452,13 @@ async function verifyExtensionImportTokenBeforeEdgeWork(
     payload = null;
   }
 
-  const scopes = Array.isArray(payload?.scopes) ? payload.scopes : [];
+  const tokenInfo =
+    payload?.token_info &&
+    typeof payload.token_info === "object" &&
+    !Array.isArray(payload.token_info)
+      ? (payload.token_info as Record<string, unknown>)
+      : null;
+  const scopes = Array.isArray(tokenInfo?.scopes) ? tokenInfo.scopes : [];
   if (!scopes.includes("import:write")) {
     return Response.json(
       {

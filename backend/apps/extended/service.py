@@ -1430,6 +1430,22 @@ def import_from_browser_extension(
                 )
 
             lock_change_stream(user)
+            # Re-query under the per-user stream lock so concurrent authorized_dom saves with
+            # distinct Idempotency-Keys never race into uniq_user_article_library_item IntegrityError.
+            existing_private = matching.first()
+            if (
+                existing_private is not None
+                and existing_private.article.access_state
+                in {
+                    CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                    CanonicalArticle.AccessState.PUBLIC_FULL,
+                }
+                and article_has_stored_content(existing_private.article)
+            ):
+                receipt.status = ImportJob.Status.COMPLETED
+                receipt.completed_at = timezone.now()
+                receipt.save(update_fields=["status", "completed_at"])
+                return existing_private, True
             article, _ = CanonicalArticle.objects.select_for_update().get_or_create(
                 visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
                 owner_user=user,
@@ -1635,6 +1651,7 @@ def import_from_browser_extension(
 
         # capture_mode == "url_only"
         lock_change_stream(user)
+        deduplicated_url_only = False
         existing_for_url = matching.first()
         if existing_for_url is not None:
             changed = _merge_resaved_library_item(
@@ -1654,43 +1671,52 @@ def import_from_browser_extension(
             receipt.status = ImportJob.Status.COMPLETED
             receipt.completed_at = timezone.now()
             receipt.save(update_fields=["provider_used", "status", "completed_at"])
-            return existing_for_url, True
+            # Preserve #910 first-accepted immutability when stored content already exists;
+            # recover unstored/failed public articles when trusted Edge pre_extracted arrives.
+            if pre_extracted is not None and not article_has_stored_content(existing_for_url.article):
+                item = existing_for_url
+                article = existing_for_url.article
+                job = receipt
+                deduplicated_url_only = True
+            else:
+                return existing_for_url, True
 
-        article, _ = CanonicalArticle.objects.get_or_create(
-            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-            url_hash=url_hash,
-            defaults={
-                "source_type": source_type,
-                "canonical_url": canonical_url,
-                "owner_user": None,
-                "source_domain": urlsplit(canonical_url).hostname or "",
-                "title": clean_title,
-                "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
-            },
-        )
-        item = LibraryItem.objects.create(
-            user=user,
-            article=article,
-            state=target_state,
-            archived_at=timezone.now() if target_state == LibraryItem.State.ARCHIVE else None,
-            queue_order=_next_queue_order(user),
-            tags=normalized_tags,
-            note=note,
-            saved_via=LibraryItem.SavedVia.BROWSER_EXTENSION,
-            import_status=LibraryItem.ImportStatus.QUEUED,
-            idempotency_key=idempotency_key,
-        )
-        item.article = article
-        receipt.provider_used = capture_mode
-        receipt.status = ImportJob.Status.COMPLETED
-        receipt.completed_at = timezone.now()
-        receipt.save(update_fields=["provider_used", "status", "completed_at"])
-        append_library_item_change(
-            item,
-            operation=SyncChangeLog.Operation.UPSERT,
-            origin_device_id="server:extension",
-        )
-        job = receipt
+        if not deduplicated_url_only:
+            article, _ = CanonicalArticle.objects.get_or_create(
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                url_hash=url_hash,
+                defaults={
+                    "source_type": source_type,
+                    "canonical_url": canonical_url,
+                    "owner_user": None,
+                    "source_domain": urlsplit(canonical_url).hostname or "",
+                    "title": clean_title,
+                    "access_state": CanonicalArticle.AccessState.PUBLIC_FULL,
+                },
+            )
+            item = LibraryItem.objects.create(
+                user=user,
+                article=article,
+                state=target_state,
+                archived_at=timezone.now() if target_state == LibraryItem.State.ARCHIVE else None,
+                queue_order=_next_queue_order(user),
+                tags=normalized_tags,
+                note=note,
+                saved_via=LibraryItem.SavedVia.BROWSER_EXTENSION,
+                import_status=LibraryItem.ImportStatus.QUEUED,
+                idempotency_key=idempotency_key,
+            )
+            item.article = article
+            receipt.provider_used = capture_mode
+            receipt.status = ImportJob.Status.COMPLETED
+            receipt.completed_at = timezone.now()
+            receipt.save(update_fields=["provider_used", "status", "completed_at"])
+            append_library_item_change(
+                item,
+                operation=SyncChangeLog.Operation.UPSERT,
+                origin_device_id="server:extension",
+            )
+            job = receipt
 
     # Real extraction wiring outside the initial creation transaction (matches library/api.py)
     initial_import_status = item.import_status
@@ -1707,7 +1733,7 @@ def import_from_browser_extension(
             article.refresh_from_db()
             persisted_from_edge = False
 
-    if not persisted_from_edge:
+    if not persisted_from_edge and not deduplicated_url_only:
         has_stored = article_has_stored_content(article)
         if not has_stored and policy.decision == "paywall_handoff":
             article.access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
@@ -1764,7 +1790,7 @@ def import_from_browser_extension(
                 origin_device_id="server:extension",
             )
 
-    return item, False
+    return item, deduplicated_url_only
 
 
 def update_extension_library_item(

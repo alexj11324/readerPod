@@ -1402,3 +1402,137 @@ def test_authorized_dom_preextracted_replaces_failed_stored_edition_and_emits_sy
     assert bad_hl_resp.status_code == 400, bad_hl_resp.content
     assert bad_hl_resp.json()["error_code"] == "content_not_ready"
     assert bad_hl_resp["Cache-Control"] == "private, no-store"
+
+
+@pytest.mark.django_db
+def test_url_only_resave_recovers_unstored_failed_article_under_disabled_django_scraping(
+    unified_client, ext_users, settings, monkeypatch
+):
+    """Finding #2 regression: under DISABLE_DJANGO_PUBLIC_WEB_SCRAPING=true, an unsaved
+    public article left unstored/FAILED can be cleanly recovered when a subsequent Edge-SSOT
+    url_only save supplies trusted pre_extracted, while once stored it stays immutable (#910).
+    """
+    from apps.extraction.markdown_content import sha256_text
+    from apps.extraction.security import canonicalize_url
+
+    settings.WORKER_SHARED_SECRET = "edge-recovery-secret"
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    alice = ext_users["alice"]
+    alice_ext = _issue_full_oauth_token(unified_client, "clerk-alice")["access_token"]
+    page_url = "https://open-essays.example.org/recovery-case"
+    canonical_url, _ = canonicalize_url(page_url)
+
+    # 1. Direct POST /highlights without prior Edge pre-extraction fails extraction (unstored)
+    hl_resp = unified_client.post(
+        "/extended/extensions/highlights",
+        json={
+            "url": page_url,
+            "page_title": "Recovery Essay",
+            "quoted_text": "Edge SSOT recovers unstored articles cleanly.",
+        },
+        headers={"Authorization": f"Bearer {alice_ext}", "Idempotency-Key": "rec-hl-01"},
+    )
+    assert hl_resp.status_code == 201, hl_resp.content
+    item_id = hl_resp.json()["library_item_id"]
+    item = LibraryItem.objects.select_related("article").get(id=item_id)
+    assert item.import_status == LibraryItem.ImportStatus.FAILED
+    assert item.article.access_state == CanonicalArticle.AccessState.FETCH_FAILED
+    assert item.article.fallback_reason == "edge_preextraction_required"
+
+    # 2. Subsequent Edge-SSOT url_only save with trusted pre_extracted recovers the unstored article
+    recovered_md = "# Recovery Essay\n\nEdge SSOT recovers unstored articles cleanly.\n"
+    before_seq = (
+        SyncChangeLog.objects.filter(user=alice).order_by("-seq").values_list("seq", flat=True).first()
+        or 0
+    )
+    recover_resp = unified_client.post(
+        "/extended/extensions/imports",
+        json={
+            "url": page_url,
+            "capture_mode": "url_only",
+            "page_title": "Recovery Essay",
+            "pre_extracted": {
+                "canonical_url": canonical_url,
+                "title": "Recovery Essay",
+                "authors": ["Ada Lovelace"],
+                "detected_language": "en",
+                "word_count": 8,
+                "access_state": "public_full",
+                "content_format": "markdown_v1",
+                "markdown_body": recovered_md,
+                "content_sha256": sha256_text(recovered_md),
+                "extractor_provider": "edge_defuddle",
+                "blocks": [
+                    {
+                        "locator_id": "blk_v1_0000_00000001",
+                        "block_type": "heading",
+                        "plain_text": "Recovery Essay",
+                        "level": 1,
+                    },
+                    {
+                        "locator_id": "blk_v1_0001_00000002",
+                        "block_type": "paragraph",
+                        "plain_text": "Edge SSOT recovers unstored articles cleanly.",
+                    },
+                ],
+            },
+        },
+        headers={
+            "Authorization": f"Bearer {alice_ext}",
+            "Idempotency-Key": "rec-save-02",
+            "X-Worker-Secret": "edge-recovery-secret",
+        },
+    )
+    assert recover_resp.status_code == 200, recover_resp.content
+    assert recover_resp.json()["deduplicated"] is True
+    assert recover_resp.json()["import_status"] == "ready"
+    item.refresh_from_db()
+    item.article.refresh_from_db()
+    assert item.import_status == LibraryItem.ImportStatus.READY
+    assert item.article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+    assert item.article.fallback_reason is None
+    assert SyncChangeLog.objects.filter(
+        user=alice,
+        seq__gt=before_seq,
+        entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
+        entity_id=item.id,
+        operation=SyncChangeLog.Operation.UPSERT,
+    ).exists()
+
+    # 3. Third save with different pre_extracted MUST NOT overwrite stored accepted content (#910)
+    overwrite_md = "# Tampered Title\n\nShould never overwrite accepted edition.\n"
+    resave_resp = unified_client.post(
+        "/extended/extensions/imports",
+        json={
+            "url": page_url,
+            "capture_mode": "url_only",
+            "pre_extracted": {
+                "canonical_url": canonical_url,
+                "title": "Tampered Title",
+                "detected_language": "en",
+                "word_count": 7,
+                "access_state": "public_full",
+                "content_format": "markdown_v1",
+                "markdown_body": overwrite_md,
+                "content_sha256": sha256_text(overwrite_md),
+                "extractor_provider": "edge_defuddle",
+                "blocks": [
+                    {
+                        "locator_id": "blk_v1_0000_00000099",
+                        "block_type": "paragraph",
+                        "plain_text": "Should never overwrite accepted edition.",
+                    },
+                ],
+            },
+        },
+        headers={
+            "Authorization": f"Bearer {alice_ext}",
+            "Idempotency-Key": "rec-save-03",
+            "X-Worker-Secret": "edge-recovery-secret",
+        },
+    )
+    assert resave_resp.status_code == 200
+    item.article.refresh_from_db()
+    assert item.article.title == "Recovery Essay"

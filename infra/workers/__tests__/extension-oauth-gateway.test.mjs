@@ -306,13 +306,20 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
     const forwardedBodies = [];
     const meChecks = [];
     setContainerFetchForTests(async (req) => {
-      const reqPath = new URL(req.url).pathname;
-      if (req.method === "GET" && reqPath === "/v1/extended/extensions/me") {
-        meChecks.push(req.headers.get("Authorization"));
+      const reqUrl = new URL(req.url);
+      if (req.method === "GET" && reqUrl.pathname === "/v1/extended/extensions/me") {
+        meChecks.push({ auth: req.headers.get("Authorization"), host: reqUrl.host });
         return Response.json(
           {
-            user_id: SAMPLE_UUID,
-            scopes: ["import:write", "highlights:read", "highlights:write"],
+            token_info: {
+              id: SAMPLE_UUID,
+              browser: "chromium",
+              label: "ReaderPod Browser Extension",
+              scopes: ["import:write", "highlights:read", "highlights:write"],
+              created_at: "2026-12-22T00:00:00Z",
+              last_used_at: null,
+            },
+            user: { email: "qa@example.com" },
           },
           { status: 200 }
         );
@@ -436,6 +443,11 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
     assert.equal(forwardedBodies[1].body.pre_extracted.access_state, "public_full");
     assert.equal(forwardedBodies[1].body.pre_extracted.content_format, "markdown_v1");
     assert.equal(meChecks.length, 2, "Each non-trusted import must verify extension token before Edge extraction");
+    assert.deepEqual(
+      meChecks.map((m) => m.host),
+      ["getreaderpod.app", "getreaderpod.app"],
+      "Pre-auth /me request must preserve caller Host instead of hardcoded internal.readerpod.local"
+    );
   });
 
   it("fails closed before Edge origin fetch or R2 work when extension Bearer token is invalid (401), lacks import:write scope (403), or auth verification fails (503/504)", async (t) => {
@@ -478,7 +490,23 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
           return Response.json({ error_code: "unauthorized" }, { status: 401 });
         }
         if (meMode === "read_only") {
-          return Response.json({ scopes: ["highlights:read"] }, { status: 200 });
+          return Response.json(
+            {
+              token_info: {
+                id: SAMPLE_UUID,
+                browser: "chromium",
+                label: "Read-only Extension",
+                scopes: ["highlights:read"],
+                created_at: "2026-12-22T00:00:00Z",
+                last_used_at: null,
+              },
+              user: { email: "qa@example.com" },
+            },
+            { status: 200 }
+          );
+        }
+        if (meMode === "malformed_missing_token_info") {
+          return Response.json({ scopes: ["import:write"] }, { status: 200 });
         }
         if (meMode === "error") {
           return Response.json({ error_code: "internal_error" }, { status: 500 });
@@ -548,7 +576,16 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
     assert.equal((await forbidden.json()).error_code, "insufficient_scope");
     assert.equal(forbidden.headers.get("Cache-Control"), "private, no-store");
 
-    // 3. Upstream Django 500 during auth check fails closed with 503
+    // 3. Malformed /me response missing nested token_info.scopes fails closed with 403
+    meMode = "malformed_missing_token_info";
+    const malformed = await sendImport(
+      { url: "https://open-journal.example.org/essays/blocked-3b", capture_mode: "url_only" },
+      "45"
+    );
+    assert.equal(malformed.status, 403);
+    assert.equal((await malformed.json()).error_code, "insufficient_scope");
+
+    // 4. Upstream Django 500 during auth check fails closed with 503
     meMode = "error";
     const unavailable = await sendImport(
       { url: "https://open-journal.example.org/essays/blocked-4", capture_mode: "url_only" },
@@ -557,7 +594,7 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
     assert.equal(unavailable.status, 503);
     assert.equal((await unavailable.json()).error_code, "auth_verification_unavailable");
 
-    // 4. Upstream Django timeout during auth check fails closed with 504
+    // 5. Upstream Django timeout during auth check fails closed with 504
     meMode = "timeout";
     const timedOut = await sendImport(
       { url: "https://open-journal.example.org/essays/blocked-5", capture_mode: "url_only" },
@@ -575,7 +612,20 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
     resetEdgeRateLimitStoreForTests();
     setContainerFetchForTests(async (req) => {
       if (req.method === "GET" && new URL(req.url).pathname === "/v1/extended/extensions/me") {
-        return Response.json({ scopes: ["import:write"] }, { status: 200 });
+        return Response.json(
+          {
+            token_info: {
+              id: SAMPLE_UUID,
+              browser: "chromium",
+              label: "ReaderPod Browser Extension",
+              scopes: ["import:write"],
+              created_at: "2026-12-22T00:00:00Z",
+              last_used_at: null,
+            },
+            user: { email: "qa@example.com" },
+          },
+          { status: 200 }
+        );
       }
       const err = new Error("upstream timed out");
       err.name = "TimeoutError";
