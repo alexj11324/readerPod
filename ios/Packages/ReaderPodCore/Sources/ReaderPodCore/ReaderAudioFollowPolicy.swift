@@ -26,26 +26,7 @@ public enum ReaderAudioArticleIdentity {
     }
 
     public static func normalizedCanonicalURLKey(_ rawURL: String) -> String {
-        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var components = URLComponents(string: trimmed) else {
-            return trimmed.lowercased()
-        }
-        components.scheme = components.scheme?.lowercased()
-        if let host = components.host?.lowercased() {
-            components.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        }
-        components.fragment = nil
-        if let items = components.queryItems {
-            let kept = items.filter { item in
-                let lower = item.name.lowercased()
-                return !lower.hasPrefix("utm_") && lower != "s" && lower != "t" && lower != "ref" && lower != "ref_src"
-            }
-            components.queryItems = kept.isEmpty ? nil : kept
-        }
-        if components.path.count > 1 && components.path.hasSuffix("/") {
-            components.path = String(components.path.dropLast())
-        }
-        return (components.string ?? trimmed).lowercased()
+        CanonicalURLNormalizer.normalizedKey(rawURL)
     }
 
     /// Resolves the audio player's `activeLocatorID` into a locator present in the reader's current

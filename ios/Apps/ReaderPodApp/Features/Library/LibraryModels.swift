@@ -484,6 +484,9 @@ public enum FeedSubscriptionStatus: String, Codable, Sendable {
 }
 
 public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable {
+    /// Number of consecutive non-cancelled failures required before surfacing a persistent UI warning badge.
+    public static let visibleIssueFailureThreshold: Int = 3
+
     public let id: String
     public var feedURL: String
     public var title: String
@@ -496,6 +499,13 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
     public var authorID: String?
     public var feedID: String
     public var authorAvatarURL: String?
+
+    /// Single source of truth for whether UI surfaces (`SubscriptionsView`, `FeedDetailView`, iPad sidebar)
+    /// should display `⚠️ Issue · Couldn't refresh`. Transient single failures (`consecutiveFailures < 3`
+    /// while `status != .error`) stay quiet so one-off timeouts or hiccups never flash a false error badge.
+    public var hasVisibleRefreshIssue: Bool {
+        status == .error || consecutiveFailures >= Self.visibleIssueFailureThreshold
+    }
 
     public init(
         id: String = UUID().uuidString,

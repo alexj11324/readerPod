@@ -6,6 +6,11 @@ public enum ReaderPodURLSessions {
     /// so interactive calls never inherit Apple's 60s / 7-day defaults.
     public static let api = ephemeralWithoutRedirects(requestTimeout: 15, resourceTimeout: 30)
 
+    /// Extended-timeout first-party API session for Edge `rsshub://` feed fetches whose Worker budget
+    /// is 28s (cold-starting `RSSHUB_CONTAINER` + upstream fetch) so `timeoutIntervalForResource`
+    /// never prematurely truncates a 32s `URLRequest.timeoutInterval`.
+    public static let extendedFeed = ephemeralWithoutRedirects(requestTimeout: 35, resourceTimeout: 40)
+
     /// Unauthenticated publisher requests must not inherit app/browser credentials.
     public static let publisherIcons = ephemeralWithoutRedirects(requestTimeout: 5, resourceTimeout: 5)
 
