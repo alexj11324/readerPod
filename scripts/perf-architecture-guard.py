@@ -72,6 +72,7 @@ BASELINE_SCHEMA_VERSION = "1.0.0"
 DEFAULT_BASELINE_REL = Path("docs/governance/perf-guard-baseline.json")
 
 RULE_IDS: tuple[str, ...] = (
+    "python_syntax_error",
     "temp_patch_expired_or_malformed",
     "direct_boto3_client",
     "io_inside_atomic_tx",
@@ -83,9 +84,17 @@ RULE_IDS: tuple[str, ...] = (
 )
 
 # Rules that can NEVER be exempted via baseline JSON (always exit 1 on any violation).
-NON_BASELINEABLE_RULES: frozenset[str] = frozenset({"temp_patch_expired_or_malformed"})
+NON_BASELINEABLE_RULES: frozenset[str] = frozenset(
+    {
+        "python_syntax_error",
+        "temp_patch_expired_or_malformed",
+    }
+)
 
 RULE_REMEDIATION: dict[str, str] = {
+    "python_syntax_error": (
+        "Fix the Python syntax error so the AST performance guard can parse and inspect the file."
+    ),
     "temp_patch_expired_or_malformed": (
         "Every temporary mitigation MUST use exact syntax `TEMP-PATCH(expires=YYYY-MM-DD, issue=#<digits>)` "
         "with a valid non-expired ISO date. Replace expired patches with the root-cause architectural fix "
@@ -210,7 +219,7 @@ LOOP_WRITE_METHODS: frozenset[str] = frozenset(
 )
 
 PRIMARY_CONTAINER_RE = re.compile(
-    r"""\bgetContainer\s*\([^;{}]*?,\s*(["'])primary\1\s*\)""",
+    r"""\bgetContainer\s*\([^;{}]*?,\s*(["'])primary\1\s*,?\s*\)""",
     re.MULTILINE | re.DOTALL,
 )
 
@@ -268,8 +277,35 @@ def _is_transaction_on_commit_call(node: ast.Call) -> bool:
     return name in {"transaction.on_commit", "django.db.transaction.on_commit", "on_commit"}
 
 
-def _is_boto3_client_call(node: ast.Call) -> bool:
-    return _dotted_name(node.func) == "boto3.client"
+def _collect_boto3_aliases(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """Collect module aliases for `import boto3 [as b]` and direct `from boto3 import client [as c]`."""
+    module_aliases: set[str] = {"boto3"}
+    client_aliases: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "boto3":
+                    module_aliases.add(alias.asname or "boto3")
+        elif isinstance(node, ast.ImportFrom) and node.module == "boto3":
+            for alias in node.names:
+                if alias.name == "client":
+                    client_aliases.add(alias.asname or "client")
+    return module_aliases, client_aliases
+
+
+def _is_boto3_client_call(
+    node: ast.Call,
+    module_aliases: set[str],
+    client_aliases: set[str],
+) -> bool:
+    if isinstance(node.func, ast.Name) and node.func.id in client_aliases:
+        return True
+    dotted = _dotted_name(node.func)
+    if "." in dotted:
+        head, tail = dotted.split(".", 1)
+        if head in module_aliases and tail == "client":
+            return True
+    return False
 
 
 def _io_call_description(node: ast.Call) -> str | None:
@@ -365,7 +401,7 @@ def _chain_has_defer_or_only_excluding_content_json(
                     field == "content_json" or field.endswith("__content_json")
                     for field in only_fields
                 )
-                if not requests_content_json:
+                if only_fields and not requests_content_json:
                     return True, start_line, end_line
             cur = cur.func.value
         elif isinstance(cur, ast.Attribute):
@@ -386,11 +422,15 @@ class _PythonPerfVisitor(ast.NodeVisitor):
         parents: dict[ast.AST, ast.AST],
         *,
         is_hot_service_or_api: bool,
+        boto3_module_aliases: set[str],
+        boto3_client_aliases: set[str],
     ) -> None:
         self.rel_path = rel_path
         self.lines = lines
         self.parents = parents
         self.is_hot_service_or_api = is_hot_service_or_api
+        self.boto3_module_aliases = boto3_module_aliases
+        self.boto3_client_aliases = boto3_client_aliases
         self.findings: list[Finding] = []
         self._atomic_depth = 0
         self._on_commit_depth = 0
@@ -490,7 +530,7 @@ class _PythonPerfVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         # Rule 1: direct_boto3_client
-        if _is_boto3_client_call(node):
+        if _is_boto3_client_call(node, self.boto3_module_aliases, self.boto3_client_aliases):
             if (
                 self.rel_path not in APPROVED_BOTO3_SINGLETON_FILES
                 and not _has_allow_marker(self.lines, node.lineno, "perf-allow: boto3-singleton")
@@ -559,17 +599,27 @@ class _PythonPerfVisitor(ast.NodeVisitor):
                 )
             )
 
-        # Handle `transaction.on_commit(...)` callback expressions without triggering Rule 2
+        # Handle `transaction.on_commit(...)`: exempt ONLY deferred `ast.Lambda` bodies
+        # (local `def` callbacks are exempted via `_collect_on_commit_callback_names`).
+        # Eager calls passed directly as arguments (e.g. `transaction.on_commit(store.delete_object("k"))`)
+        # execute immediately inside the transaction and MUST still trigger `io_inside_atomic_tx`.
         if _is_transaction_on_commit_call(node):
             self.visit(node.func)
-            self._on_commit_depth += 1
-            try:
-                for arg in node.args:
-                    self.visit(arg)
-                for kw in node.keywords:
-                    self.visit(kw.value)
-            finally:
-                self._on_commit_depth -= 1
+            for expr in [*node.args, *(kw.value for kw in node.keywords)]:
+                if isinstance(expr, ast.Lambda):
+                    # Lambda default values evaluate eagerly inside the transaction.
+                    for default_expr in expr.args.defaults:
+                        self.visit(default_expr)
+                    for kw_default in expr.args.kw_defaults:
+                        if kw_default is not None:
+                            self.visit(kw_default)
+                    self._on_commit_depth += 1
+                    try:
+                        self.visit(expr.body)
+                    finally:
+                        self._on_commit_depth -= 1
+                else:
+                    self.visit(expr)
             return
 
         self.generic_visit(node)
@@ -598,67 +648,65 @@ def inspect_temp_patch_markers(
     *,
     today_utc: date,
 ) -> list[Finding]:
-    """Validate every `TEMP-PATCH` annotation in comments for exact format and non-expiry."""
+    """Validate EVERY `TEMP-PATCH` occurrence on each line for exact format and non-expiry."""
     findings: list[Finding] = []
     for idx, line in enumerate(lines, start=1):
-        if not TEMP_PATCH_TOKEN_RE.search(line):
-            continue
-        match = TEMP_PATCH_EXACT_RE.search(line)
-        if not match:
-            findings.append(
-                Finding(
-                    rule="temp_patch_expired_or_malformed",
-                    file=rel_path,
-                    line=idx,
-                    detail=(
-                        "Malformed `TEMP-PATCH` marker — required exact syntax: "
-                        "`TEMP-PATCH(expires=YYYY-MM-DD, issue=#<digits>)`"
-                    ),
+        for token_match in TEMP_PATCH_TOKEN_RE.finditer(line):
+            match = TEMP_PATCH_EXACT_RE.match(line, token_match.start())
+            if not match:
+                findings.append(
+                    Finding(
+                        rule="temp_patch_expired_or_malformed",
+                        file=rel_path,
+                        line=idx,
+                        detail=(
+                            "Malformed `TEMP-PATCH` marker — required exact syntax: "
+                            "`TEMP-PATCH(expires=YYYY-MM-DD, issue=#<digits>)`"
+                        ),
+                    )
                 )
-            )
-            continue
+                continue
 
-        raw_date, issue_num = match.group(1), match.group(2)
-        try:
-            expires_on = date.fromisoformat(raw_date)
-        except ValueError:
-            findings.append(
-                Finding(
-                    rule="temp_patch_expired_or_malformed",
-                    file=rel_path,
-                    line=idx,
-                    detail=(
-                        f"Invalid ISO expiry date `{raw_date}` in "
-                        f"`TEMP-PATCH(expires={raw_date}, issue=#{issue_num})`"
-                    ),
+            raw_date, issue_num = match.group(1), match.group(2)
+            try:
+                expires_on = date.fromisoformat(raw_date)
+            except ValueError:
+                findings.append(
+                    Finding(
+                        rule="temp_patch_expired_or_malformed",
+                        file=rel_path,
+                        line=idx,
+                        detail=(
+                            f"Invalid ISO expiry date `{raw_date}` in "
+                            f"`TEMP-PATCH(expires={raw_date}, issue=#{issue_num})`"
+                        ),
+                    )
                 )
-            )
-            continue
+                continue
 
-        if expires_on < today_utc:
-            findings.append(
-                Finding(
-                    rule="temp_patch_expired_or_malformed",
-                    file=rel_path,
-                    line=idx,
-                    detail=(
-                        f"Expired `TEMP-PATCH` (expires={raw_date} < today={today_utc.isoformat()}, "
-                        f"issue=#{issue_num}) — replace with permanent root-cause fix"
-                    ),
+            if expires_on < today_utc:
+                findings.append(
+                    Finding(
+                        rule="temp_patch_expired_or_malformed",
+                        file=rel_path,
+                        line=idx,
+                        detail=(
+                            f"Expired `TEMP-PATCH` (expires={raw_date} < today={today_utc.isoformat()}, "
+                            f"issue=#{issue_num}) — replace with permanent root-cause fix"
+                        ),
+                    )
                 )
-            )
     return findings
 
 
-def _extract_braced_function_span(code_only: str, fn_start_idx: int) -> tuple[int, int] | None:
-    """Locate the `{ ... }` body span for a TS function starting at `fn_start_idx`."""
-    open_brace = code_only.find("{", fn_start_idx)
-    if open_brace == -1:
+def _skip_ts_balanced(code_only: str, open_idx: int, open_ch: str, close_ch: str) -> int | None:
+    """Return index immediately after the matching `close_ch` for `code_only[open_idx] == open_ch`."""
+    n = len(code_only)
+    if open_idx < 0 or open_idx >= n or code_only[open_idx] != open_ch:
         return None
     depth = 0
     in_string: str | None = None
-    i = open_brace
-    n = len(code_only)
+    i = open_idx
     while i < n:
         ch = code_only[i]
         if in_string is not None:
@@ -673,13 +721,132 @@ def _extract_braced_function_span(code_only: str, fn_start_idx: int) -> tuple[in
             in_string = ch
             i += 1
             continue
-        if ch == "{":
+        if ch == open_ch:
             depth += 1
-        elif ch == "}":
+        elif ch == close_ch:
             depth -= 1
             if depth == 0:
-                return open_brace, i + 1
+                return i + 1
         i += 1
+    return None
+
+
+def _extract_braced_function_span(code_only: str, lparen_idx: int) -> tuple[int, int] | None:
+    """Locate the actual `{ ... }` body span for a TS function whose parameter `(` is at `lparen_idx`.
+
+    Correctly skips balanced `(...)` parameter lists (including default `= {}` values and inline
+    object parameter types) as well as optional TypeScript return type annotations (`: Promise<...>`
+    or inline object return types `: { ok: boolean }`).
+    """
+    after_params = _skip_ts_balanced(code_only, lparen_idx, "(", ")")
+    if after_params is None:
+        return None
+
+    n = len(code_only)
+    i = after_params
+    while i < n and code_only[i].isspace():
+        i += 1
+    if i >= n:
+        return None
+
+    if code_only[i] == "{":
+        end_idx = _skip_ts_balanced(code_only, i, "{", "}")
+        return (i, end_idx) if end_idx is not None else None
+
+    # Optional TypeScript return type annotation starting with `:`
+    if code_only[i] != ":":
+        return None
+
+    i += 1
+    angle_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+    expect_type = True
+    in_string: str | None = None
+
+    while i < n:
+        ch = code_only[i]
+        nxt = code_only[i + 1] if i + 1 < n else ""
+        if in_string is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_string:
+                in_string = None
+                expect_type = False
+            i += 1
+            continue
+        if ch in {'"', "'", "`"}:
+            in_string = ch
+            i += 1
+            continue
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "=" and nxt == ">":
+            expect_type = True
+            i += 2
+            continue
+        if ch == "<":
+            angle_depth += 1
+            expect_type = True
+            i += 1
+            continue
+        if ch == ">":
+            if angle_depth > 0:
+                angle_depth -= 1
+            expect_type = False
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            expect_type = True
+            i += 1
+            continue
+        if ch == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            expect_type = False
+            i += 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            expect_type = True
+            i += 1
+            continue
+        if ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            expect_type = False
+            i += 1
+            continue
+        if ch in {"|", "&", ":", "?"}:
+            expect_type = True
+            i += 1
+            continue
+        if ch == "{" and angle_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+            end_idx = _skip_ts_balanced(code_only, i, "{", "}")
+            if end_idx is None:
+                return None
+            if expect_type:
+                # Inline object return type literal (e.g. `: { ok: boolean } { body }`)
+                i = end_idx
+                expect_type = False
+                continue
+            return (i, end_idx)
+        if ch == ";":
+            # Ambient/overload declaration with no body
+            return None
+        if ch.isalpha() or ch in {"_", "$"}:
+            start = i
+            while i < n and (code_only[i].isalnum() or code_only[i] in {"_", "$"}):
+                i += 1
+            ident = code_only[start:i]
+            expect_type = ident in {"extends", "is", "asserts", "keyof", "typeof", "readonly", "infer"}
+            continue
+        expect_type = False
+        i += 1
+
     return None
 
 
@@ -693,7 +860,7 @@ def inspect_python_file(path: Path, repo_root: Path, *, today_utc: date) -> list
     except SyntaxError as exc:
         findings.append(
             Finding(
-                rule="direct_boto3_client",
+                rule="python_syntax_error",
                 file=rel_path,
                 line=exc.lineno or 1,
                 detail=f"SyntaxError parsing Python module: {exc}",
@@ -702,11 +869,14 @@ def inspect_python_file(path: Path, repo_root: Path, *, today_utc: date) -> list
         return findings
 
     parents = _build_parent_map(tree)
+    boto3_module_aliases, boto3_client_aliases = _collect_boto3_aliases(tree)
     visitor = _PythonPerfVisitor(
         rel_path=rel_path,
         lines=lines,
         parents=parents,
         is_hot_service_or_api=_is_hot_service_or_api_file(rel_path),
+        boto3_module_aliases=boto3_module_aliases,
+        boto3_client_aliases=boto3_client_aliases,
     )
     visitor.visit(tree)
     findings.extend(visitor.findings)
@@ -828,7 +998,8 @@ def inspect_worker_ts_file(path: Path, repo_root: Path, *, today_utc: date) -> l
     # Rule: edge_asset_django_hop (pure-Edge avatar/publisher-asset/media-proxy handlers)
     for fn_match in PURE_EDGE_ASSET_HANDLER_RE.finditer(code_only):
         fn_name = fn_match.group(1)
-        span = _extract_braced_function_span(code_only, fn_match.end())
+        lparen_idx = fn_match.end() - 1
+        span = _extract_braced_function_span(code_only, lparen_idx)
         if span is None:
             continue
         body_start, body_end = span

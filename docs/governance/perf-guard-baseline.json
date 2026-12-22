@@ -6,6 +6,7 @@
     "edge_asset_django_hop": 0,
     "io_inside_atomic_tx": 12,
     "loop_save_or_create": 27,
+    "python_syntax_error": 0,
     "read_path_sync_saas_rpc": 1,
     "temp_patch_expired_or_malformed": 0,
     "undeferred_content_json": 35,
@@ -40,6 +41,7 @@
       "backend/apps/sync/service.py": 1,
       "backend/apps/translation/service.py": 1
     },
+    "python_syntax_error": {},
     "read_path_sync_saas_rpc": {
       "infra/workers/index.ts": 1
     },

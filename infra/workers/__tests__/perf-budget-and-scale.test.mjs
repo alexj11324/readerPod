@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
+import { getContainer } from "@cloudflare/containers";
 
 import { handleAuthorAvatarServe } from "../author-registry.ts";
 import {
@@ -423,12 +424,31 @@ describe("Pillar 1 + Pillar 2: Worker Counting-Mock Budgets & 10x Scale-Shape Te
     let revenueCatCalls = 0;
     let upstreamFetches = 0;
 
-    const djangoBackendStub = {
-      async __fetch() {
+    const containerStub = {
+      async fetch() {
         djangoHops += 1;
         throw new Error("Pure-Edge asset route must never hop to Django container");
       },
     };
+    const djangoBackendStub = {
+      // Matches real `@cloudflare/containers` getContainer(binding, name) contract:
+      idFromName(name) {
+        return { name };
+      },
+      get() {
+        return containerStub;
+      },
+      // Also matches `workers/__tests__/ts-loader.mjs` virtual container stub:
+      async __fetch() {
+        return containerStub.fetch();
+      },
+    };
+
+    // Self-verify that the counting mock trips both the DurableObject binding and getContainer() paths
+    await assert.rejects(() => djangoBackendStub.get(djangoBackendStub.idFromName("primary")).fetch());
+    await assert.rejects(() => getContainer(djangoBackendStub, "primary").fetch());
+    assert.equal(djangoHops, 2, "Counting mock must increment djangoHops on container fetch");
+    djangoHops = 0;
 
     globalThis.fetch = async (url) => {
       upstreamFetches += 1;
