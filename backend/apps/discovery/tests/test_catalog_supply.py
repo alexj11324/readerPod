@@ -868,8 +868,13 @@ def test_independent_blogs_registry_integrity_zero_paywall_zero_proxy_and_discov
         "podcasts.files.bbci.co.uk",
         "feeds.npr.org",
         "feeds.wnyc.org",
+        "feed.songexploder.net",
     )
     follow_token_re = re.compile(r"feedId\s*:|userId\s*:|follow_challenge", re.I)
+    podcast_text_re = re.compile(
+        r"\b(?:weekly|daily|monthly|information security|history|science|tech)\s+podcast\b|\bthe podcast['’]s\b|\bhardcore history\b|\bandroid developers backstage\b|\bsong exploder\b",
+        re.I,
+    )
 
     seen_slugs: set[str] = set()
     seen_feeds: set[str] = set()
@@ -888,6 +893,11 @@ def test_independent_blogs_registry_integrity_zero_paywall_zero_proxy_and_discov
         assert site_url.startswith(("http://", "https://"))
         assert entry["language"] in {"en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "de", "es", "pt", "ru", "it"}
         assert not follow_token_re.search(entry.get("subtitle") or "")
+        assert not podcast_text_re.search(entry["name"])
+        assert not podcast_text_re.search(entry.get("subtitle") or "")
+        assert not re.match(r"^(?:feeds?2?|rss)\.", domain, re.I), f"Feed subdomain as domain on {slug}: {domain}"
+        assert "stub-feed" not in feed_url.lower()
+        assert "search records found" not in entry["name"].lower()
         if entry.get("last_published_at"):
             assert entry["last_published_at"] <= validated_at
 

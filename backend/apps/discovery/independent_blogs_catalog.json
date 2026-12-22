@@ -6109,21 +6109,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-androidbackstage-blogspot",
-      "name": "Android Developers Backstage",
-      "domain": "androidbackstage.blogspot.com",
-      "feed_url": "https://feeds.feedburner.com/blogspot/androiddevelopersbackstage",
-      "site_url": "https://androidbackstage.blogspot.com/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "Android developers talking to Android developers about Android development",
-      "last_published_at": "2026-12-09T19:29:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-anildash",
       "name": "Anil Dash",
       "domain": "anildash.com",
@@ -8391,20 +8376,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-dancarlin",
-      "name": "Dan Carlin's Hardcore History",
-      "domain": "dancarlin.com",
-      "feed_url": "https://feeds.feedburner.com/dancarlin/history?format=xml",
-      "site_url": "https://www.dancarlin.com/",
-      "language": "en",
-      "topics": [
-        "culture"
-      ],
-      "subtitle": "This isn't academic history (and Carlin isn't a historian) but the podcast's unique blend of high drama, masterful narration and Twilight Z…",
-      "last_published_at": "2026-07-31T18:02:23Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-daniel-haxx",
       "name": "Daniel Stenberg",
       "domain": "daniel.haxx.se",
@@ -9297,76 +9268,6 @@
       ],
       "subtitle": "amos likes to tinker",
       "last_published_at": "2025-12-31T22:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feed-songexploder",
-      "name": "Song Exploder",
-      "domain": "feed.songexploder.net",
-      "feed_url": "https://feed.songexploder.net/songexploder",
-      "site_url": "https://feed.songexploder.net/",
-      "language": "en",
-      "topics": [
-        "culture"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-12-16T15:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-hongkongnews",
-      "name": "hongkongnews.net latest rss headlines",
-      "domain": "feeds.hongkongnews.net",
-      "feed_url": "https://feeds.hongkongnews.net/rss/b82693edf38ebff8",
-      "site_url": "https://feeds.hongkongnews.net/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "Provides the latest rss feeds for www.hongkongnews.net. For more headlines on Breaking, National, Business, Finance, Sports and World News,…",
-      "last_published_at": "2026-12-22T08:32:17Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-killeraces",
-      "name": "Wise Bread",
-      "domain": "feeds.killeraces.com",
-      "feed_url": "http://feeds.killeraces.com/wisebread",
-      "site_url": "http://feeds.killeraces.com/",
-      "language": "en",
-      "topics": [
-        "economics"
-      ],
-      "subtitle": "Living large on a small budget",
-      "last_published_at": "2026-12-16T19:11:46Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-macrumors",
-      "name": "MacRumors: Mac News and Rumors - Mac Blog",
-      "domain": "feeds.macrumors.com",
-      "feed_url": "https://feeds.macrumors.com/MacRumors-Mac",
-      "site_url": "https://feeds.macrumors.com/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "Apple, iPhone, iPad, Mac News and Rumors",
-      "last_published_at": "2021-09-21T17:51:07Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-mashable",
-      "name": "Mashable",
-      "domain": "feeds.mashable.com",
-      "feed_url": "http://feeds.mashable.com/Mashable",
-      "site_url": "http://feeds.mashable.com/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "Mashable is a leading source for news, information & resources for the Connected Generation. Mashable reports on the importance of digital…",
-      "last_published_at": "2026-12-22T10:00:52Z",
       "discover_eligible": false
     },
     {
@@ -11882,20 +11783,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-ndtv",
-      "name": "NDTV News Search Records Found 1000",
-      "domain": "ndtv.com",
-      "feed_url": "https://feeds.feedburner.com/ndtvnews-world-news",
-      "site_url": "https://www.ndtv.com/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "NDTV.com provides the latest information from and in-depth coverage of India and the world. Find breaking news, India news, top stories, el…",
-      "last_published_at": "2026-12-22T12:10:52Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-neopythonic-blogspot",
       "name": "Guido van Rossum",
       "domain": "neopythonic.blogspot.com",
@@ -12950,21 +12837,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-risky-biz",
-      "name": "Risky Business",
-      "domain": "risky.biz",
-      "feed_url": "https://risky.biz/feeds/risky-business/",
-      "site_url": "https://risky.biz/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "Risky Business is a weekly information security podcast featuring news and in-depth interviews with industry luminaries. Launched in Februa…",
-      "last_published_at": "2026-12-21T18:48:15Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-robertheaton",
       "name": "Robert Heaton | Blog",
       "domain": "robertheaton.com",
@@ -13064,34 +12936,6 @@
       ],
       "subtitle": "",
       "last_published_at": "2026-08-01T00:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-rss-politico",
-      "name": "Playbook",
-      "domain": "rss.politico.com",
-      "feed_url": "https://rss.politico.com/playbook.xml",
-      "site_url": "https://rss.politico.com/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "The unofficial guide to official Washington, every morning and weekday afternoons.",
-      "last_published_at": "2026-12-22T11:12:25Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-rss-slashdot",
-      "name": "Slashdot",
-      "domain": "rss.slashdot.org",
-      "feed_url": "https://rss.slashdot.org/Slashdot/slashdotMain",
-      "site_url": "https://rss.slashdot.org/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "News for nerds, stuff that matters",
-      "last_published_at": "2026-12-22T08:00:00Z",
       "discover_eligible": false
     },
     {
@@ -13913,20 +13757,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-techncruncher-blogspot",
-      "name": "Crunch Hype",
-      "domain": "techncruncher.blogspot.com",
-      "feed_url": "https://feeds.feedburner.com/TechCrunch",
-      "site_url": "https://techncruncher.blogspot.com/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "Tech Crunch is a free Digital Marketing Site. The main goal of this site is to provide quality tutorials, tips, courses, tools and other re…",
-      "last_published_at": "2026-11-05T11:03:50Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-techradar",
       "name": "Latest from TechRadar",
       "domain": "techradar.com",
@@ -14448,20 +14278,6 @@
       ],
       "subtitle": "Recent content on Use Your Loaf - iOS Development News & Tips",
       "last_published_at": "2026-06-15T09:16:45Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-utcc-utoronto",
-      "name": "Chris Siebenmann",
-      "domain": "utcc.utoronto.ca",
-      "feed_url": "https://utcc.utoronto.ca/~cks/cspace-stub-feeds/cloudflare-worker.atom?atom",
-      "site_url": "https://utcc.utoronto.ca/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-04-12T03:54:10Z",
       "discover_eligible": false
     },
     {
@@ -15740,20 +15556,6 @@
       ],
       "subtitle": "No description",
       "last_published_at": "2026-12-07T00:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-rss-asahi",
-      "name": "朝日新聞デジタル",
-      "domain": "rss.asahi.com",
-      "feed_url": "https://rss.asahi.com/rss/asahi/newsheadlines.rdf",
-      "site_url": "https://rss.asahi.com/",
-      "language": "ja",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-12-22T11:30:00Z",
       "discover_eligible": false
     },
     {

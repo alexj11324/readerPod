@@ -12,6 +12,7 @@ import {
   isDirtyDirectoryTitle,
   isSharedRootDomainIndexHost,
   isThirdPartyFeedProxyUrl,
+  isUserScopedPathUrl,
   normalizeLanguageCode,
   syncLiveFeedDirectory,
 } from "../directory-sync.ts";
@@ -78,6 +79,15 @@ const FORBIDDEN_PODCAST_HOST_SUFFIXES = [
   "feeds.wnyc.org",
   "feeds.codenewbie.org",
   "feeds.thememorypalace.us",
+  "feed.songexploder.net",
+];
+
+const FORBIDDEN_PODCAST_SUBTITLE_OR_TITLE_PATTERNS = [
+  /\b(?:weekly|daily|monthly|bi-?weekly|information security|history|science|tech)\s+podcast\b/i,
+  /\bthe podcast['’]s\b/i,
+  /\bhardcore history\b/i,
+  /\bandroid developers backstage\b/i,
+  /\bsong exploder\b/i,
 ];
 
 const FORBIDDEN_BROADCAST_DUPE_HOSTS = new Set([
@@ -90,6 +100,13 @@ const FORBIDDEN_BROADCAST_DUPE_HOSTS = new Set([
 const SHARED_MULTI_TENANT_ROOT_DOMAINS = [
   "buttondown.com",
   "bearblog.dev",
+  "world.hey.com",
+  "quaily.com",
+  "persumi.com",
+  "devblogs.microsoft.com",
+  "blogs.msdn.microsoft.com",
+  "chiark.greenend.org.uk",
+  "utcc.utoronto.ca",
   "substack.com",
   "medium.com",
   "github.io",
@@ -152,8 +169,20 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
       assert.equal(isSafePublicHttpUrl(blog.feed_url), true, `Unsafe feed_url for ${blog.slug}: ${blog.feed_url}`);
       assert.equal(isSafePublicHttpUrl(blog.site_url), true, `Unsafe site_url for ${blog.slug}: ${blog.site_url}`);
 
-      // Generic feed-CDN hosts must not be stored as the blog's own domain
-      assert.equal(blog.domain === "feeds.feedburner.com" || blog.domain === "feeds2.feedburner.com", false, `Generic feed-CDN domain on ${blog.slug}`);
+      // Generic feed-CDN or feeds.*/rss.*/feed.* subdomains must not be stored as the blog's own domain
+      assert.equal(
+        /^(?:feeds?2?|rss)\./i.test(blog.domain),
+        false,
+        `Feed/RSS subdomain stored as blog domain on ${blog.slug}: ${blog.domain}`
+      );
+      // Zero stub-feeds, corrupted search-result titles, or reblogged TechCrunch FeedBurner wrappers
+      assert.equal(/stub-feeds?/i.test(blog.feed_url), false, `Stub feed leaked on ${blog.slug}: ${blog.feed_url}`);
+      assert.equal(/search records found/i.test(blog.name), false, `Corrupted search-result title on ${blog.slug}: ${blog.name}`);
+      assert.equal(
+        blog.feed_url.toLowerCase() === "https://feeds.feedburner.com/techcrunch",
+        false,
+        `Spam TechCrunch FeedBurner alias leaked on ${blog.slug}`
+      );
 
       // Zero Follow / verification tokens in subtitles or titles
       assert.equal(FOLLOW_VERIFICATION_TOKEN_RE.test(blog.subtitle || ""), false, `Follow verification token leaked in subtitle of ${blog.slug}: ${blog.subtitle}`);
@@ -228,11 +257,15 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
         assert.equal(re.test(siteHost), false, `Forbidden proxy site host ${siteHost} on ${blog.slug}`);
       }
 
-      // Audio-only podcast hosting CDNs & duplicate broadcast news feeds
+      // Audio-only podcast hosting CDNs, podcast title/subtitle markers, & duplicate broadcast news feeds
       for (const suffix of FORBIDDEN_PODCAST_HOST_SUFFIXES) {
         assert.equal(matchesHostSuffix(domain, suffix), false, `Podcast host ${suffix} leaked in domain of ${blog.slug}`);
         assert.equal(matchesHostSuffix(feedHost, suffix), false, `Podcast host ${suffix} leaked in feed_url of ${blog.slug}`);
         assert.equal(matchesHostSuffix(siteHost, suffix), false, `Podcast host ${suffix} leaked in site_url of ${blog.slug}`);
+      }
+      for (const re of FORBIDDEN_PODCAST_SUBTITLE_OR_TITLE_PATTERNS) {
+        assert.equal(re.test(blog.name), false, `Audio podcast title leaked on ${blog.slug}: ${blog.name}`);
+        assert.equal(re.test(blog.subtitle || ""), false, `Audio podcast subtitle leaked on ${blog.slug}: ${blog.subtitle}`);
       }
       assert.equal(FORBIDDEN_BROADCAST_DUPE_HOSTS.has(domain), false, `Broadcast dupe domain leaked: ${domain}`);
       assert.equal(FORBIDDEN_BROADCAST_DUPE_HOSTS.has(feedHost), false, `Broadcast dupe feed host leaked: ${feedHost}`);
@@ -275,6 +308,18 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
         Object.hasOwn(syncRes.domainIndex.domains, rootHost),
         false,
         `Shared multi-tenant/feed-CDN root ${rootHost} must NEVER be registered in v2-domain-index.json`
+      );
+    }
+    // User-scoped path URLs (/~user/, /u/user/, /@user/) must also NEVER hijack a host's root domainIndex entry
+    assert.equal(isUserScopedPathUrl("https://chiark.greenend.org.uk/~sgtatham/quasiblog/feed.xml"), true);
+    assert.equal(isUserScopedPathUrl("https://persumi.com/u/fredwu/feed/rss"), true);
+    assert.equal(isUserScopedPathUrl("https://example.org/@alice/rss"), true);
+    assert.equal(isUserScopedPathUrl("https://example.org/blog/feed.xml"), false);
+    for (const [host, feedUrl] of Object.entries(syncRes.domainIndex.domains)) {
+      assert.equal(
+        isUserScopedPathUrl(feedUrl),
+        false,
+        `User-scoped feed URL ${feedUrl} must never hijack root domainIndex key ${host}`
       );
     }
     // Distinct tenant subdomains (e.g. addyo.substack.com) remain indexed cleanly

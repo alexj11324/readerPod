@@ -232,6 +232,13 @@ const MULTI_TENANT_PLATFORM_HOSTS = new Set([
   "bearblog.dev",
   "buttondown.com",
   "buttondown.email",
+  "world.hey.com",
+  "quaily.com",
+  "persumi.com",
+  "devblogs.microsoft.com",
+  "blogs.msdn.microsoft.com",
+  "chiark.greenend.org.uk",
+  "utcc.utoronto.ca",
   "micro.blog",
   "ghost.io",
   "hashnode.dev",
@@ -1194,6 +1201,20 @@ export function isSharedRootDomainIndexHost(rawHost: string): boolean {
   return MULTI_TENANT_PLATFORM_HOSTS.has(host);
 }
 
+/**
+ * Returns true when a feed or site URL points to a user-scoped path (`/~user/`, `/u/user/`,
+ * `/users/user/`, `/@user/`) on a shared host, so one user's feed never hijacks the host's
+ * root `v2-domain-index.json` entry.
+ */
+export function isUserScopedPathUrl(rawUrl: string): boolean {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    return /(?:^|\/)(?:~[^/]+|u\/[^/]+|users\/[^/]+|@[^/]+)(?:\/|$)/i.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
 export function canonicalFeedKey(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return "";
@@ -1995,7 +2016,7 @@ export function parseSmallwebDomainIndex(txt: string): Map<string, string> {
       continue;
     }
     const host = normalizeDomain(parsed.hostname);
-    if (!host || !host.includes(".") || isSharedRootDomainIndexHost(host)) continue;
+    if (!host || !host.includes(".") || isSharedRootDomainIndexHost(host) || isUserScopedPathUrl(trimmed)) continue;
     if (!index.has(host)) {
       index.set(host, trimmed);
     }
@@ -4322,7 +4343,9 @@ async function resolveTrendSignalsToCandidates(
         const safeAlt = alternates.find((u) => isSafePublicHttpUrl(u) && !isThirdPartyFeedProxyUrl(u));
         if (!safeAlt) return null;
 
-        domainIndex.set(sig.domain, safeAlt);
+        if (!isSharedRootDomainIndexHost(sig.domain) && !isUserScopedPathUrl(safeAlt)) {
+          domainIndex.set(sig.domain, safeAlt);
+        }
         const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(resp.text.slice(0, 32_768));
         const rawPageTitle = titleMatch?.[1] ? cleanText(titleMatch[1], 120) : "";
         const title = rawPageTitle && !isDirtyDirectoryTitle(rawPageTitle) ? rawPageTitle : sig.domain;
@@ -4738,7 +4761,14 @@ async function refreshOpenRegistries(
     for (const cand of list) {
       allCandidates.push(cand);
       const host = normalizeDomain(cand.site_domain);
-      if (host && cand.transport === "direct_rss" && !isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
+      if (
+        host &&
+        cand.transport === "direct_rss" &&
+        !isSharedRootDomainIndexHost(host) &&
+        !isUserScopedPathUrl(cand.feed_url) &&
+        !isUserScopedPathUrl(cand.site_url) &&
+        !domainIndex.has(host)
+      ) {
         domainIndex.set(host, cand.feed_url);
       }
     }
@@ -4748,12 +4778,19 @@ async function refreshOpenRegistries(
   for (const cand of independentBlogCandidates) {
     allCandidates.push(cand);
     const host = normalizeDomain(cand.site_domain);
-    if (host && cand.transport === "direct_rss" && !isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
+    if (
+      host &&
+      cand.transport === "direct_rss" &&
+      !isSharedRootDomainIndexHost(host) &&
+      !isUserScopedPathUrl(cand.feed_url) &&
+      !isUserScopedPathUrl(cand.site_url) &&
+      !domainIndex.has(host)
+    ) {
       domainIndex.set(host, cand.feed_url);
     }
   }
   for (const [host, feedUrl] of smallwebDomainMap.entries()) {
-    if (!isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
+    if (!isSharedRootDomainIndexHost(host) && !isUserScopedPathUrl(feedUrl) && !domainIndex.has(host)) {
       domainIndex.set(host, feedUrl);
     }
   }
@@ -5330,12 +5367,19 @@ export async function syncLiveFeedDirectory(
   const domainIndex = new Map<string, string>();
   for (const s of [...discoverAuthority.sources, ...discoverAuthority.writers]) {
     const host = normalizeDomain(s.site_domain);
-    if (s.transport === "direct_rss" && host && !isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
+    if (
+      s.transport === "direct_rss" &&
+      host &&
+      !isSharedRootDomainIndexHost(host) &&
+      !isUserScopedPathUrl(s.feed_url) &&
+      !isUserScopedPathUrl(s.site_url) &&
+      !domainIndex.has(host)
+    ) {
       domainIndex.set(host, s.feed_url);
     }
   }
   for (const [host, feedUrl] of registryRes.domainIndex.entries()) {
-    if (!isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
+    if (!isSharedRootDomainIndexHost(host) && !isUserScopedPathUrl(feedUrl) && !domainIndex.has(host)) {
       domainIndex.set(host, feedUrl);
     }
   }
