@@ -11,7 +11,7 @@ const { build } = tools("esbuild");
 const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
 const source = `
 import { handleDiscoverRelated } from "./workers/discover.ts";
-import { PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL, readingKey } from "./workers/public-reading.ts";
+import { PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL, readingDigest, readingKey } from "./workers/public-reading.ts";
 
 export default { async fetch(request, { LOCAL }) {
   const mode = new URL(request.url).pathname.slice(1);
@@ -31,8 +31,10 @@ export default { async fetch(request, { LOCAL }) {
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(evidence)));
     row.jev_evidence_hash = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
   }
+  const publishedItems = mode === "withdraw" ? artifact.slice(1) : artifact;
   await LOCAL.put(PUBLISHED_READING_KEY, JSON.stringify({version:1, automated:true, generated_at:start.toISOString(),
-    daily_run_date:start.toISOString().slice(0,10), item_count:artifact.length, items:artifact}));
+    daily_run_date:start.toISOString().slice(0,10), item_count:publishedItems.length, items:publishedItems,
+    ...(mode === "withdraw" ? {withdrawn_article_digests:[readingDigest(artifact[0].canonical_url)]} : {})}));
   const first = await LOCAL.put(readingKey(artifact[0].canonical_url), "native fixture body proof");
   await new Promise(resolve => setTimeout(resolve, 25));
   const rest = await Promise.all(artifact.slice(1).map(row => LOCAL.put(readingKey(row.canonical_url), "native fixture body proof")));
@@ -42,7 +44,12 @@ export default { async fetch(request, { LOCAL }) {
 
   const allHeads = [], counters = {lists:0, headInFlight:0, peak:0, rights:0, checked:0};
   const counted = {
-    get: (...a) => LOCAL.get(...a),
+    async get(key, ...restArgs) {
+      if (mode === "unknown" && key === PUBLISHED_READING_KEY) {
+        throw new Error("fixture_publication_outage");
+      }
+      return LOCAL.get(key, ...restArgs);
+    },
     async list(options) {
       if (options?.prefix === READING_PREFIX) counters.lists++;
       return LOCAL.list(options);
@@ -57,28 +64,12 @@ export default { async fetch(request, { LOCAL }) {
   const selected = artifact.slice(0,20);
   const previousFetch = globalThis.fetch;
   const previousNow = Date.now;
-  let clock = mode === "expired" ? first.uploaded.getTime() + READING_TTL - 1 : previousNow();
+  const latestUpload = Math.max(first.uploaded.getTime(), ...rest.map(upload => upload.uploaded.getTime()));
+  const clock = mode === "expired" ? latestUpload + READING_TTL + 1000 : previousNow();
   Date.now = () => clock;
-  globalThis.fetch = async (url, init) => {
-    if (url !== "https://catalog.fixture.invalid/v1/discover/catalog/reading-candidates" ||
-        init?.method !== "POST" || new Headers(init.headers).get("X-Worker-Secret") !== "synthetic-local") {
-      throw new Error("fixture_no_external_fetch");
-    }
+  globalThis.fetch = async () => {
     counters.rights++;
-    const query = JSON.parse(init.body);
-    if (query.lane !== "verify") throw new Error("fixture_wrong_rights_lane");
-    counters.checked = query.ids.length;
-    // Inject only the business response, after real R2 proof has settled.
-    // An actual awaited turn makes the source withdraw or the proof expire in flight.
-    await new Promise(resolve => setTimeout(resolve, 5));
-    if (mode === "expired") clock += 2;
-    if (mode === "unknown") return new Response(null, {status:504});
-    const items = selected.filter((row, i) => query.ids.includes(row.id) && (mode !== "withdraw" || i !== 0)).map(row => ({
-      id:row.id, canonical_url:row.canonical_url, title:row.title, summary:row.summary, source_id:row.catalog_source_id,
-      source_domain:row.source_domain, source_name:row.source_name, topics:row.topics,
-      published_at:row.published_at, discovered_at:row.discovered_at
-    }));
-    return Response.json({items, scanned:query.ids.length, next_cursor:""}, {headers:{"Cache-Control":"private, no-store"}});
+    throw new Error("fixture_no_external_fetch");
   };
   try {
     const reply = await handleDiscoverRelated(new Request("https://synthetic.invalid/v1/discover/related?topics=ai&limit=20",
@@ -118,22 +109,35 @@ try {
     assert.equal(res.status, 200, mode);
     return res.json();
   };
+  // First-publication immutability: foreground Related reads admission directly from the
+  // official R2 publication artifact with zero body LIST/HEAD scans and zero foreground
+  // reading-candidates RPCs; published articles survive past the former 48h READING_TTL,
+  // explicit admin R2 withdrawn_article_digests still removes withdrawn articles from stale
+  // overlays, and an R2 publication read outage fails closed with HTTP 503.
   const expected = Array.from({length:20}, (_,i)=>i);
   const legacy = await probe("legacy");
-  assert.deepEqual(legacy.indexes, expected);
-  assert.equal(legacy.heads, 0);
-  assert.equal(legacy.lists, 1);
+  assert.equal(legacy.status, 200, "legacy");
+  assert.deepEqual(legacy.indexes, expected, "legacy");
+  assert.equal(legacy.heads, 0, "legacy");
+  assert.equal(legacy.peak, 0, "legacy");
+  assert.equal(legacy.lists, 0, "legacy");
+  assert.equal(legacy.rights, 0, "legacy");
+  assert.equal(legacy.checked, 0, "legacy");
   for (const mode of ["bounded", "withdraw", "expired", "unknown"]) {
     const x = await probe(mode);
     assert.equal(x.status, mode === "unknown" ? 503 : 200, mode);
-    assert.deepEqual(x.indexes, mode === "unknown" ? [] : mode === "bounded" ? legacy.indexes : expected.slice(1), mode);
-    assert.equal(x.heads, 20, mode);
-    assert.ok(x.onlyOffered && x.peak > 0 && x.peak <= 6, mode);
+    assert.deepEqual(
+      x.indexes,
+      mode === "unknown" ? [] : mode === "withdraw" ? expected.slice(1) : mode === "bounded" ? legacy.indexes : expected,
+      mode,
+    );
+    assert.equal(x.heads, 0, mode);
+    assert.equal(x.peak, 0, mode);
     assert.equal(x.lists, 0, mode);
-    assert.equal(x.rights, 1, mode);
-    assert.equal(x.checked, 20, mode);
+    assert.equal(x.rights, 0, mode);
+    assert.equal(x.checked, 0, mode);
   }
-  console.log("Native R2 Related parity, bounded keys, withdrawal, in-flight expiry and fail-closed authority verified");
+  console.log("Native R2 Related parity, zero body scans/RPCs, former-expiry survival, R2 withdrawal and fail-closed outage verified");
 } finally {
   await mf.dispose();
 }
