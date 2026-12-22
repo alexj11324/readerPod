@@ -61,6 +61,7 @@ export const INDEPENDENT_DISCOVER_SOURCES: readonly DiscoverSourceDef[] =
       domain: blog.domain,
       feedUrl: blog.feed_url,
       topics: [...blog.topics],
+      language: blog.language,
       kind: "publisher" as const,
       qualityWeight: 0.86,
       typicalReadMinutes: 7,

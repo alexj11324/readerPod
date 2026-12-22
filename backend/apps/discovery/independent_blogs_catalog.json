@@ -122,20 +122,6 @@
       "discover_eligible": true
     },
     {
-      "slug": "indie-anchor",
-      "name": "Stephan Livera Podcast",
-      "domain": "anchor.fm",
-      "feed_url": "https://anchor.fm/s/7d083a4/podcast/rss",
-      "site_url": "https://anchor.fm/",
-      "language": "en",
-      "topics": [
-        "economics"
-      ],
-      "subtitle": "In-depth Bitcoin interviews and education. Stephan Livera talks with the builders, developers, founders and thinkers shaping Bitcoin, cover…",
-      "last_published_at": "2026-12-07T18:06:41Z",
-      "discover_eligible": true
-    },
-    {
       "slug": "indie-andrewcbancroft",
       "name": "Andrew Bancroft",
       "domain": "andrewcbancroft.com",
@@ -223,21 +209,6 @@
       ],
       "subtitle": "Engineer with a passion for Design, Dieter Rams, Watches, Pens, Coffee and Bauhaus",
       "last_published_at": "2026-10-05T14:00:54Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-audioboom",
-      "name": "ISF Podcast",
-      "domain": "audioboom.com",
-      "feed_url": "https://audioboom.com/channels/4991893.rss",
-      "site_url": "https://audioboom.com/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "The ISF Podcast brings you cutting-edge conversation, tailored to CISOs, CTOs, CROs, and other global security pros. In every episode of th…",
-      "last_published_at": "2026-12-22T05:01:00Z",
       "discover_eligible": true
     },
     {
@@ -345,34 +316,6 @@
       ],
       "subtitle": "Recent content on C++ Stories",
       "last_published_at": "2026-12-05T00:00:00Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-bionicplanet-libsyn",
-      "name": "Bionic Planet: Reversing Climate Change by Restoring Nature",
-      "domain": "bionicplanet.libsyn.com",
-      "feed_url": "https://rss.libsyn.com/shows/81028/destinations/375080.xml",
-      "site_url": "https://bionicplanet.libsyn.com/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "We've entered a new epoch: the Anthropocene, and nothing is as it was. Not the trees, not the seas – not the forests, farms, or fields – an…",
-      "last_published_at": "2026-10-01T21:43:00Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-bitcoinaudible",
-      "name": "Bitcoin Audible",
-      "domain": "bitcoinaudible.com",
-      "feed_url": "https://bitcoinaudible.com/feed/",
-      "site_url": "https://bitcoinaudible.com/",
-      "language": "en",
-      "topics": [
-        "economics"
-      ],
-      "subtitle": "The Best in Bitcoin, Ai, & Development - Made Audible",
-      "last_published_at": "2026-12-17T12:26:01Z",
       "discover_eligible": true
     },
     {
@@ -773,20 +716,6 @@
       "discover_eligible": true
     },
     {
-      "slug": "indie-daveramsey-libsyn",
-      "name": "The Ramsey Show",
-      "domain": "daveramsey.libsyn.com",
-      "feed_url": "https://feeds.megaphone.fm/RM4031649020",
-      "site_url": "https://daveramsey.libsyn.com/",
-      "language": "en",
-      "topics": [
-        "economics"
-      ],
-      "subtitle": "The Ramsey Show believes you can build wealth and take control of your life—no matter what stupid mistakes you've made with money. Join as…",
-      "last_published_at": "2026-12-22T11:00:00Z",
-      "discover_eligible": true
-    },
-    {
       "slug": "indie-david-alvarezrosa",
       "name": "David Álvarez Rosa",
       "domain": "david.alvarezrosa.com",
@@ -935,37 +864,6 @@
       ],
       "subtitle": "Drew DeVault's blog - Blog",
       "last_published_at": "2026-12-04T00:00:00Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-ducttape-libsyn",
-      "name": "The Duct Tape Marketing Podcast",
-      "domain": "ducttape.libsyn.com",
-      "feed_url": "https://rss.libsyn.com/shows/18353/destinations/12167.xml",
-      "site_url": "https://ducttape.libsyn.com/",
-      "language": "en",
-      "topics": [
-        "business",
-        "economics"
-      ],
-      "subtitle": "Insightful interviews with authors, experts, entrepreneurs, and thought leaders who share valuable marketing tips, growth strategies, and r…",
-      "last_published_at": "2026-12-16T12:00:00Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-dwarkesh",
-      "name": "Dwarkesh Podcast",
-      "domain": "dwarkesh.com",
-      "feed_url": "https://www.dwarkesh.com/feed",
-      "site_url": "https://www.dwarkesh.com/",
-      "language": "en",
-      "topics": [
-        "ai",
-        "science",
-        "tech"
-      ],
-      "subtitle": "Deeply researched interviews",
-      "last_published_at": "2026-12-02T19:23:03Z",
       "discover_eligible": true
     },
     {
@@ -1221,62 +1119,6 @@
       ],
       "subtitle": "Chronicles of software wizardry",
       "last_published_at": "2026-08-21T00:00:00Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-feed-podbean",
-      "name": "Interviews",
-      "domain": "feed.podbean.com",
-      "feed_url": "https://feed.podbean.com/nuggetsnews/feed.xml",
-      "site_url": "https://feed.podbean.com/",
-      "language": "en",
-      "topics": [
-        "economics"
-      ],
-      "subtitle": "Delivering unfiltered coverage of world news, political corruption, health & investing.",
-      "last_published_at": "2026-12-17T05:57:58Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-feeds-bbci-co",
-      "name": "BBC News",
-      "domain": "feeds.bbci.co.uk",
-      "feed_url": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
-      "site_url": "https://feeds.bbci.co.uk/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "BBC News - Science & Environment",
-      "last_published_at": "2026-12-22T12:25:25Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-feeds-npr",
-      "name": "Hidden Brain",
-      "domain": "feeds.npr.org",
-      "feed_url": "https://feeds.simplecast.com/kwWc0lhf",
-      "site_url": "https://feeds.npr.org/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "Why do I feel stuck? How can I become more creative? What can I do to improve my relationships? If you’ve ever asked yourself these questio…",
-      "last_published_at": "2026-12-21T15:00:00Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-feeds-wnyc",
-      "name": "Radiolab",
-      "domain": "feeds.wnyc.org",
-      "feed_url": "https://feeds.simplecast.com/EmVW7VGp",
-      "site_url": "http://feeds.wnyc.org/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "Radiolab is on a curiosity bender. We ask deep questions and use investigative journalism to get the answers. A given episode might whirl y…",
-      "last_published_at": "2026-12-18T15:00:00Z",
       "discover_eligible": true
     },
     {
@@ -1617,20 +1459,6 @@
       "discover_eligible": true
     },
     {
-      "slug": "indie-investlikethebest-libsyn",
-      "name": "Invest Like the Best with Patrick O'Shaughnessy",
-      "domain": "investlikethebest.libsyn.com",
-      "feed_url": "https://feeds.megaphone.fm/CLS2859450455",
-      "site_url": "http://investlikethebest.libsyn.com/",
-      "language": "en",
-      "topics": [
-        "economics"
-      ],
-      "subtitle": "Conversations with the best investors and business leaders in the world. We explore their ideas, methods, and stories to help you better in…",
-      "last_published_at": "2026-12-15T13:00:00Z",
-      "discover_eligible": true
-    },
-    {
       "slug": "indie-ipfs",
       "name": "IPFS",
       "domain": "ipfs.io",
@@ -1913,21 +1741,6 @@
       "discover_eligible": true
     },
     {
-      "slug": "indie-mixergy",
-      "name": "Startup Stories - Mixergy",
-      "domain": "mixergy.com",
-      "feed_url": "https://feeds.feedburner.com/Mixergy-main-podcast",
-      "site_url": "https://mixergy.com/",
-      "language": "en",
-      "topics": [
-        "business",
-        "economics"
-      ],
-      "subtitle": "Interviews for internet entrepreneurs and other ambitious startups",
-      "last_published_at": "2026-11-30T22:46:55Z",
-      "discover_eligible": true
-    },
-    {
       "slug": "indie-mjg59-dreamwidth",
       "name": "mjg59.dreamwidth.org",
       "domain": "mjg59.dreamwidth.org",
@@ -1981,20 +1794,6 @@
       ],
       "subtitle": "Saving Families Money Since 2007",
       "last_published_at": "2026-12-22T12:00:00Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-mywifequitherjob",
-      "name": "MyWifeQuitHerJob.com",
-      "domain": "mywifequitherjob.com",
-      "feed_url": "https://mywifequitherjob.com/feed/",
-      "site_url": "https://mywifequitherjob.com/",
-      "language": "en",
-      "topics": [
-        "economics"
-      ],
-      "subtitle": "Steve Chou from the MyWifeQuitHerJob Blog discusses ecommerce, online business, marketing and selling on Amazon. Special interviews with ex…",
-      "last_published_at": "2026-12-22T01:22:23Z",
       "discover_eligible": true
     },
     {
@@ -2174,20 +1973,6 @@
       "discover_eligible": true
     },
     {
-      "slug": "indie-probablyscience-libsyn",
-      "name": "Probably Science",
-      "domain": "probablyscience.libsyn.com",
-      "feed_url": "https://rss.libsyn.com/shows/35408/destinations/88459.xml",
-      "site_url": "https://probablyscience.libsyn.com/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "Professional comedians with so-so STEM pedigrees take you through this week in science. Incompetently. Featuring hosts Matt Kirshen, Andy W…",
-      "last_published_at": "2026-12-22T04:28:00Z",
-      "discover_eligible": true
-    },
-    {
       "slug": "indie-product-hubspot",
       "name": "HubSpot",
       "domain": "product.hubspot.com",
@@ -2323,21 +2108,6 @@
       "discover_eligible": true
     },
     {
-      "slug": "indie-rss-art19",
-      "name": "Masters of Scale",
-      "domain": "rss.art19.com",
-      "feed_url": "https://rss.art19.com/masters-of-scale",
-      "site_url": "https://rss.art19.com/",
-      "language": "en",
-      "topics": [
-        "startups",
-        "business"
-      ],
-      "subtitle": "On Masters of Scale, iconic business leaders share lessons and strategies that have helped them grow the world's most fascinating companies…",
-      "last_published_at": "2026-12-22T10:00:00Z",
-      "discover_eligible": true
-    },
-    {
       "slug": "indie-savingadvice",
       "name": "SavingAdvice.com Blog",
       "domain": "savingadvice.com",
@@ -2408,20 +2178,6 @@
       ],
       "subtitle": "© seekingalpha.com. Use of this feed is limited to personal, non-commercial use and is governed by Seeking Alpha's Terms of Use (https://ab…",
       "last_published_at": "2026-12-22T12:15:43Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-shirtloadsofscience-libsyn",
-      "name": "Shirtloads of Science",
-      "domain": "shirtloadsofscience.libsyn.com",
-      "feed_url": "https://rss.libsyn.com/shows/88719/destinations/436327.xml",
-      "site_url": "https://shirtloadsofscience.libsyn.com/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "Dr Karl's a curious optimist. Join him as he explores the latest developments in science with leading researchers and communicators. And re…",
-      "last_published_at": "2026-12-12T22:00:00Z",
       "discover_eligible": true
     },
     {
@@ -2601,21 +2357,6 @@
       "discover_eligible": true
     },
     {
-      "slug": "indie-startupjunkie-libsyn",
-      "name": "The Startup Junkies Podcast",
-      "domain": "startupjunkie.libsyn.com",
-      "feed_url": "https://feeds.transistor.fm/the-startup-junkies-podcast",
-      "site_url": "https://startupjunkie.libsyn.com/",
-      "language": "en",
-      "topics": [
-        "startups",
-        "business"
-      ],
-      "subtitle": "Candid conversations with the founders, operators, and investors building companies in Northwest Arkansas and beyond.",
-      "last_published_at": "2026-12-15T21:19:52Z",
-      "discover_eligible": true
-    },
-    {
       "slug": "indie-swizec",
       "name": "Swizec Teller",
       "domain": "swizec.com",
@@ -2658,21 +2399,6 @@
       ],
       "subtitle": "Insights, experiences and learnings from trivago's tech teams.",
       "last_published_at": "2026-12-21T00:00:00Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-ted",
-      "name": "TED Talks Daily",
-      "domain": "ted.com",
-      "feed_url": "https://feeds.acast.com/public/shows/67587e77c705e441797aff96",
-      "site_url": "https://www.ted.com/",
-      "language": "en",
-      "topics": [
-        "culture",
-        "science"
-      ],
-      "subtitle": "Ideas change everything from the TED Conference",
-      "last_published_at": "2026-12-21T16:00:00Z",
       "discover_eligible": true
     },
     {
@@ -2776,20 +2502,6 @@
       ],
       "subtitle": "The Latest Trends in Modern House Design and Decorating",
       "last_published_at": "2026-12-22T06:00:33Z",
-      "discover_eligible": true
-    },
-    {
-      "slug": "indie-twis",
-      "name": "This Week in Science – The Kickass Science Podcast",
-      "domain": "twis.org",
-      "feed_url": "https://www.twis.org/feed/",
-      "site_url": "https://www.twis.org/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "The kickass science and technology radio show that delivers an irreverent look at the week in science and technology.",
-      "last_published_at": "2026-12-11T05:34:50Z",
       "discover_eligible": true
     },
     {
@@ -4050,7 +3762,7 @@
         "ai",
         "tech"
       ],
-      "subtitle": "Thoughts on Full-stack development, AI, and created by feedId:54067560468306970+userId:41423885827537920",
+      "subtitle": "Thoughts on Full-stack development, AI",
       "last_published_at": "2026-08-23T09:05:49Z",
       "discover_eligible": true
     },
@@ -4285,7 +3997,7 @@
         "software-engineering",
         "culture"
       ],
-      "subtitle": "feedId:41342818708527123+userId:41447029693323264",
+      "subtitle": "",
       "last_published_at": "2026-12-05T08:57:00Z",
       "discover_eligible": true
     },
@@ -5500,23 +5212,6 @@
       "discover_eligible": true
     },
     {
-      "slug": "indie-wener",
-      "name": "Wener's Live & Life",
-      "domain": "wener.me",
-      "feed_url": "https://wener.me/story/rss.xml",
-      "site_url": "https://wener.me/",
-      "language": "zh-Hans",
-      "topics": [
-        "culture",
-        "tech",
-        "software-engineering",
-        "design"
-      ],
-      "subtitle": "Wener 的故事与随笔",
-      "last_published_at": "2026-12-30T16:00:00Z",
-      "discover_eligible": true
-    },
-    {
       "slug": "indie-whyes",
       "name": "whyes的博客",
       "domain": "whyes.org",
@@ -6079,23 +5774,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-5ime",
-      "name": "I Am I",
-      "domain": "5ime.cn",
-      "feed_url": "https://5ime.cn/atom.xml",
-      "site_url": "https://5ime.cn/",
-      "language": "en",
-      "topics": [
-        "tech",
-        "culture",
-        "psychology",
-        "software-engineering"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-06-14T04:05:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-61",
       "name": "61's life",
       "domain": "61.life",
@@ -6327,23 +6005,6 @@
       ],
       "subtitle": "AI Engineering for Curious Professional Developers",
       "last_published_at": "2026-12-21T16:08:43Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-aikenh",
-      "name": "aikenh",
-      "domain": "aikenh.cn",
-      "feed_url": "https://aikenh.cn/index.xml",
-      "site_url": "https://aikenh.cn/",
-      "language": "en",
-      "topics": [
-        "culture",
-        "psychology",
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2025-03-30T14:16:22Z",
       "discover_eligible": false
     },
     {
@@ -6625,20 +6286,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-atp",
-      "name": "Accidental Tech Podcast",
-      "domain": "atp.fm",
-      "feed_url": "https://cdn.atp.fm/rss/public?ehbmtkto",
-      "site_url": "https://atp.fm/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "Three nerds discussing tech, Apple, programming, and loosely related matters.",
-      "last_published_at": "2026-12-17T22:14:55Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-atpx",
       "name": "atpX",
       "domain": "atpx.com",
@@ -6724,21 +6371,6 @@
       ],
       "subtitle": "The BAIR Blog",
       "last_published_at": "2026-12-21T21:30:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-bbing-com",
-      "name": "BBing's Blog",
-      "domain": "bbing.com.cn",
-      "feed_url": "https://imcbc.cn/index.xml",
-      "site_url": "https://www.bbing.com.cn/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "culture"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-09-13T08:09:11Z",
       "discover_eligible": false
     },
     {
@@ -7151,20 +6783,6 @@
       ],
       "subtitle": "Thoughts on life, the universe and the mystery of it all; but actually mostly just code.",
       "last_published_at": "2026-09-15T13:16:49Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-blog-daraw",
-      "name": "DaraW",
-      "domain": "blog.daraw.cn",
-      "feed_url": "https://blog.daraw.cn/atom.xml",
-      "site_url": "https://blog.daraw.cn/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "Code is Poetry",
-      "last_published_at": "2021-08-06T11:06:00Z",
       "discover_eligible": false
     },
     {
@@ -7828,23 +7446,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-blog-sxizhuo",
-      "name": "BWYLBT Blog",
-      "domain": "blog.sxizhuo.cn",
-      "feed_url": "https://blog.sxizhuo.cn/rss/feed.xml",
-      "site_url": "https://blog.sxizhuo.cn/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "ai",
-        "culture",
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2024-06-05T00:00:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-blog-telaread",
       "name": "TelaRead Blog",
       "domain": "blog.telaread.com",
@@ -7916,21 +7517,6 @@
       ],
       "subtitle": "",
       "last_published_at": "2026-12-11T07:30:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-blog-zgsec",
-      "name": "AabyssZG's Blog",
-      "domain": "blog.zgsec.cn",
-      "feed_url": "https://blog.zgsec.cn/feed/",
-      "site_url": "https://blog.zgsec.cn/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "culture"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-09-09T06:54:00Z",
       "discover_eligible": false
     },
     {
@@ -8426,21 +8012,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-cirry",
-      "name": "Cirry's Blog",
-      "domain": "cirry.cn",
-      "feed_url": "https://cirry.cn/rss.xml",
-      "site_url": "https://cirry.cn/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-01-25T00:00:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-clereviewofbooks",
       "name": "Cleveland Review of Books",
       "domain": "clereviewofbooks.com",
@@ -8820,21 +8391,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-cynicaldeveloper",
-      "name": "The Cynical Developer",
-      "domain": "cynicaldeveloper.com",
-      "feed_url": "https://cynicaldeveloper.com/feed/podcast",
-      "site_url": "https://cynicaldeveloper.com/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "Why should I even care about this!?",
-      "last_published_at": "2026-12-21T06:00:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-dancarlin",
       "name": "Dan Carlin's Hardcore History",
       "domain": "dancarlin.com",
@@ -9211,21 +8767,6 @@
       ],
       "subtitle": "Thoughts about life, tech and everything",
       "last_published_at": "2025-11-28T23:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-domon",
-      "name": "Domon",
-      "domain": "domon.cn",
-      "feed_url": "https://www.domon.cn/rss/",
-      "site_url": "https://www.domon.cn/",
-      "language": "en",
-      "topics": [
-        "tech",
-        "culture"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-12-07T13:08:14Z",
       "discover_eligible": false
     },
     {
@@ -9773,65 +9314,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-feeds-a-dj",
-      "name": "WSJ.com: World News",
-      "domain": "feeds.a.dj.com",
-      "feed_url": "https://feeds.a.dj.com/rss/RSSWorldNews.xml",
-      "site_url": "https://feeds.a.dj.com/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "World News",
-      "last_published_at": "2025-01-27T19:23:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-codenewbie",
-      "name": "CodeNewbie",
-      "domain": "feeds.codenewbie.org",
-      "feed_url": "https://feeds.codenewbie.org/cnpodcast.xml",
-      "site_url": "https://feeds.codenewbie.org/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "We talk to developers and vibecoders about their journeys, in hopes of helping you with yours.",
-      "last_published_at": "2026-12-16T08:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-feedburner-justcreativedesignblog",
-      "name": "JUST™ Creative",
-      "domain": "feeds.feedburner.com",
-      "feed_url": "https://feeds.feedburner.com/JustCreativeDesignBlog",
-      "site_url": "https://feeds.feedburner.com/",
-      "language": "en",
-      "topics": [
-        "design",
-        "tech"
-      ],
-      "subtitle": "Sydney Brand Designer & Strategist | Branding, Strategy & Design",
-      "last_published_at": "2026-12-19T20:54:48Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-fireside",
-      "name": "Software Defined Talk",
-      "domain": "feeds.fireside.fm",
-      "feed_url": "https://feeds.fireside.fm/sdt/rss",
-      "site_url": "https://feeds.fireside.fm/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "A podcast about Enterprise Software and Cloud Computing that doesn't take itself too seriously.",
-      "last_published_at": "2026-12-18T06:30:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-feeds-hongkongnews",
       "name": "hongkongnews.net latest rss headlines",
       "domain": "feeds.hongkongnews.net",
@@ -9885,77 +9367,6 @@
       ],
       "subtitle": "Mashable is a leading source for news, information & resources for the Connected Generation. Mashable reports on the importance of digital…",
       "last_published_at": "2026-12-22T10:00:52Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-megaphone",
-      "name": "Reply All",
-      "domain": "feeds.megaphone.fm",
-      "feed_url": "https://feeds.megaphone.fm/replyall",
-      "site_url": "https://feeds.megaphone.fm/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "\"'A podcast about the internet' that is actually an unfailingly original exploration of modern life and how to survive it.\" - The Guardian.…",
-      "last_published_at": "2026-03-30T07:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-simplecast",
-      "name": "Developer Tea",
-      "domain": "feeds.simplecast.com",
-      "feed_url": "https://feeds.simplecast.com/dLRotFGk",
-      "site_url": "https://feeds.simplecast.com/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "Developer Tea exists to help driven developers connect to their ultimate purpose and excel at their work so that they can positively impact…",
-      "last_published_at": "2026-12-11T08:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-skynews",
-      "name": "Sports News - Latest Sports and Football News | Sky News",
-      "domain": "feeds.skynews.com",
-      "feed_url": "https://feeds.skynews.com/feeds/rss/sports.xml",
-      "site_url": "https://feeds.skynews.com/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "The best sports coverage from around the world, covering: Football, Cricket, Golf, Rugby, WWE, Boxing, Tennis and much more.",
-      "last_published_at": "2026-12-22T12:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-thememorypalace",
-      "name": "the memory palace",
-      "domain": "feeds.thememorypalace.us",
-      "feed_url": "http://feeds.thememorypalace.us/thememorypalace",
-      "site_url": "http://feeds.thememorypalace.us/",
-      "language": "en",
-      "topics": [
-        "culture"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-12-03T08:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-feeds-twit",
-      "name": "This Week in Tech (Audio)",
-      "domain": "feeds.twit.tv",
-      "feed_url": "https://feeds.twit.tv/twit.xml",
-      "site_url": "https://feeds.twit.tv/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "Weekly tech news with Leo Laporte, and expert guests on AI, Big Tech, and privacy.",
-      "last_published_at": "2026-12-21T03:25:16Z",
       "discover_eligible": false
     },
     {
@@ -10903,20 +10314,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-itbob",
-      "name": "ITBOB'S BLOG",
-      "domain": "itbob.cn",
-      "feed_url": "https://www.itbob.cn/atom.xml",
-      "site_url": "https://www.itbob.cn/",
-      "language": "en",
-      "topics": [
-        "software-engineering"
-      ],
-      "subtitle": "",
-      "last_published_at": "2023-05-04T15:20:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-ittavern",
       "name": "Ittavern.com",
       "domain": "ittavern.com",
@@ -11046,21 +10443,6 @@
       ],
       "subtitle": "News on Japan, Business News, Opinion, Sports, Entertainment and More",
       "last_published_at": "2025-02-27T06:53:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-java4u",
-      "name": "Java for You",
-      "domain": "java4u.cn",
-      "feed_url": "https://java4u.cn/feed",
-      "site_url": "https://java4u.cn/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-11-13T01:24:39Z",
       "discover_eligible": false
     },
     {
@@ -11345,35 +10727,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-keanu-42",
-      "name": "Keanu-42's blog",
-      "domain": "keanu-42.cn",
-      "feed_url": "https://www.keanu-42.cn/atom.xml",
-      "site_url": "https://www.keanu-42.cn/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2022-05-29T07:07:13Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-kefan",
-      "name": "董珂璠☕",
-      "domain": "kefan.me",
-      "feed_url": "https://www.kefan.me/rss.xml",
-      "site_url": "https://kefan.me/blog",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "culture"
-      ],
-      "subtitle": "Kefan Dong's personal website",
-      "last_published_at": "2024-06-28T11:52:53Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-keggin",
       "name": "keggin's blog",
       "domain": "keggin.tech",
@@ -11652,22 +11005,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-linchangyu",
-      "name": "风雨雷电堂",
-      "domain": "linchangyu.com",
-      "feed_url": "https://www.linchangyu.com/feed.xml",
-      "site_url": "https://www.linchangyu.com/",
-      "language": "en",
-      "topics": [
-        "tech",
-        "software-engineering",
-        "design"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-01-13T00:00:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-lintj",
       "name": "LINTJ",
       "domain": "lintj.com",
@@ -11938,21 +11275,6 @@
       ],
       "subtitle": "MUO is your guide to modern tech. Learn how to make use of the tech and gadgets around you, and discover cool stuff on the internet.",
       "last_published_at": "2026-12-22T12:30:16Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-malicious",
-      "name": "Malicious Life",
-      "domain": "malicious.life",
-      "feed_url": "https://feeds.redcircle.com/597cfd00-b29a-49c6-9622-03c8decfc35f",
-      "site_url": "https://malicious.life/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "Malicious Life by Cybereason tells the unknown stories of the history of cybersecurity, with comments and reflections by real hackers, secu…",
-      "last_published_at": "2024-12-10T11:03:00Z",
       "discover_eligible": false
     },
     {
@@ -13156,20 +12478,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-podcasts-files-bbci-co",
-      "name": "Discovery",
-      "domain": "podcasts.files.bbci.co.uk",
-      "feed_url": "https://podcasts.files.bbci.co.uk/p002w557.rss",
-      "site_url": "https://podcasts.files.bbci.co.uk/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "Explorations in the world of science.",
-      "last_published_at": "2026-12-21T21:00:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-polygon",
       "name": "Polygon.com",
       "domain": "polygon.com",
@@ -13585,20 +12893,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-relay",
-      "name": "Analog(ue)",
-      "domain": "relay.fm",
-      "feed_url": "https://relay.fm/analogue/feed",
-      "site_url": "https://www.relay.fm/",
-      "language": "en",
-      "topics": [
-        "tech"
-      ],
-      "subtitle": "So many podcasts are about our digital devices. Analog(ue) is a show about how these devices make us feel and how they change our lives for…",
-      "last_published_at": "2026-12-06T09:40:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-reorx",
       "name": "Reorx’s Forge",
       "domain": "reorx.com",
@@ -13773,20 +13067,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-rss-cnn",
-      "name": "CNN.com - RSS Channel - World",
-      "domain": "rss.cnn.com",
-      "feed_url": "http://rss.cnn.com/rss/edition_world.rss",
-      "site_url": "http://rss.cnn.com/",
-      "language": "en",
-      "topics": [
-        "ai"
-      ],
-      "subtitle": "CNN.com delivers up-to-the-minute news and information on the latest top stories, weather, entertainment, politics and more.",
-      "last_published_at": "2023-09-18T02:57:08Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-rss-politico",
       "name": "Playbook",
       "domain": "rss.politico.com",
@@ -13798,20 +13078,6 @@
       ],
       "subtitle": "The unofficial guide to official Washington, every morning and weekday afternoons.",
       "last_published_at": "2026-12-22T11:12:25Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-rss-sciam",
-      "name": "60-Second Science",
-      "domain": "rss.sciam.com",
-      "feed_url": "http://rss.sciam.com/sciam/60secsciencepodcast",
-      "site_url": "http://rss.sciam.com/",
-      "language": "en",
-      "topics": [
-        "science"
-      ],
-      "subtitle": "Tune in every weekday for quick reports and commentaries on the world of science—it'll just take a minute",
-      "last_published_at": "2026-12-21T10:50:00Z",
       "discover_eligible": false
     },
     {
@@ -13943,21 +13209,6 @@
       ],
       "subtitle": "Dave Winer, OG blogger, podcaster, developed first apps in many categories. Old enough to know better. It's even worse than it appears.",
       "last_published_at": "2026-12-21T19:10:36Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-se-radio",
-      "name": "Software Engineering Radio - The Podcast for Professional Software Developers",
-      "domain": "se-radio.net",
-      "feed_url": "https://feeds.feedburner.com/se-radio",
-      "site_url": "https://www.se-radio.net/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "Information for Software Developers and Architects",
-      "last_published_at": "2026-12-16T23:15:00Z",
       "discover_eligible": false
     },
     {
@@ -14166,21 +13417,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-smashingsecurity",
-      "name": "Smashing Security",
-      "domain": "smashingsecurity.com",
-      "feed_url": "https://feeds.redcircle.com/c478d684-038f-4b13-8507-bc32af486a2c",
-      "site_url": "http://www.smashingsecurity.com/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "Stories from the world of hacking, cybersecurity, and rogue AI. Smashing Security isn’t your typical tech podcast. Hosted by cybersecurity…",
-      "last_published_at": "2026-12-17T00:00:02Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-soatok",
       "name": "Dhole Moments",
       "domain": "soatok.blog",
@@ -14220,21 +13456,6 @@
       ],
       "subtitle": "From Social Psychology Network",
       "last_published_at": "2026-12-20T06:53:20Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-softwareengineeringdaily",
-      "name": "Podcast Archives - Software Engineering Daily",
-      "domain": "softwareengineeringdaily.com",
-      "feed_url": "https://softwareengineeringdaily.com/feed/podcast/",
-      "site_url": "https://softwareengineeringdaily.com/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "tech"
-      ],
-      "subtitle": "Technical interviews about software topics.",
-      "last_published_at": "2026-12-22T10:00:00Z",
       "discover_eligible": false
     },
     {
@@ -14452,21 +13673,6 @@
       ],
       "subtitle": "",
       "last_published_at": "2026-06-05T11:33:58Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-supertechfans",
-      "name": "HackerNews每日摘要 on SuperTechFans",
-      "domain": "supertechfans.com",
-      "feed_url": "https://www.supertechfans.com/cn/index.xml",
-      "site_url": "https://supertechfans.com/",
-      "language": "en",
-      "topics": [
-        "ai",
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-12-22T00:30:29Z",
       "discover_eligible": false
     },
     {
@@ -14823,21 +14029,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-thegrowthshow-hubspot-libsynpro",
-      "name": "The Growth Show",
-      "domain": "thegrowthshow.hubspot.libsynpro.com",
-      "feed_url": "https://feeds.megaphone.fm/HS8360247339",
-      "site_url": "http://thegrowthshow.hubspot.libsynpro.com/",
-      "language": "en",
-      "topics": [
-        "business",
-        "economics"
-      ],
-      "subtitle": "",
-      "last_published_at": "2024-12-13T18:25:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-thekitchn",
       "name": "Kitchn | Inspiring cooks, nourishing homes",
       "domain": "thekitchn.com",
@@ -15039,22 +14230,6 @@
       ],
       "subtitle": "World News Today: Read the latest world news headlines, Current International breaking news world wide. In depth analysis and top news head…",
       "last_published_at": "2026-12-22T12:27:24Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-timochan",
-      "name": "TimochanのBlog",
-      "domain": "timochan.cn",
-      "feed_url": "https://www.timochan.cn/feed",
-      "site_url": "https://www.timochan.cn/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "culture",
-        "tech"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-10-24T16:47:53Z",
       "discover_eligible": false
     },
     {
@@ -15525,21 +14700,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-wmhwiki",
-      "name": "wmhwiki",
-      "domain": "wmhwiki.cn",
-      "feed_url": "https://www.wmhwiki.cn/rss.xml",
-      "site_url": "https://wmhwiki.cn/",
-      "language": "en",
-      "topics": [
-        "tech",
-        "culture"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-11-16T00:00:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-wonderhowto",
       "name": "WonderHowTo",
       "domain": "wonderhowto.com",
@@ -15745,20 +14905,6 @@
       "discover_eligible": false
     },
     {
-      "slug": "indie-yihanxu-github",
-      "name": "Yihan|文字园艺",
-      "domain": "yihanxu.github.io",
-      "feed_url": "https://yihanxu.github.io/feed.xml",
-      "site_url": "https://yihanxu.github.io/",
-      "language": "en",
-      "topics": [
-        "culture"
-      ],
-      "subtitle": "",
-      "last_published_at": "2026-11-28T00:00:00Z",
-      "discover_eligible": false
-    },
-    {
       "slug": "indie-yihui",
       "name": "Yihui Xie | 谢益辉",
       "domain": "yihui.org",
@@ -15890,21 +15036,6 @@
       ],
       "subtitle": "An Android Love Affair",
       "last_published_at": "2025-12-02T00:00:00Z",
-      "discover_eligible": false
-    },
-    {
-      "slug": "indie-zhangdinghao",
-      "name": "DHTalk's Blog",
-      "domain": "zhangdinghao.cn",
-      "feed_url": "https://zhangdinghao.cn/atom.xml",
-      "site_url": "https://zhangdinghao.cn/",
-      "language": "en",
-      "topics": [
-        "software-engineering",
-        "culture"
-      ],
-      "subtitle": "",
-      "last_published_at": "2021-11-30T15:37:45Z",
       "discover_eligible": false
     },
     {
@@ -16857,6 +15988,23 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-5ime",
+      "name": "I Am I",
+      "domain": "5ime.cn",
+      "feed_url": "https://5ime.cn/atom.xml",
+      "site_url": "https://5ime.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "tech",
+        "culture",
+        "psychology",
+        "software-engineering"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-06-14T04:05:00Z",
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-7400",
       "name": "EE Archeology 电子考古学",
       "domain": "7400.me",
@@ -16914,6 +16062,23 @@
       ],
       "subtitle": "Recent content on 浮华生",
       "last_published_at": "2024-12-20T07:07:28Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-aikenh",
+      "name": "aikenh",
+      "domain": "aikenh.cn",
+      "feed_url": "https://aikenh.cn/index.xml",
+      "site_url": "https://aikenh.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "culture",
+        "psychology",
+        "software-engineering",
+        "tech"
+      ],
+      "subtitle": "",
+      "last_published_at": "2025-03-30T14:16:22Z",
       "discover_eligible": false
     },
     {
@@ -17106,6 +16271,21 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-bbing-com",
+      "name": "BBing's Blog",
+      "domain": "bbing.com.cn",
+      "feed_url": "https://imcbc.cn/index.xml",
+      "site_url": "https://www.bbing.com.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering",
+        "culture"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-09-13T08:09:11Z",
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-bestcoder",
       "name": "顶尖研发的个人博客",
       "domain": "bestcoder.cn",
@@ -17256,6 +16436,20 @@
       ],
       "subtitle": "聊技术也聊数码好物的独立站点，用轻松平实的语言记录程序员的思与行。",
       "last_published_at": "2026-10-06T06:00:00Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-blog-daraw",
+      "name": "DaraW",
+      "domain": "blog.daraw.cn",
+      "feed_url": "https://blog.daraw.cn/atom.xml",
+      "site_url": "https://blog.daraw.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "tech"
+      ],
+      "subtitle": "Code is Poetry",
+      "last_published_at": "2021-08-06T11:06:00Z",
       "discover_eligible": false
     },
     {
@@ -18199,6 +17393,23 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-blog-sxizhuo",
+      "name": "BWYLBT Blog",
+      "domain": "blog.sxizhuo.cn",
+      "feed_url": "https://blog.sxizhuo.cn/rss/feed.xml",
+      "site_url": "https://blog.sxizhuo.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering",
+        "ai",
+        "culture",
+        "tech"
+      ],
+      "subtitle": "",
+      "last_published_at": "2024-06-05T00:00:00Z",
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-blog-t9t",
       "name": "透明创业实验",
       "domain": "blog.t9t.io",
@@ -18361,6 +17572,21 @@
       ],
       "subtitle": "Recent content on Aiur · Zellux 的博客",
       "last_published_at": "2020-06-27T01:36:00Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-blog-zgsec",
+      "name": "AabyssZG's Blog",
+      "domain": "blog.zgsec.cn",
+      "feed_url": "https://blog.zgsec.cn/feed/",
+      "site_url": "https://blog.zgsec.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering",
+        "culture"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-09-09T06:54:00Z",
       "discover_eligible": false
     },
     {
@@ -18760,6 +17986,21 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-cirry",
+      "name": "Cirry's Blog",
+      "domain": "cirry.cn",
+      "feed_url": "https://cirry.cn/rss.xml",
+      "site_url": "https://cirry.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering",
+        "tech"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-01-25T00:00:00Z",
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-citydatum",
       "name": "橙树志",
       "domain": "citydatum.cn",
@@ -19023,6 +18264,21 @@
       ],
       "subtitle": "专注于系统底层、Linux 内核与软件工程实践的硬核编程专栏。",
       "last_published_at": "2026-12-20T00:55:00Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-domon",
+      "name": "Domon",
+      "domain": "domon.cn",
+      "feed_url": "https://www.domon.cn/rss/",
+      "site_url": "https://www.domon.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "tech",
+        "culture"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-12-07T13:08:14Z",
       "discover_eligible": false
     },
     {
@@ -20111,6 +19367,20 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-itbob",
+      "name": "ITBOB'S BLOG",
+      "domain": "itbob.cn",
+      "feed_url": "https://www.itbob.cn/atom.xml",
+      "site_url": "https://www.itbob.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering"
+      ],
+      "subtitle": "",
+      "last_published_at": "2023-05-04T15:20:00Z",
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-ivonblog",
       "name": "Ivon的部落格",
       "domain": "ivonblog.com",
@@ -20225,6 +19495,21 @@
       ],
       "subtitle": "Jartto 个人博客",
       "last_published_at": "2025-08-31T14:41:14Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-java4u",
+      "name": "Java for You",
+      "domain": "java4u.cn",
+      "feed_url": "https://java4u.cn/feed",
+      "site_url": "https://java4u.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering",
+        "tech"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-11-13T01:24:39Z",
       "discover_eligible": false
     },
     {
@@ -20509,6 +19794,20 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-keanu-42",
+      "name": "Keanu-42's blog",
+      "domain": "keanu-42.cn",
+      "feed_url": "https://www.keanu-42.cn/atom.xml",
+      "site_url": "https://www.keanu-42.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "tech"
+      ],
+      "subtitle": "",
+      "last_published_at": "2022-05-29T07:07:13Z",
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-keelii",
       "name": "臨池不輟",
       "domain": "keelii.com",
@@ -20536,6 +19835,21 @@
       ],
       "subtitle": "个人博客",
       "last_published_at": "2025-06-27T00:00:00Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-kefan",
+      "name": "董珂璠☕",
+      "domain": "kefan.me",
+      "feed_url": "https://www.kefan.me/rss.xml",
+      "site_url": "https://kefan.me/blog",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering",
+        "culture"
+      ],
+      "subtitle": "Kefan Dong's personal website",
+      "last_published_at": "2024-06-28T11:52:53Z",
       "discover_eligible": false
     },
     {
@@ -20821,6 +20135,22 @@
       ],
       "subtitle": "面向好奇心与长期主义的数字实验室，覆盖 Python、SDN 与大模型应用。",
       "last_published_at": "2026-12-14T08:00:00Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-linchangyu",
+      "name": "风雨雷电堂",
+      "domain": "linchangyu.com",
+      "feed_url": "https://www.linchangyu.com/feed.xml",
+      "site_url": "https://www.linchangyu.com/",
+      "language": "zh-Hans",
+      "topics": [
+        "tech",
+        "software-engineering",
+        "design"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-01-13T00:00:00Z",
       "discover_eligible": false
     },
     {
@@ -21674,7 +21004,7 @@
         "culture",
         "tech"
       ],
-      "subtitle": "《大橘和朋友们的周刊》：分享日常冲浪互联网看到好玩的网站、app应用、资源分享、效率软件工具集等。feedId:41680673211708416+userId:8Jv563DtwLFmrvznJtU90Or0LgSVjRhM",
+      "subtitle": "《大橘和朋友们的周刊》：分享日常冲浪互联网看到好玩的网站、app应用、资源分享、效率软件工具集等。",
       "last_published_at": "2026-07-12T00:00:00Z",
       "discover_eligible": false
     },
@@ -22069,6 +21399,21 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-supertechfans",
+      "name": "HackerNews每日摘要 on SuperTechFans",
+      "domain": "supertechfans.com",
+      "feed_url": "https://www.supertechfans.com/cn/index.xml",
+      "site_url": "https://supertechfans.com/",
+      "language": "zh-Hans",
+      "topics": [
+        "ai",
+        "tech"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-12-22T00:30:29Z",
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-surager",
       "name": "Surager Blog",
       "domain": "surager.pub",
@@ -22127,6 +21472,22 @@
       ],
       "subtitle": "探索自我认知与技术世界，记录编程学习与生活点滴的博客。",
       "last_published_at": "2026-12-15T16:00:00Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-timochan",
+      "name": "TimochanのBlog",
+      "domain": "timochan.cn",
+      "feed_url": "https://www.timochan.cn/feed",
+      "site_url": "https://www.timochan.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering",
+        "culture",
+        "tech"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-10-24T16:47:53Z",
       "discover_eligible": false
     },
     {
@@ -22363,6 +21724,23 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-wener",
+      "name": "Wener's Live & Life",
+      "domain": "wener.me",
+      "feed_url": "https://wener.me/story/rss.xml",
+      "site_url": "https://wener.me/",
+      "language": "zh-Hans",
+      "topics": [
+        "culture",
+        "tech",
+        "software-engineering",
+        "design"
+      ],
+      "subtitle": "Wener 的故事与随笔",
+      "last_published_at": null,
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-whyya",
       "name": "小陶持续精进",
       "domain": "whyya.xyz",
@@ -22434,6 +21812,21 @@
       ],
       "subtitle": "关于旅行，关于互联网",
       "last_published_at": "2026-12-16T02:47:20Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-wmhwiki",
+      "name": "wmhwiki",
+      "domain": "wmhwiki.cn",
+      "feed_url": "https://www.wmhwiki.cn/rss.xml",
+      "site_url": "https://wmhwiki.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "tech",
+        "culture"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-11-16T00:00:00Z",
       "discover_eligible": false
     },
     {
@@ -22716,6 +22109,20 @@
       "discover_eligible": false
     },
     {
+      "slug": "indie-yihanxu-github",
+      "name": "Yihan|文字园艺",
+      "domain": "yihanxu.github.io",
+      "feed_url": "https://yihanxu.github.io/feed.xml",
+      "site_url": "https://yihanxu.github.io/",
+      "language": "zh-Hans",
+      "topics": [
+        "culture"
+      ],
+      "subtitle": "",
+      "last_published_at": "2026-11-28T00:00:00Z",
+      "discover_eligible": false
+    },
+    {
       "slug": "indie-yihui-name",
       "name": "谢益辉",
       "domain": "yihui.name",
@@ -22873,6 +22280,21 @@
       ],
       "subtitle": "记录生活，分享技术，探索世界",
       "last_published_at": "2026-12-20T00:00:00Z",
+      "discover_eligible": false
+    },
+    {
+      "slug": "indie-zhangdinghao",
+      "name": "DHTalk's Blog",
+      "domain": "zhangdinghao.cn",
+      "feed_url": "https://zhangdinghao.cn/atom.xml",
+      "site_url": "https://zhangdinghao.cn/",
+      "language": "zh-Hans",
+      "topics": [
+        "software-engineering",
+        "culture"
+      ],
+      "subtitle": "",
+      "last_published_at": "2021-11-30T15:37:45Z",
       "discover_eligible": false
     },
     {

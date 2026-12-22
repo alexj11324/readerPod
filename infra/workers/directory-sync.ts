@@ -230,18 +230,42 @@ const MULTI_TENANT_PLATFORM_HOSTS = new Set([
   "vercel.app",
   "pages.dev",
   "bearblog.dev",
+  "buttondown.com",
+  "buttondown.email",
   "micro.blog",
   "ghost.io",
+  "hashnode.dev",
+  "dev.to",
+  "notion.site",
+  "cnblogs.com",
+  "csdn.net",
+  "juejin.cn",
+  "zhihu.com",
+  "jianshu.com",
+  "mp.weixin.qq.com",
   "feedburner.com",
   "feeds.feedburner.com",
+  "feeds2.feedburner.com",
+  "feedpress.me",
+  "feedblitz.com",
+  "feeds.feedblitz.com",
+  "feeds.a.dj.com",
+  "feeds.content.dowjones.io",
   "feeds.simplecast.com",
   "feeds.transistor.fm",
   "feeds.megaphone.fm",
+  "feeds.fireside.fm",
+  "feeds.redcircle.com",
+  "feeds.acast.com",
+  "rss.acast.com",
+  "rss.art19.com",
   "anchor.fm",
+  "audioboom.com",
   "omnycontent.com",
   "libsyn.com",
   "buzzsprout.com",
   "podbean.com",
+  "feed.podbean.com",
   "ximalaya.com",
   "xyzfm.space",
 ]);
@@ -1158,6 +1182,18 @@ export function isMultiTenantPlatformHost(rawHost: string): boolean {
   return MULTI_TENANT_PLATFORM_HOSTS.has(apex);
 }
 
+/**
+ * Returns true when `rawHost` is a shared multi-tenant platform root or generic feed-CDN host
+ * (e.g. `buttondown.com`, `bearblog.dev`, `substack.com`, `feeds.feedburner.com`).
+ * Distinct tenant subdomains (e.g. `alice.github.io`, `addyo.substack.com`) return false and
+ * remain eligible for exact-host `v2-domain-index.json` lookup.
+ */
+export function isSharedRootDomainIndexHost(rawHost: string): boolean {
+  const host = normalizeDomain(rawHost);
+  if (!host) return true;
+  return MULTI_TENANT_PLATFORM_HOSTS.has(host);
+}
+
 export function canonicalFeedKey(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return "";
@@ -1959,7 +1995,7 @@ export function parseSmallwebDomainIndex(txt: string): Map<string, string> {
       continue;
     }
     const host = normalizeDomain(parsed.hostname);
-    if (!host || !host.includes(".")) continue;
+    if (!host || !host.includes(".") || isSharedRootDomainIndexHost(host)) continue;
     if (!index.has(host)) {
       index.set(host, trimmed);
     }
@@ -4702,7 +4738,7 @@ async function refreshOpenRegistries(
     for (const cand of list) {
       allCandidates.push(cand);
       const host = normalizeDomain(cand.site_domain);
-      if (host && cand.transport === "direct_rss" && !domainIndex.has(host)) {
+      if (host && cand.transport === "direct_rss" && !isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
         domainIndex.set(host, cand.feed_url);
       }
     }
@@ -4712,12 +4748,12 @@ async function refreshOpenRegistries(
   for (const cand of independentBlogCandidates) {
     allCandidates.push(cand);
     const host = normalizeDomain(cand.site_domain);
-    if (host && cand.transport === "direct_rss" && !domainIndex.has(host)) {
+    if (host && cand.transport === "direct_rss" && !isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
       domainIndex.set(host, cand.feed_url);
     }
   }
   for (const [host, feedUrl] of smallwebDomainMap.entries()) {
-    if (!domainIndex.has(host)) {
+    if (!isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
       domainIndex.set(host, feedUrl);
     }
   }
@@ -5294,12 +5330,12 @@ export async function syncLiveFeedDirectory(
   const domainIndex = new Map<string, string>();
   for (const s of [...discoverAuthority.sources, ...discoverAuthority.writers]) {
     const host = normalizeDomain(s.site_domain);
-    if (s.transport === "direct_rss" && host && !domainIndex.has(host)) {
+    if (s.transport === "direct_rss" && host && !isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
       domainIndex.set(host, s.feed_url);
     }
   }
   for (const [host, feedUrl] of registryRes.domainIndex.entries()) {
-    if (!domainIndex.has(host)) {
+    if (!isSharedRootDomainIndexHost(host) && !domainIndex.has(host)) {
       domainIndex.set(host, feedUrl);
     }
   }

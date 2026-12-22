@@ -824,6 +824,7 @@ def test_curated_metadata_feed_does_not_follow_an_unenrolled_redirect():
 
 
 def test_independent_blogs_registry_integrity_zero_paywall_zero_proxy_and_discover_parity():
+    import re
     from urllib.parse import urlsplit
 
     from apps.discovery.metadata_policy import discover_owner_paywall_held
@@ -831,6 +832,7 @@ def test_independent_blogs_registry_integrity_zero_paywall_zero_proxy_and_discov
     catalog = load_independent_blogs_catalog()
     assert catalog["schema_version"] == 1
     assert catalog["validation_provenance"] == "live_rss_validated_2026-12-22"
+    validated_at = catalog["validated_at"]
     blogs = catalog["blogs"]
     assert len(blogs) >= 1000
 
@@ -844,6 +846,30 @@ def test_independent_blogs_registry_integrity_zero_paywall_zero_proxy_and_discov
         "rssweball.top",
         "raw.githubusercontent.com",
     )
+    forbidden_paywall_cdn_hosts = {"feeds.a.dj.com", "feeds.content.dowjones.io"}
+    forbidden_podcast_suffixes = (
+        "anchor.fm",
+        "audioboom.com",
+        "libsyn.com",
+        "libsynpro.com",
+        "podbean.com",
+        "megaphone.fm",
+        "simplecast.com",
+        "redcircle.com",
+        "fireside.fm",
+        "art19.com",
+        "acast.com",
+        "transistor.fm",
+        "buzzsprout.com",
+        "omnycontent.com",
+        "atp.fm",
+        "twit.tv",
+        "relay.fm",
+        "podcasts.files.bbci.co.uk",
+        "feeds.npr.org",
+        "feeds.wnyc.org",
+    )
+    follow_token_re = re.compile(r"feedId\s*:|userId\s*:|follow_challenge", re.I)
 
     seen_slugs: set[str] = set()
     seen_feeds: set[str] = set()
@@ -861,24 +887,37 @@ def test_independent_blogs_registry_integrity_zero_paywall_zero_proxy_and_discov
         assert feed_url.startswith(("http://", "https://"))
         assert site_url.startswith(("http://", "https://"))
         assert entry["language"] in {"en", "zh-Hans", "zh-Hant", "ja", "ko", "fr", "de", "es", "pt", "ru", "it"}
+        assert not follow_token_re.search(entry.get("subtitle") or "")
+        if entry.get("last_published_at"):
+            assert entry["last_published_at"] <= validated_at
 
-        # Zero overlap with owner paywall domains (ft.com, washingtonpost.com, wsj.com)
+        # Zero overlap with owner paywall domains & paywall CDN aliases
         assert not discover_owner_paywall_held(domain)
         assert not discover_owner_paywall_held(feed_url)
         assert not discover_owner_paywall_held(site_url)
 
-        # Zero third-party proxy hosts
         feed_host = (urlsplit(feed_url).hostname or "").lower()
         site_host = (urlsplit(site_url).hostname or "").lower()
+        assert domain not in forbidden_paywall_cdn_hosts
+        assert feed_host not in forbidden_paywall_cdn_hosts
+        assert site_host not in forbidden_paywall_cdn_hosts
+
+        # Zero third-party proxy hosts
         for forbidden in forbidden_proxy_substrings:
             assert forbidden not in feed_host, f"Proxy host {feed_host} leaked on {slug}"
             assert forbidden not in site_host, f"Proxy host {site_host} leaked on {slug}"
+
+        # Zero audio-only podcast hosting CDN domains
+        for suffix in forbidden_podcast_suffixes:
+            assert domain != suffix and not domain.endswith(f".{suffix}")
+            assert feed_host != suffix and not feed_host.endswith(f".{suffix}")
 
         if entry.get("discover_eligible"):
             eligible_entries.append(entry)
 
     # 1:1 parity between JSON discover_eligible entries and Django CURATED_SOURCES expansion
-    assert len(INDEPENDENT_BLOG_CURATED_SOURCES) == len(eligible_entries) == 400
+    assert len(INDEPENDENT_BLOG_CURATED_SOURCES) == len(eligible_entries)
+    assert 350 <= len(INDEPENDENT_BLOG_CURATED_SOURCES) <= 400
     assert {s.slug for s in INDEPENDENT_BLOG_CURATED_SOURCES} == {e["slug"] for e in eligible_entries}
     for src in INDEPENDENT_BLOG_CURATED_SOURCES:
         assert src.slug in CURATED_SOURCES_BY_SLUG

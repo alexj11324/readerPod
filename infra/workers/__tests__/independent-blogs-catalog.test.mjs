@@ -10,6 +10,7 @@ import {
   DIRECTORY_SEARCH_INDEX_R2_KEY,
   canonicalFeedKey,
   isDirtyDirectoryTitle,
+  isSharedRootDomainIndexHost,
   isThirdPartyFeedProxyUrl,
   normalizeLanguageCode,
   syncLiveFeedDirectory,
@@ -17,6 +18,7 @@ import {
 import {
   CURATED_DISCOVER_SOURCES,
   allocateDiscoverSourceCandidateBudgets,
+  parseRssOrAtomFeed,
 } from "../discover.ts";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "../discover-owner-paywall.ts";
 import { buildCompleteDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
@@ -40,6 +42,69 @@ const EXTRA_FORBIDDEN_PROXY_PATTERNS = [
   /^my-rssh-/i,
   /^raw\.githubusercontent\.com$/i,
 ];
+
+const FORBIDDEN_PAYWALL_CDN_ALIAS_HOSTS = new Set([
+  "feeds.a.dj.com",
+  "feeds.content.dowjones.io",
+]);
+
+const FORBIDDEN_OWNER_PAYWALL_TITLE_PATTERNS = [
+  /\bwsj(?:\.com)?\b/i,
+  /\bwall street journal\b/i,
+  /\bfinancial times\b/i,
+  /\bwashington post\b/i,
+];
+
+const FORBIDDEN_PODCAST_HOST_SUFFIXES = [
+  "anchor.fm",
+  "audioboom.com",
+  "libsyn.com",
+  "libsynpro.com",
+  "podbean.com",
+  "megaphone.fm",
+  "simplecast.com",
+  "redcircle.com",
+  "fireside.fm",
+  "art19.com",
+  "acast.com",
+  "transistor.fm",
+  "buzzsprout.com",
+  "omnycontent.com",
+  "atp.fm",
+  "twit.tv",
+  "relay.fm",
+  "podcasts.files.bbci.co.uk",
+  "feeds.npr.org",
+  "feeds.wnyc.org",
+  "feeds.codenewbie.org",
+  "feeds.thememorypalace.us",
+];
+
+const FORBIDDEN_BROADCAST_DUPE_HOSTS = new Set([
+  "feeds.bbci.co.uk",
+  "rss.cnn.com",
+  "feeds.skynews.com",
+  "rss.sciam.com",
+]);
+
+const SHARED_MULTI_TENANT_ROOT_DOMAINS = [
+  "buttondown.com",
+  "bearblog.dev",
+  "substack.com",
+  "medium.com",
+  "github.io",
+  "feeds.feedburner.com",
+  "feeds2.feedburner.com",
+  "wordpress.com",
+  "blogspot.com",
+  "tumblr.com",
+];
+
+const FOLLOW_VERIFICATION_TOKEN_RE = /feedId\s*:|userId\s*:|follow_challenge/i;
+
+function matchesHostSuffix(host, suffix) {
+  return host === suffix || host.endsWith(`.${suffix}`);
+}
 
 function createMemoryR2(initial = {}) {
   const store = new Map(Object.entries(initial));
@@ -67,12 +132,13 @@ function createMemoryR2(initial = {}) {
 }
 
 describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
-  it("enforces single-source registry integrity: unique slugs & feed URLs, public HTTP(S), valid languages, clean titles, and language-clean subtitles", () => {
+  it("enforces single-source registry integrity: unique slugs & feed URLs, public HTTP(S), valid languages, clean titles/subtitles, and non-future timestamps", () => {
     assert.equal(INDEPENDENT_BLOGS_CATALOG.schema_version, 1);
     assert.equal(INDEPENDENT_BLOGS_CATALOG.validation_provenance, "live_rss_validated_2026-12-22");
     assert.equal(INDEPENDENT_BLOGS_PROVENANCE, "live_rss_validated_2026-12-22");
     assert.ok(INDEPENDENT_BLOGS_CATALOG.blogs.length >= 1_000, `Expected >= 1,000 live blogs, got ${INDEPENDENT_BLOGS_CATALOG.blogs.length}`);
 
+    const validatedAt = INDEPENDENT_BLOGS_CATALOG.validated_at;
     const seenSlugs = new Set();
     const seenFeedKeys = new Set();
     const langCounts = new Map();
@@ -85,6 +151,21 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
       assert.equal(isDirtyDirectoryTitle(blog.name), false, `Dirty title for ${blog.slug}: ${blog.name}`);
       assert.equal(isSafePublicHttpUrl(blog.feed_url), true, `Unsafe feed_url for ${blog.slug}: ${blog.feed_url}`);
       assert.equal(isSafePublicHttpUrl(blog.site_url), true, `Unsafe site_url for ${blog.slug}: ${blog.site_url}`);
+
+      // Generic feed-CDN hosts must not be stored as the blog's own domain
+      assert.equal(blog.domain === "feeds.feedburner.com" || blog.domain === "feeds2.feedburner.com", false, `Generic feed-CDN domain on ${blog.slug}`);
+
+      // Zero Follow / verification tokens in subtitles or titles
+      assert.equal(FOLLOW_VERIFICATION_TOKEN_RE.test(blog.subtitle || ""), false, `Follow verification token leaked in subtitle of ${blog.slug}: ${blog.subtitle}`);
+      assert.equal(FOLLOW_VERIFICATION_TOKEN_RE.test(blog.name || ""), false, `Follow verification token leaked in name of ${blog.slug}`);
+
+      // Zero future last_published_at timestamps (> validated_at)
+      if (blog.last_published_at) {
+        assert.ok(
+          blog.last_published_at <= validatedAt,
+          `Future last_published_at (${blog.last_published_at} > ${validatedAt}) on ${blog.slug}`
+        );
+      }
 
       const feedKey = canonicalFeedKey(blog.feed_url);
       assert.ok(feedKey, `Missing canonical feed key for ${blog.slug}`);
@@ -106,13 +187,17 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
           `English blog ${blog.slug} must not carry CJK subtitle: ${blog.subtitle}`
         );
       }
+      // Explicitly verify previously misclassified Chinese blogs are zh-Hans
+      if (["indie-supertechfans", "indie-kefan", "indie-linchangyu"].includes(blog.slug)) {
+        assert.equal(blog.language, "zh-Hans", `${blog.slug} must be classified as zh-Hans`);
+      }
     }
 
     assert.ok((langCounts.get("en") ?? 0) >= 500, `Expected >= 500 en blogs, got ${langCounts.get("en")}`);
     assert.ok((langCounts.get("zh-Hans") ?? 0) >= 500, `Expected >= 500 zh-Hans blogs, got ${langCounts.get("zh-Hans")}`);
   });
 
-  it("contains ZERO overlap with owner paywall domains (ft.com, washingtonpost.com, wsj.com) and ZERO third-party proxy hosts", () => {
+  it("contains ZERO overlap with owner paywall domains/CDN aliases, ZERO third-party proxy hosts, and ZERO audio-only podcast/broadcast-dupe feeds", () => {
     // Also verify rss.qiaomu.ai is rejected by directory-sync proxy detector
     assert.equal(isThirdPartyFeedProxyUrl("https://rss.qiaomu.ai/feed/test"), true);
     assert.equal(isThirdPartyFeedProxyUrl("https://rsshub.bestblogs.dev/mp/123"), true);
@@ -123,19 +208,38 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
       assert.equal(discoverOwnerPaywallUrl(blog.feed_url), false, `Owner paywall feed leaked: ${blog.feed_url}`);
       assert.equal(discoverOwnerPaywallUrl(blog.site_url), false, `Owner paywall site leaked: ${blog.site_url}`);
 
-      assert.equal(isThirdPartyFeedProxyUrl(blog.feed_url), false, `Proxy feed leaked: ${blog.feed_url}`);
-      assert.equal(isThirdPartyFeedProxyUrl(blog.site_url), false, `Proxy site leaked: ${blog.site_url}`);
-
       const feedHost = new URL(blog.feed_url).hostname.toLowerCase();
       const siteHost = new URL(blog.site_url).hostname.toLowerCase();
+      const domain = blog.domain.toLowerCase();
+
+      // Paywall CDN aliases (e.g. WSJ Dow Jones RSS hosts) and owner-paywall publisher titles
+      assert.equal(FORBIDDEN_PAYWALL_CDN_ALIAS_HOSTS.has(domain), false, `Paywall CDN alias domain leaked: ${domain}`);
+      assert.equal(FORBIDDEN_PAYWALL_CDN_ALIAS_HOSTS.has(feedHost), false, `Paywall CDN alias feed host leaked: ${feedHost}`);
+      assert.equal(FORBIDDEN_PAYWALL_CDN_ALIAS_HOSTS.has(siteHost), false, `Paywall CDN alias site host leaked: ${siteHost}`);
+      for (const re of FORBIDDEN_OWNER_PAYWALL_TITLE_PATTERNS) {
+        assert.equal(re.test(blog.name), false, `Owner paywall publisher title leaked on ${blog.slug}: ${blog.name}`);
+      }
+
+      // Third-party proxy hosts
+      assert.equal(isThirdPartyFeedProxyUrl(blog.feed_url), false, `Proxy feed leaked: ${blog.feed_url}`);
+      assert.equal(isThirdPartyFeedProxyUrl(blog.site_url), false, `Proxy site leaked: ${blog.site_url}`);
       for (const re of EXTRA_FORBIDDEN_PROXY_PATTERNS) {
         assert.equal(re.test(feedHost), false, `Forbidden proxy feed host ${feedHost} on ${blog.slug}`);
         assert.equal(re.test(siteHost), false, `Forbidden proxy site host ${siteHost} on ${blog.slug}`);
       }
+
+      // Audio-only podcast hosting CDNs & duplicate broadcast news feeds
+      for (const suffix of FORBIDDEN_PODCAST_HOST_SUFFIXES) {
+        assert.equal(matchesHostSuffix(domain, suffix), false, `Podcast host ${suffix} leaked in domain of ${blog.slug}`);
+        assert.equal(matchesHostSuffix(feedHost, suffix), false, `Podcast host ${suffix} leaked in feed_url of ${blog.slug}`);
+        assert.equal(matchesHostSuffix(siteHost, suffix), false, `Podcast host ${suffix} leaked in site_url of ${blog.slug}`);
+      }
+      assert.equal(FORBIDDEN_BROADCAST_DUPE_HOSTS.has(domain), false, `Broadcast dupe domain leaked: ${domain}`);
+      assert.equal(FORBIDDEN_BROADCAST_DUPE_HOSTS.has(feedHost), false, `Broadcast dupe feed host leaked: ${feedHost}`);
     }
   });
 
-  it("merges all live-validated blogs into synced R2 search & domain indexes for POST /v1/feeds/resolve while preserving GET /v1/feeds/directory authority & language isolation", async () => {
+  it("merges all live-validated blogs into synced R2 search & domain indexes without letting shared multi-tenant root domains hijack v2-domain-index.json", async () => {
     const bucket = createMemoryR2();
     const mockFetch = async (input) => {
       const url = String(input);
@@ -163,6 +267,19 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
     assert.ok(bucket.store.has(DIRECTORY_LIVE_SNAPSHOT_R2_KEY));
     assert.ok(bucket.store.has(DIRECTORY_SEARCH_INDEX_R2_KEY));
     assert.ok(bucket.store.has(DIRECTORY_DOMAIN_INDEX_R2_KEY));
+
+    // Shared multi-tenant / feed-CDN root domains MUST NEVER hijack v2-domain-index.json
+    for (const rootHost of SHARED_MULTI_TENANT_ROOT_DOMAINS) {
+      assert.equal(isSharedRootDomainIndexHost(rootHost), true, `${rootHost} must be recognized as shared root`);
+      assert.equal(
+        Object.hasOwn(syncRes.domainIndex.domains, rootHost),
+        false,
+        `Shared multi-tenant/feed-CDN root ${rootHost} must NEVER be registered in v2-domain-index.json`
+      );
+    }
+    // Distinct tenant subdomains (e.g. addyo.substack.com) remain indexed cleanly
+    assert.equal(isSharedRootDomainIndexHost("addyo.substack.com"), false);
+    assert.equal(syncRes.domainIndex.domains["addyo.substack.com"], "https://addyo.substack.com/feed");
 
     const sampleEn = INDEPENDENT_BLOGS_CATALOG.blogs.find((b) => b.language === "en" && b.discover_eligible);
     const sampleZh = INDEPENDENT_BLOGS_CATALOG.blogs.find((b) => b.language === "zh-Hans" && b.discover_eligible);
@@ -229,13 +346,13 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
     );
   });
 
-  it("maintains Discover supply parity between Edge Worker and Django catalog JSON with healthy dailyCandidateBudget allocation", () => {
+  it("maintains Discover supply parity, propagates zh-Hans language through parseRssOrAtomFeed, and keeps dailyCandidateBudget healthy", () => {
     const rawJson = JSON.parse(
       fs.readFileSync(path.join(REPO_ROOT, "backend/apps/discovery/independent_blogs_catalog.json"), "utf8")
     );
     const eligibleFromJson = rawJson.blogs.filter((b) => b.discover_eligible);
     assert.equal(INDEPENDENT_DISCOVER_SOURCES.length, eligibleFromJson.length);
-    assert.equal(INDEPENDENT_DISCOVER_SOURCES.length, 400);
+    assert.ok(INDEPENDENT_DISCOVER_SOURCES.length >= 350 && INDEPENDENT_DISCOVER_SOURCES.length <= 400);
 
     const workerBySlug = new Map(CURATED_DISCOVER_SOURCES.map((s) => [s.slug, s]));
     const registryBySlug = new Map(
@@ -244,11 +361,17 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
 
     for (const entry of eligibleFromJson) {
       assert.ok(entry.feed_url.startsWith("https://"), `Discover source must use HTTPS: ${entry.slug}`);
-      assert.ok(entry.last_published_at && entry.last_published_at >= "2025-12-22T00:00:00Z", `Discover source must be active within 12m: ${entry.slug}`);
+      assert.ok(
+        entry.last_published_at &&
+          entry.last_published_at >= "2025-12-22T00:00:00Z" &&
+          entry.last_published_at <= rawJson.validated_at,
+        `Discover source must be active within 12m and non-future: ${entry.slug}`
+      );
       const workerSrc = workerBySlug.get(entry.slug);
       assert.ok(workerSrc, `Missing independent Discover source in Worker: ${entry.slug}`);
       assert.equal(workerSrc.feedUrl, entry.feed_url);
       assert.equal(workerSrc.domain, entry.domain);
+      assert.equal(workerSrc.language, entry.language);
       assert.equal(workerSrc.sourceCategory, "independent_blog");
       assert.equal(workerSrc.dailyCandidateBudget, 2);
       assert.equal(workerSrc.validationProvenance, INDEPENDENT_BLOGS_PROVENANCE);
@@ -257,6 +380,42 @@ describe("Live-Validated Independent Blogs Catalog (Phase 1 Expansion)", () => {
       assert.equal(audit?.status, "active_validated_free_public");
       assert.equal(audit?.last_verified_at, "2026-12-22");
     }
+
+    // Verify parseRssOrAtomFeed propagates source.language ("zh-Hans") instead of hardcoding "en"
+    const zhSource = INDEPENDENT_DISCOVER_SOURCES.find((s) => s.language === "zh-Hans");
+    assert.ok(zhSource, "Expected at least one zh-Hans independent Discover source");
+    const sampleZhRss = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>${zhSource.name}</title>
+  <link>https://${zhSource.domain}/</link>
+  <item>
+    <title>分布式系统设计实践与思考</title>
+    <link>https://${zhSource.domain}/posts/distributed-systems-2026</link>
+    <pubDate>Mon, 21 Dec 2026 08:00:00 GMT</pubDate>
+    <description>探讨分布式一致性协议与工程权衡。</description>
+  </item>
+</channel></rss>`;
+    const zhItems = parseRssOrAtomFeed(sampleZhRss, zhSource, "2026-12-22T12:40:00Z");
+    assert.equal(zhItems.length, 1);
+    assert.equal(zhItems[0].detected_language, "zh-Hans", "zh-Hans DiscoverSourceDef must emit detected_language: 'zh-Hans'");
+
+    // And sources without an explicit language continue defaulting to "en"
+    const defaultLangSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "aeon");
+    assert.ok(defaultLangSource);
+    const sampleEnRss = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Aeon</title>
+  <link>https://aeon.co/</link>
+  <item>
+    <title>How Deep Reading Shapes Attention</title>
+    <link>https://aeon.co/essays/deep-reading-shapes-attention</link>
+    <pubDate>Mon, 21 Dec 2026 08:00:00 GMT</pubDate>
+    <description>An essay on contemplative reading.</description>
+  </item>
+</channel></rss>`;
+    const enItems = parseRssOrAtomFeed(sampleEnRss, defaultLangSource, "2026-12-22T12:40:00Z");
+    assert.equal(enItems.length, 1);
+    assert.equal(enItems[0].detected_language, "en");
 
     // Verify daily candidate budget allocation keeps every active Discover source >= 1 (zero daily starvation)
     const activeSources = CURATED_DISCOVER_SOURCES.filter((s) => s.isActive !== false);

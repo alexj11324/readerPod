@@ -195,6 +195,7 @@ export interface DiscoverSourceDef {
   domain: string;
   feedUrl: string;
   topics: string[];
+  language?: string;
   defaultAuthor?: string;
   kind: "publisher" | "author" | "newsletter" | "podcast" | "curator";
   qualityWeight: number;
@@ -3710,7 +3711,7 @@ function feedArticles(
       source_name: resolvedSourceName,
       source_domain: resolvedDomain,
       cover_image_url: coverImageUrl,
-      detected_language: "en",
+      detected_language: source.language || "en",
       topics,
       reading_time_minutes: wordCount > 0 ? Math.max(1, Math.ceil(wordCount / 225)) : 0,
       word_count: wordCount,
