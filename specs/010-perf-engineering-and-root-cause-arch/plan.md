@@ -79,7 +79,7 @@ Six parallel non-overlapping branches already own the tactical Wave 1–2 code a
 6. **`perf/perf-budget-scale-explain-ci-gates`** (`scripts/perf-architecture-guard.py`, `docs/governance/perf-guard-baseline.json`, `backend/apps/core/perf_middleware.py`, `backend/apps/core/tests/test_perf_budgets_and_explain.py`, `infra/workers/perf-telemetry.ts`, `infra/workers/__tests__/perf-budget-and-scale.test.mjs`, `.github/workflows/backend-ci.yml`): mechanical CI guard + ratchet baseline + 10× scale suite + Postgres 16 `EXPLAIN` gate + SLO telemetry helpers.
 
 **Post-Wave-2 Wiring PR (Small Integration Follow-Up)**:
-- Wire `apps.core.perf_middleware.PerfBudgetMiddleware` into `MIDDLEWARE` in `backend/readerpod/settings.py`.
+- Wire `apps.core.perf_middleware.PerformanceTelemetryMiddleware` into `MIDDLEWARE` in `backend/readerpod/settings.py`.
 - Wire `RequestPerfTracker` from `infra/workers/perf-telemetry.ts` into `infra/workers/index.ts`.
 - Lower `docs/governance/perf-guard-baseline.json` to match the post-Wave-2 merged debt counts.
 
@@ -314,4 +314,5 @@ Each Wave 4 refactor ships as a focused, independently verifiable PR gated behin
 | **ADR-0307 Signed-In Product Access** | Negative/erased/error admission results are NEVER cached positively; `UserQuotaLedgerDO` fence fails closed on erasure or DO unavailability. |
 | **ADR-0925 Direct-Session Erasure & MCP Isolation** | `POST /v1/sync/account/erasure-requests` keeps `DirectClerkSessionBearerAuth`; `/v1/mcp` keeps strict OAuth 2.1 RS256 `iss` + `aud` + active-owner admission; container pool never weakens header stripping. |
 | **AGENTS.md §3 & §7 D7 Schema Safety** | Every Wave 3 & Wave 4 Postgres migration uses lock-safe `CONCURRENTLY` / instant expand DDL, requires named Change ID + explicit human owner approval + rollback SQL + advisory lock + `APPLIED_MIGRATION_SOURCE` update. |
+| **Anti-Patch / `TEMP-PATCH` & 4 Fitness Functions** | Temporary mitigations MUST carry `TEMP-PATCH(expires=YYYY-MM-DD, issue=#NNN)` (expired/malformed always fails CI exit 1 with zero baseline exemption). All 4 red-line fitness functions (`read_path_sync_saas_rpc`, `edge_asset_django_hop`, `io_inside_atomic_tx`, `direct_boto3_client` + materialized paywall filter) are enforced mechanically in CI (`scripts/perf-architecture-guard.py` + `perf-budget-and-scale.test.mjs`). |
 | **ADR-0564 Deploy vs. Exposure Separation** | High-risk Wave 4 cutovers (`EDGE_REVOCATION_FENCE_ENABLED`, `STOP_WRITE_CONTENT_JSON_ENABLED`, `MATERIALIZED_PAYWALL_PREDICATE_ENABLED`) deploy disabled-by-default and activate only after staging/synthetic verification. |

@@ -121,11 +121,18 @@ Auditing the full production request and background paths revealed systemic late
   - Consolidate all 4 Django R2 stores (`ContentStore`, `AudioBinaryStore`, `DocumentBinaryStore`, `ExportArchiveStore`) onto one shared `get_r2_client()` singleton in `backend/apps/core/r2.py` with `botocore.config.Config(connect_timeout=5, read_timeout=30, max_pool_connections=32)`.
   - Enforce container pool distribution (`primary`, `replica-1`, `replica-2`) inside `fetchDjangoContainer()` with an explicit typed allowlist for any leader-only route.
 
-### D. Mechanical Governance Pillars (Pillars 1–6)
-- **FR-012 (Pillar 1 — CI Static AST Guard & Monotonic Ratchet)**: `scripts/perf-architecture-guard.py --check` MUST fail CI (exit 1) on any increase in `direct_boto3_client`, `io_inside_atomic_tx`, `undeferred_content_json`, `loop_save_or_create`, or `worker_hardcoded_primary_container` above `docs/governance/perf-guard-baseline.json`, and Wave 4 MUST burn every baseline entry to `0`.
+### D. Mechanical Governance Pillars & Anti-Patch Fitness Functions (Pillars 1–6)
+- **FR-012 (Pillar 1 — Static AST Guard, `TEMP-PATCH` Expiry & Monotonic Ratchet)**:
+  - `scripts/perf-architecture-guard.py --check` MUST enforce the **Mitigation vs. Remediation Split** via `temp_patch_expired_or_malformed` (ZERO baseline exemption): every temporary hot-path mitigation under `backend/apps/` or `infra/workers/` MUST carry `TEMP-PATCH(expires=YYYY-MM-DD, issue=#NNN)` (valid ISO date + linked root-cause remediation GitHub Issue), and any malformed or expired (`expires < today_utc`) annotation MUST fail CI (exit `1`).
+  - `scripts/perf-architecture-guard.py --check` MUST enforce all **4 Architectural Fitness Functions** and fail CI (exit `1`) on any increase above `docs/governance/perf-guard-baseline.json` across:
+    - **FF-1 (`read_path_sync_saas_rpc` + cache-hit tests)**: zero synchronous external SaaS HTTP calls (e.g., RevenueCat V2 `api.revenuecat.com`) on read/cache-hit paths.
+    - **FF-2 (`edge_asset_django_hop` + counting-mock tests)**: zero synchronous Django container hops on pure-Edge media/avatar/publisher-asset routes.
+    - **FF-3 (`io_inside_atomic_tx`)**: zero cross-network R2/S3/HTTP I/O inside Postgres `transaction.atomic()` blocks (outside `transaction.on_commit()`).
+    - **FF-4 (`direct_boto3_client`, `undeferred_content_json`, `loop_save_or_create`, `worker_hardcoded_primary_container`, plus write-time materialized paywall filter)**: zero raw `boto3.client(...)` outside approved singleton stores and zero dynamic per-row cross-table regex/ILIKE lists on high-frequency read filters.
+  - Wave 4 MUST burn every ratcheted baseline count in `docs/governance/perf-guard-baseline.json` down to `0`.
 - **FR-013 (Pillar 2 — 10× Scale-Shape CI Suite)**: CI MUST execute deterministic synthetic scale-shape tests covering 1,000-source Discover cron, 5,000-item Discover feed, 100 sync mutations, 200 bulk library updates, and 500-article library search.
-- **FR-014 (Pillar 4 & Pillar 5 — Real Postgres 16 `EXPLAIN` Gate & SLO Telemetry)**: `Backend CI` MUST run `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` assertions on PostgreSQL 16 verifying index scan plans, and both Worker (`perf-telemetry.ts`) and Django (`perf_middleware.py`) MUST emit `Server-Timing` and structured `perf_slo_breach` logs on budget breaches.
-- **FR-015 (Pillar 6 — PR Capacity & Complexity Checklist)**: `.github/pull_request_template.md` MUST require explicit declaration of 10× scale cliff, max SQL/R2/HTTP budget, zero external I/O inside DB transactions, and cache-before-quota compliance.
+- **FR-014 (Pillar 4 & Pillar 5 — Real Postgres 16 `EXPLAIN` Gate & SLO Telemetry)**: `Backend CI` MUST run `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` assertions on PostgreSQL 16 verifying index scan plans, and both Worker (`perf-telemetry.ts`) and Django (`PerformanceTelemetryMiddleware` in `perf_middleware.py`) MUST emit `Server-Timing` and structured `perf_slo_breach` logs on budget breaches.
+- **FR-015 (Pillar 6 — PR Capacity, Anti-Patch & Complexity Checklist)**: `.github/pull_request_template.md` MUST require explicit declaration of **Root-Cause Fix vs. Time-Boxed Mitigation** (with `TEMP-PATCH(expires=YYYY-MM-DD, issue=#NNN)` + remediation issue), **Whole-Family Audit** across sibling endpoints/stores, 10× scale cliff, max SQL/R2/HTTP budget, zero external I/O inside DB transactions, and cache-before-quota compliance.
 
 ---
 
@@ -158,7 +165,7 @@ Auditing the full production request and background paths revealed systemic late
 ## 6. Measurable Acceptance Criteria
 
 - **AC-01**: `bash scripts/adr-governance-check.sh`, `bash scripts/contract-check.sh`, and Spec Kit integrity/hygiene checks exit `0` with zero violations and zero unresolved clarification markers.
-- **AC-02**: `python3 scripts/perf-architecture-guard.py --check` blocks any new violation across all 5 AST/structural rules, passes unit tests (`scripts/__tests__/test_perf_architecture_guard.py`), and reaches `0` remaining baseline items across all rules after Wave 4.
+- **AC-02**: `python3 scripts/perf-architecture-guard.py --check` rejects any expired or malformed `TEMP-PATCH(expires=YYYY-MM-DD, issue=#NNN)` with zero baseline exemption, enforces all 4 Architectural Fitness Functions (`read_path_sync_saas_rpc`, `edge_asset_django_hop`, `io_inside_atomic_tx`, `direct_boto3_client`, plus `undeferred_content_json`, `loop_save_or_create`, `worker_hardcoded_primary_container`), passes unit tests (`scripts/__tests__/test_perf_architecture_guard.py`), and reaches `0` remaining baseline debt after Wave 4.
 - **AC-03**: All 10× scale-shape tests (1,000-source Discover cron, 5,000-item Discover feed, 100 sync mutations, 200 bulk library ops, 500-article search) pass deterministically in CI within NFR-001..NFR-008 budgets.
 - **AC-04**: Real PostgreSQL 16 `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` CI tests verify Index Scan / Bitmap Index Scan plans (zero unindexed `Seq Scan` regressions) on hot `CatalogItem`, `LibraryItem`, `UserSignal`, `Highlight`, `Note`, and post-Wave 3 FTS queries.
 - **AC-05**: Wave 3 Change IDs (`CHG-2026-12-22-PG-PERF-INDEXES-01`, `CHG-2026-12-22-PG-SEARCH-FTS-01`) execute cleanly on PostgreSQL 16 with `indisvalid = true` on every index, verified rollback SQL, and updated `APPLIED_MIGRATION_SOURCE`.

@@ -86,17 +86,24 @@ ReaderPod adopts **(A) Five Root-Cause Architectural Replacements** executed cle
 
 Rules in prose decay; performance stays permanent only when enforced mechanically in CI, structure, database plans, telemetry, and PR review.
 
-#### Pillar 1 — CI Performance Budget Gate (Static AST Guard + Monotonic Ratchet + Query/Subrequest Budgets)
-- **Static AST & Structure Guard (`scripts/perf-architecture-guard.py`)**: Parses `backend/apps/` with Python's `ast` module and inspects `infra/workers/` to detect 5 regression classes:
-  1. `direct_boto3_client`: `boto3.client(...)` outside the single approved R2 singleton module.
-  2. `io_inside_atomic_tx`: R2/S3/HTTP I/O calls inside `with transaction.atomic():` or `@transaction.atomic` (excluding nested `transaction.on_commit(...)` callbacks).
-  3. `undeferred_content_json`: `.select_related(... "article" ...)` / `"library_item__article"` without `.defer(... "content_json" ...)` / `.only(...)` unless explicitly annotated `# perf-allow: content-json-required`.
-  4. `loop_save_or_create`: `.save()` / `.create()` / `.update_or_create()` inside a `for` loop in hot API/service modules.
-  5. `worker_hardcoded_primary_container`: `getContainer(..., "primary")` outside an explicit leader-only allowlist.
-- **Strictly Monotonic Ratchet (`docs/governance/perf-guard-baseline.json`)**: CI runs `python3 scripts/perf-architecture-guard.py --check`. Any `(rule, file)` exceeding baseline exits `1`. As Waves 1–4 land, baseline counts decrease monotonically toward `0` and may never increase.
+#### Pillar 1 — CI Performance Budget Gate (Static AST Guard, `TEMP-PATCH` Expiry, 4 Architectural Fitness Functions & Monotonic Ratchet)
+- **Strict Mitigation vs. Remediation Split & `TEMP-PATCH` Expiry Rule (`temp_patch_expired_or_malformed` — ZERO Baseline Exemption)**:
+  - Emergency or temporary hot-path mitigations are strictly separated from root-cause remediation. Every temporary mitigation in `backend/apps/` or `infra/workers/` MUST be annotated in source code with exact syntax:
+    - Python: `# TEMP-PATCH(expires=YYYY-MM-DD, issue=#NNN)`
+    - TypeScript / JS: `// TEMP-PATCH(expires=YYYY-MM-DD, issue=#NNN)`
+  - Every `TEMP-PATCH` MUST specify a valid ISO expiry date (`YYYY-MM-DD`) and a real linked root-cause remediation GitHub Issue (`#NNN`).
+  - `scripts/perf-architecture-guard.py` enforces `temp_patch_expired_or_malformed` with **zero baseline exemption**: any malformed `TEMP-PATCH` or any `TEMP-PATCH` with `expires < today_utc` immediately fails CI (exit `1`) so no temporary patch can silently harden into permanent architecture.
+- **4 CI-Enforced Architectural Fitness Functions (Red Lines)**:
+  1. **FF-1 — Zero Synchronous External SaaS RPC on Read / Cache-Hit Paths**: Read-path and cache-hit routes MUST NOT execute synchronous external SaaS HTTP calls (e.g., RevenueCat V2 `api.revenuecat.com` / `fetchRevenueCat...` outside designated quota/membership/webhook modules). Enforced statically (`read_path_sync_saas_rpc`) and dynamically (`perf-budget-and-scale.test.mjs` asserting `revenueCatCalls === 0` on 100% cache hits).
+  2. **FF-2 — Zero Synchronous Django Container Hops on Pure-Edge Asset Routes**: Pure-Edge media/avatar/publisher-asset routes (`/v1/media/image`, `/v1/authors/avatar/*`, `/v1/publishers/asset/*`) MUST NOT issue synchronous Django container hops. Enforced via `edge_asset_django_hop` (static + counting-mock test asserting `djangoHops === 0`).
+  3. **FF-3 — Zero Cross-Network I/O Inside Postgres Transactions**: PostgreSQL `transaction.atomic()` blocks MUST NOT execute cross-network R2/S3/HTTP I/O (excluding nested `transaction.on_commit(...)` callbacks). Enforced statically by `io_inside_atomic_tx`.
+  4. **FF-4 — Zero Dynamic Cross-Table Regex/ILIKE Read Filters & Zero Raw `boto3.client(...)` Outside Approved Singletons**: High-frequency read filters MUST NOT dynamically assemble per-row cross-table regex/ILIKE lists (requiring write-time materialization via `owner_paywall_excluded` + `registrable_domain`), and business modules MUST NOT construct raw `boto3.client(...)` outside approved singleton stores (`direct_boto3_client`), alongside `undeferred_content_json`, `loop_save_or_create`, and `worker_hardcoded_primary_container`.
+- **Static AST & Structure Guard (`scripts/perf-architecture-guard.py`) + Strictly Monotonic Ratchet (`docs/governance/perf-guard-baseline.json`)**:
+  - Parses `backend/apps/` with Python's `ast` module and inspects `infra/workers/`.
+  - CI runs `python3 scripts/perf-architecture-guard.py --check --summary`. Any `(rule, file)` exceeding baseline exits `1`; `temp_patch_expired_or_malformed` has zero baseline exemption and always exits `1`. As Waves 1–4 land, baseline counts decrease monotonically toward `0` and may never increase.
 - **Dynamic Runtime Budget Tests**:
   - Django (`backend/apps/core/tests/test_perf_budgets_and_explain.py`): `CaptureQueriesContext` / `assertNumQueries` asserting O(1) bounded SQL counts on `list_library_items`, `get_library_item`, `build_discover_feed`, `upsert_discover_catalog_batch`, `push_sync_mutations`, and `list_co_reader_threads`.
-  - Worker (`infra/workers/__tests__/perf-budget-and-scale.test.mjs`): counting-mock R2/Django/RevenueCat harnesses asserting `0` R2 GETs on warm isolate cache, `0` RevenueCat calls and `0` quota charges on R2 cache hits, and bounded subrequests per route.
+  - Worker (`infra/workers/__tests__/perf-budget-and-scale.test.mjs`): counting-mock R2/Django/RevenueCat harnesses asserting `0` R2 GETs on warm isolate cache, `0` Django hops on Edge asset routes, `0` RevenueCat calls and `0` quota charges on 100% R2 cache hits, and bounded subrequests per route.
 
 #### Pillar 2 — 10× Scale-Shape Synthetic Tests
 - Every hot path MUST carry a deterministic synthetic CI test exercising **10× current production shape**:
@@ -121,12 +128,14 @@ Rules in prose decay; performance stays permanent only when enforced mechanicall
 - **Worker (`infra/workers/perf-telemetry.ts`)**: `RequestPerfTracker` records `r2_gets`, `r2_heads`, `r2_puts`, `django_hops`, `rc_calls`, `subrequests`, `cpu_ms`, and `wall_ms`; emits standard `Server-Timing` response headers and structured JSON `perf_slo_breach` warnings whenever a route exceeds its SLO budget (`discover_feed`, `media_proxy`, `translation_stream`, `tts_synthesize`).
 - **Django (`backend/apps/core/perf_middleware.py`)**: lightweight WSGI/ASGI middleware counts `sql_queries`, `sql_ms`, and `wall_ms`, emits `Server-Timing`, and logs structured `perf_slo_breach` events without ever swallowing or crashing on view exceptions.
 
-#### Pillar 6 — PR Capacity & Complexity Checklist
+#### Pillar 6 — PR Capacity, Anti-Patch & Complexity Checklist
 - `.github/pull_request_template.md` adds a binding **Capacity & Complexity Checklist** requiring authors and blind reviewers to verify:
-  1. 10× scale cliff behavior,
-  2. Maximum SQL / R2 / HTTP subrequest budget per request,
-  3. Zero external I/O inside `transaction.atomic()`, and
-  4. Cache-before-quota invariant (`withCacheThenQuota()`).
+  1. **Root-Cause Fix vs. Time-Boxed Mitigation**: explicitly declare whether the change eliminates the root cause or introduces a temporary mitigation annotated with `TEMP-PATCH(expires=YYYY-MM-DD, issue=#NNN)` linked to a root-cause remediation GitHub Issue,
+  2. **Whole-Family Audit**: confirm all sibling endpoints, stores, and call sites in the same family were audited in one pass (no whack-a-mole fixes),
+  3. 10× scale cliff behavior,
+  4. Maximum SQL / R2 / HTTP subrequest budget per request,
+  5. Zero external I/O inside `transaction.atomic()`, and
+  6. Cache-before-quota invariant (`withCacheThenQuota()`).
 
 ## Consequences
 
