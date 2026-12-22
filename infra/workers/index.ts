@@ -503,7 +503,13 @@ function getConfiguredWorkerSecret(
   return (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
 }
 
-const DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS = 12_000;
+export const DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS = 12_000;
+export const OWNER_SESSION_COLD_START_TIMEOUT_MS = 25_000;
+
+function composeBoundedSignal(timeoutMs: number, callerSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  return callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+}
 
 function withInteractiveContainerTimeout(request: Request): Request {
   const method = request.method.toUpperCase();
@@ -515,11 +521,15 @@ function withInteractiveContainerTimeout(request: Request): Request {
   if (pathname === "/v1/internal/release-ready" || pathname === "/v1/health/deep") {
     return request;
   }
-  const timeoutSignal = AbortSignal.timeout(DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS);
-  const signal = request.signal
-    ? AbortSignal.any([request.signal, timeoutSignal])
-    : timeoutSignal;
-  return new Request(request, { signal });
+  // Cold Django container boots frequently exceed 12s right after deploys; match the
+  // admission/setup cold-start budget so `product-session` isn't clipped early to 503.
+  const timeoutMs =
+    pathname === OWNER_SESSION_PATH
+      ? OWNER_SESSION_COLD_START_TIMEOUT_MS
+      : DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS;
+  return new Request(request, {
+    signal: composeBoundedSignal(timeoutMs, request.signal),
+  });
 }
 
 function isUpstreamTimeoutError(error: unknown): boolean {
@@ -625,7 +635,7 @@ async function initializeNativeProductAccount(request: Request, env: Env, url: U
     method:"POST",headers:{Authorization:authorization,"Content-Type":"application/json","Content-Length":"2",
       ...(request.headers.get("X-ReaderPod-Onboarding") === "account-v1" ? {"X-ReaderPod-Onboarding":"account-v1"} : {}),
     },
-    body:"{}",redirect:"manual",signal:AbortSignal.any([request.signal,AbortSignal.timeout(8000)]),
+    body:"{}",redirect:"manual",signal:composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS, request.signal),
   })).catch(()=>null);
   if (reply?.status === 401) return denied();
   const cache = (reply?.headers.get("Cache-Control") || "").split(",").map(v=>v.trim().toLowerCase());
@@ -751,10 +761,7 @@ async function checkExistingProductOwner(
   };
 
   if (bypassCache || !subject || request.signal?.aborted) {
-    const signal = request.signal
-      ? AbortSignal.any([request.signal, AbortSignal.timeout(8000)])
-      : AbortSignal.timeout(8000);
-    return runCheck(signal);
+    return runCheck(composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS, request.signal));
   }
 
   // Coalesce concurrent cold-cache admission checks for the exact same credential + artifact
@@ -762,7 +769,7 @@ async function checkExistingProductOwner(
   const inflightKey = `${subject}\u0000${releasePairMode}\u0000${expectedArtifact}\u0000${authorization}`;
   let shared = inFlightProductAdmissions.get(inflightKey);
   if (!shared) {
-    shared = runCheck(AbortSignal.timeout(8000)).finally(() => {
+    shared = runCheck(composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS)).finally(() => {
       if (inFlightProductAdmissions.get(inflightKey) === shared) {
         inFlightProductAdmissions.delete(inflightKey);
       }

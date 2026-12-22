@@ -4,6 +4,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import worker, {
+  DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS,
+  OWNER_SESSION_COLD_START_TIMEOUT_MS,
   computeTranslationCacheKeys,
   resetClerkJwksCacheForTests,
   resetDjangoContainerPoolCursorForTests,
@@ -309,6 +311,224 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
       { waitUntil() {} }
     );
     assert.equal(afterErasure.status, 401, "Admission cache must be immediately invalidated upon account erasure");
+  });
+
+  it("allocates full cold-start timeout budget to product-session admission and native setup while preserving 12s interactive GET and fail-closed retry cleanup", async (t) => {
+    const owner = "user_cold_start_owner";
+    const initToken = "header_cold.payload_cold.sig_cold";
+    const assetKey = "b".repeat(64) + ".png";
+    const bucket = createMemoryR2([
+      [
+        `publishers/assets/${assetKey}`,
+        {
+          bytes: new Uint8Array([1, 2, 3]),
+          httpMetadata: { contentType: "image/png" },
+        },
+      ],
+    ]);
+
+    const originalTimeout = AbortSignal.timeout;
+    const requestedTimeoutsByPhase = [];
+    let currentPhase = "";
+    AbortSignal.timeout = (ms) => {
+      requestedTimeoutsByPhase.push({ phase: currentPhase, ms });
+      return originalTimeout.call(AbortSignal, ms);
+    };
+
+    let simulateAdmissionTimeout = false;
+    let simulateSetupTimeout = false;
+    let proofCalls = 0;
+
+    setClerkJwtVerifierForTests(async (token) =>
+      token === owner || token === initToken ? { ok: true, sub: owner } : { ok: false }
+    );
+    setContainerFetchForTests(async (request) => {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === PROOF_PATH) {
+        proofCalls += 1;
+        if (simulateAdmissionTimeout) {
+          throw new DOMException("Timed out waiting for cold container", "TimeoutError");
+        }
+        return existingOwnerReceipt(request, `Bearer ${owner}`);
+      }
+      if (pathname === "/v1/users/session/initialize") {
+        if (simulateSetupTimeout) {
+          throw new DOMException("Timed out waiting for cold container", "TimeoutError");
+        }
+        return Response.json(
+          { policy: "readerpod-account-v1", ready: true },
+          {
+            status: 200,
+            headers: {
+              "Cache-Control": "private, no-store",
+              "X-ReaderPod-Native-Setup": "readerpod-native-setup-v1",
+            },
+          }
+        );
+      }
+      if (pathname === "/v1/library/items") {
+        return Response.json({ items: [] }, { status: 200 });
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    });
+
+    t.after(() => {
+      AbortSignal.timeout = originalTimeout;
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      resetProductAdmissionCacheForTests();
+    });
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      WORKER_SHARED_SECRET: "worker-secret-cold-start",
+      EDGE_REVENUECAT_V2_ENABLED: "false",
+      USER_QUOTA_LEDGER: {
+        idFromName(name) {
+          return name;
+        },
+        get() {
+          return {
+            async fetch() {
+              return Response.json({
+                effectiveTier: "trial",
+                trialActive: true,
+                trialStartedAtMs: Date.now(),
+                trialExpiresAtMs: Date.now() + 7 * 86_400_000,
+                trialDaysRemaining: 7,
+                frontierTtsAllowed: false,
+                dailyCapMicroUsd: 1000,
+                dailyUsedMicroUsd: 0,
+              });
+            },
+          };
+        },
+      },
+    };
+
+    assert.equal(OWNER_SESSION_COLD_START_TIMEOUT_MS, 25_000);
+    assert.ok(
+      OWNER_SESSION_COLD_START_TIMEOUT_MS > DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS,
+      "Cold-start admission timeout must exceed 12s interactive GET timeout so cold container boot is not clipped prematurely"
+    );
+
+    // 1. Simulate cold-container TimeoutError on coalesced concurrent requests (/v1/quota/me + 4 publisher assets):
+    //    must fail closed with 503 AND clear inFlightProductAdmissions so retry recovers cleanly.
+    currentPhase = "coalesced_timeout";
+    simulateAdmissionTimeout = true;
+    const failedBurst = await Promise.all([
+      worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/quota/me", {
+          headers: { Authorization: `Bearer ${owner}` },
+        }),
+        env,
+        { waitUntil() {} }
+      ),
+      ...Array.from({ length: 4 }, () =>
+        worker.fetch(
+          new Request(`https://api.getreaderpod.app/v1/publishers/asset/${assetKey}`, {
+            headers: { Authorization: `Bearer ${owner}` },
+          }),
+          env,
+          { waitUntil() {} }
+        )
+      ),
+    ]);
+    for (const resp of failedBurst) {
+      assert.equal(resp.status, 503);
+      assert.equal((await resp.json()).code, "account_access_unavailable");
+    }
+    assert.equal(proofCalls, 1);
+
+    const admissionTimeouts = requestedTimeoutsByPhase
+      .filter((entry) => entry.phase === "coalesced_timeout")
+      .map((entry) => entry.ms);
+    assert.ok(
+      admissionTimeouts.length > 0 && admissionTimeouts.every((ms) => ms === OWNER_SESSION_COLD_START_TIMEOUT_MS),
+      `Expected every admission/container timeout on ${PROOF_PATH} to be ${OWNER_SESSION_COLD_START_TIMEOUT_MS}ms, got ${JSON.stringify(admissionTimeouts)}`
+    );
+
+    // 2. Subsequent coalesced burst succeeds cleanly (200 OK) without stale rejected inflight promise
+    currentPhase = "coalesced_recovery";
+    simulateAdmissionTimeout = false;
+    const recoveredBurst = await Promise.all([
+      worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/quota/me", {
+          headers: { Authorization: `Bearer ${owner}` },
+        }),
+        env,
+        { waitUntil() {} }
+      ),
+      ...Array.from({ length: 4 }, () =>
+        worker.fetch(
+          new Request(`https://api.getreaderpod.app/v1/publishers/asset/${assetKey}`, {
+            headers: { Authorization: `Bearer ${owner}` },
+          }),
+          env,
+          { waitUntil() {} }
+        )
+      ),
+    ]);
+    for (const resp of recoveredBurst) {
+      assert.equal(resp.status, 200);
+    }
+    assert.equal(proofCalls, 2);
+
+    // 3. Sibling native account initialization (/v1/users/session/initialize) also receives full 25s budget
+    currentPhase = "native_init_ok";
+    const initResp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/users/session/initialize", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${initToken}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(initResp.status, 200);
+    assert.deepEqual(
+      requestedTimeoutsByPhase
+        .filter((entry) => entry.phase === "native_init_ok")
+        .map((entry) => entry.ms),
+      [OWNER_SESSION_COLD_START_TIMEOUT_MS]
+    );
+
+    currentPhase = "native_init_timeout";
+    simulateSetupTimeout = true;
+    const initFailResp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/users/session/initialize", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${initToken}`,
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(initFailResp.status, 503);
+    assert.equal((await initFailResp.json()).code, "account_initialization_unavailable");
+
+    // 4. Ordinary interactive GET (/v1/library/items) preserves strict 12s interactive timeout
+    currentPhase = "interactive_get";
+    const libraryResp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/library/items", {
+        headers: { Authorization: `Bearer ${owner}` },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(libraryResp.status, 200);
+    assert.deepEqual(
+      requestedTimeoutsByPhase
+        .filter((entry) => entry.phase === "interactive_get")
+        .map((entry) => entry.ms),
+      [DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS]
+    );
   });
 
   it("distributes interactive Django container requests across primary/replica-1/replica-2 while pinning health and internal probes to primary", () => {
