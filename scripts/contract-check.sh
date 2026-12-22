@@ -11,6 +11,7 @@ set -euo pipefail
 #    - POST /v1/translations/blocks
 #    - POST /v1/co-reader/co-reader/ask
 #    - POST /v1/co-reader/co-reader/summary
+# 3) Enforces mandatory telemetry governance (SSOT registry, zero wild events, zero dead frameworks, zero PII keys).
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -33,7 +34,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 OPENAPI_OUT="${TMP_DIR}/django-openapi.json"
 
-echo "==> [1/2] Exporting & validating Django Ninja OpenAPI schema..."
+echo "==> [1/3] Exporting & validating Django Ninja OpenAPI schema..."
 (
   cd "${REPO_ROOT}/backend"
   DJANGO_SETTINGS_MODULE="${DJANGO_SETTINGS_MODULE:-readerpod.settings}" \
@@ -80,7 +81,7 @@ print(
 PY
 )
 
-echo "==> [2/2] Validating Edge Worker JSON response contracts (hermetic offline)..."
+echo "==> [2/3] Validating Edge Worker JSON response contracts (hermetic offline)..."
 (
   cd "${REPO_ROOT}/infra"
   node --import ./workers/__tests__/ts-loader.mjs - <<'MJS'
@@ -921,3 +922,6 @@ function assertKeys(obj, keys, label) {
 console.log("PASS: All Edge Worker & Django Ninja API contracts verified.");
 MJS
 )
+
+echo "==> [3/3] Enforcing mandatory telemetry governance (SSOT registry, zero wild events, zero dead emitters, zero PII)..."
+"${PYTHON_BIN}" "${REPO_ROOT}/scripts/telemetry-governance-guard.py" --check --summary

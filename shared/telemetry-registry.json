@@ -1,0 +1,1626 @@
+{
+  "schema_version": "1.0.0",
+  "owner": "telemetry-governance",
+  "description": "Machine-readable Single Source of Truth (SSOT) for all ReaderPod telemetry events across iOS, Cloudflare Edge Workers, and Django backend. Enforced by scripts/telemetry-governance-guard.py in CI and contract checks.",
+  "forbidden_pii_keys": [
+    "email",
+    "raw_url",
+    "article_url",
+    "feed_url",
+    "token",
+    "authorization",
+    "password",
+    "secret",
+    "html",
+    "body",
+    "markdown",
+    "cookie",
+    "phone",
+    "clerk_user_id",
+    "ip_address"
+  ],
+  "common_envelope_properties": {
+    "ios": [
+      "schema_version",
+      "operation_id",
+      "request_id",
+      "app_version",
+      "app_build",
+      "os_version",
+      "device_class",
+      "environment",
+      "sample_rate"
+    ],
+    "edge": [
+      "distinct_id"
+    ],
+    "django": [
+      "request_id",
+      "environment"
+    ]
+  },
+  "events": [
+    {
+      "event_name": "reader_open",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when a user opens an article in the native iOS reader; serves as the denominator for reader open success rate.",
+      "required_properties": [
+        "source_type",
+        "cache_hit",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "body_completeness",
+        "cache_hit",
+        "network_state",
+        "content_version"
+      ],
+      "slo_threshold": {
+        "metric": "full_article_open_success_rate",
+        "min_rate_pct": 98.0,
+        "critical_below_pct": 95.0,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "critical",
+        "alert_id": "alert_reader_open_success_drop"
+      }
+    },
+    {
+      "event_name": "reader_content_ready",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when reader content reaches data_ready and ui_ready stages with tap-to-first-readable-frame latency.",
+      "required_properties": [
+        "source_type",
+        "body_completeness",
+        "ready_stage",
+        "cache_hit",
+        "result",
+        "duration_ms",
+        "block_count",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "body_completeness",
+        "ready_stage",
+        "cache_hit",
+        "result",
+        "duration_ms",
+        "network_ms",
+        "parse_ms",
+        "layout_ms",
+        "block_count",
+        "content_version",
+        "fetch_count",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "tap_to_first_readable_frame_p95_ms",
+        "warm_cache_p95_ms_max": 350,
+        "cold_network_p95_ms_max": 2500,
+        "min_samples": 30,
+        "window": "6h",
+        "severity": "critical"
+      }
+    },
+    {
+      "event_name": "reader_load_failed",
+      "surface": "ios",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when opening or extracting an article in the iOS reader fails with a privacy-safe error_category.",
+      "required_properties": [
+        "source_type",
+        "body_completeness",
+        "result",
+        "error_category",
+        "duration_ms",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "body_completeness",
+        "result",
+        "error_category",
+        "http_status_bucket",
+        "stage",
+        "duration_ms",
+        "is_retry",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "reader_load_failure_rate_pct",
+        "max_rate_pct": 5.0,
+        "green_max_pct": 2.0,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "critical",
+        "alert_id": "alert_reader_open_success_drop"
+      }
+    },
+    {
+      "event_name": "reader_open_cancelled",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when the user leaves the reader before content finishes loading; excluded from open failure denominator.",
+      "required_properties": [
+        "source_type",
+        "result",
+        "error_category",
+        "duration_ms",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "body_completeness",
+        "result",
+        "error_category",
+        "stage",
+        "duration_ms",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "reader_open_cancellation_rate_pct",
+        "max_rate_pct": 15.0,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "reader_unexpected_content_replace",
+      "surface": "ios",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when an active reader body is replaced or downgraded unexpectedly after initial publication.",
+      "required_properties": [
+        "source_type",
+        "previous_completeness",
+        "body_completeness",
+        "previous_block_count",
+        "block_count",
+        "content_version",
+        "preserved_scroll_anchor",
+        "blocked_downgrade",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "previous_completeness",
+        "body_completeness",
+        "previous_block_count",
+        "block_count",
+        "content_version",
+        "preserved_scroll_anchor",
+        "blocked_downgrade",
+        "network_state",
+        "request_id"
+      ],
+      "slo_threshold": {
+        "metric": "unexpected_content_replace_rate_pct",
+        "max_rate_pct": 0.5,
+        "green_max_pct": 0.1,
+        "min_samples": 20,
+        "window": "6h",
+        "severity": "critical",
+        "alert_id": "alert_reader_unexpected_content_replace"
+      }
+    },
+    {
+      "event_name": "feed_refresh_completed",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when an RSS or source feed refresh completes on iOS with success, partial, failure, or cancelled outcome.",
+      "required_properties": [
+        "source_type",
+        "result",
+        "error_category",
+        "duration_ms",
+        "feed_count",
+        "failed_count",
+        "items_added",
+        "cache_hit",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "trigger",
+        "parser_path",
+        "result",
+        "error_category",
+        "http_status_bucket",
+        "duration_ms",
+        "network_ms",
+        "parse_ms",
+        "feed_count",
+        "failed_count",
+        "items_added",
+        "full_entry_count",
+        "summary_only_count",
+        "cache_hit",
+        "is_retry",
+        "network_state",
+        "request_id"
+      ],
+      "slo_threshold": {
+        "metric": "feed_refresh_success_rate_pct",
+        "min_rate_pct": 97.0,
+        "critical_below_pct": 92.0,
+        "max_p95_ms": 2000,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "high",
+        "alert_id": "alert_feed_refresh_failure_spike"
+      }
+    },
+    {
+      "event_name": "article_image_load_completed",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D4_extraction_media",
+      "description": "Denominator-consistent image load completion event emitted for both successes and failures under identical FNV-1a sampling.",
+      "required_properties": [
+        "image_surface",
+        "result",
+        "cache_hit",
+        "error_category",
+        "duration_ms",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "image_surface",
+        "result",
+        "cache_hit",
+        "error_category",
+        "http_status_bucket",
+        "used_article_referer",
+        "retried_with_referer",
+        "is_retry",
+        "duration_ms",
+        "decode_ms",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "article_image_failure_rate_pct",
+        "max_rate_pct": 5.0,
+        "green_max_pct": 2.0,
+        "min_samples": 50,
+        "window": "6h",
+        "severity": "high",
+        "alert_id": "alert_article_image_failure_spike"
+      }
+    },
+    {
+      "event_name": "article_image_load_failed",
+      "surface": "ios",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D4_extraction_media",
+      "description": "Numerator-consistent image load failure event sharing the exact operation_id and sampling seed as article_image_load_completed.",
+      "required_properties": [
+        "image_surface",
+        "result",
+        "cache_hit",
+        "error_category",
+        "duration_ms",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "image_surface",
+        "result",
+        "cache_hit",
+        "error_category",
+        "http_status_bucket",
+        "used_article_referer",
+        "retried_with_referer",
+        "is_retry",
+        "duration_ms",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "article_image_failure_rate_pct",
+        "max_rate_pct": 5.0,
+        "green_max_pct": 2.0,
+        "min_samples": 50,
+        "window": "6h",
+        "severity": "high",
+        "alert_id": "alert_article_image_failure_spike"
+      }
+    },
+    {
+      "event_name": "source_add_started",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when a user initiates subscribing to an RSS, newsletter, or starter-pack source on iOS.",
+      "required_properties": [
+        "source_type",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "source_add_conversion_rate_pct",
+        "min_rate_pct": 90.0,
+        "min_samples": 20,
+        "window": "24h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "source_add_completed",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when adding a new subscription source completes on iOS with duration and initial item count.",
+      "required_properties": [
+        "source_type",
+        "result",
+        "duration_ms",
+        "items_added",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "result",
+        "duration_ms",
+        "items_added",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "source_add_conversion_rate_pct",
+        "min_rate_pct": 90.0,
+        "max_p95_ms": 4000,
+        "min_samples": 20,
+        "window": "24h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "source_add_failed",
+      "surface": "ios",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D1_runtime",
+      "description": "Emitted when adding an RSS, newsletter, or starter-pack source fails on iOS.",
+      "required_properties": [
+        "source_type",
+        "result",
+        "error_category",
+        "duration_ms",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "source_type",
+        "result",
+        "error_category",
+        "duration_ms",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "source_add_failure_rate_pct",
+        "max_rate_pct": 10.0,
+        "min_samples": 20,
+        "window": "24h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "author_avatar_resolved",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when author avatar resolution settles to a verified portrait, cached portrait, monogram, or fallback.",
+      "required_properties": [
+        "avatar_source",
+        "result",
+        "cache_hit",
+        "duration_ms",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "avatar_source",
+        "result",
+        "cache_hit",
+        "duration_ms",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "author_avatar_verified_portrait_hit_rate_pct",
+        "min_rate_pct": 70.0,
+        "min_samples": 25,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "ios_metrickit_metrics",
+      "surface": "ios",
+      "status": "active",
+      "category": "diagnostics",
+      "owner_domain": "D1_runtime",
+      "description": "Daily device-aggregated Apple MetricKit performance payload covering launch, scroll hitch ratio, hangs, memory, CPU, and disk writes.",
+      "required_properties": [
+        "granularity",
+        "app_version",
+        "app_build",
+        "os_version",
+        "device_type",
+        "device_class",
+        "payload_window_seconds",
+        "sample_count",
+        "missing_sections"
+      ],
+      "allowed_properties": [
+        "granularity",
+        "app_version",
+        "app_build",
+        "os_version",
+        "device_type",
+        "device_class",
+        "payload_window_seconds",
+        "launch_time_to_first_draw_ms",
+        "launch_sample_count",
+        "launch_resume_time_ms",
+        "launch_optimized_first_draw_ms",
+        "responsiveness_hang_time_ms",
+        "responsiveness_sample_count",
+        "scroll_hitch_time_ratio",
+        "scroll_hitch_time_ratio_unit",
+        "scroll_hitch_budget_status",
+        "peak_memory_mb",
+        "avg_suspended_memory_mb",
+        "cumulative_cpu_time_ms",
+        "cumulative_disk_writes_mb",
+        "sample_count",
+        "missing_sections"
+      ],
+      "slo_threshold": {
+        "metric": "scroll_hitch_time_ratio_ms_per_sec",
+        "max_value": 10.0,
+        "green_max_value": 5.0,
+        "min_devices": 10,
+        "window": "24h",
+        "severity": "high",
+        "alert_id": "alert_metrickit_hitch_or_hang_regression"
+      }
+    },
+    {
+      "event_name": "ios_metrickit_diagnostic",
+      "surface": "ios",
+      "status": "active",
+      "category": "diagnostics",
+      "owner_domain": "D1_runtime",
+      "description": "Privacy-sanitized Apple MetricKit diagnostic alert for crash, hang, CPU exception, disk write exception, or scroll hitch regression.",
+      "required_properties": [
+        "granularity",
+        "diagnostic_kind",
+        "app_version",
+        "app_build",
+        "os_version",
+        "device_type",
+        "device_class",
+        "sample_count"
+      ],
+      "allowed_properties": [
+        "granularity",
+        "diagnostic_kind",
+        "scroll_hitch_time_ratio",
+        "scroll_hitch_time_ratio_unit",
+        "scroll_hitch_budget_status",
+        "signal",
+        "exception_type",
+        "termination_reason",
+        "hang_duration_ms",
+        "cpu_time_ms",
+        "sampled_time_ms",
+        "disk_writes_mb",
+        "app_version",
+        "app_build",
+        "os_version",
+        "device_type",
+        "device_class",
+        "sample_count"
+      ],
+      "slo_threshold": {
+        "metric": "crash_free_sessions_pct",
+        "min_rate_pct": 99.8,
+        "min_devices": 10,
+        "window": "24h",
+        "severity": "critical",
+        "alert_id": "alert_metrickit_hitch_or_hang_regression"
+      }
+    },
+    {
+      "event_name": "tts_synthesis_failed",
+      "surface": "ios",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D4_extraction_media",
+      "description": "Emitted when reader TTS voice preview or playback synthesis fails on iOS.",
+      "required_properties": [
+        "voice_id",
+        "provider",
+        "error_category"
+      ],
+      "allowed_properties": [
+        "voice_id",
+        "provider",
+        "context",
+        "attempt",
+        "char_count",
+        "error_category"
+      ],
+      "slo_threshold": {
+        "metric": "tts_synthesis_failure_rate_pct",
+        "max_rate_pct": 3.0,
+        "min_samples": 20,
+        "window": "6h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "tts_voice_fallback",
+      "surface": "ios",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D4_extraction_media",
+      "description": "Emitted when requested TTS provider falls back to an alternate voice provider during playback.",
+      "required_properties": [
+        "voice_id",
+        "requested_provider",
+        "resolved_provider"
+      ],
+      "allowed_properties": [
+        "voice_id",
+        "requested_provider",
+        "resolved_provider"
+      ],
+      "slo_threshold": {
+        "metric": "tts_voice_fallback_rate_pct",
+        "max_rate_pct": 5.0,
+        "min_samples": 20,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "author_feed_load_failed",
+      "surface": "ios",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted via LiveServicesManager.trackAuthorFeedLoadFailed when author feed or profile resolution fails on iOS.",
+      "required_properties": [
+        "domain",
+        "error_category"
+      ],
+      "allowed_properties": [
+        "domain",
+        "error_category",
+        "http_status"
+      ],
+      "slo_threshold": {
+        "metric": "author_feed_load_failure_count",
+        "max_count": 50,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "discover_signal_sent",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "D2_ui",
+      "description": "Emitted when a user sends an explicit Discover ranking feedback signal (e.g., thumbs up/down or hide).",
+      "required_properties": [
+        "signal",
+        "section"
+      ],
+      "allowed_properties": [
+        "signal",
+        "section"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "onboarding_topics_selected",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "D2_ui",
+      "description": "Emitted when a user completes or skips topic selection during iOS onboarding.",
+      "required_properties": [
+        "count",
+        "skipped",
+        "topics"
+      ],
+      "allowed_properties": [
+        "count",
+        "skipped",
+        "topics"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "settings_write_review_tapped",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "D2_ui",
+      "description": "Emitted when a user taps Write a Review from Settings/Profile.",
+      "required_properties": [
+        "mode"
+      ],
+      "allowed_properties": [
+        "mode"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "offer_code_sheet_opened",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when the StoreKit offer code redemption sheet is opened from paywall, profile, or promo popup.",
+      "required_properties": [
+        "source"
+      ],
+      "allowed_properties": [
+        "source",
+        "selected_tier",
+        "campaign_id"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "offer_code_redeemed",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when a StoreKit offer code redemption succeeds and resolves a subscription tier.",
+      "required_properties": [
+        "source",
+        "tier"
+      ],
+      "allowed_properties": [
+        "source",
+        "tier",
+        "campaign_id"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "offer_code_redemption_failed",
+      "surface": "ios",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when StoreKit offer code redemption fails with a sanitized error_category.",
+      "required_properties": [
+        "source",
+        "error_category"
+      ],
+      "allowed_properties": [
+        "source",
+        "campaign_id",
+        "error_category"
+      ],
+      "slo_threshold": {
+        "metric": "offer_code_redemption_failure_rate_pct",
+        "max_rate_pct": 10.0,
+        "min_samples": 10,
+        "window": "24h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "purchase_failed",
+      "surface": "ios",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted via LiveServicesManager.recordPurchaseFailureDiagnostics when a StoreKit/RevenueCat purchase or restore fails.",
+      "required_properties": [
+        "rc_error_code",
+        "error_domain",
+        "error_code",
+        "diagnostic_code",
+        "product_id",
+        "is_restore"
+      ],
+      "allowed_properties": [
+        "rc_error_code",
+        "error_domain",
+        "error_code",
+        "diagnostic_code",
+        "product_id",
+        "is_restore",
+        "underlying_domain",
+        "underlying_code"
+      ],
+      "slo_threshold": {
+        "metric": "purchase_failure_rate_pct",
+        "max_rate_pct": 5.0,
+        "min_samples": 10,
+        "window": "24h",
+        "severity": "critical"
+      }
+    },
+    {
+      "event_name": "in_app_review_prompt_requested",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when GrowthEngagementCoordinator requests an Apple SKStoreReviewController prompt.",
+      "required_properties": [
+        "trigger_reason",
+        "completed_articles",
+        "total_positive_events",
+        "prompts_in_365d",
+        "app_version"
+      ],
+      "allowed_properties": [
+        "trigger_reason",
+        "completed_articles",
+        "total_positive_events",
+        "prompts_in_365d",
+        "app_version"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "promo_popup_skipped",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when a promotional offer popup is skipped (e.g., no verified StoreKit offer available).",
+      "required_properties": [
+        "campaign_id",
+        "reason"
+      ],
+      "allowed_properties": [
+        "campaign_id",
+        "reason"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "promo_popup_shown",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when a verified promotional offer popup is presented to the user.",
+      "required_properties": [
+        "campaign_id",
+        "offer_kind",
+        "product_id",
+        "offer_identifier",
+        "trigger_probability"
+      ],
+      "allowed_properties": [
+        "campaign_id",
+        "offer_kind",
+        "product_id",
+        "offer_identifier",
+        "trigger_probability"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "promo_popup_dismissed",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when a user dismisses a promotional offer popup without purchasing.",
+      "required_properties": [
+        "campaign_id",
+        "offer_kind",
+        "product_id"
+      ],
+      "allowed_properties": [
+        "campaign_id",
+        "offer_kind",
+        "product_id"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "promo_popup_purchased",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when a user completes a subscription purchase from a promotional offer popup.",
+      "required_properties": [
+        "campaign_id",
+        "offer_kind",
+        "product_id"
+      ],
+      "allowed_properties": [
+        "campaign_id",
+        "offer_kind",
+        "product_id"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "promo_popup_redeem_code_tapped",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when a user taps Redeem Code inside a promotional offer popup.",
+      "required_properties": [
+        "campaign_id"
+      ],
+      "allowed_properties": [
+        "campaign_id"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "promo_popup_cta_tapped",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when a user taps the primary subscription CTA inside a promotional offer popup.",
+      "required_properties": [
+        "campaign_id",
+        "offer_kind",
+        "product_id"
+      ],
+      "allowed_properties": [
+        "campaign_id",
+        "offer_kind",
+        "product_id"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "promo_popup_restore_tapped",
+      "surface": "ios",
+      "status": "active",
+      "category": "product",
+      "owner_domain": "growth_monetization",
+      "description": "Emitted when a user taps Restore Purchases inside a promotional offer popup.",
+      "required_properties": [
+        "campaign_id"
+      ],
+      "allowed_properties": [
+        "campaign_id"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "discover_refresh_completed",
+      "surface": "ios",
+      "status": "planned",
+      "category": "reliability",
+      "owner_domain": "D1_runtime",
+      "description": "Planned telemetry event tracking iOS Discover pull-to-refresh completion, failure, and cancellation latency.",
+      "required_properties": [
+        "outcome",
+        "duration_ms",
+        "trigger",
+        "is_forced",
+        "error_category",
+        "network_state"
+      ],
+      "allowed_properties": [
+        "outcome",
+        "duration_ms",
+        "trigger",
+        "is_forced",
+        "item_count",
+        "error_category",
+        "network_state"
+      ],
+      "slo_threshold": {
+        "metric": "discover_refresh_success_rate_pct",
+        "min_rate_pct": 97.0,
+        "max_p95_ms": 2500,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "library_duplicate_detected",
+      "surface": "ios",
+      "status": "planned",
+      "category": "failure",
+      "owner_domain": "D3_persistence",
+      "description": "Planned telemetry event emitted when iOS library deduplication collapses duplicate articles.",
+      "required_properties": [
+        "duplicates_removed",
+        "trigger"
+      ],
+      "allowed_properties": [
+        "duplicates_removed",
+        "trigger"
+      ],
+      "slo_threshold": {
+        "metric": "duplicate_article_incidents_per_day",
+        "max_count": 5,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "author_bibliography_precision_heal",
+      "surface": "edge",
+      "status": "active",
+      "category": "pipeline",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when Edge author resolution heals legacy unattributed bibliography entries.",
+      "required_properties": [
+        "domain",
+        "author",
+        "existing_count",
+        "uncertain_count",
+        "accepted_count",
+        "unevaluated_count",
+        "healed_count",
+        "completed"
+      ],
+      "allowed_properties": [
+        "domain",
+        "author",
+        "existing_count",
+        "uncertain_count",
+        "accepted_count",
+        "unevaluated_count",
+        "healed_count",
+        "completed"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "author_avatar_fetch_failed",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when Edge fails to fetch or mirror a candidate author avatar into R2.",
+      "required_properties": [
+        "domain",
+        "stage",
+        "reason"
+      ],
+      "allowed_properties": [
+        "domain",
+        "stage",
+        "candidate_url",
+        "reason"
+      ],
+      "slo_threshold": {
+        "metric": "author_avatar_mirror_failure_rate_pct",
+        "max_rate_pct": 10.0,
+        "min_samples": 20,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "publisher_logo_missing",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when Edge author/publisher resolution cannot locate a verified publisher logo for a domain.",
+      "required_properties": [
+        "domain",
+        "is_multi_author"
+      ],
+      "allowed_properties": [
+        "domain",
+        "is_multi_author",
+        "author_hint"
+      ],
+      "slo_threshold": {
+        "metric": "publisher_logo_missing_count",
+        "max_count": 100,
+        "window": "24h",
+        "severity": "low"
+      }
+    },
+    {
+      "event_name": "author_identity_conflict",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when JSON-LD, byline hint, or Wikipedia disambiguation signals conflict during Edge author resolution.",
+      "required_properties": [
+        "domain",
+        "reason"
+      ],
+      "allowed_properties": [
+        "domain",
+        "reason",
+        "author_hint",
+        "resolved_name",
+        "candidates"
+      ],
+      "slo_threshold": {
+        "metric": "author_identity_conflict_count",
+        "max_count": 50,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "author_avatar_missing",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when Edge author resolution completes without discovering any usable author avatar.",
+      "required_properties": [
+        "domain",
+        "display_name",
+        "same_as_count"
+      ],
+      "allowed_properties": [
+        "domain",
+        "display_name",
+        "same_as_count"
+      ],
+      "slo_threshold": {
+        "metric": "author_avatar_missing_count",
+        "max_count": 100,
+        "window": "24h",
+        "severity": "low"
+      }
+    },
+    {
+      "event_name": "author_feed_fetch_failed",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when Edge cannot discover or fetch an author's RSS/Atom feed and falls back to scraped articles.",
+      "required_properties": [
+        "domain",
+        "display_name",
+        "fallback_articles_count"
+      ],
+      "allowed_properties": [
+        "domain",
+        "display_name",
+        "fallback_articles_count"
+      ],
+      "slo_threshold": {
+        "metric": "author_feed_fetch_failure_count",
+        "max_count": 100,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "author_identity_conflict_resolved_by_byline_evidence",
+      "surface": "edge",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when an initial author identity conflict is resolved deterministically via explicit first-party byline evidence.",
+      "required_properties": [
+        "domain",
+        "author_hint",
+        "exact_byline_works"
+      ],
+      "allowed_properties": [
+        "domain",
+        "author_hint",
+        "exact_byline_works"
+      ],
+      "slo_threshold": {
+        "metric": "byline_conflict_resolution_count",
+        "max_count": 200,
+        "window": "24h",
+        "severity": "low"
+      }
+    },
+    {
+      "event_name": "author_discovery_failed",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D9_publishers",
+      "description": "Emitted when neither homepage nor article fetch succeeds during Edge author discovery.",
+      "required_properties": [
+        "domain",
+        "has_article_url"
+      ],
+      "allowed_properties": [
+        "domain",
+        "has_article_url",
+        "author_hint"
+      ],
+      "slo_threshold": {
+        "metric": "author_discovery_failure_count",
+        "max_count": 50,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "synthetic_canary_completed",
+      "surface": "edge",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D7_release_ci",
+      "description": "Emitted when the scheduled L3 Edge synthetic canary suite passes all live extraction and media checks.",
+      "required_properties": [
+        "distinct_id",
+        "ok",
+        "passed_count",
+        "total_count",
+        "duration_ms",
+        "failed_checks",
+        "check_latencies_ms"
+      ],
+      "allowed_properties": [
+        "distinct_id",
+        "ok",
+        "passed_count",
+        "total_count",
+        "duration_ms",
+        "failed_checks",
+        "check_latencies_ms"
+      ],
+      "slo_threshold": {
+        "metric": "synthetic_canary_pass_rate_pct",
+        "min_rate_pct": 99.0,
+        "max_p95_ms": 15000,
+        "window": "24h",
+        "severity": "critical"
+      }
+    },
+    {
+      "event_name": "synthetic_canary_failed",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D7_release_ci",
+      "description": "Emitted when any check in the scheduled L3 Edge synthetic canary suite fails.",
+      "required_properties": [
+        "distinct_id",
+        "ok",
+        "passed_count",
+        "total_count",
+        "duration_ms",
+        "failed_checks",
+        "check_latencies_ms"
+      ],
+      "allowed_properties": [
+        "distinct_id",
+        "ok",
+        "passed_count",
+        "total_count",
+        "duration_ms",
+        "failed_checks",
+        "check_latencies_ms"
+      ],
+      "slo_threshold": {
+        "metric": "synthetic_canary_failures_per_day",
+        "max_count": 1,
+        "window": "24h",
+        "severity": "critical"
+      }
+    },
+    {
+      "event_name": "discover_supply_synced",
+      "surface": "edge",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D7_release_ci",
+      "description": "Emitted upon completion of a scheduled Discover supply catalog sync cycle on Cloudflare Workers.",
+      "required_properties": [
+        "distinct_id",
+        "daily_run_date",
+        "cadence_hours",
+        "source_count",
+        "synced_sources",
+        "skipped_inactive_count",
+        "failed_count",
+        "item_count",
+        "duration_ms"
+      ],
+      "allowed_properties": [
+        "distinct_id",
+        "daily_run_date",
+        "cadence_hours",
+        "source_count",
+        "synced_sources",
+        "skipped_inactive_count",
+        "failed_count",
+        "item_count",
+        "duration_ms"
+      ],
+      "slo_threshold": {
+        "metric": "discover_supply_sync_success_rate_pct",
+        "min_rate_pct": 99.0,
+        "window": "24h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "discover_supply_failed",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D7_release_ci",
+      "description": "Emitted when the scheduled Discover daily supply cron encounters an unhandled failure.",
+      "required_properties": [
+        "distinct_id",
+        "daily_run_date",
+        "error"
+      ],
+      "allowed_properties": [
+        "distinct_id",
+        "daily_run_date",
+        "error"
+      ],
+      "slo_threshold": {
+        "metric": "discover_supply_failures_per_day",
+        "max_count": 0,
+        "window": "24h",
+        "severity": "critical"
+      }
+    },
+    {
+      "event_name": "discover_catalog_pg_sync_reconcile",
+      "surface": "edge",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D7_release_ci",
+      "description": "Emitted when the Edge Worker runs scheduled Discover catalog reconciliation against Django Postgres.",
+      "required_properties": [
+        "distinct_id",
+        "status"
+      ],
+      "allowed_properties": [
+        "distinct_id",
+        "status"
+      ],
+      "slo_threshold": {
+        "metric": "discover_pg_reconcile_success_rate_pct",
+        "min_rate_pct": 99.0,
+        "window": "24h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "discover_catalog_pg_sync_reconcile_failed",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D7_release_ci",
+      "description": "Emitted when scheduled Discover catalog Postgres reconciliation fails on Edge.",
+      "required_properties": [
+        "distinct_id",
+        "error"
+      ],
+      "allowed_properties": [
+        "distinct_id",
+        "error"
+      ],
+      "slo_threshold": {
+        "metric": "discover_pg_reconcile_failures_per_day",
+        "max_count": 1,
+        "window": "24h",
+        "severity": "critical"
+      }
+    },
+    {
+      "event_name": "extraction_paywall_handoff",
+      "surface": "edge",
+      "status": "active",
+      "category": "pipeline",
+      "owner_domain": "D4_extraction_media",
+      "description": "Emitted when Edge extraction returns a paywall_preview handoff respecting publisher paywall policy.",
+      "required_properties": [
+        "domain",
+        "access_state",
+        "paywall_policy",
+        "is_paywall_allowlisted",
+        "has_lead_excerpt",
+        "resolved_from_wrapper"
+      ],
+      "allowed_properties": [
+        "domain",
+        "url",
+        "access_state",
+        "paywall_policy",
+        "is_paywall_allowlisted",
+        "has_lead_excerpt",
+        "resolved_from_wrapper"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "extraction_blocklisted",
+      "surface": "edge",
+      "status": "active",
+      "category": "pipeline",
+      "owner_domain": "D4_extraction_media",
+      "description": "Emitted when Edge extraction refuses a domain on the owner's paywall blocklist.",
+      "required_properties": [
+        "domain",
+        "access_state"
+      ],
+      "allowed_properties": [
+        "domain",
+        "url",
+        "access_state"
+      ],
+      "slo_threshold": null
+    },
+    {
+      "event_name": "extraction_image_drop",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D4_extraction_media",
+      "description": "Emitted when Edge Defuddle/Readability extraction drops editorial images present in the raw HTML.",
+      "required_properties": [
+        "domain",
+        "raw_img_count",
+        "word_count",
+        "extractor_provider"
+      ],
+      "allowed_properties": [
+        "domain",
+        "url",
+        "raw_img_count",
+        "word_count",
+        "extractor_provider"
+      ],
+      "slo_threshold": {
+        "metric": "extraction_image_drop_rate_pct",
+        "max_rate_pct": 2.0,
+        "min_samples": 25,
+        "window": "24h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "article_cover_missing",
+      "surface": "edge",
+      "status": "active",
+      "category": "failure",
+      "owner_domain": "D4_extraction_media",
+      "description": "Emitted when an extracted article lacks a cover/hero image block despite editorial extraction.",
+      "required_properties": [
+        "domain",
+        "has_inline_images",
+        "block_count",
+        "extractor_provider"
+      ],
+      "allowed_properties": [
+        "domain",
+        "url",
+        "has_inline_images",
+        "block_count",
+        "extractor_provider"
+      ],
+      "slo_threshold": {
+        "metric": "article_cover_missing_rate_pct",
+        "max_rate_pct": 15.0,
+        "min_samples": 25,
+        "window": "24h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "url_resolution_completed",
+      "surface": "edge",
+      "status": "active",
+      "category": "reliability",
+      "owner_domain": "D4_extraction_media",
+      "description": "Emitted when Edge wrapper/redirect URL resolution completes with provider, hop count, cache hit, and latency.",
+      "required_properties": [
+        "status",
+        "provider",
+        "hop_count",
+        "cache_hit",
+        "latency_ms",
+        "credits_used",
+        "interstitial_detected",
+        "changed"
+      ],
+      "allowed_properties": [
+        "status",
+        "provider",
+        "adapter_name",
+        "hop_count",
+        "cache_hit",
+        "latency_ms",
+        "credits_used",
+        "fallback_reason",
+        "interstitial_detected",
+        "changed",
+        "source_domain",
+        "resolved_domain"
+      ],
+      "slo_threshold": {
+        "metric": "url_resolution_p95_ms",
+        "max_p95_ms": 2000,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "medium"
+      }
+    },
+    {
+      "event_name": "discover_feed_response_v1",
+      "surface": "edge",
+      "status": "planned",
+      "category": "reliability",
+      "owner_domain": "D6_contracts",
+      "description": "Terminal Discover feed response observation schema defined in discover-observability.ts (review preview sink; not yet wired in production Worker).",
+      "required_properties": [
+        "schema_version",
+        "request_kind",
+        "outcome",
+        "response_path",
+        "response_grade",
+        "status_class",
+        "catalog_cache",
+        "public_proof",
+        "projection",
+        "proof_list_attempts",
+        "proof_list_rows",
+        "projection_calls",
+        "candidate_window",
+        "wall_ms",
+        "duration_capped",
+        "count_capped"
+      ],
+      "allowed_properties": [
+        "schema_version",
+        "request_kind",
+        "outcome",
+        "response_path",
+        "response_grade",
+        "status_class",
+        "catalog_cache",
+        "public_proof",
+        "projection",
+        "proof_list_attempts",
+        "proof_list_rows",
+        "projection_calls",
+        "candidate_window",
+        "authorized_count",
+        "card_count",
+        "reserve_count",
+        "catalog_ms",
+        "proof_ms",
+        "projection_ms",
+        "rerank_ms",
+        "registry_ms",
+        "wall_ms",
+        "duration_capped",
+        "count_capped"
+      ],
+      "slo_threshold": {
+        "metric": "discover_feed_p95_wall_ms",
+        "max_p95_ms": 1500,
+        "min_rate_pct": 99.0,
+        "min_samples": 30,
+        "window": "6h",
+        "severity": "critical"
+      }
+    },
+    {
+      "event_name": "edge_feed_fetch_failed",
+      "surface": "edge",
+      "status": "planned",
+      "category": "failure",
+      "owner_domain": "D6_contracts",
+      "description": "Planned Edge Worker telemetry event for POST /v1/feeds/fetch timeouts, RSSHub container errors, and upstream 5xx failures.",
+      "required_properties": [
+        "error_code",
+        "is_rsshub",
+        "duration_ms"
+      ],
+      "allowed_properties": [
+        "error_code",
+        "is_rsshub",
+        "duration_ms",
+        "upstream_status",
+        "domain_host"
+      ],
+      "slo_threshold": {
+        "metric": "edge_feed_fetch_failure_rate_pct",
+        "max_rate_pct": 5.0,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "edge_perf_slo_breach",
+      "surface": "edge",
+      "status": "planned",
+      "category": "failure",
+      "owner_domain": "D1_runtime",
+      "description": "Planned Edge Worker latency/subrequest budget breach event emitted when an endpoint exceeds its ADR-0930 p95 budget.",
+      "required_properties": [
+        "endpoint",
+        "duration_ms",
+        "budget_ms"
+      ],
+      "allowed_properties": [
+        "endpoint",
+        "duration_ms",
+        "budget_ms",
+        "status_class",
+        "subrequest_count"
+      ],
+      "slo_threshold": {
+        "metric": "edge_perf_slo_breach_rate_pct",
+        "max_rate_pct": 5.0,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "high"
+      }
+    },
+    {
+      "event_name": "django_perf_slo_breach",
+      "surface": "django",
+      "status": "planned",
+      "category": "failure",
+      "owner_domain": "D1_runtime",
+      "description": "Planned Django Ninja API latency or SQL query budget breach event emitted by performance middleware.",
+      "required_properties": [
+        "route",
+        "duration_ms",
+        "budget_ms"
+      ],
+      "allowed_properties": [
+        "route",
+        "duration_ms",
+        "budget_ms",
+        "query_count",
+        "query_budget",
+        "status_code"
+      ],
+      "slo_threshold": {
+        "metric": "django_perf_slo_breach_rate_pct",
+        "max_rate_pct": 5.0,
+        "min_samples": 25,
+        "window": "6h",
+        "severity": "high"
+      }
+    }
+  ]
+}
