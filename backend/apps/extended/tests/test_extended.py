@@ -1365,3 +1365,179 @@ def test_list_owned_forwarded_newsletters_defers_content_json_and_reads_multiple
         assert item["plain_text"]
         assert item["blocks"]
         assert item["markdown_body"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_complete_document_upload_concurrent_race_preserves_ready_binary_and_locator_map(
+    ext_users, settings, monkeypatch
+):
+    from datetime import timedelta
+
+    from botocore.exceptions import ClientError
+    from django.db import connection
+    from django.utils import timezone
+
+    from apps.extended import service
+
+    alice = ext_users["alice"]
+    epub_bytes = _build_sample_epub(encrypted=False)
+    epub_sha = hashlib.sha256(epub_bytes).hexdigest()
+
+    session = service.create_document_upload(
+        user=alice,
+        asset_kind="epub",
+        filename="race-book.epub",
+        file_size_bytes=len(epub_bytes),
+        sha256=epub_sha,
+        idempotency_key="doc-idem-race-epub",
+    )
+    doc = ExtendedDocument.objects.get(id=session["document_id"])
+    upload_key = document_upload_key(doc)
+    document_binary_store.put_bytes(upload_key, epub_bytes)
+
+    # 1. Single-flight PROCESSING guard: while a fresh PROCESSING claim is active,
+    #    a concurrent completion call returns status=processing without touching R2.
+    ExtendedDocument.objects.filter(pk=doc.pk).update(
+        status=ExtendedDocument.Status.PROCESSING,
+        updated_at=timezone.now(),
+    )
+
+    def forbidden_get_bytes(key: str):
+        pytest.fail("Concurrent call must not touch R2 while active PROCESSING claim holds")
+
+    with monkeypatch.context() as m:
+        m.setattr(document_binary_store, "get_bytes", forbidden_get_bytes)
+        in_flight = service.complete_document_upload(user=alice, document_id=doc.id)
+        assert in_flight is not None
+        assert in_flight.status == ExtendedDocument.Status.PROCESSING
+
+    # 2. Stale PROCESSING lock (>5m old) can be reclaimed, and if Worker A commits READY
+    #    before Worker B finishes Phase 2 (or fails in Phase 2), Worker B MUST NOT delete
+    #    Worker A's live committed r2_binary_key or overwrite/delete Worker A's locator map,
+    #    and any cleanup deletes MUST run OUTSIDE transaction.atomic().
+    stale_time = timezone.now() - timedelta(minutes=10)
+    ExtendedDocument.objects.filter(pk=doc.pk).update(
+        status=ExtendedDocument.Status.PROCESSING,
+        updated_at=stale_time,
+    )
+
+    orig_copy_object = document_binary_store.copy_object
+    orig_cleanup = service._cleanup_phase2_document_objects
+    cleanup_in_atomic: list[bool] = []
+    worker_a_state: dict[str, object] = {}
+
+    def traced_cleanup(**kwargs):
+        cleanup_in_atomic.append(connection.in_atomic_block)
+        return orig_cleanup(**kwargs)
+
+    monkeypatch.setattr(service, "_cleanup_phase2_document_objects", traced_cleanup)
+
+    # Scenario A: Worker B reaches copy_object, Worker A wins & commits READY while B is in Phase 2,
+    # then Worker B finishes Phase 2 and enters Phase 3 -> returns A's READY doc, cleans only B's
+    # unique keys OUTSIDE transaction.atomic(), and leaves A's binary & locator map intact.
+    def copy_while_worker_a_wins(src_key: str, dst_key: str, **kwargs):
+        orig_copy_object(src_key, dst_key, **kwargs)
+        # Re-seed upload_key so Worker A can run end-to-end as the winning worker.
+        document_binary_store.put_bytes(upload_key, epub_bytes)
+        ExtendedDocument.objects.filter(pk=doc.pk).update(
+            status=ExtendedDocument.Status.UPLOADING,
+        )
+        with monkeypatch.context() as inner:
+            inner.setattr(document_binary_store, "copy_object", orig_copy_object)
+            won = service.complete_document_upload(user=alice, document_id=doc.id)
+        assert won is not None and won.status == ExtendedDocument.Status.READY
+        worker_a_state["article_id"] = won.article_id
+        worker_a_state["locator_key"] = won.r2_locator_map_key
+
+    with monkeypatch.context() as m:
+        m.setattr(document_binary_store, "copy_object", copy_while_worker_a_wins)
+        loser_result = service.complete_document_upload(user=alice, document_id=doc.id)
+
+    assert loser_result is not None
+    assert loser_result.status == ExtendedDocument.Status.READY
+    assert loser_result.article_id == worker_a_state["article_id"]
+    assert loser_result.r2_locator_map_key == worker_a_state["locator_key"]
+    assert cleanup_in_atomic == [False]
+    assert document_binary_store.get_bytes(doc.r2_binary_key) == epub_bytes
+    loc_payload = content_store.get_json(str(worker_a_state["locator_key"]))
+    assert loc_payload is not None
+    assert loc_payload["article_id"] == str(worker_a_state["article_id"])
+
+    # Scenario B: Even if a stale worker hits an unexpected Phase 2 exception AFTER written_binary=True
+    # while the document is already READY, it MUST NOT delete the live r2_binary_key or locator map.
+    doc2_bytes = _build_sample_epub(encrypted=False) + b"<!-- race-b -->"
+    session2 = service.create_document_upload(
+        user=alice,
+        asset_kind="epub",
+        filename="race-b.epub",
+        file_size_bytes=len(doc2_bytes),
+        sha256=hashlib.sha256(doc2_bytes).hexdigest(),
+        idempotency_key="doc-idem-race-epub-b",
+    )
+    doc2 = ExtendedDocument.objects.get(id=session2["document_id"])
+    upload_key2 = document_upload_key(doc2)
+    document_binary_store.put_bytes(upload_key2, doc2_bytes)
+
+    orig_put_json = content_store.put_json
+    winner2: dict[str, object] = {}
+
+    def put_json_winner_then_boom(key: str, payload: dict):
+        # Worker A finishes READY first, then Worker B crashes in Phase 2!
+        if not winner2:
+            document_binary_store.put_bytes(upload_key2, doc2_bytes)
+            ExtendedDocument.objects.filter(pk=doc2.pk).update(
+                status=ExtendedDocument.Status.UPLOADING,
+            )
+            with monkeypatch.context() as inner:
+                inner.setattr(content_store, "put_json", orig_put_json)
+                won = service.complete_document_upload(user=alice, document_id=doc2.id)
+            assert won is not None and won.status == ExtendedDocument.Status.READY
+            winner2["article_id"] = won.article_id
+            winner2["locator_key"] = won.r2_locator_map_key
+            raise OSError("Simulated late Phase 2 failure after winner committed")
+        return orig_put_json(key, payload)
+
+    with monkeypatch.context() as m:
+        m.setattr(content_store, "put_json", put_json_winner_then_boom)
+        with pytest.raises(OSError, match="Simulated late Phase 2 failure"):
+            service.complete_document_upload(user=alice, document_id=doc2.id)
+
+    doc2.refresh_from_db()
+    assert doc2.status == ExtendedDocument.Status.READY
+    assert doc2.article_id == winner2["article_id"]
+    assert document_binary_store.get_bytes(doc2.r2_binary_key) == doc2_bytes
+    loc2_payload = content_store.get_json(str(winner2["locator_key"]))
+    assert loc2_payload is not None
+    assert loc2_payload["article_id"] == str(winner2["article_id"])
+
+    # 3. copy_object handles S3 ClientError(NoSuchKey) by falling back to fallback_data.
+    import boto3
+
+    settings.CLOUDFLARE_R2_ENDPOINT = "https://r2-copy-fallback.invalid"
+    settings.CLOUDFLARE_R2_ACCESS_KEY_ID = "ak"
+    settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY = "sk"
+    settings.CLOUDFLARE_R2_BUCKET = "readerpod-bucket"
+
+    put_fallbacks: list[dict] = []
+
+    class NoSuchKeyS3:
+        def copy_object(self, **kwargs):
+            raise ClientError(
+                {"Error": {"Code": "NoSuchKey", "Message": "Already deleted by winning worker"}},
+                "CopyObject",
+            )
+
+        def put_object(self, **kwargs):
+            put_fallbacks.append(kwargs)
+
+    monkeypatch.setattr(boto3, "client", lambda *a, **kw: NoSuchKeyS3())
+    r2_store = service.DocumentBinaryStore()
+    r2_store.copy_object(
+        "private/u1/document-uploads/x.pdf",
+        "private/u1/pdfs/x.pdf",
+        content_type="application/pdf",
+        fallback_data=b"%PDF-fallback",
+    )
+    assert len(put_fallbacks) == 1
+    assert put_fallbacks[0]["Key"] == "private/u1/pdfs/x.pdf"
+    assert put_fallbacks[0]["Body"] == b"%PDF-fallback"

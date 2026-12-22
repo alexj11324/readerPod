@@ -2052,6 +2052,17 @@ def test_account_erasure_runs_r2_purge_outside_transaction_and_batches_without_d
     assert report.r2_verified_empty is True
     assert in_atomic_during_r2_purge == [False]
 
+    # Verify ExportArchiveStore.delete_prefix raises RuntimeError (mapped to 503 by sync/api.py)
+    # when S3 delete_objects reports partial Errors.
+    class FailingDeleteS3(FakeS3Client):
+        def delete_objects(self, *, Bucket: str, Delete: dict):
+            return {"Errors": [{"Key": Delete["Objects"][0]["Key"], "Code": "InternalError"}]}
+
+    bucket_objects.add(f"exports/{bob.id}/stuck.zip")
+    monkeypatch.setattr(sync_service.export_archive_store, "_cached_client", FailingDeleteS3())
+    with pytest.raises(RuntimeError, match="could not delete all export archive objects"):
+        export_archive_store.delete_prefix(f"exports/{bob.id}/")
+
 
 @pytest.mark.django_db
 def test_search_user_library_filters_sql_skips_ast_parse_and_early_exits(sync_users, monkeypatch):
@@ -2263,3 +2274,81 @@ def test_push_sync_mutations_batches_queries_and_idle_pull_performs_zero_writes(
         if q["sql"].lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
     ]
     assert write_queries == [], f"Idle pull_sync_deltas must perform 0 DB writes, got: {write_queries}"
+
+
+@pytest.mark.django_db
+def test_search_user_library_deterministic_pagination_across_mixed_r2_and_pg_only(sync_users):
+    from apps.sync.service import search_user_library
+
+    alice = sync_users["alice"]
+    base_time = timezone.now() - timedelta(hours=2)
+
+    # Seed 12 body-only matching articles "Article 01" .. "Article 12" saved oldest-to-newest
+    # (so -saved_at is the exact reverse of alphabetical order), mixing markdown_v1 (R2) and
+    # legacy pg_only (PG content_json without R2 keys) to prove unified deterministic ordering.
+    for idx in range(1, 13):
+        is_pg_only = idx in {2, 7}
+        title = f"Article {idx:02d}"
+        if is_pg_only:
+            article = CanonicalArticle.objects.create(
+                source_type=CanonicalArticle.SourceType.WEB,
+                canonical_url=f"https://example.com/paginated-{idx:02d}",
+                url_hash=uuid4().hex + uuid4().hex,
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                source_domain="example.com",
+                title=title,
+                authors=["Author"],
+                detected_language="en",
+                content_format="json_v1",
+                r2_markdown_key="",
+                r2_content_key="",
+                content_json={
+                    "schema_version": 1,
+                    "blocks": [
+                        {
+                            "locator_id": f"blk_v1_{idx:04d}_pgonly00",
+                            "position": 0,
+                            "block_type": "paragraph",
+                            "plain_text": f"Deterministic pagination needle in PG-only {title}.",
+                        }
+                    ],
+                },
+            )
+        else:
+            md_key = f"public-catalog/paginated-{idx:02d}/v1.md"
+            article = CanonicalArticle.objects.create(
+                source_type=CanonicalArticle.SourceType.WEB,
+                canonical_url=f"https://example.com/paginated-{idx:02d}",
+                url_hash=uuid4().hex + uuid4().hex,
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                source_domain="example.com",
+                title=title,
+                authors=["Author"],
+                detected_language="en",
+                content_format="markdown_v1",
+                r2_markdown_key=md_key,
+            )
+            content_store.put_text(
+                md_key,
+                f"# {title}\n\nDeterministic pagination needle in R2 markdown {title}.",
+            )
+        item = LibraryItem.objects.create(user=alice, article=article, state=LibraryItem.State.QUEUE)
+        LibraryItem.objects.filter(pk=item.pk).update(saved_at=base_time + timedelta(minutes=idx))
+
+    page1 = search_user_library(user=alice, q="needle", scope="articles", limit=5, offset=0)
+    page2 = search_user_library(user=alice, q="needle", scope="articles", limit=5, offset=5)
+    page3 = search_user_library(user=alice, q="needle", scope="articles", limit=5, offset=10)
+
+    p1_titles = [h["title"] for h in page1["hits"]]
+    p2_titles = [h["title"] for h in page2["hits"]]
+    p3_titles = [h["title"] for h in page3["hits"]]
+
+    assert p1_titles == ["Article 01", "Article 02", "Article 03", "Article 04", "Article 05"]
+    assert p2_titles == ["Article 06", "Article 07", "Article 08", "Article 09", "Article 10"]
+    assert p3_titles == ["Article 11", "Article 12"]
+    assert set(p1_titles).isdisjoint(p2_titles)
+    assert set(p2_titles).isdisjoint(p3_titles)
+    # total > offset + len(hits) signals more pages on Page 1 & Page 2; exact on final Page 3.
+    assert page1["total"] > 5
+    assert page2["total"] > 10
+    assert page3["total"] == 12

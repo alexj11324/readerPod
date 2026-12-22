@@ -54,6 +54,7 @@ from apps.library.storage import (
 
 PDF_MAX_BYTES = 50 * 1024 * 1024
 EPUB_MAX_BYTES = 100 * 1024 * 1024
+DOCUMENT_PROCESSING_STALE_SECONDS = 300
 AI_PODCAST_MONTHLY_LIMIT = 20
 NEWSLETTER_DOMAIN = os.environ.get("READERPOD_NEWSLETTER_DOMAIN", "mail.readerpod.example")
 
@@ -142,6 +143,8 @@ class DocumentBinaryStore:
     ) -> None:
         """Promote a validated upload via server-side S3 copy_object with safe fallback."""
         if self._r2_enabled():
+            from botocore.exceptions import ClientError
+
             client = self._client()
             copy_fn = getattr(client, "copy_object", None)
             if callable(copy_fn):
@@ -159,6 +162,10 @@ class DocumentBinaryStore:
                     return
                 except NotImplementedError:
                     pass
+                except ClientError as exc:
+                    code = str(exc.response.get("Error", {}).get("Code", ""))
+                    if code not in {"NoSuchKey", "404", "NotFound"} or fallback_data is None:
+                        raise
             data = fallback_data if fallback_data is not None else self.get_bytes(src_key)
             if data is None:
                 raise FileNotFoundError(f"Source object missing for copy: {src_key}")
@@ -1278,16 +1285,25 @@ def _mark_document_failed(
     user: UserProfile,
     error_code: str,
     drm_status: str | None = None,
-) -> ExtendedDocument | None:
+    expected_updated_at: datetime | None = None,
+) -> tuple[ExtendedDocument | None, bool]:
+    """Transition a claimed PROCESSING document to FAILED if this attempt still owns the lease."""
     with transaction.atomic():
         doc = ExtendedDocument.objects.select_for_update().filter(id=document_id, user=user).first()
         if doc is None:
-            return None
+            return None, False
+        if doc.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
+            return doc, False
         if doc.article_id is not None and doc.status in {
             ExtendedDocument.Status.READY,
             ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
         }:
-            return doc
+            return doc, False
+        if expected_updated_at is not None and (
+            doc.status != ExtendedDocument.Status.PROCESSING
+            or doc.updated_at != expected_updated_at
+        ):
+            return doc, False
         update_fields = ["status", "error_code", "updated_at"]
         doc.status = ExtendedDocument.Status.FAILED
         doc.error_code = error_code
@@ -1295,7 +1311,7 @@ def _mark_document_failed(
             doc.drm_status = drm_status
             update_fields.append("drm_status")
         doc.save(update_fields=update_fields)
-        return doc
+        return doc, True
 
 
 def _cleanup_phase2_document_objects(
@@ -1324,7 +1340,7 @@ def _cleanup_phase2_document_objects(
 def complete_document_upload(
     *, user: UserProfile, document_id: UUID
 ) -> ExtendedDocument | None:
-    # Phase 1 (short atomic tx): lock row, validate ownership/status, claim work, release DB lock.
+    # Phase 1 (short atomic tx): lock row, validate ownership/status, single-flight claim, release lock.
     with transaction.atomic():
         doc = ExtendedDocument.objects.select_for_update().filter(id=document_id, user=user).first()
         if doc is None:
@@ -1336,10 +1352,18 @@ def complete_document_upload(
             ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
         }:
             return doc
+        if (
+            doc.status == ExtendedDocument.Status.PROCESSING
+            and doc.updated_at is not None
+            and (timezone.now() - doc.updated_at)
+            < timedelta(seconds=DOCUMENT_PROCESSING_STALE_SECONDS)
+        ):
+            return doc
 
         doc.status = ExtendedDocument.Status.PROCESSING
         doc.error_code = None
         doc.save(update_fields=["status", "error_code", "updated_at"])
+        claimed_updated_at = doc.updated_at
 
         asset_kind = doc.asset_kind
         original_filename = doc.original_filename
@@ -1357,19 +1381,24 @@ def complete_document_upload(
     try:
         data = document_binary_store.get_bytes(upload_key)
         if data is None:
-            return _mark_document_failed(
+            failed_doc, _ = _mark_document_failed(
                 document_id=document_id,
                 user=user,
                 error_code="binary_not_uploaded",
+                expected_updated_at=claimed_updated_at,
             )
+            return failed_doc
 
         if len(data) != file_size_bytes or hashlib.sha256(data).hexdigest() != expected_sha256:
-            document_binary_store.delete_object(upload_key)
-            return _mark_document_failed(
+            failed_doc, transitioned = _mark_document_failed(
                 document_id=document_id,
                 user=user,
                 error_code="binary_integrity_mismatch",
+                expected_updated_at=claimed_updated_at,
             )
+            if transitioned:
+                document_binary_store.delete_object(upload_key)
+            return failed_doc
 
         base_title = os.path.splitext(original_filename)[0] or "Uploaded Document"
         try:
@@ -1378,27 +1407,35 @@ def complete_document_upload(
             else:
                 parsed = _parse_pdf_bytes(data, fallback_title=base_title)
         except DrmRejectedError:
-            document_binary_store.delete_object(upload_key)
-            return _mark_document_failed(
+            failed_doc, transitioned = _mark_document_failed(
                 document_id=document_id,
                 user=user,
                 error_code="drm_encrypted_rejected",
                 drm_status=ExtendedDocument.DrmStatus.DRM_REJECTED,
+                expected_updated_at=claimed_updated_at,
             )
+            if transitioned:
+                document_binary_store.delete_object(upload_key)
+            return failed_doc
         except (ValueError, KeyError, zipfile.BadZipFile, ET.ParseError):
-            return _mark_document_failed(
+            failed_doc, _ = _mark_document_failed(
                 document_id=document_id,
                 user=user,
                 error_code="document_parse_failed",
+                expected_updated_at=claimed_updated_at,
             )
+            return failed_doc
 
         if asset_kind == ExtendedDocument.AssetKind.EPUB and not parsed["has_text_layer"]:
-            document_binary_store.delete_object(upload_key)
-            return _mark_document_failed(
+            failed_doc, transitioned = _mark_document_failed(
                 document_id=document_id,
                 user=user,
                 error_code="epub_no_readable_text",
+                expected_updated_at=claimed_updated_at,
             )
+            if transitioned:
+                document_binary_store.delete_object(upload_key)
+            return failed_doc
 
         content_type = (
             "application/pdf"
@@ -1431,7 +1468,9 @@ def complete_document_upload(
         )
 
         if asset_kind == ExtendedDocument.AssetKind.EPUB:
-            r2_loc_key = f"private/{user.id}/epubs/{document_id}/locators-v1.json"
+            # Scope locator map key by attempt article_id so concurrent/retried attempts
+            # can never overwrite a committed READY document's locator map.
+            r2_loc_key = f"private/{user.id}/epubs/{document_id}/{article_id}-locators-v1.json"
             content_store.put_json(
                 r2_loc_key,
                 {
@@ -1442,7 +1481,10 @@ def complete_document_upload(
                 },
             )
 
-        # Phase 3 (short atomic tx): re-lock row, persist finalized metadata/status, commit cleanly.
+        # Phase 3 (short atomic tx): re-lock row, verify lease, persist finalized metadata/status.
+        cleanup_after_tx: dict[str, str | None] | None = None
+        result_doc: ExtendedDocument | None = None
+
         with transaction.atomic():
             doc = (
                 ExtendedDocument.objects.select_for_update()
@@ -1450,84 +1492,104 @@ def complete_document_upload(
                 .first()
             )
             if doc is None:
-                _cleanup_phase2_document_objects(
-                    binary_key=r2_binary_key if written_binary else None,
-                    content_key=r2_content_key,
-                    locator_key=r2_loc_key,
+                cleanup_after_tx = {
+                    "binary_key": r2_binary_key if written_binary else None,
+                    "content_key": r2_content_key,
+                    "locator_key": r2_loc_key,
+                }
+            elif doc.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
+                cleanup_after_tx = {
+                    "binary_key": r2_binary_key if written_binary else None,
+                    "content_key": r2_content_key,
+                    "locator_key": r2_loc_key,
+                }
+                result_doc = doc
+            elif (
+                (
+                    doc.article_id is not None
+                    and doc.status
+                    in {
+                        ExtendedDocument.Status.READY,
+                        ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
+                    }
                 )
-                return None
-            if doc.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
-                _cleanup_phase2_document_objects(
-                    binary_key=r2_binary_key if written_binary else None,
-                    content_key=r2_content_key,
-                    locator_key=r2_loc_key,
+                or doc.status != ExtendedDocument.Status.PROCESSING
+                or doc.updated_at != claimed_updated_at
+            ):
+                # Another worker won or reclaimed this upload: clean ONLY this attempt's unique keys.
+                cleanup_after_tx = {
+                    "binary_key": None,
+                    "content_key": r2_content_key,
+                    "locator_key": r2_loc_key,
+                }
+                result_doc = doc
+            else:
+                article = CanonicalArticle.objects.create(
+                    id=article_id,
+                    source_type=asset_kind,
+                    canonical_url=f"document://{asset_kind}/{doc.id}",
+                    url_hash=hashlib.sha256(
+                        f"doc:{user.id}:{expected_sha256}".encode()
+                    ).hexdigest(),
+                    visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                    owner_user=user,
+                    source_domain="local-document",
+                    title=parsed["title"],
+                    authors=parsed["authors"],
+                    detected_language=parsed["language"],
+                    access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                    word_count=sum(len(b["plain_text"].split()) for b in parsed["blocks"]),
+                    r2_content_key=r2_content_key,
                 )
-                return doc
-            if doc.article_id is not None and doc.status in {
-                ExtendedDocument.Status.READY,
-                ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
-            }:
-                _cleanup_phase2_document_objects(content_key=r2_content_key)
-                return doc
 
-            article = CanonicalArticle.objects.create(
-                id=article_id,
-                source_type=asset_kind,
-                canonical_url=f"document://{asset_kind}/{doc.id}",
-                url_hash=hashlib.sha256(f"doc:{user.id}:{expected_sha256}".encode()).hexdigest(),
-                visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-                owner_user=user,
-                source_domain="local-document",
-                title=parsed["title"],
-                authors=parsed["authors"],
-                detected_language=parsed["language"],
-                access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
-                word_count=sum(len(b["plain_text"].split()) for b in parsed["blocks"]),
-                r2_content_key=r2_content_key,
-            )
+                LibraryItem.objects.get_or_create(
+                    user=user,
+                    article=article,
+                    defaults={
+                        "state": LibraryItem.State.QUEUE,
+                        "tags": doc_tags,
+                        "saved_via": "file_import",
+                        "import_status": LibraryItem.ImportStatus.READY
+                        if parsed["has_text_layer"]
+                        else LibraryItem.ImportStatus.FALLBACK,
+                    },
+                )
 
-            LibraryItem.objects.get_or_create(
-                user=user,
-                article=article,
-                defaults={
-                    "state": LibraryItem.State.QUEUE,
-                    "tags": doc_tags,
-                    "saved_via": "file_import",
-                    "import_status": LibraryItem.ImportStatus.READY
+                doc.article = article
+                doc.drm_status = ExtendedDocument.DrmStatus.DRM_FREE
+                doc.has_text_layer = bool(parsed["has_text_layer"])
+                doc.page_or_spine_count = int(parsed["page_or_spine_count"])
+                doc.toc_json = parsed["toc"]
+                doc.locator_mappings_json = parsed["mappings"]
+                doc.r2_locator_map_key = r2_loc_key
+                doc.error_code = None
+                doc.status = (
+                    ExtendedDocument.Status.READY
                     if parsed["has_text_layer"]
-                    else LibraryItem.ImportStatus.FALLBACK,
-                },
-            )
+                    else ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY
+                )
+                doc.save()
 
-            doc.article = article
-            doc.drm_status = ExtendedDocument.DrmStatus.DRM_FREE
-            doc.has_text_layer = bool(parsed["has_text_layer"])
-            doc.page_or_spine_count = int(parsed["page_or_spine_count"])
-            doc.toc_json = parsed["toc"]
-            doc.locator_mappings_json = parsed["mappings"]
-            doc.r2_locator_map_key = r2_loc_key
-            doc.error_code = None
-            doc.status = (
-                ExtendedDocument.Status.READY
-                if parsed["has_text_layer"]
-                else ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY
-            )
-            doc.save()
+                transaction.on_commit(
+                    lambda: document_binary_store.delete_object(upload_key), robust=True
+                )
+                result_doc = doc
 
-            transaction.on_commit(
-                lambda: document_binary_store.delete_object(upload_key), robust=True
-            )
-            return doc
+        if cleanup_after_tx is not None:
+            _cleanup_phase2_document_objects(**cleanup_after_tx)
+        return result_doc
     except Exception:
-        _cleanup_phase2_document_objects(
-            binary_key=r2_binary_key if written_binary else None,
-            content_key=r2_content_key,
-            locator_key=r2_loc_key,
-        )
-        _mark_document_failed(
+        _, transitioned = _mark_document_failed(
             document_id=document_id,
             user=user,
             error_code="document_processing_failed",
+            expected_updated_at=claimed_updated_at,
+        )
+        # Never delete the shared r2_binary_key unless THIS attempt actually transitioned to FAILED.
+        _cleanup_phase2_document_objects(
+            binary_key=r2_binary_key if (written_binary and transitioned) else None,
+            content_key=r2_content_key,
+            locator_key=r2_loc_key,
         )
         raise
 

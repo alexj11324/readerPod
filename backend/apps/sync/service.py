@@ -19,6 +19,7 @@ from xml.sax.saxutils import escape as xml_escape
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Max, Q
+from django.db.models.functions import Lower
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
@@ -168,7 +169,7 @@ class ExportArchiveStore:
                     Delete={"Objects": [{"Key": key} for key in chunk], "Quiet": True},
                 )
                 if response and response.get("Errors"):
-                    raise OSError("R2 could not delete all export archive objects.")
+                    raise RuntimeError("R2 could not delete all export archive objects.")
                 deleted += len(chunk)
             return deleted
         for key in keys:
@@ -1889,8 +1890,12 @@ def search_user_library(
             )
 
         # Body hits have score 6.0 (strictly below title=10.0, highlight=8.0, note=7.5).
-        # Stop as soon as we have collected enough hits to satisfy offset + limit.
-        target_hits = offset + limit
+        # Scan a single unified candidate list ordered by the EXACT final sort key
+        # (Lower("article__title"), "id"), stopping at offset + limit + 1 so:
+        #   - every page slice is 100% deterministic, disjoint, and alphabetically ordered,
+        #   - total > offset + len(hits) truthfully signals whether a next page exists, and
+        #   - large libraries still early-exit without downloading hundreds of R2 articles.
+        target_hits = offset + limit + 1
         remaining_needed = target_hits - len(hits)
         if remaining_needed > 0:
             candidate_qs = (
@@ -1908,56 +1913,108 @@ def search_user_library(
                         article__owner_user=user,
                     )
                 )
-                .order_by("-saved_at", "id")
+                .order_by(Lower("article__title"), "id")
             )
             candidates = list(candidate_qs)
-            r2_candidates: list[LibraryItem] = []
-            pg_only_candidates: list[LibraryItem] = []
-            for item in candidates:
-                art = item.article
-                if art.r2_markdown_key or art.r2_content_key:
-                    r2_candidates.append(item)
-                else:
-                    pg_only_candidates.append(item)
-
             body_hits_found = 0
-            if r2_candidates:
+            if candidates:
                 chunk_size = min(max(remaining_needed, 8), 16)
-                with ThreadPoolExecutor(max_workers=min(8, len(r2_candidates))) as pool:
-                    for chunk in batched(r2_candidates, chunk_size):
-                        specs = [
-                            (
-                                it.article.visibility_zone,
-                                it.article.owner_user_id,
-                                it.article.access_state,
-                                it.article.fallback_reason,
-                                it.article.content_format,
-                                it.article.r2_markdown_key,
-                                it.article.r2_content_key,
-                            )
+                with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
+                    for chunk in batched(candidates, chunk_size):
+                        # Fetch any legacy PG-only content_json payloads for this chunk on the
+                        # main thread (never share Django DB connections across worker threads).
+                        pg_only_ids = [
+                            it.article_id
                             for it in chunk
+                            if not (it.article.r2_markdown_key or it.article.r2_content_key)
                         ]
-                        matches = list(
-                            pool.map(
-                                lambda spec: _search_r2_article_body_fast(
-                                    visibility_zone=spec[0],
-                                    owner_user_id=spec[1],
-                                    access_state=spec[2],
-                                    fallback_reason=spec[3],
-                                    content_format=spec[4],
-                                    r2_markdown_key=spec[5],
-                                    r2_content_key=spec[6],
-                                    requesting_user_id=user.id,
-                                    query_lower=query_lower,
-                                ),
-                                specs,
+                        pg_payloads: dict[UUID, Any] = (
+                            dict(
+                                CanonicalArticle.objects.filter(
+                                    id__in=pg_only_ids, content_json__isnull=False
+                                ).values_list("id", "content_json")
                             )
+                            if pg_only_ids
+                            else {}
                         )
-                        for item, (matched_text, locator_id) in zip(chunk, matches, strict=True):
+                        pg_json_ids = set(pg_payloads.keys())
+
+                        r2_positions: list[int] = []
+                        r2_specs: list[tuple[Any, ...]] = []
+                        for pos, it in enumerate(chunk):
+                            if it.article.r2_markdown_key or it.article.r2_content_key:
+                                r2_positions.append(pos)
+                                r2_specs.append(
+                                    (
+                                        it.article.visibility_zone,
+                                        it.article.owner_user_id,
+                                        it.article.access_state,
+                                        it.article.fallback_reason,
+                                        it.article.content_format,
+                                        it.article.r2_markdown_key,
+                                        it.article.r2_content_key,
+                                    )
+                                )
+
+                        chunk_matches: list[tuple[str | None, str | None]] = [
+                            (None, None) for _ in chunk
+                        ]
+                        if r2_specs:
+                            r2_results = list(
+                                pool.map(
+                                    lambda spec: _search_r2_article_body_fast(
+                                        visibility_zone=spec[0],
+                                        owner_user_id=spec[1],
+                                        access_state=spec[2],
+                                        fallback_reason=spec[3],
+                                        content_format=spec[4],
+                                        r2_markdown_key=spec[5],
+                                        r2_content_key=spec[6],
+                                        requesting_user_id=user.id,
+                                        query_lower=query_lower,
+                                    ),
+                                    r2_specs,
+                                )
+                            )
+                            for pos, match in zip(r2_positions, r2_results, strict=True):
+                                chunk_matches[pos] = match
+
+                        # Evaluate PG-only entries in this chunk on the main thread in exact order.
+                        for pos, it in enumerate(chunk):
+                            if it.article.r2_markdown_key or it.article.r2_content_key:
+                                continue
+                            article = it.article
+                            try:
+                                assert_can_read_article(
+                                    visibility_zone=article.visibility_zone,
+                                    owner_user_id=article.owner_user_id,
+                                    requesting_user_id=user.id,
+                                )
+                            except TenantIsolationError:
+                                continue
+                            if is_failed_fetch(article.access_state, article.fallback_reason):
+                                continue
+                            raw_payload = pg_payloads.get(article.id)
+                            if not isinstance(raw_payload, dict):
+                                continue
+                            for blk in raw_payload.get("blocks", []):
+                                if not isinstance(blk, dict):
+                                    continue
+                                text = str(blk.get("plain_text", ""))
+                                if query_lower in text.lower():
+                                    chunk_matches[pos] = (text, blk.get("locator_id"))
+                                    break
+
+                        for item, (matched_text, locator_id) in zip(
+                            chunk, chunk_matches, strict=True
+                        ):
                             if matched_text is None:
                                 continue
                             article = item.article
-                            metadata = effective_article_metadata(article, json_ids=set())
+                            metadata = effective_article_metadata(
+                                article,
+                                json_ids=pg_json_ids if article.id in pg_json_ids else set(),
+                            )
                             authors = [
                                 a if isinstance(a, str) else str(a.get("name", ""))
                                 for a in (metadata.authors or [])
@@ -1981,58 +2038,7 @@ def search_user_library(
                         if body_hits_found >= remaining_needed:
                             break
 
-            if body_hits_found < remaining_needed and pg_only_candidates:
-                pg_article_ids = [it.article_id for it in pg_only_candidates]
-                pg_payloads = dict(
-                    CanonicalArticle.objects.filter(
-                        id__in=pg_article_ids, content_json__isnull=False
-                    ).values_list("id", "content_json")
-                )
-                pg_json_ids = set(pg_payloads.keys())
-                for item in pg_only_candidates:
-                    article = item.article
-                    try:
-                        assert_can_read_article(
-                            visibility_zone=article.visibility_zone,
-                            owner_user_id=article.owner_user_id,
-                            requesting_user_id=user.id,
-                        )
-                    except TenantIsolationError:
-                        continue
-                    if is_failed_fetch(article.access_state, article.fallback_reason):
-                        continue
-                    raw_payload = pg_payloads.get(article.id)
-                    if not isinstance(raw_payload, dict):
-                        continue
-                    for blk in raw_payload.get("blocks", []):
-                        if not isinstance(blk, dict):
-                            continue
-                        text = str(blk.get("plain_text", ""))
-                        if query_lower in text.lower():
-                            metadata = effective_article_metadata(article, json_ids=pg_json_ids)
-                            authors = [
-                                a if isinstance(a, str) else str(a.get("name", ""))
-                                for a in (metadata.authors or [])
-                            ]
-                            hits.append(
-                                {
-                                    "hit_type": "article",
-                                    "library_item_id": item.id,
-                                    "article_id": article.id,
-                                    "locator_id": blk.get("locator_id"),
-                                    "title": metadata.title,
-                                    "authors": authors,
-                                    "state": item.state,
-                                    "snippet": _make_snippet(text, query_lower),
-                                    "score": 6.0,
-                                }
-                            )
-                            body_hits_found += 1
-                            break
-                    if body_hits_found >= remaining_needed:
-                        break
-
-    hits.sort(key=lambda h: (-h["score"], h["title"].lower()))
+    hits.sort(key=lambda h: (-h["score"], h["title"].lower(), str(h["library_item_id"])))
     total = len(hits)
     return {"query": q, "total": total, "hits": hits[offset : offset + limit]}
 
