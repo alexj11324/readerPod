@@ -1170,6 +1170,11 @@ describe("Edge RSSHub R2 Stale-While-Revalidate, Stale-If-Error & Single-Flight 
     assert.equal(resp1.headers.get(FEED_CACHE_STATUS_HEADER), "STALE");
     assert.equal(resp2.headers.get(FEED_CACHE_STATUS_HEADER), "STALE");
     assert.equal(harness.calls.length, 1, "Two concurrent stale pulls must trigger only 1 container fetch");
+    assert.equal(
+      ctx1.pending.length + ctx2.pending.length,
+      1,
+      "Only the single-flight creator should attach ctx.waitUntil; concurrent joiner must not"
+    );
 
     // Finish background refresh and verify R2 is updated cleanly and in-flight map cleaned up.
     releaseContainer();
@@ -1207,5 +1212,265 @@ describe("Edge RSSHub R2 Stale-While-Revalidate, Stale-If-Error & Single-Flight 
     assert.equal(resp3.headers.get(FEED_CACHE_STATUS_HEADER), "MISS");
     assert.equal((await resp3.json()).entries[0].title, "第二轮刷新成功");
     assert.equal(harness2.calls.length, 1, "Single-flight map must be cleaned up in finally so subsequent refreshes execute");
+  });
+
+  it("7. cold/expired miss registers ctx.waitUntil strictly on the single-flight creator (not joiner) while deduplicating to 1 fetch", async () => {
+    for (const scenario of [
+      { name: "missing cache", seedExpired: false, route: "rsshub://sspai/swr-cold-sf-missing" },
+      { name: "expired >24h cache", seedExpired: true, route: "rsshub://sspai/swr-cold-sf-expired" },
+    ]) {
+      const bucket = createMemoryR2();
+      if (scenario.seedExpired) {
+        await seedRssHubCacheEntry(bucket, scenario.route, {
+          ageMs: RSSHUB_FEED_STALE_TTL_MS + 60_000,
+          title: "超过24小时的旧缓存",
+          postId: "700000",
+        });
+      }
+
+      let releaseContainer;
+      let notifyContainerEntered;
+      const containerEntered = new Promise((resolve) => {
+        notifyContainerEntered = resolve;
+      });
+      const containerGate = new Promise((resolve) => {
+        releaseContainer = resolve;
+      });
+
+      const harness = createRssHubTestHarness(async () => {
+        notifyContainerEntered();
+        await containerGate;
+        return new Response(buildSspaiRssXml(`冷启动单飞成功-${scenario.name}`, "700001"), {
+          status: 200,
+          headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
+        });
+      });
+
+      const env = { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" };
+      const creatorCtx = createWaitUntilCtx();
+      const joinerCtx = createWaitUntilCtx();
+
+      // Start Request A (creator) first and wait until it enters the container so creator/joiner ordering is deterministic.
+      const p1 = handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req-cold-creator-1" },
+          body: JSON.stringify({ url: scenario.route, max_entries: 10 }),
+        }),
+        env,
+        creatorCtx
+      );
+      await containerEntered;
+
+      // Start Request B (joiner) while creator's flight is active.
+      const p2 = handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req-cold-joiner-2" },
+          body: JSON.stringify({ url: scenario.route, max_entries: 10 }),
+        }),
+        env,
+        joinerCtx
+      );
+
+      // Yield briefly so joiner reaches inFlightRssHubRefreshes before releasing the container.
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(creatorCtx.pending.length, 1, `${scenario.name}: creator must anchor ctx.waitUntil before yielding`);
+      assert.equal(joinerCtx.pending.length, 0, `${scenario.name}: joiner must NOT attach foreign flight to ctx.waitUntil`);
+      assert.equal(harness.calls.length, 1, `${scenario.name}: concurrent cold/expired requests must share 1 container fetch`);
+
+      releaseContainer();
+      const [resp1, resp2] = await Promise.all([p1, p2]);
+      await Promise.all([creatorCtx.flush(), joinerCtx.flush()]);
+
+      assert.equal(resp1.status, 200);
+      assert.equal(resp2.status, 200);
+      assert.equal(resp1.headers.get(FEED_CACHE_STATUS_HEADER), "MISS");
+      assert.equal(resp2.headers.get(FEED_CACHE_STATUS_HEADER), "MISS");
+      assert.equal((await resp1.json()).entries[0].title, `冷启动单飞成功-${scenario.name}`);
+      assert.equal((await resp2.json()).entries[0].title, `冷启动单飞成功-${scenario.name}`);
+      assert.equal(harness.calls.length, 1);
+    }
+  });
+
+  it("8. single-flight map cleans up after failed refreshes (504/503) so subsequent requests trigger fresh container fetches", async () => {
+    for (const failure of [
+      {
+        name: "504 timeout",
+        route: "rsshub://sspai/swr-cleanup-504",
+        expectedStatus: 504,
+        failFn: async () => {
+          throw new DOMException("The operation was aborted.", "AbortError");
+        },
+      },
+      {
+        name: "503 unavailable",
+        route: "rsshub://sspai/swr-cleanup-503",
+        expectedStatus: 503,
+        failFn: async () => {
+          throw new Error("container connection reset");
+        },
+      },
+    ]) {
+      const bucket = createMemoryR2();
+      let attempt = 0;
+      const harness = createRssHubTestHarness(async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return failure.failFn();
+        }
+        return new Response(buildSspaiRssXml(`失败后重试成功-${failure.name}`, "800001"), {
+          status: 200,
+          headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
+        });
+      });
+
+      const env = { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" };
+      const ctx1 = createWaitUntilCtx();
+      const resp1 = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: failure.route, max_entries: 10 }),
+        }),
+        env,
+        ctx1
+      );
+      await ctx1.flush();
+      assert.equal(resp1.status, failure.expectedStatus);
+      assert.equal(harness.calls.length, 1);
+
+      // Next request must NOT observe a stuck rejected/failed single-flight promise; it must fetch live and succeed.
+      const ctx2 = createWaitUntilCtx();
+      const resp2 = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: failure.route, max_entries: 10 }),
+        }),
+        env,
+        ctx2
+      );
+      await ctx2.flush();
+      assert.equal(resp2.status, 200, `${failure.name}: subsequent request must recover after single-flight cleanup`);
+      assert.equal(resp2.headers.get(FEED_CACHE_STATUS_HEADER), "MISS");
+      assert.equal((await resp2.json()).entries[0].title, `失败后重试成功-${failure.name}`);
+      assert.equal(harness.calls.length, 2);
+    }
+  });
+
+  it("9. slices STALE responses to max_entries and handles ctx === undefined with post-soft-timeout failure cleanly (zero unhandled rejections)", async () => {
+    const bucket = createMemoryR2();
+    const canonicalUrl = "rsshub://sspai/swr-stale-slice-and-no-ctx";
+    const key = await buildRssHubFeedCacheKey(canonicalUrl);
+
+    const makeEntry = (idx) => ({
+      guid: `https://sspai.com/post/90000${idx}`,
+      url: `https://sspai.com/post/90000${idx}`,
+      title: `缓存条目 ${idx}`,
+      published_at: `2026-12-21T0${idx}:00:00.000Z`,
+      updated_at: null,
+      authors: ["少数派作者"],
+      primary_author: "少数派作者",
+      summary_text: `摘要 ${idx}`,
+      content_html: `<p>正文 ${idx}</p>`,
+      content_text: `正文 ${idx}`,
+      has_full_content: true,
+      body_completeness: "full",
+      source_name: "少数派 - 首页",
+      cover_image_url: null,
+      enclosures: [],
+      podcast: null,
+      categories: [],
+    });
+
+    await bucket.put(
+      key,
+      JSON.stringify({
+        cached_at: Date.now() - 2 * 60 * 60 * 1000,
+        resolved_feed_url: canonicalUrl,
+        site_url: "https://sspai.com/",
+        upstream_status: 200,
+        etag: '"stale-multi-1"',
+        last_modified: null,
+        document: {
+          parser_version: "feedsmith_v1",
+          format: "rss",
+          feed_url: canonicalUrl,
+          base_url: "https://sspai.com/",
+          site_url: "https://sspai.com/",
+          title: "少数派 - 首页",
+          description: "少数派首页精选全文",
+          avatar_url: null,
+          author_name: null,
+          distinct_authors: ["少数派作者"],
+          entries: [makeEntry(1), makeEntry(2), makeEntry(3), makeEntry(4), makeEntry(5)],
+        },
+      }),
+      { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+    );
+
+    let failSlowContainer;
+    const containerGate = new Promise((_resolve, reject) => {
+      failSlowContainer = reject;
+    });
+    let settledCount = 0;
+    const harness = createRssHubTestHarness(async () => {
+      try {
+        await containerGate;
+        return new Response("", { status: 500 });
+      } finally {
+        settledCount += 1;
+      }
+    });
+
+    // Pass ctx === undefined and softTimeoutMs: 30; container rejects AFTER soft timeout returns STALE.
+    const resp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Request-Id": "req-stale-slice-1" },
+        body: JSON.stringify({ url: canonicalUrl, max_entries: 2 }),
+      }),
+      { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" },
+      undefined,
+      { staleRevalidateSoftTimeoutMs: 30 }
+    );
+
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get(FEED_CACHE_STATUS_HEADER), "STALE");
+    const data = await resp.json();
+    assert.equal(data.entries.length, 2, "STALE response must strictly slice entries to max_entries");
+    assert.deepEqual(
+      data.entries.map((e) => e.title),
+      ["缓存条目 1", "缓存条目 2"]
+    );
+
+    // Reject the in-flight container AFTER handleFeedFetch already returned STALE;
+    // under --unhandled-rejections=throw any leaked rejection would crash the test process.
+    failSlowContainer(new Error("late container crash after soft timeout"));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(settledCount, 1);
+
+    // Confirm single-flight map cleaned up even after late post-timeout failure without ctx.
+    const recoveryHarness = createRssHubTestHarness(async () => {
+      return new Response(buildSspaiRssXml("晚失败后恢复成功", "900099"), {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
+      });
+    });
+    const recoveryResp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: canonicalUrl, max_entries: 5 }),
+      }),
+      { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: recoveryHarness.binding, RSSHUB_BASE_URL: "" },
+      undefined,
+      { staleRevalidateSoftTimeoutMs: 500 }
+    );
+    assert.equal(recoveryResp.status, 200);
+    assert.equal(recoveryResp.headers.get(FEED_CACHE_STATUS_HEADER), "MISS");
+    assert.equal((await recoveryResp.json()).entries[0].title, "晚失败后恢复成功");
+    assert.equal(recoveryHarness.calls.length, 1);
   });
 });

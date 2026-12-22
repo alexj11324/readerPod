@@ -998,7 +998,8 @@ async function fetchAndCacheRssHubRoute(
 
 function getOrStartRssHubRefresh(
   route: ParsedRssHubRoute,
-  env: FeedFetchEnv | undefined
+  env: FeedFetchEnv | undefined,
+  ctx: ExecutionContext | undefined
 ): Promise<RssHubLiveFetchResult> {
   const flightKey = route.canonicalUrl;
   const existing = inFlightRssHubRefreshes.get(flightKey);
@@ -1010,6 +1011,11 @@ function getOrStartRssHubRefresh(
     }
   });
   inFlightRssHubRefreshes.set(flightKey, created);
+  // Anchor the flight creator's IoContext synchronously before yielding so client disconnect or
+  // early soft-timeout return cannot abort shared DO/R2 I/O while a concurrent joiner awaits it.
+  if (typeof ctx?.waitUntil === "function") {
+    ctx.waitUntil(created.then(() => undefined, () => undefined));
+  }
   return created;
 }
 
@@ -1057,14 +1063,45 @@ async function resolveRssHubFeed(
     );
   }
 
-  // 2. Stale cache (15m < age <= 24h): trigger single-flight live refresh in ctx.waitUntil and
-  //    race against a short soft timeout so cold-booting containers or transient upstream failures
-  //    serve valid stale entries promptly while R2 refreshes cleanly in the background.
-  if (cached?.freshness === "stale") {
-    const refreshPromise = getOrStartRssHubRefresh(route, env);
-    if (typeof ctx?.waitUntil === "function") {
-      ctx.waitUntil(refreshPromise.then(() => undefined, () => undefined));
+  // If no RSSHub transport is configured, serve stale cache if available or fail closed without
+  // registering a single-flight refresh or extra ctx.waitUntil task.
+  if (resolveRssHubTransport(env).kind === "none") {
+    if (cached?.freshness === "stale") {
+      return buildRssHubCachedSuccessResponse(
+        cached.entry,
+        requestedUrl,
+        route.canonicalUrl,
+        maxEntries,
+        requestId,
+        {
+          discoveredVia,
+          cacheStatus: "STALE",
+        }
+      );
     }
+    recordFeedFetchFailure(env, ctx, {
+      errorCode: "rsshub_unavailable",
+      isRssHub: true,
+      startedAt,
+      upstreamStatus: null,
+      httpStatus: 503,
+      requestId,
+      discoveredVia,
+    });
+    return errorJson(
+      503,
+      "rsshub_unavailable",
+      "RSSHub feed transport is not configured in this environment.",
+      requestId
+    );
+  }
+
+  // 2. Stale cache (15m < age <= 24h): trigger single-flight live refresh (creator anchors
+  //    ctx.waitUntil inside getOrStartRssHubRefresh) and race against a short soft timeout so
+  //    cold-booting containers or transient upstream failures serve valid stale entries promptly
+  //    while R2 refreshes cleanly in the background.
+  if (cached?.freshness === "stale") {
+    const refreshPromise = getOrStartRssHubRefresh(route, env, ctx);
 
     const raced = await raceWithSoftTimeout(refreshPromise, softTimeoutMs);
     if (raced !== SOFT_TIMEOUT_SENTINEL && raced.ok) {
@@ -1097,7 +1134,7 @@ async function resolveRssHubFeed(
 
   // 3. Cold miss or expired (> 24h): wait the full RSSHUB_FETCH_TIMEOUT_MS so first-time subscribes
   //    succeed cleanly and genuine uncached failures return honest errors + telemetry.
-  const liveResult = await getOrStartRssHubRefresh(route, env);
+  const liveResult = await getOrStartRssHubRefresh(route, env, ctx);
   if (!liveResult.ok) {
     recordFeedFetchFailure(env, ctx, {
       errorCode: liveResult.category,
