@@ -17,8 +17,8 @@ from apps.extraction.models import ImportJob
 from apps.extraction.security import UnsafeURLError, canonicalize_url
 from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.ingestion.service import poll_feed_source
-from apps.library.api import ErrorResponseSchema
-from apps.library.import_processing import mark_import_job_extracted
+from apps.library.api import ErrorResponseSchema, PreextractedContentSchema
+from apps.library.import_processing import is_storage_write_error, mark_import_job_extracted
 from apps.library.models import CanonicalArticle, LibraryItem
 
 router = Router(tags=["internal-ingestion"])
@@ -67,6 +67,7 @@ class InternalImportProcessRequestSchema(Schema):
     user_id: str | None = None
     source_type: str | None = None
     idempotency_key: str | None = None
+    preextracted_content: PreextractedContentSchema | None = None
 
 
 class InternalImportProcessResponseSchema(Schema):
@@ -224,7 +225,32 @@ def process_internal_import_job(request: Any, payload: InternalImportProcessRequ
         locked_job.retry_count += 1
         locked_job.save(update_fields=["status", "processing_started_at", "retry_count"])
 
-    processed = mark_import_job_extracted(article=item.article, item=item, job=locked_job)
+    try:
+        if payload.preextracted_content is not None:
+            processed = mark_import_job_extracted(
+                article=item.article,
+                item=item,
+                job=locked_job,
+                preextracted_content=payload.preextracted_content,
+            )
+        else:
+            processed = mark_import_job_extracted(article=item.article, item=item, job=locked_job)
+    except Exception as exc:
+        if not is_storage_write_error(exc):
+            raise
+        # Release the active lease so Cloudflare Queue retry can immediately re-attempt after transient R2 failure.
+        ImportJob.objects.filter(
+            pk=locked_job.pk,
+            status=ImportJob.Status.FETCHING,
+            retry_count=locked_job.retry_count,
+        ).update(status=ImportJob.Status.QUEUED, processing_started_at=None)
+        return Status(
+            503,
+            ErrorResponseSchema(
+                code="storage_temporarily_unavailable",
+                message="Content storage write failed transiently; retry the import job.",
+            ),
+        )
     return Status(
         200,
         InternalImportProcessResponseSchema(

@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -56,7 +56,22 @@ UNSUPPORTED_MIME_PREFIXES = (
     "video/",
     "image/",
 )
-UNSUPPORTED_EXTENSIONS = (".pdf", ".epub", ".zip", ".mp3", ".mp4", ".mov", ".png", ".jpg", ".jpeg")
+UNSUPPORTED_EXTENSIONS = (
+    ".pdf",
+    ".epub",
+    ".zip",
+    ".mp3",
+    ".m4a",
+    ".wav",
+    ".ogg",
+    ".aac",
+    ".mp4",
+    ".mov",
+    ".webm",
+    ".png",
+    ".jpg",
+    ".jpeg",
+)
 
 PAYWALL_TEXT_MARKERS = (
     "subscribe to continue reading",
@@ -1014,6 +1029,87 @@ class SemanticHTMLParser:
     """Defuddle-style semantic HTML parser producing deterministic ContentBlocks."""
 
     REMOVE_TAGS = ("script", "style", "noscript", "iframe", "svg", "canvas", "nav", "footer", "aside", "form", "button")
+    REMOVE_ROLES = frozenset({"tooltip", "dialog", "menu", "menubar", "navigation", "complementary", "contentinfo"})
+    _HIDDEN_STYLE_RE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", re.IGNORECASE)
+    _CSS_SIZE_VAR_RE = re.compile(r"(?:^|;)\s*--size\s*:\s*(\d+(?:\.\d+)?)px", re.IGNORECASE)
+    _INLINE_DIM_STYLE_RE = re.compile(r"(?:^|;)\s*(width|height)\s*:\s*(\d+(?:\.\d+)?)px", re.IGNORECASE)
+    _BARE_CDN_TRANSFORM_QUERY_RE = re.compile(r"^(?:imageView2|imageMogr2|x-oss-process)\b", re.IGNORECASE)
+    _RESIZE_ONLY_QUERY_KEYS = frozenset(
+        {
+            "w",
+            "width",
+            "h",
+            "height",
+            "q",
+            "quality",
+            "dpr",
+            "fit",
+            "crop",
+            "auto",
+            "fm",
+            "format",
+            "fl",
+            "s",
+            "resize",
+            "zoom",
+            "strip",
+            "lossy",
+            "ssl",
+            "x-oss-process",
+        }
+    )
+    _COMMENT_WIDGET_CLASS_ID_RE = re.compile(
+        r"(?:^|[\s_-])(comments?[-_]{0,2}(?:section|list|area|box|wrap(?:per)?|container|thread|feed|brief|item|card|footer|header|dialog|modal|form|reply|replies|more|count|panel|drawer|preview)|emoji[-_]{1,2}reactions?(?:[-_]{1,2}(?:list|item|bar|box|wrap(?:per)?|btn))?|reactions?[-_]{1,2}(?:list|bar|box|wrap(?:per)?|container|panel|buttons?)|disqus[-_]{0,2}thread)(?:$|[\s_-])",
+        re.IGNORECASE,
+    )
+    _CHROME_SUBTREE_CLASS_ID_RE = re.compile(
+        r"(?:^|[\s_-])(popovers?|tooltips?|hover[-_]{0,2}cards?|user[-_]{0,2}cards?|author[-_]{0,2}(?:popover|bio|card|box|info)|byline[-_]{0,2}card|article[-_]{1,2}header[-_]{1,2}(?:meta|author|authors|footer|tag|tags|actions?)|qrcode|qr[-_]{0,2}code|share[-_]{0,2}(?:bar|box|buttons?|links?)|social[-_]{0,2}(?:share|links?|bar)|related[-_]{0,2}(?:posts?|articles?|stories|links?)|recommended[-_]{0,2}(?:posts?|articles?)|more[-_]{0,2}stories|read[-_]{0,2}next|newsletter[-_]{0,2}(?:signup|box|form|cta)|subscribe[-_]{0,2}(?:box|form|banner|cta)|footer[-_]{0,2}widget|sidebar|promo[-_]{0,2}box|ad[-_]{0,2}slot|advertisement)(?:$|[\s_-])",
+        re.IGNORECASE,
+    )
+    _NOISE_IMAGE_URL_RE = re.compile(
+        r"(\.svg(?:[?#]|$)|\.ico(?:[?#]|$)|wx_fmt=svg|/(?:avatar|avatars|emoji|emojis|badge|badges)/|(?:^|[/_-])(?:img[-_]?placeholder|placeholder\.|avatar[-_]?placeholder|default[-_]?avatar|avatar[-_]?default|user[-_]?avatar|author[-_]?avatar|profile[-_]?avatar|spacer\.|pixel\.gif|blank\.gif|1x1\.)|gravatar\.com/avatar|qrcode|qr_code|doubleclick\.net|google-analytics\.com|facebook\.com/tr)",
+        re.IGNORECASE,
+    )
+    _SOCIAL_SHARE_CARD_URL_RE = re.compile(
+        r"(?:^https?://opengraph\.|/(?:og[-_]?image|social[-_]?card|share[-_]?card|twitter[-_]?card)(?:/|\.|$)|[-_/](?:site[-_]?)?logo(?:[-_.]|$))",
+        re.IGNORECASE,
+    )
+    _NOISE_IMAGE_CLASS_ID_RE = re.compile(
+        r"(?:^|[\s_-])(avatars?|user[-_]{0,2}(?:avatar|portrait|pic|photo|icon)|author[-_]{0,2}(?:avatar|portrait|pic|photo|icon)|profile[-_]{0,2}(?:avatar|portrait|pic|photo|icon)|comment(?:er)?[-_]{0,2}(?:author|avatar|portrait|pic|photo|icon)|head[-_]{0,2}img|tag[-_]{0,2}icons?|badges?|emojis?|emoticons?|favicons?|site[-_]{0,2}logo|brand[-_]{0,2}logo)(?:$|[\s_-])",
+        re.IGNORECASE,
+    )
+    _COMPACT_PORTRAIT_WRAPPER_RE = re.compile(r"(?:^|[\s_-])portraits?(?:$|[\s_-])", re.IGNORECASE)
+    _PORTRAIT_AVATAR_HINT_RE = re.compile(
+        r"(?:^|[\s_-])(link|author|user|member|comment|icon|mini|small|thumb|circle|round|badge|byline)(?:$|[\s_-])",
+        re.IGNORECASE,
+    )
+    _SHARED_HOSTING_APEX_HOSTS = frozenset(
+        {
+            "cloudfront.net",
+            "amazonaws.com",
+            "googleusercontent.com",
+            "gstatic.com",
+            "github.io",
+            "githubusercontent.com",
+            "fastly.net",
+            "akamaized.net",
+            "imgix.net",
+            "cloudinary.com",
+            "wp.com",
+            "wordpress.com",
+            "blogspot.com",
+            "tumblr.com",
+            "medium.com",
+            "substack.com",
+            "substackcdn.com",
+            "cdninstagram.com",
+            "fbcdn.net",
+            "twimg.com",
+        }
+    )
+    _CROPPED_THUMBNAIL_TRANSFORM_RE = re.compile(r"(?:^|[/?&_-])(?:thumbnail|crop)/!?\d+x\d+", re.IGNORECASE)
+    _TINY_THUMBNAIL_URL_RE = re.compile(r"(?:^|[/?&_-])(?:thumbnail|crop)/!?(\d+)x(\d+)", re.IGNORECASE)
+    _TITLE_SITE_SEPARATORS = (" - ", " | ", " — ", " – ", " · ", " :: ")
 
     def _extract_jsonld_info(self, soup: BeautifulSoup) -> tuple[bool | None, int | None]:
         accessible_for_free: bool | None = None
@@ -1204,6 +1300,225 @@ class SemanticHTMLParser:
         return None
 
     @staticmethod
+    def _node_class_and_id(node: Tag) -> str:
+        raw_classes = node.get("class")
+        if isinstance(raw_classes, list):
+            cls_str = " ".join(str(c) for c in raw_classes if c)
+        else:
+            cls_str = str(raw_classes or "")
+        node_id = str(node.get("id") or "")
+        return f"{cls_str} {node_id}".strip()
+
+    @classmethod
+    def _contains_primary_article_structure(cls, node: Tag) -> bool:
+        if node.name in {"html", "body", "main", "article"}:
+            return True
+        if str(node.get("id") or "") == "js_content":
+            return True
+        if str(node.get("role") or "").strip().lower() == "main":
+            return True
+        if node.find(["main", "h1"]) is not None or node.find(attrs={"role": "main"}) is not None:
+            return True
+        for nested_article in node.find_all("article"):
+            nested_cls_id = cls._node_class_and_id(nested_article)
+            if not re.search(r"(?:^|[\s_-])comments?(?:$|[\s_-])", nested_cls_id, flags=re.I):
+                return True
+        return False
+
+    def _strip_hidden_and_chrome_subtrees(self, root: BeautifulSoup | Tag) -> None:
+        for node in list(root.find_all(True)):
+            if node.parent is None:
+                continue
+            if node.name in {"html", "head", "body", "pre", "code"}:
+                continue
+            if node.find_parent(["pre", "code"]) is not None:
+                continue
+
+            role = str(node.get("role") or "").strip().lower()
+            aria_hidden = str(node.get("aria-hidden") or "").strip().lower()
+            style = str(node.get("style") or "")
+            is_explicitly_hidden = (
+                role in self.REMOVE_ROLES
+                or aria_hidden == "true"
+                or node.has_attr("hidden")
+                or bool(style and self._HIDDEN_STYLE_RE.search(style))
+            )
+            if is_explicitly_hidden:
+                if not self._contains_primary_article_structure(node):
+                    node.decompose()
+                continue
+
+            if node.name in {"figure", "figcaption", "img"}:
+                continue
+            class_and_id = self._node_class_and_id(node)
+            if not class_and_id or self._contains_primary_article_structure(node):
+                continue
+            if self._COMMENT_WIDGET_CLASS_ID_RE.search(class_and_id):
+                node.decompose()
+                continue
+            if self._CHROME_SUBTREE_CLASS_ID_RE.search(class_and_id):
+                if len(node.get_text(" ", strip=True)) < 1200:
+                    node.decompose()
+
+    @staticmethod
+    def _parse_px_dimension(raw: Any) -> int | None:
+        if raw is None:
+            return None
+        m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(?:px)?\s*$", str(raw), flags=re.I)
+        if not m:
+            return None
+        return int(float(m.group(1)))
+
+    @classmethod
+    def _has_tiny_inline_style_dimension(cls, style: str, max_px: int) -> bool:
+        if not style:
+            return False
+        size_match = cls._CSS_SIZE_VAR_RE.search(style)
+        if size_match and float(size_match.group(1)) <= max_px:
+            return True
+        for dim_match in cls._INLINE_DIM_STYLE_RE.finditer(style):
+            if float(dim_match.group(2)) <= max_px:
+                return True
+        return False
+
+    @classmethod
+    def _is_noise_image(cls, node: Tag, abs_src: str) -> bool:
+        if cls._NOISE_IMAGE_URL_RE.search(abs_src):
+            return True
+
+        width = cls._parse_px_dimension(node.get("width") or node.get("data-w"))
+        height = cls._parse_px_dimension(node.get("height") or node.get("data-h"))
+        img_style = str(node.get("style") or "")
+        if img_style:
+            for dim_match in cls._INLINE_DIM_STYLE_RE.finditer(img_style):
+                dim_name = dim_match.group(1).lower()
+                dim_val = int(float(dim_match.group(2)))
+                if dim_name == "width" and width is None:
+                    width = dim_val
+                elif dim_name == "height" and height is None:
+                    height = dim_val
+            size_match = cls._CSS_SIZE_VAR_RE.search(img_style)
+            if size_match and float(size_match.group(1)) <= 48:
+                return True
+
+        if width is not None and height is not None and width <= 64 and height <= 64:
+            return True
+        if (width is not None and width <= 32) or (height is not None and height <= 32):
+            return True
+
+        img_cls_id = cls._node_class_and_id(node)
+        if img_cls_id and cls._NOISE_IMAGE_CLASS_ID_RE.search(img_cls_id):
+            return True
+
+        has_large_explicit_dimension = (width is not None and width > 128) or (
+            height is not None and height > 128
+        )
+
+        # Mirror infra/workers/extract.ts:3004-3036: inspect at most 3 non-landmark ancestors,
+        # never stripping editorial <figure>/figcaption portraits or large (>128px) images
+        # based on wrapper heuristics or outer body CSS --size variables.
+        cur = node.parent if getattr(node.parent, "name", None) else None
+        for _depth in range(3):
+            if cur is None or cur.name in {"[document]", "body", "html", "main", "article"}:
+                break
+            anc_text_len = len(cur.get_text(" ", strip=True))
+            anc_style = str(cur.get("style") or "")
+            if (
+                cur.name != "figure"
+                and not has_large_explicit_dimension
+                and anc_text_len <= 80
+                and cls._has_tiny_inline_style_dimension(anc_style, 48)
+            ):
+                return True
+            if has_large_explicit_dimension or cur.name == "figure" or cur.find("figcaption") is not None:
+                cur = cur.parent if getattr(cur.parent, "name", None) else None
+                continue
+            anc_cls_id = cls._node_class_and_id(cur)
+            if anc_cls_id and anc_text_len <= 80:
+                if cls._NOISE_IMAGE_CLASS_ID_RE.search(anc_cls_id):
+                    return True
+                if (
+                    anc_text_len <= 40
+                    and cls._COMPACT_PORTRAIT_WRAPPER_RE.search(anc_cls_id)
+                    and (
+                        cls._has_tiny_inline_style_dimension(anc_style, 64)
+                        or node.find_parent("a") is not None
+                        or cls._PORTRAIT_AVATAR_HINT_RE.search(anc_cls_id)
+                    )
+                ):
+                    return True
+            cur = cur.parent if getattr(cur.parent, "name", None) else None
+        return False
+
+    @classmethod
+    def _is_likely_social_or_logo_url(cls, url: str) -> bool:
+        return bool(cls._NOISE_IMAGE_URL_RE.search(url) or cls._SOCIAL_SHARE_CARD_URL_RE.search(url))
+
+    @classmethod
+    def _has_social_overlay_watermark(cls, url: str) -> bool:
+        parsed = urlsplit(url)
+        if "facebookjumbo" in parsed.path.lower():
+            return True
+        for pair in parsed.query.split("&"):
+            key = pair.split("=", 1)[0].strip().lower()
+            if key.startswith("overlay-"):
+                return True
+        return False
+
+    @classmethod
+    def _has_tiny_thumbnail_url_hint(cls, url: str) -> bool:
+        m = cls._TINY_THUMBNAIL_URL_RE.search(url)
+        if not m:
+            return False
+        return max(int(m.group(1)), int(m.group(2))) <= 128
+
+    @classmethod
+    def _registrable_base_host(cls, host: str) -> str:
+        clean = host.lower().strip(".").removeprefix("www.")
+        labels = [p for p in clean.split(".") if p]
+        if len(labels) < 2:
+            return clean
+        if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in {"co", "com", "org", "net", "gov", "edu", "ac"}:
+            return ".".join(labels[-3:])
+        return ".".join(labels[-2:])
+
+    @classmethod
+    def _same_publisher_media_host(cls, host_a: str, host_b: str) -> bool:
+        if not host_a or not host_b:
+            return False
+        if host_a == host_b:
+            return True
+        apex_a = cls._registrable_base_host(host_a)
+        apex_b = cls._registrable_base_host(host_b)
+        if not apex_a or apex_a != apex_b:
+            return False
+        return apex_a not in cls._SHARED_HOSTING_APEX_HOSTS
+
+    @classmethod
+    def _normalized_identity_query(cls, parsed_query: str) -> str:
+        """Strip only known resize/format/transform parameters; preserve all unrecognized key=value params."""
+        if not parsed_query:
+            return ""
+        if "=" not in parsed_query and cls._BARE_CDN_TRANSFORM_QUERY_RE.match(parsed_query):
+            return ""
+        kept: list[tuple[str, str]] = []
+        for key, value in parse_qsl(parsed_query, keep_blank_values=True):
+            if key.strip().lower() in cls._RESIZE_ONLY_QUERY_KEYS:
+                continue
+            kept.append((key, value))
+        return urlencode(kept) if kept else ""
+
+    @classmethod
+    def _canonical_image_dedupe_key(cls, url: str) -> str:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        path = parsed.path.rstrip("/")
+        norm_query = cls._normalized_identity_query(parsed.query)
+        if norm_query:
+            return f"{host}{path}?{norm_query}"
+        return f"{host}{path}"
+
+    @staticmethod
     def _opaque_media_id(url: str) -> tuple[str, str] | None:
         parsed = urlsplit(url)
         host = (parsed.hostname or "").lower().removeprefix("www.")
@@ -1217,13 +1532,49 @@ class SemanticHTMLParser:
 
     @classmethod
     def _images_match(cls, url_a: str, url_b: str) -> bool:
-        pa, pb = urlsplit(url_a), urlsplit(url_b)
-        ka = f"{(pa.hostname or '').lower().removeprefix('www.')}{pa.path.rstrip('/')}"
-        kb = f"{(pb.hostname or '').lower().removeprefix('www.')}{pb.path.rstrip('/')}"
-        if ka == kb:
+        if url_a == url_b:
             return True
+        pa, pb = urlsplit(url_a), urlsplit(url_b)
+        host_a = (pa.hostname or "").lower().removeprefix("www.")
+        host_b = (pb.hostname or "").lower().removeprefix("www.")
+        path_a = pa.path.rstrip("/")
+        path_b = pb.path.rstrip("/")
+        norm_qa = cls._normalized_identity_query(pa.query)
+        norm_qb = cls._normalized_identity_query(pb.query)
+        if path_a and path_a == path_b and norm_qa == norm_qb:
+            if host_a == host_b:
+                return True
+            segs = [s for s in path_a.split("/") if s]
+            has_img_ext = bool(segs and re.search(r"\.(?:avif|gif|jpe?g|png|webp)$", segs[-1], flags=re.I))
+            if (
+                not norm_qa
+                and cls._same_publisher_media_host(host_a, host_b)
+                and has_img_ext
+                and (len(segs) >= 2 or len(re.sub(r"\.[a-z0-9]{2,5}$", "", segs[-1], flags=re.I)) >= 12)
+            ):
+                return True
         ida, idb = cls._opaque_media_id(url_a), cls._opaque_media_id(url_b)
-        return ida is not None and ida == idb
+        return bool(ida and idb and ida[1] == idb[1] and cls._same_publisher_media_host(ida[0], idb[0]))
+
+    @classmethod
+    def _choose_preferred_hero_url(cls, dom_url: str, og_hero_url: str) -> str:
+        if not dom_url:
+            return og_hero_url
+        if cls._has_social_overlay_watermark(og_hero_url) or cls._is_likely_social_or_logo_url(og_hero_url):
+            return dom_url
+        dom_host = (urlsplit(dom_url).hostname or "").lower().removeprefix("www.")
+        og_host = (urlsplit(og_hero_url).hostname or "").lower().removeprefix("www.")
+        if (
+            dom_host != og_host
+            and cls._same_publisher_media_host(dom_host, og_host)
+            and not cls._has_tiny_thumbnail_url_hint(og_hero_url)
+            and (
+                not cls._CROPPED_THUMBNAIL_TRANSFORM_RE.search(og_hero_url)
+                or cls._CROPPED_THUMBNAIL_TRANSFORM_RE.search(dom_url)
+            )
+        ):
+            return og_hero_url
+        return dom_url
 
     def parse(
         self,
@@ -1264,6 +1615,8 @@ class SemanticHTMLParser:
             for node in soup.find_all(tag_name):
                 node.decompose()
 
+        self._strip_hidden_and_chrome_subtrees(soup)
+
         container = self._find_main_container(soup)
 
         # Collect outbound links from the container
@@ -1278,6 +1631,7 @@ class SemanticHTMLParser:
                     outbound_links.append(resolved)
 
         raw_blocks: list[dict[str, Any]] = []
+        seen_image_keys: set[str] = set()
         semantic_tags = [
             "h1", "h2", "h3", "h4", "h5", "h6",
             "p", "blockquote", "li", "pre", "table", "img", "hr", "math",
@@ -1343,8 +1697,12 @@ class SemanticHTMLParser:
                     raw_blocks.append({"block_type": "formula", "plain_text": text})
             elif node.name == "img":
                 abs_src = self._resolve_img_src(node, base_url)
-                if not abs_src:
+                if not abs_src or self._is_noise_image(node, abs_src):
                     continue
+                dedupe_key = self._canonical_image_dedupe_key(abs_src)
+                if dedupe_key in seen_image_keys:
+                    continue
+                seen_image_keys.add(dedupe_key)
                 caption = str(node.get("alt") or "").strip()
                 fig = node.find_parent("figure")
                 if not caption and fig and fig.find("figcaption"):
@@ -1352,14 +1710,33 @@ class SemanticHTMLParser:
                 raw_blocks.append(
                     {
                         "block_type": "image",
-                        "plain_text": caption or "Image",
+                        "plain_text": caption,
                         "media_ref": abs_src,
                     }
                 )
             elif node.name == "hr":
                 raw_blocks.append({"block_type": "divider", "plain_text": "---"})
 
-        # Signal-driven DOM hero promotion (matches Edge extract.ts — zero CSS-class or domain whitelists)
+        # Strip duplicate leading <h1> matching document title (or clean title prefix before site suffix)
+        norm_title = re.sub(r"\s+", " ", (title or "")).strip()
+        for idx, blk in enumerate(raw_blocks):
+            btype = blk.get("block_type")
+            if btype in {"image", "cover"}:
+                continue
+            if btype == "heading" and blk.get("level") == 1:
+                h1_text = re.sub(r"\s+", " ", str(blk.get("plain_text") or "")).strip()
+                if h1_text and norm_title:
+                    if h1_text.casefold() == norm_title.casefold():
+                        raw_blocks.pop(idx)
+                    elif len(h1_text) >= 4 and any(
+                        norm_title.casefold().startswith(h1_text.casefold() + sep)
+                        for sep in self._TITLE_SITE_SEPARATORS
+                    ):
+                        title = h1_text
+                        raw_blocks.pop(idx)
+            break
+
+        # Signal-driven DOM hero promotion + clean sibling-CDN / og:image cover fallback
         if og_hero_url:
             dom_hero_url: str | None = None
             dom_hero_caption = ""
@@ -1367,20 +1744,33 @@ class SemanticHTMLParser:
                 if img_node.find_parent(["nav", "footer", "aside"]):
                     continue
                 resolved = self._resolve_img_src(img_node, base_url)
-                if resolved and self._images_match(resolved, og_hero_url):
+                if resolved and not self._is_noise_image(img_node, resolved) and self._images_match(resolved, og_hero_url):
                     dom_hero_url = resolved
                     fig = img_node.find_parent("figure")
                     if fig and fig.find("figcaption"):
                         dom_hero_caption = fig.find("figcaption").get_text(" ", strip=True)
                     break
+            cover_url: str | None = None
             if dom_hero_url:
+                cover_url = self._choose_preferred_hero_url(dom_hero_url, og_hero_url)
+            elif (
+                not self._is_likely_social_or_logo_url(og_hero_url)
+                and not self._has_social_overlay_watermark(og_hero_url)
+                and not self._has_tiny_thumbnail_url_hint(og_hero_url)
+            ):
+                cover_url = og_hero_url
+
+            if cover_url:
                 raw_blocks = [
                     b
                     for b in raw_blocks
                     if not (
                         b.get("block_type") == "image"
                         and b.get("media_ref")
-                        and self._images_match(str(b["media_ref"]), dom_hero_url)
+                        and (
+                            self._images_match(str(b["media_ref"]), cover_url)
+                            or (dom_hero_url and self._images_match(str(b["media_ref"]), dom_hero_url))
+                        )
                     )
                 ]
                 raw_blocks.insert(
@@ -1388,7 +1778,7 @@ class SemanticHTMLParser:
                     {
                         "block_type": "cover",
                         "plain_text": dom_hero_caption,
-                        "media_ref": dom_hero_url,
+                        "media_ref": cover_url,
                     },
                 )
 
@@ -1494,7 +1884,9 @@ def classify_access_state(
             return "partial_extraction", "http200_incomplete"
     else:
         # web, wechat, x_article: HTTP 200 with thin/empty body is partial_extraction, NOT public_full
-        if parsed.word_count < 40 or len(substantive_blocks) < 2:
+        # Note: stripping a redundant leading <h1> matching the document title can leave a single
+        # long prose paragraph (>= 100 words), which is still substantive full text.
+        if parsed.word_count < 40 or (len(substantive_blocks) < 2 and parsed.word_count < 100):
             return "partial_extraction", "http200_incomplete"
 
     if fetched.authorized:

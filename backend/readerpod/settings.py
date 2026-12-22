@@ -142,3 +142,9 @@ CONTENT_READ_PREFER_MARKDOWN = (
 CONTENT_WRITE_MARKDOWN = (
     os.environ.get("CONTENT_WRITE_MARKDOWN", "true").strip().lower() == "true"
 )
+# ADR-0019 Edge Defuddle SSOT: seal off direct public web HTML scraping in production
+# Django containers (enabled automatically by DjangoBackendContainer envVars).
+DISABLE_DJANGO_PUBLIC_WEB_SCRAPING = (
+    os.environ.get("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "false").strip().lower()
+    in {"1", "true", "yes"}
+)

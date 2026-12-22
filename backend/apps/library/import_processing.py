@@ -6,17 +6,32 @@ extracted canonical content through the same storage and status transitions.
 
 from __future__ import annotations
 
+import os
+import re
 from contextlib import ExitStack
 from datetime import datetime
 from typing import Any
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Q, QuerySet
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
+from apps.extraction.locators import (
+    ALLOWED_BLOCK_TYPES,
+    LOCATOR_ANY_RE,
+    LOCATOR_BLOCK_RE,
+    build_content_blocks,
+)
+from apps.extraction.markdown_content import CONTENT_FORMAT_MARKDOWN_V1, sha256_text
 from apps.extraction.models import ImportJob
-from apps.extraction.service import ContentExtractionService, ExtractedContent
+from apps.extraction.policy import evaluate_extraction_policy
+from apps.extraction.service import (
+    ContentExtractionService,
+    ExtractedContent,
+    _is_unsupported_url_or_mime,
+)
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import (
     TenantIsolationError,
@@ -46,6 +61,45 @@ ARTICLE_EXTRACTION_UPDATE_FIELDS = [
 
 NON_TEXT_BLOCK_TYPES = frozenset({"image", "cover", "video", "divider"})
 EXTENSION_IMPORT_PROVIDERS = frozenset({"authorized_dom", "url_only"})
+CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+class StorageWriteError(RuntimeError):
+    """Raised when persisting canonical content to R2/object storage fails."""
+
+
+def is_storage_write_error(exc: Exception) -> bool:
+    return isinstance(exc, StorageWriteError)
+
+
+def is_django_public_web_scraping_disabled() -> bool:
+    """Return True when production Edge SSOT seals off direct Django public web HTML scraping."""
+    raw = os.environ.get("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING")
+    if raw is not None:
+        return raw.strip().lower() in {"1", "true", "yes"}
+    return bool(getattr(settings, "DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", False))
+
+
+def infer_language_from_blocks(blocks: list[dict[str, Any]], fallback_title: str = "") -> str:
+    sample = " ".join(str(b.get("plain_text", "")) for b in blocks[:20]) or fallback_title
+    if not sample.strip():
+        return "en"
+    cjk_count = len(CJK_CHAR_RE.findall(sample))
+    return "zh-Hans" if cjk_count >= max(8, int(len(sample) * 0.12)) else "en"
+
+
+def compute_word_count_from_blocks(blocks: list[dict[str, Any]]) -> int:
+    total = 0
+    for blk in blocks:
+        if blk.get("block_type") in ("image", "cover", "video", "divider"):
+            continue
+        text = str(blk.get("plain_text", "")).strip()
+        if not text:
+            continue
+        cjk = len(CJK_CHAR_RE.findall(text))
+        latin = len(re.findall(r"[A-Za-z0-9]+", text))
+        total += cjk + latin
+    return total
 
 
 def bound_import_item(user: UserProfile, key: str) -> LibraryItem | None:
@@ -266,8 +320,13 @@ def record_bodyless_web_verdict(
         return
 
     state = (
-        CanonicalArticle.AccessState.UNSUPPORTED_FORMAT
-        if access_state == CanonicalArticle.AccessState.UNSUPPORTED_FORMAT
+        access_state
+        if access_state
+        in {
+            CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+            CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+            CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+        }
         else CanonicalArticle.AccessState.METADATA_ONLY
     )
     clean_title = (title or "").strip() or article.title
@@ -391,18 +450,344 @@ def _reuse_stored_import(article: CanonicalArticle, item: LibraryItem, job: Impo
     )
 
 
+@transaction.atomic
+def apply_preextracted_content(
+    article: CanonicalArticle,
+    item: LibraryItem,
+    job: ImportJob,
+    preextracted: Any,
+) -> bool:
+    """Persist canonical Edge-extracted Markdown/blocks directly into DB & R2 (ADR-0019 SSOT)."""
+    article.refresh_from_db(from_queryset=CanonicalArticle.objects.select_for_update())
+    if article_has_stored_content(article):
+        return False
+
+    def retain_unreadable_attempt(blocks: list[dict[str, Any]]) -> bool:
+        outcome = unreadable_import_status(
+            article.source_type, preextracted.access_state, blocks, preextracted.fallback_reason
+        )
+        if outcome is None:
+            return False
+        record_bodyless_web_verdict(
+            article,
+            preextracted.access_state,
+            preextracted.fallback_reason or outcome[2],
+            title=preextracted.title,
+            authors=_normalize_article_authors(preextracted.authors),
+            published_at=preextracted.published_at,
+            detected_language=preextracted.detected_language,
+        )
+        finish_unreadable_web_import(
+            item, job, outcome, provider=preextracted.extractor_provider or "edge_preextracted"
+        )
+        return True  # Terminal evidence for this attempt; do not start a second extraction.
+
+    def persist_bodyless_empty_blocks() -> bool:
+        """Exhaustively handle empty extracted blocks without EVER falling through to write_article_content."""
+        state = preextracted.access_state
+        provider = preextracted.extractor_provider or "edge_preextracted"
+        if state in (
+            CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+            CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+        ):
+            reason = (preextracted.fallback_reason or state)[:64]
+            outcome = (LibraryItem.ImportStatus.FALLBACK, ImportJob.Status.FALLBACK, reason)
+        elif state == CanonicalArticle.AccessState.UNSUPPORTED_FORMAT:
+            reason = (preextracted.fallback_reason or "unsupported_format")[:64]
+            outcome = (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, reason)
+        elif state == CanonicalArticle.AccessState.METADATA_ONLY:
+            reason = (preextracted.fallback_reason or "content_not_ready")[:64]
+            outcome = (LibraryItem.ImportStatus.FALLBACK, ImportJob.Status.FALLBACK, reason)
+        elif state == CanonicalArticle.AccessState.FETCH_FAILED:
+            reason = (preextracted.fallback_reason or "fetch_failed")[:64]
+            outcome = (LibraryItem.ImportStatus.FAILED, ImportJob.Status.FAILED, reason)
+        else:
+            return retain_unreadable_attempt([])
+        record_bodyless_web_verdict(
+            article,
+            state,
+            reason,
+            title=preextracted.title,
+            authors=_normalize_article_authors(preextracted.authors),
+            published_at=preextracted.published_at,
+            detected_language=preextracted.detected_language,
+        )
+        finish_unreadable_web_import(item, job, outcome, provider=provider)
+        return True
+
+    if preextracted.access_state in (
+        CanonicalArticle.AccessState.METADATA_ONLY,
+        CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+        CanonicalArticle.AccessState.FETCH_FAILED,
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+    ) and retain_unreadable_attempt([]):
+        return True
+
+    use_markdown = (
+        preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
+        and preextracted.markdown_body is not None
+        and bool(preextracted.markdown_body.strip())
+    )
+    if use_markdown and preextracted.content_sha256:
+        normalized_md = preextracted.markdown_body.replace("\r\n", "\n").replace("\r", "\n")
+        if sha256_text(normalized_md) != preextracted.content_sha256.strip().lower():
+            # Fail closed on checksum mismatch if no blocks fallback is available
+            use_markdown = False
+
+    if use_markdown:
+        from apps.extraction.markdown_content import parse_markdown_to_canonical_document
+
+        parsed_doc = parse_markdown_to_canonical_document(
+            preextracted.markdown_body or "",
+            sidecar=preextracted.sidecar,
+        )
+        if retain_unreadable_attempt(parsed_doc["blocks"]):
+            return True
+        if not parsed_doc["blocks"]:
+            return persist_bodyless_empty_blocks()
+        detected_lang_pre = (
+            preextracted.detected_language.strip()
+            if preextracted.detected_language and preextracted.detected_language.strip()
+            else infer_language_from_blocks(
+                parsed_doc["blocks"], preextracted.title or article.title
+            )
+        )
+        try:
+            written = article_content_repo.write_article_content(
+                article,
+                markdown_body=preextracted.markdown_body,
+                sidecar=preextracted.sidecar,
+                detected_language=detected_lang_pre,
+                save_article=False,
+            )
+        except TenantIsolationError:
+            raise
+        except Exception as exc:
+            raise StorageWriteError(f"Failed to write preextracted markdown content: {exc}") from exc
+        serialized_blocks = written["blocks"]
+    else:
+        raw_blocks = []
+        for blk in preextracted.blocks:
+            if blk.block_type not in ALLOWED_BLOCK_TYPES:
+                continue
+            raw_entry: dict[str, Any] = {
+                "block_type": blk.block_type,
+                "plain_text": blk.plain_text,
+                "level": blk.level,
+                "media_ref": blk.media_ref,
+                "rich_spans": [sp.model_dump() for sp in blk.rich_spans] if blk.rich_spans else [],
+            }
+            for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+                val = getattr(blk, meta_key, None)
+                if val is not None:
+                    raw_entry[meta_key] = val
+            raw_blocks.append(raw_entry)
+
+        if not raw_blocks:
+            return persist_bodyless_empty_blocks()
+
+        built_blocks = build_content_blocks(raw_blocks)
+        serialized_blocks = []
+        for idx, built in enumerate(built_blocks):
+            block_dict = built.to_dict()
+            # Preserve Edge-computed locator_id if it already conforms to canonical locator format
+            incoming_locator = (
+                preextracted.blocks[idx].locator_id if idx < len(preextracted.blocks) else None
+            )
+            if incoming_locator and (
+                LOCATOR_BLOCK_RE.match(incoming_locator) or LOCATOR_ANY_RE.match(incoming_locator)
+            ):
+                block_dict["locator_id"] = incoming_locator
+            for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+                if meta_key in raw_blocks[idx]:
+                    block_dict[meta_key] = raw_blocks[idx][meta_key]
+            serialized_blocks.append(block_dict)
+
+        if retain_unreadable_attempt(serialized_blocks):
+            return True
+        detected_lang_pre = (
+            preextracted.detected_language.strip()
+            if preextracted.detected_language and preextracted.detected_language.strip()
+            else infer_language_from_blocks(serialized_blocks, preextracted.title or article.title)
+        )
+        try:
+            written = article_content_repo.write_article_content(
+                article,
+                blocks=serialized_blocks,
+                detected_language=detected_lang_pre,
+                save_article=False,
+            )
+        except TenantIsolationError:
+            raise
+        except Exception as exc:
+            raise StorageWriteError(f"Failed to write preextracted block content: {exc}") from exc
+        serialized_blocks = written["blocks"]
+
+    detected_language = (
+        preextracted.detected_language.strip()
+        if preextracted.detected_language and preextracted.detected_language.strip()
+        else infer_language_from_blocks(serialized_blocks, preextracted.title or article.title)
+    )
+    word_count = (
+        int(preextracted.word_count)
+        if preextracted.word_count is not None and preextracted.word_count >= 0
+        else compute_word_count_from_blocks(serialized_blocks)
+    )
+
+    article.title = (preextracted.title or "").strip() or article.title
+    article.authors = _normalize_article_authors(preextracted.authors)
+    if preextracted.published_at is not None:
+        article.published_at = preextracted.published_at
+    article.word_count = word_count
+    article.detected_language = detected_language
+    article.access_state = preextracted.access_state
+    article.fallback_reason = preextracted.fallback_reason
+    if isinstance(article.content_json, dict):
+        article.content_json["detected_language"] = detected_language
+    article.save(
+        update_fields=[
+            "title",
+            "authors",
+            "published_at",
+            "word_count",
+            "detected_language",
+            "access_state",
+            "fallback_reason",
+            "r2_content_key",
+            "content_json",
+            "content_format",
+            "r2_markdown_key",
+            "r2_sidecar_key",
+            "content_sha256",
+            "updated_at",
+        ]
+    )
+
+    if preextracted.access_state in (
+        CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+        CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+    ):
+        item.import_status = LibraryItem.ImportStatus.FALLBACK
+        job.status = ImportJob.Status.FALLBACK
+    else:
+        item.import_status = LibraryItem.ImportStatus.READY
+        job.status = ImportJob.Status.COMPLETED
+    item.save(update_fields=["import_status"])
+    job.provider_used = (preextracted.extractor_provider or "edge_preextracted")[:64]
+    job.completed_at = timezone.now()
+    job.save(update_fields=["status", "provider_used", "error_category", "completed_at"])
+    return True
+
+
 def mark_import_job_extracted(
     *,
     article: CanonicalArticle,
     item: LibraryItem,
     job: ImportJob,
     extraction_service: ContentExtractionService | None = None,
+    preextracted_content: Any | None = None,
 ) -> ImportJob:
     """Extract and persist canonical content, then apply terminal job/item states idempotently."""
     # 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
     article.refresh_from_db()
     if article_has_stored_content(article):
         return _reuse_stored_import(article, item, job)
+
+    if preextracted_content is not None:
+        persisted = False
+        try:
+            persisted = apply_preextracted_content(
+                article=article,
+                item=item,
+                job=job,
+                preextracted=preextracted_content,
+            )
+        except Exception as exc:
+            if is_storage_write_error(exc):
+                raise
+            article.refresh_from_db()
+            persisted = False
+        if persisted:
+            job.refresh_from_db()
+            return job
+        article.refresh_from_db()
+        if article_has_stored_content(article):
+            return _reuse_stored_import(article, item, job)
+
+    if (
+        extraction_service is None
+        and article.source_type == CanonicalArticle.SourceType.WEB
+        and article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+        and is_django_public_web_scraping_disabled()
+    ):
+        with transaction.atomic():
+            article.refresh_from_db(from_queryset=CanonicalArticle.objects.select_for_update())
+            if article_has_stored_content(article):
+                return _reuse_stored_import(article, item, job)
+            policy = evaluate_extraction_policy(article.canonical_url or article.source_domain)
+            if policy.decision == "blocklisted":
+                record_bodyless_web_verdict(
+                    article,
+                    CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+                    "domain_blocklisted",
+                )
+                return finish_unreadable_web_import(
+                    item,
+                    job,
+                    (
+                        LibraryItem.ImportStatus.FALLBACK,
+                        ImportJob.Status.FALLBACK,
+                        "domain_blocklisted",
+                    ),
+                    provider="domain_blocklist",
+                )
+            if policy.decision == "paywall_handoff":
+                record_bodyless_web_verdict(
+                    article,
+                    CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+                    "paywall_allowlist_handoff",
+                )
+                return finish_unreadable_web_import(
+                    item,
+                    job,
+                    (
+                        LibraryItem.ImportStatus.FALLBACK,
+                        ImportJob.Status.FALLBACK,
+                        "paywall_allowlist_handoff",
+                    ),
+                    provider="paywall_allowlist",
+                )
+            if _is_unsupported_url_or_mime(article.canonical_url, ""):
+                record_bodyless_web_verdict(
+                    article,
+                    CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
+                    "unsupported_mime",
+                )
+                return finish_unreadable_web_import(
+                    item,
+                    job,
+                    (
+                        LibraryItem.ImportStatus.FAILED,
+                        ImportJob.Status.FAILED,
+                        "unsupported_format",
+                    ),
+                    provider="edge_ssot_required",
+                )
+            record_bodyless_web_verdict(
+                article,
+                CanonicalArticle.AccessState.FETCH_FAILED,
+                "edge_preextraction_required",
+            )
+            return finish_unreadable_web_import(
+                item,
+                job,
+                (
+                    LibraryItem.ImportStatus.FAILED,
+                    ImportJob.Status.FAILED,
+                    "edge_preextraction_required",
+                ),
+                provider="edge_ssot_required",
+            )
 
     service = extraction_service or ContentExtractionService()
     extracted = service.extract(article.canonical_url)
@@ -443,12 +828,17 @@ def _publish_extraction(
     article: CanonicalArticle, item: LibraryItem, job: ImportJob,
     extracted: ExtractedContent, blocks: list[dict[str, Any]],
 ) -> ImportJob:
-    article_content_repo.write_article_content(
-        article,
-        blocks=blocks,
-        detected_language=extracted.detected_language or "en",
-        save_article=False,
-    )
+    try:
+        article_content_repo.write_article_content(
+            article,
+            blocks=blocks,
+            detected_language=extracted.detected_language or "en",
+            save_article=False,
+        )
+    except TenantIsolationError:
+        raise
+    except Exception as exc:
+        raise StorageWriteError(f"Failed to write extracted article content: {exc}") from exc
 
     article.title = extracted.title or article.title
     article.authors = extracted.authors or []
