@@ -508,6 +508,163 @@ func leakyIOS() {
         self.assertIn("declares forbidden PII key(s) in schema", messages)
         self.assertIn("at least one numeric threshold bound", messages)
 
+    # --- Round-1 Blind Review Regression Tests (Findings #1-#4) ---
+
+    def test_finding1_swift_local_dict_longer_than_4000_chars_catches_early_pii(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            filler = "\n".join(f"    let paddingLine{i} = \"safe_value_{i}_" + ("x" * 60) + "\"" for i in range(75))
+            _write_file(
+                root,
+                "ios/Apps/ReaderPodApp/Services/LongMetricKitLike.swift",
+                f"""
+func didReceiveLongMetrics() {{
+    var properties: [String: String] = [
+        "granularity": "daily_device_aggregate",
+        "email": "leak@example.com"
+    ]
+{filler}
+    LiveServicesManager.track("reader_open", properties: properties)
+}}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            self.assertTrue(
+                any(
+                    v["rule"] == "telemetry_pii_key_violation" and v["key"] == "email"
+                    for v in report["violations"]
+                ),
+                f"Expected early PII key past 4000 chars to be caught, got: {report['violations']}",
+            )
+
+    def test_finding2_swift_extension_reliability_emitter_catches_dead_method_and_pii(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReliabilityTelemetry+Extras.swift",
+                """
+extension ReliabilityTelemetryEmitter {
+    public func recordExtensionDeadMetric(sourceType: String) -> Bool {
+        capture(.readerOpen, properties: [
+            "source_type": sourceType,
+            "cookie": "session=secret"
+        ])
+    }
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            self.assertTrue(
+                any(
+                    v["rule"] == "unused_telemetry_emitter_method"
+                    and "recordExtensionDeadMetric" in v["message"]
+                    for v in report["violations"]
+                ),
+                f"Expected unused extension method violation, got: {report['violations']}",
+            )
+            self.assertTrue(
+                any(
+                    v["rule"] == "telemetry_pii_key_violation" and v["key"] == "cookie"
+                    for v in report["violations"]
+                ),
+                f"Expected PII key in extension method to be caught, got: {report['violations']}",
+            )
+
+    def test_finding3_typescript_assertions_variables_backticks_and_nested_ternaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "infra/workers/edge_cases.ts",
+                """
+export function trickyTsCases(env: any, cond: boolean, dynamicEv: string, ctx: any) {
+  // 1. Type assertion `as Record<string, unknown>` and `satisfies`
+  capturePostHogEvent(
+    env,
+    "edge_ok_event",
+    { token: "secret-tok", domain_host: "a.com" } as Record<string, unknown>,
+    ctx
+  );
+
+  // 2. posthog.capture object form with variable reference and ES6 shorthand
+  const payload = { secret: "s1" };
+  posthog.capture({ distinctId: "u1", event: "edge_ok_event", properties: payload });
+  const properties = { html: "<p>private</p>" };
+  posthog.capture({ distinctId: "u1", event: "edge_ok_event", properties });
+
+  // 3. camelCase const & backtick literal + dynamic event parameter (must NOT misparse props value as event!)
+  const evName = `wild_backtick_ev`;
+  capturePostHogEvent(env, evName, { password: "123" }, ctx);
+  capturePostHogEvent(env, dynamicEv, { article_url: "https://private.example/a" }, ctx);
+
+  // 4. Nested object inside ternary expression
+  capturePostHogEvent(
+    env,
+    "edge_ok_event",
+    { meta: cond ? { phone: "555-0100" } : {} },
+    ctx
+  );
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(wild_events, {"wild_backtick_ev"})
+            self.assertNotIn("123", wild_events)
+            self.assertNotIn("https://private.example/a", wild_events)
+
+            pii_keys = {
+                v["key"]
+                for v in report["violations"]
+                if v["rule"] == "telemetry_pii_key_violation"
+            }
+            self.assertEqual(
+                pii_keys,
+                {"token", "secret", "html", "password", "article_url", "phone"},
+            )
+
+    def test_finding4_python_annassign_dict_unpacking_and_nested_dict_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "backend/apps/core/tricky_django.py",
+                """
+from typing import Any
+import posthog
+
+def tricky_django_cases(uid: str) -> None:
+    typed_props: dict[str, Any] = {"html": "<p>secret</p>", "error_code": "none"}
+    posthog.capture(uid, "django_ok_event", properties=typed_props)
+
+    extra: dict[str, Any] = {"token": "tok_123"}
+    posthog.capture(uid, "django_ok_event", {**extra, "error_code": "ok"})
+
+    posthog.capture(uid, "django_ok_event", dict(nested={"ip_address": "10.0.0.1"}, error_code="ok"))
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            pii_keys = {
+                v["key"]
+                for v in report["violations"]
+                if v["rule"] == "telemetry_pii_key_violation"
+            }
+            self.assertEqual(pii_keys, {"html", "token", "ip_address"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -368,18 +368,82 @@ def split_top_level_args(args_text: str) -> list[str]:
 
 
 def extract_string_literals(expr: str) -> list[str]:
-    """Extract all plain double- or single-quoted string literals from an expression."""
+    """Extract plain double-, single-, or non-interpolated backtick string literals."""
     results: list[str] = []
-    for m in re.finditer(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'', expr):
-        val = m.group(1) if m.group(1) is not None else m.group(2)
+    for m in re.finditer(
+        r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\'\\]*)*)\'|`([^`\\$]*(?:\\.[^`\\$]*)*)`',
+        expr,
+    ):
+        val = next((g for g in m.groups() if g is not None), None)
         if val is not None:
             results.append(val)
     return results
 
 
-def extract_ts_object_keys(obj_expr: str) -> list[str]:
-    """Extract all property keys (including nested objects & ES6 shorthands) from a TS/JS object literal."""
-    expr = obj_expr.strip()
+def _strip_ts_type_wrappers(expr: str) -> str:
+    """Strip outer parentheses, `Object.freeze(...)`, and trailing `as ...` / `satisfies ...`."""
+    cur = expr.strip()
+    while True:
+        prev = cur
+        if cur.startswith("(") and find_matching_delimiter(cur, 0, "(", ")") == len(cur) - 1:
+            cur = cur[1:-1].strip()
+        if cur.startswith("Object.freeze(") and find_matching_delimiter(cur, len("Object.freeze"), "(", ")") == len(cur) - 1:
+            cur = cur[len("Object.freeze(") : -1].strip()
+        if cur.startswith("{"):
+            end_brace = find_matching_delimiter(cur, 0, "{", "}")
+            if end_brace != -1 and end_brace < len(cur) - 1:
+                tail = cur[end_brace + 1 :].strip()
+                if re.match(r"^(?:as|satisfies)\b", tail):
+                    cur = cur[: end_brace + 1].strip()
+        else:
+            m = re.match(r"^([A-Za-z_$][A-Za-z0-9_$]*)\s+(?:as|satisfies)\b", cur)
+            if m:
+                cur = m.group(1)
+        if cur == prev:
+            break
+    return cur
+
+
+def _extract_nested_ts_object_keys(expr: str, obj_vars: dict[str, list[str]] | None = None) -> list[str]:
+    """Find and extract keys from any nested `{ ... }` object literals inside a TS expression."""
+    keys: list[str] = []
+    in_str: str | None = None
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "{":
+            # Skip arrow-function block bodies `(...) => { ... }`
+            before = expr[:i].rstrip()
+            end_brace = find_matching_delimiter(expr, i, "{", "}")
+            if end_brace == -1:
+                i += 1
+                continue
+            if not before.endswith("=>"):
+                keys.extend(extract_ts_object_keys(expr[i : end_brace + 1], obj_vars))
+            i = end_brace + 1
+            continue
+        i += 1
+    return keys
+
+
+def extract_ts_object_keys(
+    obj_expr: str, obj_vars: dict[str, list[str]] | None = None
+) -> list[str]:
+    """Extract all property keys (including nested objects, ternaries, spreads & ES6 shorthands)."""
+    expr = _strip_ts_type_wrappers(obj_expr)
     if not expr.startswith("{") or not expr.endswith("}"):
         return []
     inner = expr[1:-1]
@@ -389,11 +453,11 @@ def extract_ts_object_keys(obj_expr: str) -> list[str]:
         if not e:
             continue
         if e.startswith("..."):
-            # Spread expression, e.g. ...(cond ? { a: 1 } : {})
-            for m in re.finditer(r"\{", e):
-                end = find_matching_delimiter(e, m.start(), "{", "}")
-                if end != -1:
-                    keys.extend(extract_ts_object_keys(e[m.start() : end + 1]))
+            spread_target = _strip_ts_type_wrappers(e[3:].strip())
+            if obj_vars and spread_target in obj_vars:
+                keys.extend(obj_vars[spread_target])
+            else:
+                keys.extend(_extract_nested_ts_object_keys(e[3:], obj_vars))
             continue
         # Find top-level colon separating key and value
         colon_idx = _find_top_level_char(e, ":")
@@ -406,8 +470,11 @@ def extract_ts_object_keys(obj_expr: str) -> list[str]:
                 keys.append(raw_key[1:-1])
             elif re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", raw_key):
                 keys.append(raw_key)
-            if val_expr.startswith("{") and val_expr.endswith("}"):
-                keys.extend(extract_ts_object_keys(val_expr))
+            cleaned_val = _strip_ts_type_wrappers(val_expr)
+            if cleaned_val.startswith("{") and cleaned_val.endswith("}"):
+                keys.extend(extract_ts_object_keys(cleaned_val, obj_vars))
+            elif "{" in val_expr:
+                keys.extend(_extract_nested_ts_object_keys(val_expr, obj_vars))
         else:
             # ES6 shorthand property: `{ domain, email }`
             if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", e):
@@ -516,13 +583,16 @@ def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[Property
         cleaned = strip_c_style_comments(raw, nested_block_comments=False)
         rel_path = str(path.relative_to(repo_root))
 
-        # Collect module-level string constants (e.g., export const DISCOVER_RESPONSE_EVENT = "...")
+        # Collect module & local string constants (UPPER_CASE and camelCase, quotes and plain backticks)
         str_consts: dict[str, str] = {}
         for cm in re.finditer(
-            r"\b(?:export\s+)?const\s+([A-Z][A-Z0-9_]*)\s*=\s*([\"'])([A-Za-z0-9_.\-]+)\2",
+            r"\b(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]{1,60})?=\s*"
+            r"(?:\"([^\"\\\n]+)\"|'([^'\\\n]+)'|`([^`\\\n$]+)`)",
             cleaned,
         ):
-            str_consts[cm.group(1)] = cm.group(3)
+            val = next((g for g in cm.groups()[1:] if g is not None), None)
+            if val is not None:
+                str_consts[cm.group(1)] = val
 
         # Collect local object variable definitions for resolving `capturePostHogEvent(env, "ev", props, ctx)`
         obj_vars: dict[str, list[str]] = {}
@@ -533,7 +603,9 @@ def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[Property
             brace_start = vm.end() - 1
             brace_end = find_matching_delimiter(cleaned, brace_start, "{", "}")
             if brace_end != -1:
-                obj_vars[vm.group(1)] = extract_ts_object_keys(cleaned[brace_start : brace_end + 1])
+                obj_vars[vm.group(1)] = extract_ts_object_keys(
+                    cleaned[brace_start : brace_end + 1], obj_vars
+                )
 
         # 1) capturePostHogEvent(...) and posthog.capture(...)
         call_re = re.compile(
@@ -559,41 +631,53 @@ def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[Property
             props_keys: list[str] = []
 
             if call_name == "posthog.capture":
-                # posthog.capture({ distinctId, event: "...", properties: {...} }) or posthog.capture(uid, "ev", {...})
-                if len(args) == 1 and args[0].startswith("{"):
-                    ev_match = re.search(r"\bevent\s*:\s*([^,\}]+)", args[0])
-                    if ev_match:
-                        event_names.extend(_resolve_ts_event_expr(ev_match.group(1), str_consts))
-                    props_match = re.search(r"\bproperties\s*:\s*\{", args[0])
-                    if props_match:
-                        p_start = args[0].find("{", props_match.start())
-                        p_end = find_matching_delimiter(args[0], p_start, "{", "}")
-                        if p_end != -1:
-                            props_keys.extend(extract_ts_object_keys(args[0][p_start : p_end + 1]))
+                # posthog.capture({ distinctId, event, properties: {...} | payload }) or positional
+                first_unwrapped = _strip_ts_type_wrappers(args[0])
+                if len(args) == 1 and first_unwrapped.startswith("{") and first_unwrapped.endswith("}"):
+                    for entry in split_top_level_args(first_unwrapped[1:-1]):
+                        e = entry.strip()
+                        if not e:
+                            continue
+                        colon_idx = _find_top_level_char(e, ":")
+                        if colon_idx != -1:
+                            k = e[:colon_idx].strip().strip("\"'")
+                            v = e[colon_idx + 1 :].strip()
+                            if k == "event":
+                                event_names.extend(_resolve_ts_event_expr(v, str_consts))
+                            elif k == "properties":
+                                props_keys.extend(_extract_ts_props_arg(v, obj_vars))
+                        elif e == "event":
+                            event_names.extend(_resolve_ts_event_expr("event", str_consts))
+                        elif e == "properties":
+                            props_keys.extend(_extract_ts_props_arg("properties", obj_vars))
                 else:
                     # Positional (distinctId, event, properties) or (event, properties)
-                    if len(args) >= 2:
-                        c0 = _resolve_ts_event_expr(args[0], str_consts)
-                        c1 = _resolve_ts_event_expr(args[1], str_consts)
-                        if c1:
-                            event_names.extend(c1)
-                            if len(args) >= 3:
-                                props_keys.extend(_extract_ts_props_arg(args[2], obj_vars))
-                        elif c0:
-                            event_names.extend(c0)
+                    if len(args) >= 3:
+                        if not _looks_like_ts_object_expr(args[1], obj_vars):
+                            event_names.extend(_resolve_ts_event_expr(args[1], str_consts))
+                        props_keys.extend(_extract_ts_props_arg(args[2], obj_vars))
+                    elif len(args) == 2:
+                        if _looks_like_ts_object_expr(args[1], obj_vars):
+                            event_names.extend(_resolve_ts_event_expr(args[0], str_consts))
                             props_keys.extend(_extract_ts_props_arg(args[1], obj_vars))
+                        else:
+                            event_names.extend(_resolve_ts_event_expr(args[1], str_consts))
             else:
-                # capturePostHogEvent(env, event, properties, ctx?) OR capturePostHogEvent(env, ctx, event, properties)
-                event_arg_idx: int | None = None
-                for idx in (1, 2, 0):
-                    if idx < len(args):
-                        resolved = _resolve_ts_event_expr(args[idx], str_consts)
-                        if resolved:
-                            event_names.extend(resolved)
-                            event_arg_idx = idx
-                            break
-                if event_arg_idx is not None and event_arg_idx + 1 < len(args):
-                    props_keys.extend(_extract_ts_props_arg(args[event_arg_idx + 1], obj_vars))
+                # Standard: capturePostHogEvent(env, event, properties, ctx?)
+                # Alternate: capturePostHogEvent(env, ctx, event, properties) when arg[1] is ctx and arg[3] is props
+                if (
+                    len(args) >= 4
+                    and _looks_like_ts_ctx_arg(args[1])
+                    and not _looks_like_ts_object_expr(args[2], obj_vars)
+                    and _looks_like_ts_object_expr(args[3], obj_vars)
+                ):
+                    event_names.extend(_resolve_ts_event_expr(args[2], str_consts))
+                    props_keys.extend(_extract_ts_props_arg(args[3], obj_vars))
+                else:
+                    if len(args) >= 2 and not _looks_like_ts_object_expr(args[1], obj_vars):
+                        event_names.extend(_resolve_ts_event_expr(args[1], str_consts))
+                    if len(args) >= 3:
+                        props_keys.extend(_extract_ts_props_arg(args[2], obj_vars))
 
             dedup_keys = tuple(dict.fromkeys(props_keys))
             if dedup_keys:
@@ -642,7 +726,9 @@ def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[Property
 
 
 def _resolve_ts_event_expr(expr: str, str_consts: dict[str, str]) -> list[str]:
-    stripped = expr.strip()
+    stripped = _strip_ts_type_wrappers(expr)
+    if stripped.startswith("{"):
+        return []
     lits = extract_string_literals(stripped)
     if lits:
         return lits
@@ -651,12 +737,23 @@ def _resolve_ts_event_expr(expr: str, str_consts: dict[str, str]) -> list[str]:
     return []
 
 
+def _looks_like_ts_object_expr(arg: str, obj_vars: dict[str, list[str]]) -> bool:
+    stripped = _strip_ts_type_wrappers(arg)
+    return (stripped.startswith("{") and stripped.endswith("}")) or (stripped in obj_vars)
+
+
+def _looks_like_ts_ctx_arg(arg: str) -> bool:
+    return arg.strip() in {"ctx", "executionCtx", "execCtx", "context"}
+
+
 def _extract_ts_props_arg(arg: str, obj_vars: dict[str, list[str]]) -> list[str]:
-    stripped = arg.strip()
+    stripped = _strip_ts_type_wrappers(arg)
     if stripped.startswith("{") and stripped.endswith("}"):
-        return extract_ts_object_keys(stripped)
+        return extract_ts_object_keys(stripped, obj_vars)
     if stripped in obj_vars:
         return list(obj_vars[stripped])
+    if "{" in stripped:
+        return _extract_nested_ts_object_keys(stripped, obj_vars)
     return []
 
 
@@ -684,7 +781,7 @@ def scan_django_backend(repo_root: Path) -> tuple[list[EmittedCall], list[Proper
         rel_path = str(path.relative_to(repo_root))
         imports_posthog = _module_imports_posthog(tree)
 
-        # Module-level string constants
+        # Module-level string constants (both Assign and AnnAssign)
         module_str_consts: dict[str, str] = {}
         for node in tree.body:
             if (
@@ -695,6 +792,13 @@ def scan_django_backend(repo_root: Path) -> tuple[list[EmittedCall], list[Proper
                 and isinstance(node.value.value, str)
             ):
                 module_str_consts[node.targets[0].id] = node.value.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                module_str_consts[node.target.id] = node.value.value
 
         # Walk per scope so local dicts and string constants resolve accurately
         for scope in _iter_python_scopes(tree):
@@ -707,7 +811,7 @@ def scan_django_backend(repo_root: Path) -> tuple[list[EmittedCall], list[Proper
                         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                             local_consts[target.id] = node.value.value
                         else:
-                            dkeys = _extract_py_dict_keys(node.value, {})
+                            dkeys = _extract_py_dict_keys(node.value, local_dict_keys)
                             if dkeys:
                                 local_dict_keys[target.id] = dkeys
                     elif (
@@ -717,6 +821,30 @@ def scan_django_backend(repo_root: Path) -> tuple[list[EmittedCall], list[Proper
                         and isinstance(target.slice.value, str)
                     ):
                         local_dict_keys.setdefault(target.value.id, []).append(target.slice.value)
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    target = node.target
+                    if isinstance(target, ast.Name):
+                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                            local_consts[target.id] = node.value.value
+                        else:
+                            dkeys = _extract_py_dict_keys(node.value, local_dict_keys)
+                            if dkeys:
+                                local_dict_keys[target.id] = dkeys
+                elif (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "update"
+                    and isinstance(node.func.value, ast.Name)
+                ):
+                    extra_keys: list[str] = []
+                    for arg in node.args:
+                        extra_keys.extend(_extract_py_dict_keys(arg, local_dict_keys))
+                    for kw in node.keywords:
+                        if kw.arg:
+                            extra_keys.append(kw.arg)
+                        extra_keys.extend(_extract_py_dict_keys(kw.value, local_dict_keys))
+                    if extra_keys:
+                        local_dict_keys.setdefault(node.func.value.id, []).extend(extra_keys)
 
             for node in _iter_direct_calls_in_scope(scope):
                 call_kind = _classify_py_telemetry_call(node, imports_posthog)
@@ -839,18 +967,41 @@ def _extract_py_event_and_props(
     return ev_names, props_node
 
 
-def _extract_py_dict_keys(node: ast.AST, local_dict_keys: dict[str, list[str]]) -> list[str]:
+def _extract_py_dict_keys(
+    node: ast.AST,
+    local_dict_keys: dict[str, list[str]],
+    _visited: frozenset[str] = frozenset(),
+) -> list[str]:
     if isinstance(node, ast.Dict):
         keys: list[str] = []
         for k, v in zip(node.keys, node.values):
-            if isinstance(k, ast.Constant) and isinstance(k.value, str):
-                keys.append(k.value)
-            if isinstance(v, ast.Dict):
-                keys.extend(_extract_py_dict_keys(v, local_dict_keys))
+            if k is None:
+                # Dict unpacking: `{**extra, "b": 2}`
+                keys.extend(_extract_py_dict_keys(v, local_dict_keys, _visited))
+            else:
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    keys.append(k.value)
+                keys.extend(_extract_py_dict_keys(v, local_dict_keys, _visited))
         return keys
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
-        return [kw.arg for kw in node.keywords if kw.arg]
-    if isinstance(node, ast.Name) and node.id in local_dict_keys:
+        keys = []
+        for arg in node.args:
+            keys.extend(_extract_py_dict_keys(arg, local_dict_keys, _visited))
+        for kw in node.keywords:
+            if kw.arg is not None:
+                keys.append(kw.arg)
+            keys.extend(_extract_py_dict_keys(kw.value, local_dict_keys, _visited))
+        return keys
+    if isinstance(node, ast.IfExp):
+        return _extract_py_dict_keys(node.body, local_dict_keys, _visited) + _extract_py_dict_keys(
+            node.orelse, local_dict_keys, _visited
+        )
+    if isinstance(node, (ast.List, ast.Tuple)):
+        keys = []
+        for elt in node.elts:
+            keys.extend(_extract_py_dict_keys(elt, local_dict_keys, _visited))
+        return keys
+    if isinstance(node, ast.Name) and node.id in local_dict_keys and node.id not in _visited:
         return list(local_dict_keys[node.id])
     return []
 
@@ -890,7 +1041,7 @@ def scan_ios_telemetry(
     for p in swift_files:
         raw_by_file[p] = p.read_text(encoding="utf-8", errors="replace")
 
-    # 1) Inspect ReliabilityTelemetry.swift for enum cases and public func record* methods
+    # 1) Inspect ReliabilityTelemetryEventName & ReliabilityTelemetryEmitter across class + extensions
     rt_path = (
         repo_root
         / "ios"
@@ -901,13 +1052,31 @@ def scan_ios_telemetry(
         / "ReliabilityTelemetry.swift"
     )
     enum_case_to_event: dict[str, str] = {}
+    raw_methods: list[dict[str, Any]] = []
+    emitter_spans_by_file: dict[Path, list[tuple[int, int]]] = {}
+
     if rt_path in raw_by_file:
         rt_text = get_cleaned(rt_path)
         rt_rel = str(rt_path.relative_to(repo_root))
         enum_case_to_event = _parse_reliability_event_enum(rt_text)
-        raw_methods = _parse_reliability_emitter_methods(rt_text, rt_rel, enum_case_to_event)
+    else:
+        rt_text = ""
+        rt_rel = ""
 
-        # Count real production callers outside ReliabilityTelemetry.swift and Tests/
+    # Collect `public func record*(...)` from BOTH `class ReliabilityTelemetryEmitter` AND any
+    # `extension ReliabilityTelemetryEmitter` in ReliabilityTelemetry.swift or any other Swift file.
+    for p in swift_files:
+        if "ReliabilityTelemetryEmitter" not in raw_by_file[p]:
+            continue
+        p_cleaned = get_cleaned(p)
+        p_rel = str(p.relative_to(repo_root))
+        file_methods, spans = _parse_reliability_emitter_methods(p_cleaned, p_rel, enum_case_to_event)
+        if spans:
+            emitter_spans_by_file[p] = spans
+        raw_methods.extend(file_methods)
+
+    if enum_case_to_event or raw_methods:
+        # Count real production callers outside ReliabilityTelemetry.swift, emitter extensions, and Tests/
         other_swift_paths = [p for p in swift_files if p != rt_path]
         direct_case_callers: dict[str, list[str]] = {ev: [] for ev in enum_case_to_event.values()}
 
@@ -916,20 +1085,28 @@ def scan_ios_telemetry(
                 continue
             other_text = get_cleaned(other_p)
             other_rel = str(other_p.relative_to(repo_root))
+            excluded_spans = emitter_spans_by_file.get(other_p, [])
             for case_name, ev_name in enum_case_to_event.items():
-                if re.search(rf"\.capture\s*\(\s*\.{re.escape(case_name)}\b", other_text):
+                for cap_m in re.finditer(rf"\.capture\s*\(\s*\.{re.escape(case_name)}\b", other_text):
+                    if any(s <= cap_m.start() <= e for s, e in excluded_spans):
+                        continue
                     direct_case_callers[ev_name].append(other_rel)
+                    break
 
         wired_events: set[str] = set()
         for m_info in raw_methods:
             callers: list[str] = []
             method_name = m_info["method_name"]
+            method_file = m_info["file"]
             call_pat = re.compile(rf"(?<!func\s)(?:\.|self\.)?\b{re.escape(method_name)}\s*\(")
             for other_p in other_swift_paths:
                 if method_name not in raw_by_file[other_p]:
                     continue
                 other_cleaned = get_cleaned(other_p)
+                excluded_spans = emitter_spans_by_file.get(other_p, [])
                 for cm in call_pat.finditer(other_cleaned):
+                    if any(s <= cm.start() <= e for s, e in excluded_spans):
+                        continue
                     pre = other_cleaned[max(0, cm.start() - 24) : cm.start()]
                     if re.search(r"\bfunc\s+$", pre):
                         continue
@@ -937,8 +1114,8 @@ def scan_ios_telemetry(
                     break
 
             info = ReliabilityMethodInfo(
-                method_name=m_info["method_name"],
-                file=rt_rel,
+                method_name=method_name,
+                file=method_file,
                 line=m_info["line"],
                 emitted_events=tuple(m_info["emitted_events"]),
                 property_keys=tuple(m_info["property_keys"]),
@@ -950,7 +1127,7 @@ def scan_ios_telemetry(
                 prop_sites.append(
                     PropertyDictSite(
                         surface="ios",
-                        file=rt_rel,
+                        file=method_file,
                         line=info.line,
                         event_name=info.emitted_events[0] if info.emitted_events else None,
                         keys=info.property_keys,
@@ -965,7 +1142,7 @@ def scan_ios_telemetry(
                     EmittedCall(
                         event_name=ev,
                         surface="ios",
-                        file=rt_rel,
+                        file=method_file,
                         line=info.line,
                         source_kind=f"ReliabilityTelemetryEmitter.{info.method_name}",
                         property_keys=info.property_keys,
@@ -1129,69 +1306,87 @@ def _parse_reliability_event_enum(rt_text: str) -> dict[str, str]:
 
 def _parse_reliability_emitter_methods(
     rt_text: str, rt_rel: str, enum_case_to_event: dict[str, str]
-) -> list[dict[str, Any]]:
-    cls_m = re.search(r"\bclass\s+ReliabilityTelemetryEmitter\b[^{]*\{", rt_text)
-    if not cls_m:
-        return []
-    cls_start = cls_m.end() - 1
-    cls_end = find_matching_delimiter(rt_text, cls_start, "{", "}")
-    if cls_end == -1:
-        return []
-
+) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
+    """Extract all `public func record*(...)` methods across class and extension blocks."""
     methods: list[dict[str, Any]] = []
-    # Match every `public func record<Name>(...)` inside ReliabilityTelemetryEmitter
-    for fm in re.finditer(r"\bpublic\s+func\s+(record[A-Za-z0-9_]*)\s*\(", rt_text[cls_start:cls_end]):
-        abs_start = cls_start + fm.start()
-        method_name = fm.group(1)
-        lineno = line_number_at(rt_text, abs_start)
-        paren_open = rt_text.find("(", abs_start)
-        paren_close = find_matching_delimiter(rt_text, paren_open, "(", ")")
-        if paren_close == -1:
-            continue
-        body_open = rt_text.find("{", paren_close)
-        if body_open == -1 or body_open > cls_end:
-            continue
-        body_close = find_matching_delimiter(rt_text, body_open, "{", "}")
-        if body_close == -1:
-            continue
-        body = rt_text[body_open + 1 : body_close]
+    spans: list[tuple[int, int]] = []
 
-        emitted_events: list[str] = []
-        # 1) capture(.enumCase, ...)
-        for cap_m in re.finditer(r"\bcapture\s*\(\s*\.([A-Za-z_][A-Za-z0-9_]*)", body):
-            c_name = cap_m.group(1)
-            if c_name in enum_case_to_event:
-                emitted_events.append(enum_case_to_event[c_name])
-        # 2) emit(event: "...")
-        for em_m in re.finditer(r"\bemit\s*\(\s*event\s*:\s*\"([^\"]+)\"", body):
-            emitted_events.append(em_m.group(1))
+    for blk_m in re.finditer(r"\b(?:class|extension)\s+ReliabilityTelemetryEmitter\b[^{]*\{", rt_text):
+        blk_start = blk_m.end() - 1
+        blk_end = find_matching_delimiter(rt_text, blk_start, "{", "}")
+        if blk_end == -1:
+            continue
+        spans.append((blk_m.start(), blk_end))
 
-        # Extract all dictionary keys constructed inside the method body
-        prop_keys: list[str] = []
-        for dm in re.finditer(r"\"([A-Za-z0-9_]+)\"\s*:", body):
-            prop_keys.append(dm.group(1))
-        for sm in re.finditer(r'\[\s*"([A-Za-z0-9_]+)"\s*\]\s*=', body):
-            prop_keys.append(sm.group(1))
+        for fm in re.finditer(
+            r"\bpublic\s+func\s+(record[A-Za-z0-9_]*)\s*\(", rt_text[blk_start:blk_end]
+        ):
+            abs_start = blk_start + fm.start()
+            method_name = fm.group(1)
+            lineno = line_number_at(rt_text, abs_start)
+            paren_open = rt_text.find("(", abs_start)
+            paren_close = find_matching_delimiter(rt_text, paren_open, "(", ")")
+            if paren_close == -1:
+                continue
+            body_open = rt_text.find("{", paren_close)
+            if body_open == -1 or body_open > blk_end:
+                continue
+            body_close = find_matching_delimiter(rt_text, body_open, "{", "}")
+            if body_close == -1:
+                continue
+            body = rt_text[body_open + 1 : body_close]
 
-        methods.append(
-            {
-                "method_name": method_name,
-                "file": rt_rel,
-                "line": lineno,
-                "emitted_events": list(dict.fromkeys(emitted_events)),
-                "property_keys": list(dict.fromkeys(prop_keys)),
-            }
-        )
-    return methods
+            emitted_events: list[str] = []
+            # 1) capture(.enumCase, ...)
+            for cap_m in re.finditer(r"\bcapture\s*\(\s*\.([A-Za-z_][A-Za-z0-9_]*)", body):
+                c_name = cap_m.group(1)
+                if c_name in enum_case_to_event:
+                    emitted_events.append(enum_case_to_event[c_name])
+            # 2) emit(event: "...")
+            for em_m in re.finditer(r"\bemit\s*\(\s*event\s*:\s*\"([^\"]+)\"", body):
+                emitted_events.append(em_m.group(1))
+
+            # Extract all dictionary keys constructed inside the method body
+            prop_keys: list[str] = []
+            for dm in re.finditer(r"\"([A-Za-z0-9_]+)\"\s*:", body):
+                prop_keys.append(dm.group(1))
+            for sm in re.finditer(r'\[\s*"([A-Za-z0-9_]+)"\s*\]\s*=', body):
+                prop_keys.append(sm.group(1))
+
+            methods.append(
+                {
+                    "method_name": method_name,
+                    "file": rt_rel,
+                    "line": lineno,
+                    "emitted_events": list(dict.fromkeys(emitted_events)),
+                    "property_keys": list(dict.fromkeys(prop_keys)),
+                }
+            )
+    return methods, spans
+
+
+def _find_enclosing_swift_func_start(text: str, pos: int) -> int:
+    """Locate the start of the innermost Swift `func ... { ... }` containing `pos` (no char limit)."""
+    best_start = 0
+    for fm in re.finditer(r"\bfunc\s+[A-Za-z_][A-Za-z0-9_]*", text[:pos]):
+        p_open = text.find("(", fm.end())
+        if p_open == -1 or p_open > pos:
+            continue
+        p_close = find_matching_delimiter(text, p_open, "(", ")")
+        if p_close == -1 or p_close > pos:
+            continue
+        b_open = text.find("{", p_close)
+        if b_open == -1 or b_open > pos:
+            continue
+        b_close = find_matching_delimiter(text, b_open, "{", "}")
+        if b_close != -1 and b_close >= pos:
+            best_start = fm.start()
+    return best_start
 
 
 def _resolve_local_swift_dict_keys(text: str, call_pos: int, var_name: str) -> list[str]:
-    """Find string keys assigned to a local Swift dictionary variable before call_pos."""
-    # Search backwards up to enclosing `func ` declaration (bounded to 4000 chars)
-    window_start = max(0, call_pos - 4000)
-    func_matches = list(re.finditer(r"\bfunc\s+[A-Za-z_][A-Za-z0-9_]*", text[window_start:call_pos]))
-    if func_matches:
-        window_start = window_start + func_matches[-1].start()
+    """Find string keys assigned to a local Swift dictionary variable in the enclosing function."""
+    window_start = _find_enclosing_swift_func_start(text, call_pos)
     snippet = text[window_start:call_pos]
 
     keys: list[str] = []
