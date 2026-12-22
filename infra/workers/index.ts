@@ -1479,6 +1479,7 @@ async function hasUsableStagedRssHubRawXml(
       if (Number.isFinite(fetchedMs)) {
         const ageMs = Date.now() - fetchedMs;
         if (ageMs < -60_000 || ageMs > RSSHUB_FEED_STALE_TTL_MS) {
+          await obj.body?.cancel().catch(() => {});
           return false;
         }
       }
@@ -1507,7 +1508,7 @@ async function hasUsableStagedRssHubRawXml(
 export async function handleFeedSubscriptionPostWithRssHubAssist(
   request: Request,
   env: Env,
-  _ctx?: ExecutionContext,
+  ctx?: ExecutionContext,
   options: HandleFeedSubscriptionAssistOptions = {}
 ): Promise<Response> {
   const workerSecret = options.workerSecret ?? getConfiguredWorkerSecret(env);
@@ -1574,13 +1575,24 @@ export async function handleFeedSubscriptionPostWithRssHubAssist(
       swrCache.entry.document,
       parsedRoute.canonicalUrl
     );
-    await stageRssHubRawXmlInR2(env.CONTENT_BUCKET, parsedRoute.canonicalUrl, synthesizedXml, {
-      contentType: "application/rss+xml; charset=utf-8",
-      etag: swrCache.entry.etag,
-      lastModified: swrCache.entry.last_modified,
-    }).catch(() => null);
+    const stagedKey = await stageRssHubRawXmlInR2(
+      env.CONTENT_BUCKET,
+      parsedRoute.canonicalUrl,
+      synthesizedXml,
+      {
+        contentType: "application/rss+xml; charset=utf-8",
+        etag: swrCache.entry.etag,
+        lastModified: swrCache.entry.last_modified,
+      }
+    ).catch(() => null);
     cacheStatus = swrCache.freshness === "fresh" ? "HIT" : "STALE";
-    initialSyncMode = "cache_hit";
+    if (stagedKey) {
+      initialSyncMode = "cache_hit";
+    } else {
+      // R2 staging write failed: fall back to pending RSS_QUEUE dispatch instead of silently dropping sync.
+      coldFetchPending = true;
+      initialSyncMode = "pending";
+    }
   } else {
     // 2. Cold miss: bounded 8s interactive container fetch (respects interactive `sleepAfter`).
     const transport = resolveRssHubTransport(env);
@@ -1589,15 +1601,33 @@ export async function handleFeedSubscriptionPostWithRssHubAssist(
         timeoutMs: coldTimeoutMs,
       });
       const raced = await raceWithBoundedDeadline(fetchPromise, coldTimeoutMs);
-      if (raced !== COLD_SUBSCRIBE_TIMEOUT_SENTINEL && raced.ok) {
-        await stageRssHubRawXmlInR2(env.CONTENT_BUCKET, parsedRoute.canonicalUrl, raced.body, {
-          contentType: raced.contentType,
-          etag: raced.etag,
-          lastModified: raced.lastModified,
-        }).catch(() => null);
+      if (raced === COLD_SUBSCRIBE_TIMEOUT_SENTINEL) {
+        // Anchor the settling fetch promise in the Worker's IoContext so late abort/cleanup finishes cleanly.
+        if (typeof ctx?.waitUntil === "function") {
+          ctx.waitUntil(fetchPromise.then(() => undefined, () => undefined));
+        }
+        coldFetchPending = true;
+        cacheStatus = "MISS";
+        initialSyncMode = "pending";
+      } else if (raced.ok) {
+        const stagedKey = await stageRssHubRawXmlInR2(
+          env.CONTENT_BUCKET,
+          parsedRoute.canonicalUrl,
+          raced.body,
+          {
+            contentType: raced.contentType,
+            etag: raced.etag,
+            lastModified: raced.lastModified,
+          }
+        ).catch(() => null);
         await parseAndWriteRssHubFeedCache(parsedRoute, raced, env).catch(() => null);
         cacheStatus = "MISS";
-        initialSyncMode = "staged";
+        if (stagedKey) {
+          initialSyncMode = "staged";
+        } else {
+          coldFetchPending = true;
+          initialSyncMode = "pending";
+        }
       } else {
         coldFetchPending = true;
         cacheStatus = "MISS";
@@ -1623,11 +1653,19 @@ export async function handleFeedSubscriptionPostWithRssHubAssist(
   }
 
   if (coldFetchPending) {
-    const djangoJson = (await djangoResp
-      .clone()
-      .json()
-      .catch(() => null)) as Record<string, unknown> | null;
-    if (djangoJson && typeof djangoJson === "object" && !Array.isArray(djangoJson)) {
+    // Fully consume `djangoResp.body` once to avoid leaking an unconsumed response stream in workerd.
+    const rawRespText = await djangoResp.text();
+    let djangoJson: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(rawRespText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        djangoJson = parsed as Record<string, unknown>;
+      }
+    } catch {
+      djangoJson = null;
+    }
+
+    if (djangoJson) {
       const alreadyPolled = Boolean(djangoJson.last_polled_at);
       if (!alreadyPolled) {
         if (env.RSS_QUEUE) {
@@ -1675,14 +1713,25 @@ export async function handleFeedSubscriptionPostWithRssHubAssist(
       }
 
       const headers = new Headers(djangoResp.headers);
+      headers.delete("content-length");
       headers.set(FEED_CACHE_STATUS_HEADER, cacheStatus);
       headers.set("X-ReaderPod-Initial-Sync", "warm");
-      return new Response(djangoResp.body, {
+      return new Response(rawRespText, {
         status: djangoResp.status,
         statusText: djangoResp.statusText,
         headers,
       });
     }
+
+    const headers = new Headers(djangoResp.headers);
+    headers.delete("content-length");
+    headers.set(FEED_CACHE_STATUS_HEADER, cacheStatus);
+    headers.set("X-ReaderPod-Initial-Sync", initialSyncMode);
+    return new Response(rawRespText, {
+      status: djangoResp.status,
+      statusText: djangoResp.statusText,
+      headers,
+    });
   }
 
   const headers = new Headers(djangoResp.headers);

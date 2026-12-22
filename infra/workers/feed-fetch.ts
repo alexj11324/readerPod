@@ -914,8 +914,13 @@ function buildRssHubCachedSuccessResponse(
   });
 }
 
+// Strip characters disallowed by XML 1.0 (https://www.w3.org/TR/xml/#charsets)
+// so strict XML parsers (Python feedparser/expat) never fail with bozo=1.
+const XML_1_0_INVALID_CHARS_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+
 function escapeXmlText(raw: string): string {
   return raw
+    .replace(XML_1_0_INVALID_CHARS_RE, "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -945,9 +950,8 @@ export function serializeCanonicalFeedToRssXml(
       const pubDateRaw = entry.published_at || entry.updated_at || "";
       const parsedPubMs = pubDateRaw ? Date.parse(pubDateRaw) : Number.NaN;
       const pubDateRfc = Number.isFinite(parsedPubMs) ? new Date(parsedPubMs).toUTCString() : "";
-      const summary = entry.summary_text || "";
-      const contentHtml = entry.content_html || "";
-      const descriptionBody = contentHtml || summary;
+      const summary = (entry.summary_text || "").trim();
+      const contentHtml = (entry.content_html || "").trim();
       const parts = [
         "    <item>",
         `      <title>${title}</title>`,
@@ -955,7 +959,7 @@ export function serializeCanonicalFeedToRssXml(
         guid ? `      <guid isPermaLink="false">${guid}</guid>` : "",
         author ? `      <author>${escapeXmlText(author)}</author>` : "",
         pubDateRfc ? `      <pubDate>${escapeXmlText(pubDateRfc)}</pubDate>` : "",
-        descriptionBody ? `      <description>${escapeXmlText(descriptionBody)}</description>` : "",
+        summary ? `      <description>${escapeXmlText(summary)}</description>` : "",
         contentHtml
           ? `      <content:encoded>${escapeXmlText(contentHtml)}</content:encoded>`
           : "",

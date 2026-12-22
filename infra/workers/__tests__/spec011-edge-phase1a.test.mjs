@@ -22,10 +22,18 @@ import {
   serializeCanonicalFeedToRssXml,
 } from "../feed-fetch.ts";
 import { parseCanonicalFeed } from "../feed-parser.ts";
-import {
+import worker, {
   COLD_SUBSCRIBE_RSSHUB_TIMEOUT_MS,
   handleFeedSubscriptionPostWithRssHubAssist,
+  setClerkJwtVerifierForTests,
+  setContainerFetchForTests,
 } from "../index.ts";
+import {
+  isDirectDjangoProxyRoute,
+  OWNER_SESSION_PATH,
+  resetProductAdmissionCacheForTests,
+} from "../product-access.ts";
+import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import {
   RSSHUB_INTERNAL_STOP_PATH,
   RSSHUB_KEEP_WARM_HEADER,
@@ -37,7 +45,9 @@ import {
   RSSHUB_BATCH_CONCURRENCY,
   RSS_POLL_QUEUE_NAME,
   RssIngestionWorkflow,
+  buildContinuationIdempotencyKey,
   buildRssHubRawCacheKey,
+  buildWorkflowInstanceId,
   handleIngestionQueue,
   partitionDueFeeds,
   resolveDueFeedRouteKind,
@@ -717,6 +727,123 @@ describe("Spec 011 Phase 1A — T008 RssIngestionWorkflow Single-Window Batched 
     assert.equal(summaryCap.continuationEnqueued, undefined);
     assert.equal(queuedContinuations.length, 1, "MAX_DUE_FEED_CONTINUATION_DEPTH must halt further continuations");
   });
+
+  it("chains multi-hop continuations (depths 1->2->3->4) with >=32-char shared-prefix cursors without buildWorkflowInstanceId 88-char truncation collisions", async () => {
+    const sharedPrefix = "eyJ0aWVyIjoxLCJuZXh0X3BvbGxfYXQiOiIyMDI2LTEyLTIyVDEyOjAwOjAwWiIsImlkIjoi";
+    const cursors = [
+      `${sharedPrefix}page-001`,
+      `${sharedPrefix}page-002`,
+      `${sharedPrefix}page-003`,
+      `${sharedPrefix}page-004`,
+    ];
+
+    let currentKey = "cron-rss-due-2026-12-22T12:00";
+    let currentCursor = undefined;
+    let currentDepth = 0;
+    const seenKeys = new Set([currentKey]);
+    const seenInstanceIds = new Set([buildWorkflowInstanceId(currentKey)]);
+
+    for (let hop = 0; hop < cursors.length; hop += 1) {
+      const nextCursor = cursors[hop];
+      const queued = [];
+      const env = {
+        CONTENT_BUCKET: createMemoryR2(),
+        WORKER_SHARED_SECRET: "spec011-secret",
+        DJANGO_BACKEND: {
+          async __fetch() {
+            return Response.json({
+              feeds: [],
+              has_more: true,
+              next_cursor: nextCursor,
+            });
+          },
+        },
+        IMPORT_QUEUE: { sendBatch: async () => undefined },
+        RSS_QUEUE: { send: async (msg) => queued.push(msg) },
+        INGESTION_DLQ: { send: async () => assert.fail("unexpected DLQ") },
+      };
+
+      const summary = await new RssIngestionWorkflow({}, env).run(
+        {
+          instanceId: buildWorkflowInstanceId(currentKey),
+          payload: {
+            kind: "poll_due_feeds",
+            triggeredAt: "2026-12-22T12:00:00Z",
+            idempotencyKey: currentKey,
+            ...(currentCursor ? { cursor: currentCursor } : {}),
+            continuationDepth: currentDepth,
+          },
+        },
+        { do: async (_n, _o, fn) => fn() }
+      );
+
+      assert.equal(summary.continuationEnqueued, true);
+      assert.equal(queued.length, 1);
+      const nextMsg = queued[0];
+      const nextInstanceId = buildWorkflowInstanceId(nextMsg.idempotencyKey);
+      assert.equal(
+        seenKeys.has(nextMsg.idempotencyKey),
+        false,
+        `Hop ${hop + 1} idempotencyKey collided: ${nextMsg.idempotencyKey}`
+      );
+      assert.equal(
+        seenInstanceIds.has(nextInstanceId),
+        false,
+        `Hop ${hop + 1} buildWorkflowInstanceId collided at 88-char boundary: ${nextInstanceId}`
+      );
+      assert.ok(nextMsg.idempotencyKey.length <= 80, `Continuation key must stay compact, got ${nextMsg.idempotencyKey.length}`);
+      seenKeys.add(nextMsg.idempotencyKey);
+      seenInstanceIds.add(nextInstanceId);
+
+      // Cross-check direct helper parity
+      assert.equal(
+        await buildContinuationIdempotencyKey(currentKey, currentDepth + 1, nextCursor),
+        nextMsg.idempotencyKey
+      );
+
+      currentKey = nextMsg.idempotencyKey;
+      currentCursor = nextMsg.cursor;
+      currentDepth = nextMsg.continuationDepth;
+    }
+
+    assert.equal(seenInstanceIds.size, 5, "Initial tick + 4 continuation hops must produce 5 distinct instance IDs");
+  });
+
+  it("skips stopRssHubContainer when container transport was never invoked and reports honest DLQ attempts for pre-staging failures", async () => {
+    const harness = createTrackedRssHubHarness(async () => {
+      throw new Error("Container must not be invoked for invalid rsshub:// namespace");
+    });
+    const dlqEntries = [];
+    const env = {
+      CONTENT_BUCKET: createMemoryR2(),
+      RSSHUB_CONTAINER: harness.binding,
+      WORKER_SHARED_SECRET: "spec011-secret",
+      DJANGO_BACKEND: {
+        async __fetch() {
+          return Response.json({
+            feeds: [{ id: "bad-ns-only", canonical_feed_url: "rsshub://api/forbidden", route_kind: "rsshub" }],
+          });
+        },
+      },
+      IMPORT_QUEUE: { sendBatch: async () => undefined },
+      RSS_QUEUE: { send: async () => undefined },
+      INGESTION_DLQ: { send: async (entry) => dlqEntries.push(entry) },
+    };
+
+    const summary = await new RssIngestionWorkflow({}, env).run(
+      {
+        instanceId: "invalid-only-1",
+        payload: { kind: "poll_due_feeds", triggeredAt: "2026-12-22T12:00:00Z", idempotencyKey: "invalid-only-1" },
+      },
+      { do: async (_n, _o, fn) => fn() }
+    );
+
+    assert.equal(summary.feedsDeadLettered, 1);
+    assert.equal(harness.bindingCalls.length, 0, "Never invoke /__internal/stop when container transport was unused");
+    assert.equal(harness.getStopCount(), 0);
+    assert.equal(dlqEntries.length, 1);
+    assert.equal(dlqEntries[0].attempts, 1, "Pre-staging failure DLQ entry must report honest attempts (1, not 4)");
+  });
 });
 
 describe("Spec 011 Phase 1A — T009 Direct Official RSS Preference & Bounded Cold rsshub:// Subscribe Assist", () => {
@@ -1106,5 +1233,304 @@ describe("Spec 011 Phase 1A — T009 Direct Official RSS Preference & Bounded Co
     );
     assert.equal(directResp.status, 201);
     assert.equal(directQueued.length, 0);
+  });
+
+  it("worker.fetch enforces ADR-0307 existing-owner auth on POST /v1/feeds/subscriptions BEFORE any R2 reads/writes or RssHubContainer wakeups", async (t) => {
+    assert.equal(isDirectDjangoProxyRoute("POST", "/v1/feeds/subscriptions"), false);
+    assert.equal(isDirectDjangoProxyRoute("GET", "/v1/feeds/subscriptions"), true);
+    assert.equal(isDirectDjangoProxyRoute("DELETE", "/v1/feeds/subscriptions/sub-1"), true);
+
+    const owner = "fixture.spec011.owner";
+    const held = "fixture.spec011.held";
+    let r2Ops = 0;
+    const baseBucket = createMemoryR2();
+    const trackedBucket = {
+      async get(key) {
+        r2Ops += 1;
+        return baseBucket.get(key);
+      },
+      async put(key, value, options) {
+        r2Ops += 1;
+        return baseBucket.put(key, value, options);
+      },
+      async delete(key) {
+        r2Ops += 1;
+        return baseBucket.delete(key);
+      },
+    };
+    const harness = createTrackedRssHubHarness(async () =>
+      new Response(makeRssXml("Admitted Feed", "https://sspai.com", "/post/admitted"), {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml" },
+      })
+    );
+    const queued = [];
+
+    resetProductAdmissionCacheForTests();
+    setClerkJwtVerifierForTests(async (token) =>
+      token === owner || token === held ? { ok: true, sub: token } : { ok: false, reason: "invalid" }
+    );
+    setContainerFetchForTests(async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === OWNER_SESSION_PATH) {
+        if (request.headers.get("Authorization") === `Bearer ${held}`) {
+          return new Response(null, { status: 401 });
+        }
+        return existingOwnerReceipt(request, `Bearer ${owner}`);
+      }
+      if (path === "/v1/feeds/subscriptions") {
+        return Response.json(
+          {
+            id: "sub-admitted",
+            feed_source_id: "src-admitted",
+            feed_url: "rsshub://sspai/admitted",
+            title: "Admitted Feed",
+            status: "active",
+            last_polled_at: "2026-12-22T12:00:00Z",
+          },
+          { status: 201 }
+        );
+      }
+      return new Response("unexpected", { status: 500 });
+    });
+    t.after(() => {
+      resetProductAdmissionCacheForTests();
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+
+    const env = {
+      INTERNAL_WORKER_SECRET: "spec011-auth-secret",
+      CONTENT_BUCKET: trackedBucket,
+      RSSHUB_CONTAINER: harness.binding,
+      RSS_QUEUE: { send: async (msg) => queued.push(msg) },
+    };
+
+    const sendSub = (token) =>
+      worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/subscriptions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ feed_url: "rsshub://sspai/admitted" }),
+        }),
+        env,
+        { waitUntil() {} }
+      );
+
+    // 1. Unauthenticated caller fails closed with 401 and ZERO R2 / container / queue calls
+    const unauthResp = await sendSub(null);
+    assert.equal(unauthResp.status, 401);
+    assert.equal(r2Ops, 0);
+    assert.equal(harness.bindingCalls.length, 0);
+    assert.equal(queued.length, 0);
+
+    // 2. Held (erased/unenrolled) Clerk account fails closed at checkExistingProductOwner with 401 and ZERO R2 / container / queue calls
+    const heldResp = await sendSub(held);
+    assert.equal(heldResp.status, 401);
+    assert.equal(r2Ops, 0, "Held/erased account must NEVER read/write R2 before admission check");
+    assert.equal(harness.bindingCalls.length, 0, "Held/erased account must NEVER wake RssHubContainer");
+    assert.equal(queued.length, 0);
+
+    // 3. Admitted owner passes gate, runs Edge assist, stages R2, and succeeds with 201
+    const ownerResp = await sendSub(owner);
+    assert.equal(ownerResp.status, 201);
+    assert.equal(ownerResp.headers.get("X-ReaderPod-Initial-Sync"), "staged");
+    assert.equal(harness.containerFetchCalls.length, 1);
+    assert.ok(r2Ops >= 2);
+  });
+
+  it("cancels expired R2 raw body streams, anchors timed-out fetches via ctx.waitUntil, and falls back to RSS_QUEUE pending when R2 staging write fails", async () => {
+    const canonicalUrl = "rsshub://sspai/stream-hygiene";
+    const rawKey = await buildRssHubRawCacheKey(canonicalUrl);
+    const cacheKey = await buildRssHubFeedCacheKey(canonicalUrl);
+
+    // 1. Expired R2 raw XML stream must be cancelled cleanly + timed-out container fetch anchored via ctx.waitUntil
+    let expiredBodyCancelled = false;
+    const expiredStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("<rss/>"));
+      },
+      cancel() {
+        expiredBodyCancelled = true;
+      },
+    });
+    const waitUntilPromises = [];
+    const mockCtx = {
+      waitUntil(promise) {
+        waitUntilPromises.push(Promise.resolve(promise));
+      },
+    };
+    let resolveSlowContainer;
+    const slowHarness = createTrackedRssHubHarness(
+      () =>
+        new Promise((resolve) => {
+          resolveSlowContainer = () => resolve(new Response(makeRssXml("Late", "https://sspai.com"), { status: 200 }));
+        })
+    );
+    const queuedOnTimeout = [];
+    const timeoutResp = await handleFeedSubscriptionPostWithRssHubAssist(
+      new Request("https://api.getreaderpod.app/v1/feeds/subscriptions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feed_url: canonicalUrl }),
+      }),
+      {
+        CONTENT_BUCKET: {
+          async get(key) {
+            if (key === rawKey) {
+              return {
+                key,
+                body: expiredStream,
+                customMetadata: {
+                  // 48h old (> 24h stale TTL)
+                  fetched_at: new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString(),
+                },
+                async text() {
+                  return "<rss/>";
+                },
+              };
+            }
+            return null;
+          },
+          async put() {},
+        },
+        RSSHUB_CONTAINER: slowHarness.binding,
+        RSS_QUEUE: { send: async (msg) => queuedOnTimeout.push(msg) },
+      },
+      mockCtx,
+      {
+        coldFetchTimeoutMs: 30,
+        forwardToDjango: async () =>
+          Response.json(
+            {
+              id: "sub-hygiene",
+              feed_source_id: "src-hygiene",
+              feed_url: canonicalUrl,
+              status: "active",
+              last_polled_at: null,
+            },
+            { status: 201 }
+          ),
+      }
+    );
+
+    assert.equal(expiredBodyCancelled, true, "Expired R2 object body must be cancelled to prevent workerd stream leak");
+    assert.equal(waitUntilPromises.length, 1, "Timed-out cold subscribe fetch must be anchored on ctx.waitUntil");
+    assert.equal(timeoutResp.status, 201);
+    assert.equal((await timeoutResp.json()).initial_sync_status, "pending");
+    assert.equal(queuedOnTimeout.length, 1);
+    assert.equal(queuedOnTimeout[0].kind, "poll_feed");
+    resolveSlowContainer?.();
+    await Promise.all(waitUntilPromises);
+
+    // 2. R2 write failure on SWR JSON cache hit must fall back to pending + RSS_QUEUE (never silently report cache_hit)
+    const parsedDoc = parseCanonicalFeed(
+      makeRssXml("SWR Write Fail", "https://sspai.com", "/post/wf"),
+      "https://sspai.com/"
+    );
+    const queuedOnWriteFail = [];
+    const writeFailResp = await handleFeedSubscriptionPostWithRssHubAssist(
+      new Request("https://api.getreaderpod.app/v1/feeds/subscriptions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ feed_url: canonicalUrl }),
+      }),
+      {
+        CONTENT_BUCKET: {
+          async get(key) {
+            if (key === cacheKey) {
+              return {
+                key,
+                async json() {
+                  return {
+                    cached_at: Date.now(),
+                    resolved_feed_url: canonicalUrl,
+                    site_url: "https://sspai.com/",
+                    upstream_status: 200,
+                    etag: null,
+                    last_modified: null,
+                    document: parsedDoc,
+                  };
+                },
+              };
+            }
+            return null;
+          },
+          async put() {
+            throw new Error("Simulated transient R2 PUT outage");
+          },
+        },
+        RSS_QUEUE: { send: async (msg) => queuedOnWriteFail.push(msg) },
+      },
+      undefined,
+      {
+        forwardToDjango: async () =>
+          Response.json(
+            {
+              id: "sub-wf",
+              feed_source_id: "src-wf",
+              feed_url: canonicalUrl,
+              status: "active",
+              last_polled_at: null,
+            },
+            { status: 201 }
+          ),
+      }
+    );
+
+    assert.equal(writeFailResp.status, 201);
+    assert.equal(writeFailResp.headers.get("X-ReaderPod-Initial-Sync"), "pending");
+    assert.equal((await writeFailResp.json()).initial_sync_status, "pending");
+    assert.equal(queuedOnWriteFail.length, 1);
+    assert.equal(queuedOnWriteFail[0].kind, "poll_feed");
+  });
+
+  it("serializeCanonicalFeedToRssXml strips illegal XML 1.0 control chars and avoids duplicating content_html inside <description>", () => {
+    const doc = {
+      parser_version: "feedsmith_v1",
+      format: "rss",
+      feed_url: "rsshub://sspai/xml-safety",
+      base_url: "https://sspai.com/",
+      site_url: "https://sspai.com/",
+      title: "Bad\u0000Title\u000BWith\u000CControls\u001F\uFFFE",
+      description: "Desc\u0007Text",
+      avatar_url: null,
+      author_name: null,
+      distinct_authors: [],
+      entries: [
+        {
+          guid: "guid-1",
+          url: "https://sspai.com/post/1",
+          title: "Entry\u0000Title",
+          published_at: "2026-12-22T08:00:00.000Z",
+          updated_at: null,
+          authors: ["Author\u0008Name"],
+          primary_author: "Author\u0008Name",
+          summary_text: "Short summary text",
+          content_html: "<p>Unique Full Body Marker XYZ123</p>",
+          content_text: "Unique Full Body Marker XYZ123",
+          has_full_content: true,
+          body_completeness: "full",
+          source_name: "sspai",
+          cover_image_url: null,
+          enclosures: [],
+          podcast: null,
+          categories: [],
+        },
+      ],
+    };
+
+    const xml = serializeCanonicalFeedToRssXml(doc, "rsshub://sspai/xml-safety");
+    assert.equal(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/.test(xml), false);
+    assert.ok(xml.includes("<title>BadTitleWithControls</title>"));
+    assert.ok(xml.includes("<description>Short summary text</description>"));
+    const bodyMarkerOccurrences = xml.split("Unique Full Body Marker XYZ123").length - 1;
+    assert.equal(bodyMarkerOccurrences, 1, "content_html must appear once in <content:encoded>, never duplicated in <description>");
+    const reparsed = parseCanonicalFeed(xml, "https://sspai.com/");
+    assert.ok(reparsed && reparsed.entries.length === 1);
+    assert.equal(reparsed.title, "BadTitleWithControls");
   });
 });

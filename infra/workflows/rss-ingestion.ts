@@ -1,4 +1,5 @@
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import { resolveRssHubTransport } from "../workers/author-rsshub";
 import {
   fetchDjangoWithCapacityFallback,
   getDjangoContainerStub,
@@ -247,6 +248,30 @@ export function buildWorkflowInstanceId(idempotencyKey: string): string {
   return `rss-${normalized || "default"}`;
 }
 
+function fnv1a32Hex(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * Produces a bounded, collision-resistant continuation idempotency key that stays well
+ * within `buildWorkflowInstanceId`'s 88-char limit across arbitrary continuation depths
+ * by stripping any prior `:cont:...` suffix and hashing the full `nextCursor`.
+ */
+export async function buildContinuationIdempotencyKey(
+  baseIdempotencyKey: string,
+  nextDepth: number,
+  nextCursor: string
+): Promise<string> {
+  const rootKey = baseIdempotencyKey.replace(/:cont:\d+:.*$/, "").slice(0, 48);
+  const cursorHash = (await sha256Hex(nextCursor)).slice(0, 16);
+  return `${rootKey}:cont:${nextDepth}:${cursorHash}`;
+}
+
 /**
  * Derives a deterministic idempotency key for a queue message when the
  * producer omitted one.
@@ -267,7 +292,8 @@ export function resolveIdempotencyKey(
         typeof body.continuationDepth === "number" && Number.isFinite(body.continuationDepth)
           ? Math.max(1, Math.floor(body.continuationDepth))
           : 1;
-      return `rss-due-${bucket}-c${depth}-${body.cursor.trim().slice(0, 24)}`;
+      const root = `rss-due-${bucket}`.slice(0, 48);
+      return `${root}:cont:${depth}:${fnv1a32Hex(body.cursor.trim())}`;
     }
     return `rss-due-${bucket}`;
   }
@@ -638,6 +664,8 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
             RSSHUB_KEEP_WARM: true,
           };
           const inFlightByCanonicalUrl = new Map<string, Promise<RssHubBatchStageOutcome>>();
+          const isContainerTransport = resolveRssHubTransport(batchEnv).kind === "container";
+          let usedRssHubContainer = false;
 
           try {
             await runWithBoundedConcurrency(rsshubFeeds, RSSHUB_BATCH_CONCURRENCY, async (feed) => {
@@ -654,6 +682,9 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
 
               let task = inFlightByCanonicalUrl.get(parsedRoute.canonicalUrl);
               if (!task) {
+                if (isContainerTransport) {
+                  usedRssHubContainer = true;
+                }
                 task = (async (): Promise<RssHubBatchStageOutcome> => {
                   try {
                     const rawResult = await fetchRawRssHubRoute(parsedRoute, batchEnv, {
@@ -706,7 +737,9 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               outcomes[feed.id] = await task;
             });
           } finally {
-            await stopRssHubContainer(this.env).catch(() => {});
+            if (usedRssHubContainer) {
+              await stopRssHubContainer(this.env).catch(() => {});
+            }
           }
 
           return outcomes;
@@ -722,11 +755,14 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
     for (const feed of dueFeeds) {
       const feedIdempotencyKey = `${idempotencyKey}:feed:${feed.id}`;
       const isRssHub = rsshubFeedIds.has(feed.id);
+      let failedAttempts = 4;
 
       try {
         if (isRssHub) {
           const staged = stagedRssHubOutcomes[feed.id];
           if (!staged || !staged.ok) {
+            // Failed during pre-staging inside `batch-fetch-rsshub-feeds` before `poll-feed-*` ran.
+            failedAttempts = 1;
             const status = staged?.status ?? 503;
             const message =
               staged?.message ?? `RSSHub route staging failed for ${feed.canonical_feed_url}`;
@@ -822,7 +858,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
               sourceQueue: RSS_POLL_QUEUE_NAME,
               messageId: event.instanceId,
               idempotencyKey: feedIdempotencyKey,
-              attempts: 4,
+              attempts: failedAttempts,
               reason: `workflow_step_failed: ${reason}`,
               failedAt: new Date().toISOString(),
               payload: {
@@ -851,7 +887,11 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
     ) {
       const nextDepth = currentDepth + 1;
       const nextCursor = duePage.nextCursor;
-      const continuationKey = `${idempotencyKey}:cont:${nextDepth}:${nextCursor.slice(0, 24)}`;
+      const continuationKey = await buildContinuationIdempotencyKey(
+        idempotencyKey,
+        nextDepth,
+        nextCursor
+      );
       await step.do(
         "enqueue-due-feeds-continuation",
         {
