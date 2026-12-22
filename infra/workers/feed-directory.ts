@@ -1149,6 +1149,102 @@ function searchLiveSearchIndex(
   return scored.slice(0, limit).map((item) => item.entry);
 }
 
+function isRssHubCandidate(candidate: FeedResolveCandidateDTO): boolean {
+  return candidate.transport === "rsshub" || isRssHubUrl(candidate.feed_url);
+}
+
+/**
+ * Spec 011 FR-002 / T009: Enforces direct official RSS/Atom/JSON preference over `rsshub://`:
+ * 1) Promotes any verified public HTTP(S) `fallback_feed_url` on an `rsshub://` candidate
+ *    into an explicit `direct_rss` candidate ahead of the container route.
+ * 2) For URL resolves (`preferDirectGlobally: true`), stably orders all direct official feeds
+ *    ahead of all `rsshub://` routes.
+ * 3) For keyword / direct-rsshub resolves, whenever both direct official and `rsshub://`
+ *    candidates exist for the same site domain, stably orders the direct official feed(s)
+ *    ahead of the `rsshub://` route(s) for that site.
+ */
+export function preferDirectOfficialCandidates(
+  candidates: readonly FeedResolveCandidateDTO[],
+  options: { preferDirectGlobally?: boolean; maxCandidates?: number } = {}
+): FeedResolveCandidateDTO[] {
+  const expanded: FeedResolveCandidateDTO[] = [];
+  const seenKeys = new Set<string>();
+  const pushUnique = (candidate: FeedResolveCandidateDTO) => {
+    const key = canonicalFeedKey(candidate.feed_url);
+    if (!key || seenKeys.has(key)) return;
+    seenKeys.add(key);
+    expanded.push(candidate);
+  };
+
+  for (const candidate of candidates) {
+    if (
+      isRssHubCandidate(candidate) &&
+      typeof candidate.fallback_feed_url === "string" &&
+      isSafePublicHttpUrl(candidate.fallback_feed_url.trim())
+    ) {
+      const directUrl = candidate.fallback_feed_url.trim();
+      pushUnique({
+        ...candidate,
+        id: `direct-official-${candidate.id}`,
+        feed_url: directUrl,
+        fallback_feed_url: candidate.feed_url,
+        transport: "direct_rss",
+      });
+    }
+    pushUnique(candidate);
+  }
+
+  let ordered: FeedResolveCandidateDTO[];
+  if (options.preferDirectGlobally) {
+    const direct = expanded.filter((c) => !isRssHubCandidate(c));
+    const rsshub = expanded.filter((c) => isRssHubCandidate(c));
+    ordered = [...direct, ...rsshub];
+  } else {
+    // Group direct candidates by normalized site_domain so that before emitting the first
+    // rsshub:// candidate for domain D, any direct official candidate(s) for domain D are
+    // emitted first (preserving global ordering of all unrelated domains).
+    const directByDomain = new Map<string, FeedResolveCandidateDTO[]>();
+    for (const candidate of expanded) {
+      if (isRssHubCandidate(candidate)) continue;
+      const domain = normalizeDomain(candidate.site_domain);
+      if (!domain) continue;
+      const bucket = directByDomain.get(domain);
+      if (bucket) {
+        bucket.push(candidate);
+      } else {
+        directByDomain.set(domain, [candidate]);
+      }
+    }
+
+    ordered = [];
+    const emittedKeys = new Set<string>();
+    const emit = (candidate: FeedResolveCandidateDTO) => {
+      const key = canonicalFeedKey(candidate.feed_url);
+      if (!key || emittedKeys.has(key)) return;
+      emittedKeys.add(key);
+      ordered.push(candidate);
+    };
+
+    for (const candidate of expanded) {
+      if (isRssHubCandidate(candidate)) {
+        const domain = normalizeDomain(candidate.site_domain);
+        const directMatches = domain ? directByDomain.get(domain) : undefined;
+        if (directMatches) {
+          for (const directCandidate of directMatches) {
+            emit(directCandidate);
+          }
+        }
+      }
+      emit(candidate);
+    }
+  }
+
+  if (typeof options.maxCandidates === "number" && options.maxCandidates > 0) {
+    return ordered.slice(0, options.maxCandidates);
+  }
+  return ordered;
+}
+
 /**
  * `POST /v1/feeds/resolve` — Unified auto-classifying feed resolver (`rsshub://` | URL | keyword).
  * Searches the live R2 snapshot (`v2.json`), multi-language open-registry search index
@@ -1254,7 +1350,7 @@ export async function handleFeedResolvePost(
     const payload: FeedResolveResponseDTO = {
       contract_version: FEED_DIRECTORY_CONTRACT_VERSION,
       query_kind: "rsshub",
-      candidates,
+      candidates: preferDirectOfficialCandidates(candidates),
       route_builders: filterRouteBuilders(config.route_builders, langs, parsedRoute.namespace),
     };
     return Response.json(payload, {
@@ -1445,7 +1541,7 @@ export async function handleFeedResolvePost(
     const payload: FeedResolveResponseDTO = {
       contract_version: FEED_DIRECTORY_CONTRACT_VERSION,
       query_kind: "url",
-      candidates,
+      candidates: preferDirectOfficialCandidates(candidates, { preferDirectGlobally: true }),
       route_builders: filterRouteBuilders(config.route_builders, langs, targetDomain),
     };
     return Response.json(payload, {
@@ -1561,7 +1657,9 @@ export async function handleFeedResolvePost(
   const payload: FeedResolveResponseDTO = {
     contract_version: FEED_DIRECTORY_CONTRACT_VERSION,
     query_kind: "keyword",
-    candidates,
+    candidates: preferDirectOfficialCandidates(candidates, {
+      maxCandidates: MAX_KEYWORD_CANDIDATES,
+    }),
     route_builders: matchedBuilders,
   };
 

@@ -1,7 +1,18 @@
-import { getContainer } from "@cloudflare/containers";
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
-import { fetchRawRssHubRoute } from "../workers/feed-fetch";
-import type { RssHubContainerNamespace } from "../workers/rsshub-container";
+import {
+  fetchDjangoWithCapacityFallback,
+  getDjangoContainerStub,
+  selectWorkflowDjangoContainerPool,
+} from "../workers/django-container";
+import {
+  fetchRawRssHubRoute,
+  parseAndWriteRssHubFeedCache,
+  type FeedFetchEnv,
+} from "../workers/feed-fetch";
+import {
+  stopRssHubContainer,
+  type RssHubContainerNamespace,
+} from "../workers/rsshub-container";
 import {
   RSSHUB_RAW_R2_CACHE_PREFIX,
   isRssHubUrl,
@@ -18,6 +29,10 @@ export const BASE_BACKOFF_SECONDS = 15;
 export const MAX_BACKOFF_SECONDS = 3600; // 1 hour cap for queue redelivery
 // Django container cold starts have exceeded the previous 30–45s step budgets in production.
 export const DJANGO_CONTAINER_STEP_TIMEOUT = "2 minutes" as const;
+// Bounded concurrency inside the single warm RssHubContainer batch window (Spec 011 FR-003: 4–6).
+export const RSSHUB_BATCH_CONCURRENCY = 5;
+// Safety cap on bounded `has_more` / `next_cursor` continuation hops per scheduled tick.
+export const MAX_DUE_FEED_CONTINUATION_DEPTH = 10;
 
 export interface IngestionEnv {
   CONTENT_BUCKET: R2Bucket;
@@ -29,6 +44,7 @@ export interface IngestionEnv {
   RSSHUB_CONTAINER?: RssHubContainerNamespace;
   RSSHUB_BASE_URL?: string;
   RSSHUB_KEEP_WARM?: boolean;
+  READERPOD_ENVIRONMENT?: string;
   BACKEND_ORIGIN?: string;
   INTERNAL_WORKER_SECRET?: string;
   WORKER_SHARED_SECRET?: string;
@@ -40,12 +56,44 @@ export async function buildRssHubRawCacheKey(canonicalRssHubUrl: string): Promis
   return `${RSSHUB_RAW_R2_CACHE_PREFIX}${await sha256Hex(canonicalRssHubUrl.toLowerCase())}.xml`;
 }
 
+export async function stageRssHubRawXmlInR2(
+  bucket: R2Bucket | undefined,
+  canonicalRssHubUrl: string,
+  body: string,
+  metadata: {
+    contentType?: string | null;
+    etag?: string | null;
+    lastModified?: string | null;
+    fetchedAt?: string;
+  } = {}
+): Promise<string | null> {
+  if (!bucket) return null;
+  const rawKey = await buildRssHubRawCacheKey(canonicalRssHubUrl);
+  await bucket.put(rawKey, body, {
+    httpMetadata: {
+      contentType: metadata.contentType || "application/xml; charset=utf-8",
+    },
+    customMetadata: {
+      canonical_feed_url: canonicalRssHubUrl,
+      fetched_at: metadata.fetchedAt ?? new Date().toISOString(),
+      ...(metadata.etag ? { etag: metadata.etag } : {}),
+      ...(metadata.lastModified ? { last_modified: metadata.lastModified } : {}),
+    },
+  });
+  return rawKey;
+}
+
+export type FeedRouteKind = "direct" | "rsshub";
+export type FeedEffectiveTier = "pro" | "free";
+
 export interface RssPollQueueMessage {
   kind: "poll_due_feeds" | "poll_feed";
   triggeredAt: string;
   idempotencyKey?: string;
   feedId?: string;
   feedUrl?: string;
+  cursor?: string;
+  continuationDepth?: number;
 }
 
 export interface ImportJobQueueMessage {
@@ -77,13 +125,60 @@ export interface RssIngestionParams {
   idempotencyKey: string;
   feedId?: string;
   feedUrl?: string;
+  cursor?: string;
+  continuationDepth?: number;
 }
 
-interface DueFeedDescriptor {
+export interface DueFeedDescriptor {
   id: string;
   canonical_feed_url: string;
   etag?: string;
   last_modified?: string;
+  route_kind?: FeedRouteKind;
+  effective_tier?: FeedEffectiveTier;
+}
+
+interface DueFeedsPageResult {
+  feeds: DueFeedDescriptor[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+type RssHubBatchStageOutcome =
+  | {
+      ok: true;
+      etag: string | null;
+      lastModified: string | null;
+    }
+  | {
+      ok: false;
+      retryable: boolean;
+      status: number;
+      message: string;
+    };
+
+export function resolveDueFeedRouteKind(
+  feed: Pick<DueFeedDescriptor, "canonical_feed_url" | "route_kind">
+): FeedRouteKind {
+  if (feed.route_kind === "rsshub") return "rsshub";
+  if (isRssHubUrl(feed.canonical_feed_url)) return "rsshub";
+  return "direct";
+}
+
+export function partitionDueFeeds(dueFeeds: readonly DueFeedDescriptor[]): {
+  directFeeds: DueFeedDescriptor[];
+  rsshubFeeds: DueFeedDescriptor[];
+} {
+  const directFeeds: DueFeedDescriptor[] = [];
+  const rsshubFeeds: DueFeedDescriptor[] = [];
+  for (const feed of dueFeeds) {
+    if (resolveDueFeedRouteKind(feed) === "rsshub") {
+      rsshubFeeds.push(feed);
+    } else {
+      directFeeds.push(feed);
+    }
+  }
+  return { directFeeds, rsshubFeeds };
 }
 
 interface PollFeedOutcome {
@@ -106,6 +201,7 @@ export interface RssWorkflowSummary {
   feedsSucceeded: number;
   feedsDeadLettered: number;
   entriesEnqueued: number;
+  continuationEnqueued?: boolean;
 }
 
 class NonRetryableIngestionError extends Error {
@@ -166,6 +262,13 @@ export function resolveIdempotencyKey(
   if (body && typeof body === "object" && body.kind === "poll_due_feeds") {
     // Coalesce scheduled triggers into 15-minute buckets matching the Cron cadence.
     const bucket = body.triggeredAt ? body.triggeredAt.slice(0, 16) : message.id;
+    if (typeof body.cursor === "string" && body.cursor.trim()) {
+      const depth =
+        typeof body.continuationDepth === "number" && Number.isFinite(body.continuationDepth)
+          ? Math.max(1, Math.floor(body.continuationDepth))
+          : 1;
+      return `rss-due-${bucket}-c${depth}-${body.cursor.trim().slice(0, 24)}`;
+    }
     return `rss-due-${bucket}`;
   }
   if (body && typeof body === "object" && body.kind === "poll_feed" && body.feedId) {
@@ -211,10 +314,17 @@ async function fetchBackend(
   };
 
   // Workflows run outside the edge request path but still receive the Worker's bindings.
-  // Use the existing container binding rather than looping back through the public edge endpoint.
+  // Route through the Django container pool with capacity fallback (ADR-0930 Pillar 3)
+  // while preserving the 2-minute workflow step timeout (no 12s interactive GET abort).
   if (env.DJANGO_BACKEND) {
-    const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-    return container.fetch(new Request(`https://django.readerpod.internal${path}`, requestInit));
+    const djangoBinding = env.DJANGO_BACKEND;
+    const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+    return fetchDjangoWithCapacityFallback({
+      primaryInstance,
+      fallbackInstance,
+      makeRequest: () => new Request(`https://django.readerpod.internal${path}`, requestInit),
+      getStub: (name) => getDjangoContainerStub(djangoBinding, name),
+    });
   }
 
   const origin = requireBackendOrigin(env);
@@ -281,6 +391,12 @@ async function processRssPollMessage(
     idempotencyKey,
     feedId: payload.feedId,
     feedUrl: payload.feedUrl,
+    ...(typeof payload.cursor === "string" && payload.cursor.trim()
+      ? { cursor: payload.cursor.trim() }
+      : {}),
+    ...(typeof payload.continuationDepth === "number" && Number.isFinite(payload.continuationDepth)
+      ? { continuationDepth: Math.max(0, Math.floor(payload.continuationDepth)) }
+      : {}),
   };
 
   try {
@@ -405,8 +521,25 @@ export async function handleIngestionQueue(
   }
 }
 
+async function runWithBoundedConcurrency<TItem>(
+  items: readonly TItem[],
+  concurrency: number,
+  worker: (item: TItem) => Promise<void>
+): Promise<void> {
+  const safeConcurrency = Math.max(1, Math.min(concurrency, items.length || 1));
+  let nextIndex = 0;
+  const runners = Array.from({ length: safeConcurrency }, async () => {
+    while (nextIndex < items.length) {
+      const current = items[nextIndex];
+      nextIndex += 1;
+      await worker(current);
+    }
+  });
+  await Promise.all(runners);
+}
+
 /**
- * Cloudflare Workflow for durable RSS/Atom feed ingestion (FR-011 / T028 / T033).
+ * Cloudflare Workflow for durable RSS/Atom feed ingestion (FR-011 / T028 / T033 / Spec 011 T008).
  * Triggered on demand by Cron -> Queue (zero always-on polling bots, zero AWS).
  */
 export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIngestionParams> {
@@ -417,7 +550,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
     const params = event.payload;
     const idempotencyKey = params.idempotencyKey || event.instanceId;
 
-    const dueFeeds = await step.do(
+    const duePage = await step.do(
       "resolve-due-feeds",
       {
         retries: {
@@ -427,17 +560,27 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
         },
         timeout: DJANGO_CONTAINER_STEP_TIMEOUT,
       },
-      async (): Promise<DueFeedDescriptor[]> => {
+      async (): Promise<DueFeedsPageResult> => {
         if (params.kind === "poll_feed" && params.feedId) {
-          return [
-            {
-              id: params.feedId,
-              canonical_feed_url: params.feedUrl || "",
-            },
-          ];
+          const feedUrl = params.feedUrl || "";
+          return {
+            feeds: [
+              {
+                id: params.feedId,
+                canonical_feed_url: feedUrl,
+                route_kind: isRssHubUrl(feedUrl) ? "rsshub" : "direct",
+              },
+            ],
+            hasMore: false,
+            nextCursor: null,
+          };
         }
 
-        const response = await fetchBackend(this.env, "/v1/internal/feeds/due", {
+        const duePath =
+          typeof params.cursor === "string" && params.cursor.trim()
+            ? `/v1/internal/feeds/due?cursor=${encodeURIComponent(params.cursor.trim())}`
+            : "/v1/internal/feeds/due";
+        const response = await fetchBackend(this.env, duePath, {
           method: "GET",
           idempotencyKey: `${idempotencyKey}:due`,
         });
@@ -447,19 +590,154 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
             response.status
           );
         }
-        const data = (await response.json()) as { feeds?: DueFeedDescriptor[] };
-        return Array.isArray(data.feeds) ? data.feeds : [];
+        const data = (await response.json()) as {
+          feeds?: DueFeedDescriptor[];
+          has_more?: boolean;
+          next_cursor?: string | null;
+        };
+        const feeds = Array.isArray(data.feeds) ? data.feeds : [];
+        const nextCursor =
+          typeof data.next_cursor === "string" && data.next_cursor.trim()
+            ? data.next_cursor.trim()
+            : null;
+        return {
+          feeds,
+          hasMore: data.has_more === true && Boolean(nextCursor),
+          nextCursor,
+        };
       }
     );
+
+    const dueFeeds = duePage.feeds;
+    const { rsshubFeeds } = partitionDueFeeds(dueFeeds);
+    const rsshubFeedIds = new Set<string>(rsshubFeeds.map((feed) => feed.id));
+
+    // Spec 011 FR-003: Execute all due `rsshub://` routes inside ONE single warm
+    // `RssHubContainer` window (`RSSHUB_KEEP_WARM: true`, bounded concurrency 4–6),
+    // staging both `feeds/rsshub-raw/v1/<sha256>.xml` (Django bridge) and
+    // `feeds/rsshub-cache/v1/<sha256>.json` (shared SWR preview cache), then
+    // unconditionally stop the container in `finally` to eliminate the 60s idle tail.
+    let stagedRssHubOutcomes: Record<string, RssHubBatchStageOutcome> = {};
+    if (rsshubFeeds.length > 0) {
+      stagedRssHubOutcomes = await step.do(
+        "batch-fetch-rsshub-feeds",
+        {
+          retries: {
+            limit: 2,
+            delay: "10 seconds",
+            backoff: "exponential",
+          },
+          timeout: DJANGO_CONTAINER_STEP_TIMEOUT,
+        },
+        async (): Promise<Record<string, RssHubBatchStageOutcome>> => {
+          const outcomes: Record<string, RssHubBatchStageOutcome> = {};
+          const batchEnv: FeedFetchEnv = {
+            CONTENT_BUCKET: this.env.CONTENT_BUCKET,
+            RSSHUB_CONTAINER: this.env.RSSHUB_CONTAINER,
+            RSSHUB_BASE_URL: this.env.RSSHUB_BASE_URL,
+            RSSHUB_KEEP_WARM: true,
+          };
+          const inFlightByCanonicalUrl = new Map<string, Promise<RssHubBatchStageOutcome>>();
+
+          try {
+            await runWithBoundedConcurrency(rsshubFeeds, RSSHUB_BATCH_CONCURRENCY, async (feed) => {
+              const parsedRoute = parseSafeRssHubUrl(feed.canonical_feed_url);
+              if (!parsedRoute) {
+                outcomes[feed.id] = {
+                  ok: false,
+                  retryable: false,
+                  status: 422,
+                  message: `Invalid rsshub:// due feed URL: ${feed.canonical_feed_url}`,
+                };
+                return;
+              }
+
+              let task = inFlightByCanonicalUrl.get(parsedRoute.canonicalUrl);
+              if (!task) {
+                task = (async (): Promise<RssHubBatchStageOutcome> => {
+                  try {
+                    const rawResult = await fetchRawRssHubRoute(parsedRoute, batchEnv, {
+                      keepWarm: true,
+                    });
+                    if (!rawResult.ok) {
+                      return {
+                        ok: false,
+                        retryable: rawResult.status === 429 || rawResult.status >= 500,
+                        status: rawResult.status,
+                        message: rawResult.message,
+                      };
+                    }
+
+                    // Dual R2 staging:
+                    // 1) Raw XML bridge for Django `poll_feed_source` (`feeds/rsshub-raw/v1/<sha256>.xml`)
+                    // 2) Shared SWR preview cache for Add Source (`feeds/rsshub-cache/v1/<sha256>.json`)
+                    await stageRssHubRawXmlInR2(
+                      this.env.CONTENT_BUCKET,
+                      parsedRoute.canonicalUrl,
+                      rawResult.body,
+                      {
+                        contentType: rawResult.contentType,
+                        etag: rawResult.etag,
+                        lastModified: rawResult.lastModified,
+                      }
+                    );
+                    await parseAndWriteRssHubFeedCache(parsedRoute, rawResult, batchEnv).catch(
+                      () => null
+                    );
+
+                    return {
+                      ok: true,
+                      etag: rawResult.etag,
+                      lastModified: rawResult.lastModified,
+                    };
+                  } catch (err) {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    return {
+                      ok: false,
+                      retryable: true,
+                      status: 503,
+                      message: msg || "RSSHub batch route fetch failed",
+                    };
+                  }
+                })();
+                inFlightByCanonicalUrl.set(parsedRoute.canonicalUrl, task);
+              }
+
+              outcomes[feed.id] = await task;
+            });
+          } finally {
+            await stopRssHubContainer(this.env).catch(() => {});
+          }
+
+          return outcomes;
+        }
+      );
+    }
 
     let feedsSucceeded = 0;
     let feedsDeadLettered = 0;
     let entriesEnqueued = 0;
 
+    // Preserve Django's Pro-before-Free ordering while polling directFeeds and staged rsshubFeeds.
     for (const feed of dueFeeds) {
       const feedIdempotencyKey = `${idempotencyKey}:feed:${feed.id}`;
+      const isRssHub = rsshubFeedIds.has(feed.id);
 
       try {
+        if (isRssHub) {
+          const staged = stagedRssHubOutcomes[feed.id];
+          if (!staged || !staged.ok) {
+            const status = staged?.status ?? 503;
+            const message =
+              staged?.message ?? `RSSHub route staging failed for ${feed.canonical_feed_url}`;
+            if (staged && !staged.retryable) {
+              throw new NonRetryableIngestionError(message, status);
+            }
+            throw new RetryableIngestionError(message, status);
+          }
+        }
+
+        const stagedMeta = isRssHub ? stagedRssHubOutcomes[feed.id] : undefined;
         const outcome = await step.do(
           `poll-feed-${feed.id}`,
           {
@@ -471,65 +749,16 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
             timeout: DJANGO_CONTAINER_STEP_TIMEOUT,
           },
           async (): Promise<PollFeedOutcome> => {
-            if (isRssHubUrl(feed.canonical_feed_url)) {
-              const parsedRoute = parseSafeRssHubUrl(feed.canonical_feed_url);
-              if (!parsedRoute) {
-                throw new NonRetryableIngestionError(
-                  `Invalid rsshub:// due feed URL: ${feed.canonical_feed_url}`,
-                  422
-                );
-              }
-              const rawResult = await fetchRawRssHubRoute(parsedRoute, {
-                CONTENT_BUCKET: this.env.CONTENT_BUCKET,
-                RSSHUB_CONTAINER: this.env.RSSHUB_CONTAINER,
-                RSSHUB_BASE_URL: this.env.RSSHUB_BASE_URL,
-                RSSHUB_KEEP_WARM: this.env.RSSHUB_KEEP_WARM,
-              });
-              if (!rawResult.ok) {
-                if (rawResult.status === 429 || rawResult.status >= 500) {
-                  throw new RetryableIngestionError(rawResult.message, rawResult.status);
-                }
-                throw new NonRetryableIngestionError(rawResult.message, rawResult.status);
-              }
-
-              // Persist raw XML in R2 under the deterministic key so Django `poll_feed_source`
-              // can read it without requiring any schema/internal_api change, while also keeping
-              // the internal poll request payload 100% compatible with existing Django schemas.
-              if (this.env.CONTENT_BUCKET) {
-                const rawKey = await buildRssHubRawCacheKey(parsedRoute.canonicalUrl);
-                await this.env.CONTENT_BUCKET.put(rawKey, rawResult.body, {
-                  httpMetadata: { contentType: rawResult.contentType || "application/xml; charset=utf-8" },
-                  customMetadata: {
-                    canonical_feed_url: parsedRoute.canonicalUrl,
-                    fetched_at: new Date().toISOString(),
-                    ...(rawResult.etag ? { etag: rawResult.etag } : {}),
-                    ...(rawResult.lastModified ? { last_modified: rawResult.lastModified } : {}),
-                  },
-                });
-              }
-
-              return postBackendJson<PollFeedOutcome>(
-                this.env,
-                `/v1/internal/feeds/${encodeURIComponent(feed.id)}/poll`,
-                {
-                  feed_id: feed.id,
-                  canonical_feed_url: feed.canonical_feed_url,
-                  etag: rawResult.etag ?? feed.etag,
-                  last_modified: rawResult.lastModified ?? feed.last_modified,
-                  triggered_at: params.triggeredAt,
-                },
-                feedIdempotencyKey
-              );
-            }
-
             return postBackendJson<PollFeedOutcome>(
               this.env,
               `/v1/internal/feeds/${encodeURIComponent(feed.id)}/poll`,
               {
                 feed_id: feed.id,
                 canonical_feed_url: feed.canonical_feed_url,
-                etag: feed.etag,
-                last_modified: feed.last_modified,
+                etag: (stagedMeta && stagedMeta.ok ? stagedMeta.etag : undefined) ?? feed.etag,
+                last_modified:
+                  (stagedMeta && stagedMeta.ok ? stagedMeta.lastModified : undefined) ??
+                  feed.last_modified,
                 triggered_at: params.triggeredAt,
               },
               feedIdempotencyKey
@@ -565,6 +794,7 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
                 contentType: "json" as const,
               }));
               // Cloudflare Queues sendBatch accepts at most 100 messages per batch.
+              // ZERO background AI / translation / TTS jobs are ever emitted here (ADR-0014).
               for (let offset = 0; offset < messages.length; offset += 100) {
                 await this.env.IMPORT_QUEUE.sendBatch(messages.slice(offset, offset + 100));
               }
@@ -606,12 +836,55 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
       }
     }
 
+    const currentDepth =
+      typeof params.continuationDepth === "number" && Number.isFinite(params.continuationDepth)
+        ? Math.max(0, Math.floor(params.continuationDepth))
+        : 0;
+    let continuationEnqueued = false;
+    if (
+      params.kind === "poll_due_feeds" &&
+      duePage.hasMore &&
+      duePage.nextCursor &&
+      duePage.nextCursor !== params.cursor &&
+      currentDepth < MAX_DUE_FEED_CONTINUATION_DEPTH &&
+      this.env.RSS_QUEUE
+    ) {
+      const nextDepth = currentDepth + 1;
+      const nextCursor = duePage.nextCursor;
+      const continuationKey = `${idempotencyKey}:cont:${nextDepth}:${nextCursor.slice(0, 24)}`;
+      await step.do(
+        "enqueue-due-feeds-continuation",
+        {
+          retries: {
+            limit: 3,
+            delay: "5 seconds",
+            backoff: "exponential",
+          },
+          timeout: "20 seconds",
+        },
+        async (): Promise<void> => {
+          await this.env.RSS_QUEUE.send(
+            {
+              kind: "poll_due_feeds",
+              triggeredAt: params.triggeredAt,
+              idempotencyKey: continuationKey,
+              cursor: nextCursor,
+              continuationDepth: nextDepth,
+            },
+            { contentType: "json" }
+          );
+        }
+      );
+      continuationEnqueued = true;
+    }
+
     return {
       idempotencyKey,
       feedsProcessed: dueFeeds.length,
       feedsSucceeded,
       feedsDeadLettered,
       entriesEnqueued,
+      ...(continuationEnqueued ? { continuationEnqueued: true } : {}),
     };
   }
 }

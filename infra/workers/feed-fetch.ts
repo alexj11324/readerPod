@@ -615,7 +615,7 @@ function buildSuccessResponse(
   });
 }
 
-interface CachedRssHubFeedPayload {
+export interface CachedRssHubFeedPayload {
   cached_at: number;
   resolved_feed_url: string;
   site_url: string | null;
@@ -625,7 +625,7 @@ interface CachedRssHubFeedPayload {
   document: CanonicalFeedDocument;
 }
 
-interface RssHubFeedCacheReadResult {
+export interface RssHubFeedCacheReadResult {
   entry: CachedRssHubFeedPayload;
   freshness: "fresh" | "stale";
 }
@@ -653,7 +653,7 @@ export async function buildRssHubFeedCacheKey(canonicalRssHubUrl: string): Promi
   return `${RSSHUB_FEED_CACHE_PREFIX}${hash}.json`;
 }
 
-async function readRssHubFeedCache(
+export async function readRssHubFeedCache(
   env: FeedFetchEnv | undefined,
   canonicalRssHubUrl: string
 ): Promise<RssHubFeedCacheReadResult | null> {
@@ -684,7 +684,7 @@ async function readRssHubFeedCache(
   return null;
 }
 
-async function writeRssHubFeedCache(
+export async function writeRssHubFeedCache(
   env: FeedFetchEnv | undefined,
   canonicalRssHubUrl: string,
   payload: CachedRssHubFeedPayload
@@ -914,6 +914,132 @@ function buildRssHubCachedSuccessResponse(
   });
 }
 
+function escapeXmlText(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+/**
+ * Serializes a cached `CanonicalFeedDocument` back into standards-compliant RSS 2.0 XML
+ * so cold `POST /v1/feeds/subscriptions` requests that hit `feeds/rsshub-cache/v1/*.json`
+ * can stage `feeds/rsshub-raw/v1/*.xml` for Django without waking `RssHubContainer`.
+ */
+export function serializeCanonicalFeedToRssXml(
+  doc: CanonicalFeedDocument,
+  canonicalFeedUrl: string
+): string {
+  const channelTitle = escapeXmlText((doc.title || canonicalFeedUrl).trim());
+  const channelLink = escapeXmlText((doc.site_url || doc.base_url || "").trim());
+  const channelDesc = escapeXmlText((doc.description || "").trim());
+  const itemsXml = (doc.entries || [])
+    .slice(0, 100)
+    .map((entry) => {
+      const title = escapeXmlText((entry.title || entry.url || "").trim());
+      const link = escapeXmlText((entry.url || "").trim());
+      const guid = escapeXmlText((entry.guid || entry.url || "").trim());
+      const author = entry.primary_author || entry.authors?.[0] || "";
+      const pubDateRaw = entry.published_at || entry.updated_at || "";
+      const parsedPubMs = pubDateRaw ? Date.parse(pubDateRaw) : Number.NaN;
+      const pubDateRfc = Number.isFinite(parsedPubMs) ? new Date(parsedPubMs).toUTCString() : "";
+      const summary = entry.summary_text || "";
+      const contentHtml = entry.content_html || "";
+      const descriptionBody = contentHtml || summary;
+      const parts = [
+        "    <item>",
+        `      <title>${title}</title>`,
+        link ? `      <link>${link}</link>` : "",
+        guid ? `      <guid isPermaLink="false">${guid}</guid>` : "",
+        author ? `      <author>${escapeXmlText(author)}</author>` : "",
+        pubDateRfc ? `      <pubDate>${escapeXmlText(pubDateRfc)}</pubDate>` : "",
+        descriptionBody ? `      <description>${escapeXmlText(descriptionBody)}</description>` : "",
+        contentHtml
+          ? `      <content:encoded>${escapeXmlText(contentHtml)}</content:encoded>`
+          : "",
+        "    </item>",
+      ].filter(Boolean);
+      return parts.join("\n");
+    })
+    .join("\n");
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">',
+    "  <channel>",
+    `    <title>${channelTitle}</title>`,
+    channelLink ? `    <link>${channelLink}</link>` : "",
+    channelDesc ? `    <description>${channelDesc}</description>` : "",
+    itemsXml,
+    "  </channel>",
+    "</rss>",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+export interface RawRssHubFetchPayload {
+  status: number;
+  body: string;
+  contentType: string;
+  etag: string | null;
+  lastModified: string | null;
+}
+
+/**
+ * Parses a raw RSSHub XML/Atom/JSON payload with canonical HTTPS origin resolution and
+ * persists it to the shared R2 SWR preview cache (`feeds/rsshub-cache/v1/<sha256>.json`).
+ * Returns `null` when the payload cannot be parsed as a valid feed document.
+ */
+export async function parseAndWriteRssHubFeedCache(
+  route: ParsedRssHubRoute,
+  rawResult: RawRssHubFetchPayload,
+  env: FeedFetchEnv | undefined
+): Promise<CachedRssHubFeedPayload | null> {
+  // Derive canonical upstream HTTPS site_url BEFORE calling parseCanonicalFeed so
+  // relative & protocol-relative URLs (e.g. //cdnfile.sspai.com/...) resolve to valid HTTPS.
+  const rawHeaderSiteUrl = extractRawFeedSiteUrl(rawResult.body);
+  const initialOrigin = resolveRssHubUpstreamOrigin(route.namespace, rawHeaderSiteUrl);
+  const parseBaseUrl = initialOrigin.siteUrl || "https://example.invalid/";
+
+  const parsedDoc = parseCanonicalFeed(rawResult.body, parseBaseUrl, {
+    contentType: rawResult.contentType,
+    maxEntries: 100,
+  });
+  if (!parsedDoc || (parsedDoc.entries.length === 0 && !parsedDoc.title)) {
+    return null;
+  }
+
+  const finalOrigin = resolveRssHubUpstreamOrigin(
+    route.namespace,
+    parsedDoc.site_url || rawHeaderSiteUrl
+  );
+  const normalizedSiteUrl = finalOrigin.siteUrl;
+  const canonicalDoc: CanonicalFeedDocument = {
+    ...parsedDoc,
+    feed_url: route.canonicalUrl,
+    base_url: normalizedSiteUrl || parsedDoc.base_url,
+    site_url: normalizedSiteUrl,
+  };
+
+  const cachedPayload: CachedRssHubFeedPayload = {
+    cached_at: Date.now(),
+    resolved_feed_url: route.canonicalUrl,
+    site_url: normalizedSiteUrl,
+    upstream_status: rawResult.status,
+    etag: rawResult.etag,
+    last_modified: rawResult.lastModified,
+    document: canonicalDoc,
+  };
+
+  // Persist full parsed document (up to 100 entries) in R2 before returning
+  // so subsequent preview & subscribe requests observe the refreshed cache immediately.
+  await writeRssHubFeedCache(env, route.canonicalUrl, cachedPayload);
+  return cachedPayload;
+}
+
 async function fetchAndCacheRssHubRoute(
   route: ParsedRssHubRoute,
   env: FeedFetchEnv | undefined
@@ -932,17 +1058,8 @@ async function fetchAndCacheRssHubRoute(
       };
     }
 
-    // Derive canonical upstream HTTPS site_url BEFORE calling parseCanonicalFeed so
-    // relative & protocol-relative URLs (e.g. //cdnfile.sspai.com/...) resolve to valid HTTPS.
-    const rawHeaderSiteUrl = extractRawFeedSiteUrl(rawResult.body);
-    const initialOrigin = resolveRssHubUpstreamOrigin(route.namespace, rawHeaderSiteUrl);
-    const parseBaseUrl = initialOrigin.siteUrl || "https://example.invalid/";
-
-    const parsedDoc = parseCanonicalFeed(rawResult.body, parseBaseUrl, {
-      contentType: rawResult.contentType,
-      maxEntries: 100,
-    });
-    if (!parsedDoc || (parsedDoc.entries.length === 0 && !parsedDoc.title)) {
+    const cachedPayload = await parseAndWriteRssHubFeedCache(route, rawResult, env);
+    if (!cachedPayload) {
       return {
         ok: false,
         status: 422,
@@ -952,32 +1069,6 @@ async function fetchAndCacheRssHubRoute(
         retryAfterSeconds: null,
       };
     }
-
-    const finalOrigin = resolveRssHubUpstreamOrigin(
-      route.namespace,
-      parsedDoc.site_url || rawHeaderSiteUrl
-    );
-    const normalizedSiteUrl = finalOrigin.siteUrl;
-    const canonicalDoc: CanonicalFeedDocument = {
-      ...parsedDoc,
-      feed_url: route.canonicalUrl,
-      base_url: normalizedSiteUrl || parsedDoc.base_url,
-      site_url: normalizedSiteUrl,
-    };
-
-    const cachedPayload: CachedRssHubFeedPayload = {
-      cached_at: Date.now(),
-      resolved_feed_url: route.canonicalUrl,
-      site_url: normalizedSiteUrl,
-      upstream_status: rawResult.status,
-      etag: rawResult.etag,
-      last_modified: rawResult.lastModified,
-      document: canonicalDoc,
-    };
-
-    // Persist full parsed document (up to 100 entries) in R2 before clearing single-flight
-    // so subsequent requests observe the refreshed cache immediately.
-    await writeRssHubFeedCache(env, route.canonicalUrl, cachedPayload);
 
     return {
       ok: true,
