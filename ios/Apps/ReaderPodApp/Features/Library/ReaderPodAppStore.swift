@@ -2344,6 +2344,36 @@ public final class ReaderPodAppStore {
     /// Automatically re-extracts an item when opened in Reader if it is still holding a queued placeholder,
     /// an empty/stub block list (e.g. tapped from AuthorDetailView index), or a truncated preview snippet,
     /// and resolves raw-domain authors (like `oliverburkeman.com`) via Cloudflare Edge `/v1/entities/resolve`.
+    /// Maximum publication-date separation allowed for `(domain, title)` deduplication when canonical
+    /// URLs differ (matches `InboxNewsletterDeduplicator`'s 7-day window) so recurring series titles
+    /// published weeks apart (e.g. `"每日科技早报"`, `"Weekly Roundup"`) are never dropped or deleted.
+    public nonisolated static let titleDedupMaxWindowSeconds: TimeInterval = 7 * 24 * 60 * 60
+
+    public nonisolated static func areDatesWithinTitleDedupWindow(
+        lhsPublishedAt: Date?,
+        lhsFallbackDate: Date? = nil,
+        rhsPublishedAt: Date?,
+        rhsFallbackDate: Date? = nil
+    ) -> Bool {
+        guard let lhs = lhsPublishedAt ?? lhsFallbackDate,
+              let rhs = rhsPublishedAt ?? rhsFallbackDate else {
+            return false
+        }
+        return abs(lhs.timeIntervalSince(rhs)) <= titleDedupMaxWindowSeconds
+    }
+
+    /// Returns `true` for Zone C authorized content, private email newsletters, and user-imported
+    /// documents (`fileImport` / `.pdf` / `.epub`) that MUST NEVER be overwritten, downgraded,
+    /// or deleted by public web/RSS ingestion or library deduplication.
+    public nonisolated static func isProtectedPrivateOrAuthorizedItem(_ item: LibraryItemViewModel) -> Bool {
+        Self.isEmailNewsletterItem(item)
+            || item.accessState == .authorizedFull
+            || item.savedVia == .authorizedWeb
+            || item.savedVia == .fileImport
+            || item.sourceType == .pdf
+            || item.sourceType == .epub
+    }
+
     /// Shared normalized `(domain, title)` deduplication key used across `ingestParsedFeed`,
     /// `deduplicateLibraryItems`, and `FeedDetailView` so overlapping feeds never create side-by-side duplicates.
     public nonisolated static func normalizedTitleDedupKey(
@@ -2377,10 +2407,12 @@ public final class ReaderPodAppStore {
     }
 
     @MainActor
-    /// Removes duplicate items that share the same normalized canonical URL or (when non-empty
-    /// and non-numeric) the same normalized title — keeping the richest version (verified full body,
-    /// most blocks, real author over generic host domain, longest duration, newest save) and merging
-    /// reading progress, curated state, flags, notes, and tags cleanly.
+    /// Removes duplicate public web/RSS items that share the same normalized canonical URL or (when within
+    /// the 7-day publication window) the same normalized `(domain, title)` — keeping the richest version
+    /// (verified full body, most blocks, real author over generic host domain, longest duration, newest save)
+    /// and merging reading progress, curated state, flags, notes, and tags cleanly.
+    /// Zone C authorized items, private email newsletters, and imported files (`fileImport`/`.pdf`/`.epub`)
+    /// are strictly preserved intact and NEVER overwritten, downgraded, or deleted.
     public func deduplicateLibraryItems(
         trigger: String = "deduplicate_library_items",
         telemetry: ReliabilityTelemetryEmitter = LiveServicesManager.reliabilityTelemetry
@@ -2409,18 +2441,36 @@ public final class ReaderPodAppStore {
 
         var kept: [LibraryItemViewModel] = []
         var urlIndex: [String: Int] = [:]
-        var titleIndex: [String: Int] = [:]
+        var titleIndices: [String: [Int]] = [:]
         var deletedIDs: [String] = []
         var modifiedWinnerIDs: Set<String> = []
 
         for candidate in items {
+            // Zone C / authorized content, email newsletters, and imported documents are strictly isolated.
+            if Self.isProtectedPrivateOrAuthorizedItem(candidate) {
+                kept.append(candidate)
+                continue
+            }
+
             let urlKey = Self.normalizedCanonicalURLKey(candidate.canonicalURL)
             let titleKey = Self.normalizedTitleDedupKey(
                 title: candidate.title,
                 domain: candidate.sourceDomain,
                 sourceType: candidate.sourceType
             )
-            let existingIdx = (!urlKey.isEmpty ? urlIndex[urlKey] : nil) ?? (titleKey.flatMap { titleIndex[$0] })
+            let urlMatchIdx = !urlKey.isEmpty ? urlIndex[urlKey] : nil
+            let titleMatchIdx: Int? = titleKey.flatMap { key in
+                titleIndices[key]?.first(where: { idx in
+                    let existing = kept[idx]
+                    return Self.areDatesWithinTitleDedupWindow(
+                        lhsPublishedAt: candidate.publishedAt,
+                        lhsFallbackDate: candidate.savedAt,
+                        rhsPublishedAt: existing.publishedAt,
+                        rhsFallbackDate: existing.savedAt
+                    )
+                })
+            }
+            let existingIdx = urlMatchIdx ?? titleMatchIdx
 
             if let idx = existingIdx {
                 let existing = kept[idx]
@@ -2478,19 +2528,21 @@ public final class ReaderPodAppStore {
                 if !urlKey.isEmpty { urlIndex[urlKey] = idx }
                 let mergedURLKey = Self.normalizedCanonicalURLKey(merged.canonicalURL)
                 if !mergedURLKey.isEmpty { urlIndex[mergedURLKey] = idx }
-                if let t = titleKey { titleIndex[t] = idx }
+                if let t = titleKey, !(titleIndices[t]?.contains(idx) ?? false) {
+                    titleIndices[t, default: []].append(idx)
+                }
                 if let mt = Self.normalizedTitleDedupKey(
                     title: merged.title,
                     domain: merged.sourceDomain,
                     sourceType: merged.sourceType
-                ) {
-                    titleIndex[mt] = idx
+                ), !(titleIndices[mt]?.contains(idx) ?? false) {
+                    titleIndices[mt, default: []].append(idx)
                 }
             } else {
                 let newIdx = kept.count
                 kept.append(candidate)
                 if !urlKey.isEmpty { urlIndex[urlKey] = newIdx }
-                if let t = titleKey { titleIndex[t] = newIdx }
+                if let t = titleKey { titleIndices[t, default: []].append(newIdx) }
             }
         }
 
@@ -4403,20 +4455,25 @@ public final class ReaderPodAppStore {
             return 0
         }
         var existingIDByURLKey: [String: String] = [:]
-        var existingIDByTitleKey: [String: String] = [:]
+        var existingIDsByTitleKey: [String: [String]] = [:]
         existingIDByURLKey.reserveCapacity(items.count)
-        existingIDByTitleKey.reserveCapacity(items.count)
+        existingIDsByTitleKey.reserveCapacity(items.count)
         for existing in items {
             let urlKey = Self.normalizedCanonicalURLKey(existing.canonicalURL)
             if !urlKey.isEmpty, existingIDByURLKey[urlKey] == nil {
                 existingIDByURLKey[urlKey] = existing.id
             }
-            if let titleKey = Self.normalizedTitleDedupKey(
-                title: existing.title,
-                domain: existing.sourceDomain,
-                sourceType: existing.sourceType
-            ), existingIDByTitleKey[titleKey] == nil {
-                existingIDByTitleKey[titleKey] = existing.id
+            // Imported documents (PDF/EPUB/fileImport) are never title-matched against public RSS feeds.
+            let isImportedDoc = existing.savedVia == .fileImport
+                || existing.sourceType == .pdf
+                || existing.sourceType == .epub
+            if !isImportedDoc,
+               let titleKey = Self.normalizedTitleDedupKey(
+                   title: existing.title,
+                   domain: existing.sourceDomain,
+                   sourceType: existing.sourceType
+               ) {
+                existingIDsByTitleKey[titleKey, default: []].append(existing.id)
             }
         }
         let existingDedupCandidates: [InboxDedupCandidate] = items.map { existing in
@@ -4433,6 +4490,7 @@ public final class ReaderPodAppStore {
         var insertedCount = 0
         let feedDisplayName = (parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackTitle
         var nextInboxOrder = (items.filter { $0.state == .inbox }.map(\.queueOrder).min() ?? 1000.0) - 100.0
+        let ingestNow = Date()
 
         for entry in parsed.entries {
             guard let entryURL = URL(string: entry.link) else { continue }
@@ -4460,13 +4518,24 @@ public final class ReaderPodAppStore {
                 return nil
             }()
 
-            let matchedExistingID = (!urlKey.isEmpty ? existingIDByURLKey[urlKey] : nil)
-                ?? titleKey.flatMap { existingIDByTitleKey[$0] }
+            let urlMatchedID = !urlKey.isEmpty ? existingIDByURLKey[urlKey] : nil
+            let titleMatchedID: String? = titleKey.flatMap { key in
+                existingIDsByTitleKey[key]?.first(where: { candidateID in
+                    guard let existing = items.first(where: { $0.id == candidateID }) else { return false }
+                    return Self.areDatesWithinTitleDedupWindow(
+                        lhsPublishedAt: entry.publishedAt,
+                        lhsFallbackDate: ingestNow,
+                        rhsPublishedAt: existing.publishedAt,
+                        rhsFallbackDate: existing.savedAt
+                    )
+                })
+            }
+            let matchedExistingID = urlMatchedID ?? titleMatchedID
             if let existingID = matchedExistingID,
                let existingIdx = items.firstIndex(where: { $0.id == existingID }) {
                 let existing = items[existingIdx]
-                // Never overwrite or downgrade an authorized email newsletter with a public RSS entry.
-                if Self.isEmailNewsletterItem(existing) {
+                // Never overwrite, downgrade, or mutate Zone C authorized items, private newsletters, or imported documents.
+                if Self.isProtectedPrivateOrAuthorizedItem(existing) {
                     continue
                 }
                 let incomingBlocks = isVerifiedFull ? entry.contentBlocks(idPrefix: existing.id) : []
@@ -4525,7 +4594,9 @@ public final class ReaderPodAppStore {
                     items[existingIdx] = upgraded
                     persist(upgraded, includeContent: true)
                     if !urlKey.isEmpty { existingIDByURLKey[urlKey] = upgraded.id }
-                    if let titleKey { existingIDByTitleKey[titleKey] = upgraded.id }
+                    if let titleKey, !(existingIDsByTitleKey[titleKey]?.contains(upgraded.id) ?? false) {
+                        existingIDsByTitleKey[titleKey, default: []].append(upgraded.id)
+                    }
                 } else if existing.discoveryCoverURL == nil, let coverURL {
                     var enriched = existing
                     enriched.discoveryCoverURL = coverURL
@@ -4598,14 +4669,14 @@ public final class ReaderPodAppStore {
                 )
             }
             if !urlKey.isEmpty { existingIDByURLKey[urlKey] = newItem.id }
-            if let titleKey { existingIDByTitleKey[titleKey] = newItem.id }
+            if let titleKey { existingIDsByTitleKey[titleKey, default: []].append(newItem.id) }
             nextInboxOrder -= 10.0
             items.insert(newItem, at: 0)
             persist(newItem, includeContent: isVerifiedFull && !blocks.isEmpty)
             insertedCount += 1
         }
 
-        deduplicateLibraryItems()
+        deduplicateLibraryItems(trigger: "feed_ingest")
         transientTimeoutSubscriptionIDs.remove(subscriptionID)
 
         if let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) {
@@ -4714,7 +4785,7 @@ public final class ReaderPodAppStore {
             return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
         }
         normalizePersistedAuthors()
-        deduplicateLibraryItems()
+        deduplicateLibraryItems(trigger: "database_reload")
     }
 
     private func hydrateBlocksFromLocalStore(store: LibraryStore, articleID: String) -> [ContentBlock] {

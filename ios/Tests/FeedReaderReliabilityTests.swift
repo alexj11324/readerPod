@@ -900,7 +900,7 @@ final class FeedReaderReliabilityTests: XCTestCase {
             entries: [
                 RSSFeedEntry(
                     title: articleTitle,
-                    link: "https://www.sspai.com/post/120244?si=share99&ref=rsshub",
+                    link: "https://www.sspai.com/post/120244?utm_campaign=rsshub&ref=rsshub",
                     summary: "完整长文摘要",
                     paragraphs: fullBlocks.map(\.plainText),
                     blocks: fullBlocks,
@@ -991,7 +991,7 @@ final class FeedReaderReliabilityTests: XCTestCase {
             id: "rss-full-a",
             articleID: "art-full-a",
             sourceType: .web,
-            canonicalURL: "https://www.sspai.com/post/99901?si=xyz",
+            canonicalURL: "https://www.sspai.com/post/99901?fbclid=xyz",
             sourceDomain: "sspai.com",
             title: "如何用自动化提升 Mac 日常效率",
             authors: ["少数派编辑部"],
@@ -1140,5 +1140,298 @@ final class FeedReaderReliabilityTests: XCTestCase {
         )
         XCTAssertEqual(filteredPreviews.count, 1)
         XCTAssertEqual(filteredPreviews.first?.title, "全新未收录文章标题测试")
+    }
+
+    func testZoneCAuthorizedContentAndImportedFilesAreNeverOverwrittenDowngradedOrDeletedByDedup() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let sub = FeedSubscriptionItem(
+            feedURL: "https://paywalled.example.com/feed",
+            title: "Paywalled Daily",
+            siteDomain: "paywalled.example.com"
+        )
+        let store = ReaderPodAppStore(database: db, subscriptions: [sub], apiBaseURL: nil)
+        let published = Date(timeIntervalSince1970: 1_766_300_000)
+
+        let authorizedBlocks = [
+            ContentBlock(locatorID: "auth-0", position: 0, blockType: "paragraph", plainText: "Subscriber-only deep dive paragraph 1."),
+            ContentBlock(locatorID: "auth-1", position: 1, blockType: "paragraph", plainText: "Subscriber-only deep dive paragraph 2."),
+        ]
+        let zoneCItem = LibraryItemViewModel(
+            id: "auth-item-1",
+            articleID: "art-auth-1",
+            sourceType: .web,
+            canonicalURL: "https://paywalled.example.com/posts/deep-dive",
+            sourceDomain: "paywalled.example.com",
+            title: "Subscriber Deep Dive on Distributed Systems",
+            authors: ["Alice"],
+            summary: "Authorized copy",
+            state: .queue,
+            queueOrder: 10,
+            isPinned: false,
+            isFavorite: true,
+            tags: ["subscriber"],
+            note: "Private note",
+            accessState: .authorizedFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 6,
+            publishedAt: published,
+            savedAt: published,
+            progressLocatorID: "auth-1",
+            progressRatio: 0.5,
+            blocks: authorizedBlocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .authorizedWeb,
+            bodyCompleteness: .full
+        )
+
+        let importedPDF = LibraryItemViewModel(
+            id: "pdf-item-1",
+            articleID: "art-pdf-1",
+            sourceType: .pdf,
+            canonicalURL: "https://local.getreaderpod.app/art-pdf-1",
+            sourceDomain: "paywalled.example.com",
+            title: "Annual Architecture Report 2026",
+            authors: ["Bob"],
+            summary: "PDF copy",
+            state: .queue,
+            queueOrder: 20,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 15,
+            publishedAt: published,
+            savedAt: published,
+            progressLocatorID: nil,
+            progressRatio: 0.0,
+            blocks: [ContentBlock(locatorID: "pdf-0", position: 0, blockType: "paragraph", plainText: "PDF text.")],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .fileImport,
+            bodyCompleteness: .full
+        )
+
+        store.items = [zoneCItem, importedPDF]
+        for item in store.items {
+            try db.saveLibraryEdition(item.toLocalRecord, blocks: item.blocks, document: nil)
+        }
+
+        // 1. Ingesting a public RSS entry with MORE blocks matching the Zone C URL must NOT overwrite or downgrade it.
+        let richerPublicBlocks = (0..<8).map { idx in
+            RSSFeedBlock(blockType: "paragraph", plainText: String(repeating: "Public RSS text \(idx) ", count: 25))
+        }
+        let rssFeed = ParsedRSSFeed(
+            feedTitle: "Paywalled Daily",
+            siteURL: "https://paywalled.example.com",
+            entries: [
+                RSSFeedEntry(
+                    title: "Subscriber Deep Dive on Distributed Systems",
+                    link: "http://www.paywalled.example.com/posts/deep-dive/?utm_source=rss",
+                    summary: "Public teaser",
+                    paragraphs: richerPublicBlocks.map(\.plainText),
+                    blocks: richerPublicBlocks,
+                    author: "Alice",
+                    publishedAt: published,
+                    bodyCompleteness: .full
+                ),
+            ]
+        )
+        let inserted = store.ingestAlreadyParsedFeed(rssFeed, subscriptionID: sub.id)
+        XCTAssertEqual(inserted, 0)
+
+        let keptZoneC = try XCTUnwrap(store.items.first(where: { $0.id == "auth-item-1" }))
+        XCTAssertEqual(keptZoneC.accessState, .authorizedFull, "Zone C accessState must never be downgraded to .publicFull")
+        XCTAssertEqual(keptZoneC.savedVia, .authorizedWeb)
+        XCTAssertEqual(keptZoneC.blocks, authorizedBlocks, "Zone C blocks must never be overwritten by public RSS")
+
+        // 2. Even if a richer public copy already coexists in store.items, deduplicateLibraryItems()
+        //    must NEVER delete the Zone C item or imported PDF from memory or GRDB.
+        let competingPublic = LibraryItemViewModel(
+            id: "rss-public-copy",
+            articleID: "art-rss-public-copy",
+            sourceType: .web,
+            canonicalURL: "https://paywalled.example.com/posts/deep-dive",
+            sourceDomain: "paywalled.example.com",
+            title: "Subscriber Deep Dive on Distributed Systems",
+            authors: ["Alice"],
+            summary: "Public copy",
+            state: .inbox,
+            queueOrder: 30,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 10,
+            publishedAt: published,
+            savedAt: published,
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: (0..<10).map { ContentBlock(locatorID: "pub-\($0)", position: $0, blockType: "paragraph", plainText: "Public block \($0) with extra text") },
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .full
+        )
+        let competingPDFTitleWeb = LibraryItemViewModel(
+            id: "rss-pdf-title-clash",
+            articleID: "art-rss-pdf-title-clash",
+            sourceType: .web,
+            canonicalURL: "https://paywalled.example.com/posts/annual-report",
+            sourceDomain: "paywalled.example.com",
+            title: "Annual Architecture Report 2026",
+            authors: ["Bob"],
+            summary: "Web summary",
+            state: .inbox,
+            queueOrder: 40,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 12,
+            publishedAt: published,
+            savedAt: published,
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: (0..<10).map { ContentBlock(locatorID: "web-\($0)", position: $0, blockType: "paragraph", plainText: "Web report block \($0)") },
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .full
+        )
+        store.items.append(contentsOf: [competingPublic, competingPDFTitleWeb])
+        try db.saveLibraryEdition(competingPublic.toLocalRecord, blocks: competingPublic.blocks, document: nil)
+        try db.saveLibraryEdition(competingPDFTitleWeb.toLocalRecord, blocks: competingPDFTitleWeb.blocks, document: nil)
+
+        store.deduplicateLibraryItems()
+
+        XCTAssertNotNil(store.items.first(where: { $0.id == "auth-item-1" && $0.accessState == .authorizedFull }))
+        XCTAssertNotNil(store.items.first(where: { $0.id == "pdf-item-1" && $0.sourceType == .pdf }))
+        let persistedIDs = Set(try LibraryStore(database: db).fetchItems(sort: .manual).map(\.id))
+        XCTAssertTrue(persistedIDs.contains("auth-item-1"), "Zone C authorized item must remain persisted in GRDB")
+        XCTAssertTrue(persistedIDs.contains("pdf-item-1"), "Imported PDF must remain persisted in GRDB")
+    }
+
+    func testRecurringSeriesTitlesAcrossWeeksAreNeverDroppedWhileSameWeekMirrorsStillDeduplicate() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let sub = FeedSubscriptionItem(
+            feedURL: "https://sspai.com/feed",
+            title: "少数派",
+            siteDomain: "sspai.com"
+        )
+        let store = ReaderPodAppStore(database: db, subscriptions: [sub], apiBaseURL: nil)
+
+        let week1 = Date(timeIntervalSince1970: 1_765_000_000)
+        let week3 = week1.addingTimeInterval(14 * 24 * 60 * 60)
+
+        // 1. Recurring CJK ("每日科技早报") & English ("Weekly Roundup") posts 14 days apart at distinct URLs.
+        let recurringFeed = ParsedRSSFeed(
+            feedTitle: "少数派",
+            siteURL: "https://sspai.com",
+            entries: [
+                RSSFeedEntry(
+                    title: "每日科技早报",
+                    link: "https://sspai.com/post/week1",
+                    summary: "Week 1 digest",
+                    paragraphs: [],
+                    author: "少数派",
+                    publishedAt: week1,
+                    bodyCompleteness: .summaryOnly
+                ),
+                RSSFeedEntry(
+                    title: "每日科技早报",
+                    link: "https://sspai.com/post/week3",
+                    summary: "Week 3 digest",
+                    paragraphs: [],
+                    author: "少数派",
+                    publishedAt: week3,
+                    bodyCompleteness: .summaryOnly
+                ),
+                RSSFeedEntry(
+                    title: "Weekly Roundup",
+                    link: "https://sspai.com/post/en-week1",
+                    summary: "EN week 1",
+                    paragraphs: [],
+                    author: "Editorial",
+                    publishedAt: week1,
+                    bodyCompleteness: .summaryOnly
+                ),
+                RSSFeedEntry(
+                    title: "Weekly Roundup",
+                    link: "https://sspai.com/post/en-week3",
+                    summary: "EN week 3",
+                    paragraphs: [],
+                    author: "Editorial",
+                    publishedAt: week3,
+                    bodyCompleteness: .summaryOnly
+                ),
+            ]
+        )
+        let inserted = store.ingestAlreadyParsedFeed(recurringFeed, subscriptionID: sub.id)
+        XCTAssertEqual(inserted, 4, "Distinct recurring posts published 14 days apart must all be kept")
+        XCTAssertEqual(store.items.count, 4)
+
+        // Running deduplicateLibraryItems() must also preserve all 4 recurring items.
+        store.deduplicateLibraryItems()
+        XCTAssertEqual(store.items.count, 4)
+
+        // 2. A same-day mirror of Week 3 at a different path with a full body MUST still merge into Week 3 without touching Week 1.
+        let fullBlocks = (0..<5).map { idx in
+            RSSFeedBlock(blockType: "paragraph", plainText: String(repeating: "Week 3 full block \(idx) ", count: 25))
+        }
+        let mirrorFeed = ParsedRSSFeed(
+            feedTitle: "少数派",
+            siteURL: "https://sspai.com",
+            entries: [
+                RSSFeedEntry(
+                    title: "每日科技早报",
+                    link: "https://sspai.com/matrix/post/week3",
+                    summary: "Week 3 full digest",
+                    paragraphs: fullBlocks.map(\.plainText),
+                    blocks: fullBlocks,
+                    author: "少数派",
+                    publishedAt: week3,
+                    bodyCompleteness: .full
+                ),
+            ]
+        )
+        let mirrorInserted = store.ingestAlreadyParsedFeed(mirrorFeed, subscriptionID: sub.id)
+        XCTAssertEqual(mirrorInserted, 0, "Same-day mirror should upgrade Week 3 in place")
+        XCTAssertEqual(store.items.count, 4)
+        let week1Item = try XCTUnwrap(store.items.first(where: { $0.canonicalURL == "https://sspai.com/post/week1" }))
+        let week3Item = try XCTUnwrap(store.items.first(where: { $0.canonicalURL == "https://sspai.com/post/week3" }))
+        XCTAssertEqual(week1Item.bodyCompleteness, .summaryOnly, "Week 1 must remain untouched")
+        XCTAssertEqual(week3Item.bodyCompleteness, .full, "Week 3 must be upgraded to full in place")
+
+        // 3. FeedURLMatcher.deduplicatedMatchingItems keeps recurring items weeks apart.
+        XCTAssertEqual(FeedURLMatcher.deduplicatedMatchingItems(store.items).count, 4)
+
+        // 4. FeedURLMatcher.deduplicatedPreviewEntries must NOT hide short titles or recurring titles weeks apart with distinct URLs.
+        let shortAndRecurringPreviews = [
+            RSSFeedEntry(title: "派早报", link: "https://sspai.com/post/short-1", summary: "A", paragraphs: [], author: "少数派", publishedAt: week1),
+            RSSFeedEntry(title: "派早报", link: "https://sspai.com/post/short-2", summary: "B", paragraphs: [], author: "少数派", publishedAt: week1),
+            RSSFeedEntry(title: "每日科技早报", link: "https://sspai.com/post/week6", summary: "Week 6", paragraphs: [], author: "少数派", publishedAt: week3.addingTimeInterval(21 * 24 * 60 * 60)),
+            // Same-week mirror of week 3 SHOULD still be suppressed:
+            RSSFeedEntry(title: "每日科技早报", link: "https://sspai.com/mirror/week3", summary: "Dup", paragraphs: [], author: "少数派", publishedAt: week3),
+        ]
+        let visiblePreviews = FeedURLMatcher.deduplicatedPreviewEntries(
+            shortAndRecurringPreviews,
+            excluding: store.items,
+            targetDomain: "sspai.com"
+        )
+        XCTAssertEqual(
+            Set(visiblePreviews.map(\.link)),
+            Set(["https://sspai.com/post/short-1", "https://sspai.com/post/short-2", "https://sspai.com/post/week6"])
+        )
     }
 }

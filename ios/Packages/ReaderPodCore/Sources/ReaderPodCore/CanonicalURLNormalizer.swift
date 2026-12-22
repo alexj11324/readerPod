@@ -4,7 +4,8 @@ import Foundation
 /// shared across RSS/RSSHub ingestion, library deduplication, cloud sync merge, Discover matching,
 /// and audio/reader article identity.
 public enum CanonicalURLNormalizer: Sendable {
-    public static let trackingQueryParams: Set<String> = [
+    /// Universally non-semantic tracking query parameters safe to strip on any host.
+    public static let globalTrackingQueryParams: Set<String> = [
         "fbclid",
         "gclid",
         "dclid",
@@ -16,27 +17,62 @@ public enum CanonicalURLNormalizer: Sendable {
         "ref_src",
         "ref_url",
         "spm",
-        "si",
-        "s",
-        "t",
         "mc_cid",
         "mc_eid",
-        "from",
-        "isappinstalled",
-        "feature",
         "share_id",
     ]
 
-    public static func isTrackingQueryParam(_ name: String) -> Bool {
+    /// Ambiguous short/generic parameters that are only tracking parameters on specific known hosts
+    /// (e.g. `?t=12345` is a forum topic ID on phpBB and `?s=swift` is a WordPress search query,
+    /// so these MUST NOT be stripped globally).
+    private static let hostScopedTrackingQueryParams: [(hostSuffix: String, params: Set<String>)] = [
+        ("x.com", ["s", "t"]),
+        ("twitter.com", ["s", "t"]),
+        ("youtube.com", ["t", "feature", "si", "pp"]),
+        ("youtu.be", ["t", "feature", "si", "pp"]),
+        ("spotify.com", ["si"]),
+        ("mp.weixin.qq.com", ["from", "isappinstalled"]),
+        ("weixin.qq.com", ["from", "isappinstalled"]),
+    ]
+
+    public static func isTrackingQueryParam(_ name: String, host: String? = nil) -> Bool {
         let lower = name.lowercased()
-        return lower.hasPrefix("utm_") || trackingQueryParams.contains(lower)
+        if lower.hasPrefix("utm_") || globalTrackingQueryParams.contains(lower) {
+            return true
+        }
+        guard let normalizedHost = normalizedHostForParamScope(host) else {
+            return false
+        }
+        for entry in hostScopedTrackingQueryParams {
+            if normalizedHost == entry.hostSuffix || normalizedHost.hasSuffix(".\(entry.hostSuffix)") {
+                if entry.params.contains(lower) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func normalizedHostForParamScope(_ rawHost: String?) -> String? {
+        guard var host = rawHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        if host.hasPrefix("www.") {
+            let stripped = String(host.dropFirst(4))
+            if stripped.contains(".") {
+                host = stripped
+            }
+        }
+        return host
     }
 
     /// Produces a deterministic, idempotent deduplication key for any article URL:
-    /// - Scheme-agnostic for `http://` and `https://` (`host + path + sorted non-tracking query`)
+    /// - Scheme-agnostic for `http://` and `https://` (`host + percentEncodedPath + sorted non-tracking query`)
     /// - Preserves custom non-HTTP(S) schemes (e.g. `readerpod-mail://`, `rsshub://`, `file://`)
+    /// - Preserves percent-encoding in paths (e.g. `%2F` and `%3F` never collide with `/` or `?`)
     /// - Strips `www.` host prefix and default ports (`:80`, `:443`)
-    /// - Strips trailing slashes, fragments, and tracking query parameters
+    /// - Strips trailing slashes, fragments, and universal / host-scoped tracking query parameters
     /// - Deterministically sorts remaining query parameters
     public static func normalizedKey(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -82,9 +118,10 @@ public enum CanonicalURLNormalizer: Sendable {
 
         components.fragment = nil
 
+        let hostForParams = components.host
         if let queryItems = components.queryItems {
             let kept = queryItems
-                .filter { !isTrackingQueryParam($0.name) }
+                .filter { !isTrackingQueryParam($0.name, host: hostForParams) }
                 .sorted { lhs, rhs in
                     let ln = lhs.name.lowercased()
                     let rn = rhs.name.lowercased()
@@ -94,17 +131,20 @@ public enum CanonicalURLNormalizer: Sendable {
             components.queryItems = kept.isEmpty ? nil : kept
         }
 
-        while components.path.hasSuffix("/") {
-            components.path.removeLast()
+        var encodedPath = components.percentEncodedPath
+        while encodedPath.hasSuffix("/") {
+            encodedPath.removeLast()
         }
+        components.percentEncodedPath = encodedPath
 
         if isHTTPFamily, let host = components.host, !host.isEmpty {
-            var key = host
+            let formattedHost = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
+            var key = formattedHost
             if let port = components.port {
                 key += ":\(port)"
             }
-            if !components.path.isEmpty {
-                key += components.path.hasPrefix("/") ? components.path : "/\(components.path)"
+            if !encodedPath.isEmpty {
+                key += encodedPath.hasPrefix("/") ? encodedPath : "/\(encodedPath)"
             }
             if let percentEncodedQuery = components.percentEncodedQuery, !percentEncodedQuery.isEmpty {
                 key += "?\(percentEncodedQuery)"
@@ -120,22 +160,25 @@ public enum CanonicalURLNormalizer: Sendable {
         return result
     }
 
-    /// Canonicalizes a fetchable URL string while keeping its `http`/`https` scheme intact
-    /// and stripping tracking parameters, fragments, and redundant trailing slashes.
+    /// Canonicalizes a fetchable URL string while keeping its `http`/`https` scheme and percent-encoded
+    /// path intact, stripping only universal / host-scoped tracking parameters, fragments, and trailing slashes.
     public static func canonicalizedFetchURLString(_ url: URL) -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.absoluteString
         }
         components.scheme = components.scheme?.lowercased()
         components.host = components.host?.lowercased()
-        while components.path.count > 1 && components.path.hasSuffix("/") {
-            components.path.removeLast()
+        var encodedPath = components.percentEncodedPath
+        while encodedPath.count > 1 && encodedPath.hasSuffix("/") {
+            encodedPath.removeLast()
         }
-        if components.path == "/" {
-            components.path = ""
+        if encodedPath == "/" {
+            encodedPath = ""
         }
+        components.percentEncodedPath = encodedPath
+        let hostForParams = components.host
         if let queryItems = components.queryItems {
-            let filtered = queryItems.filter { !isTrackingQueryParam($0.name) }
+            let filtered = queryItems.filter { !isTrackingQueryParam($0.name, host: hostForParams) }
             components.queryItems = filtered.isEmpty ? nil : filtered
         }
         components.fragment = nil
