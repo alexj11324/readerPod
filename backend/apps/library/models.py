@@ -90,6 +90,9 @@ class LibraryItem(models.Model):
         SHARE_EXTENSION = "share_extension", "Share Extension"
         AUTHORIZED_WEB = "authorized_web", "Authorized Web Capture"
         RSS = "rss", "RSS Subscription"
+        FILE_IMPORT = "file_import", "File Import"
+        BROWSER_EXTENSION = "browser_extension", "Browser Extension"
+        NEWSLETTER_FORWARDING = "newsletter_forwarding", "Newsletter Forwarding"
 
     class ImportStatus(models.TextChoices):
         QUEUED = "queued", "Queued"

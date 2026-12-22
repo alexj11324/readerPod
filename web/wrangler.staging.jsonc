@@ -1,0 +1,31 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration/schema.json",
+  "name": "readerpod-web-staging",
+  "main": "./worker.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": [
+      "/v1/*",
+      "/oauth/*"
+    ]
+  },
+  "services": [
+    {
+      "binding": "API_GATEWAY",
+      "service": "readerpod-staging"
+    }
+  ],
+  "vars": {
+    "PUBLIC_APP_ORIGIN": "https://readerpod-web-staging.orvilo-preview.workers.dev"
+  },
+  "observability": {
+    "enabled": false
+  },
+  "account_id": "d8f6630c7869111a5139bc5ed4d24ace",
+  "workers_dev": true,
+  "preview_urls": false,
+  "routes": []
+}
