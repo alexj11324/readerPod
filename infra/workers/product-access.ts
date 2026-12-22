@@ -127,6 +127,8 @@ export function shouldForwardVerifiedSubjectToDjango(path: string): boolean {
 
 const LIBRARY_REEXTRACT_ROUTE_RE =
   /^\/v1\/library\/items\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/reextract$/i;
+const FEED_SUBSCRIPTION_REFRESH_ROUTE_RE =
+  /^\/v1\/feeds\/subscriptions\/[^/]+\/refresh$/i;
 
 /**
  * Returns true ONLY for signed product routes that forward directly to Django without
@@ -142,6 +144,7 @@ export function isDirectDjangoProxyRoute(method: string, path: string): boolean 
   }
   if (normalized === "/v1/library/imports" && upper === "POST") return false;
   if (normalized === "/v1/feeds/subscriptions" && upper === "POST") return false;
+  if (upper === "POST" && FEED_SUBSCRIPTION_REFRESH_ROUTE_RE.test(normalized)) return false;
   if (upper === "POST" && LIBRARY_REEXTRACT_ROUTE_RE.test(normalized)) return false;
   if (
     normalized === "/v1/quota/me" ||

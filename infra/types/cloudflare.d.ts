@@ -152,6 +152,7 @@ interface SqlStorage {
 
 interface DurableObjectStorage {
   readonly sql: SqlStorage;
+  transactionSync?<T>(closure: () => T): T;
   get<T = unknown>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<boolean>;
