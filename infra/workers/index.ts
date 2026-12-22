@@ -4214,7 +4214,8 @@ export async function handleLiveBlockTranslationStream(
             cache_misses: cacheMisses,
           })
         );
-        finalizeStreamQuota(true, cacheMisses === 0 ? 0 : undefined);
+        const newlyTranslated = Math.max(0, verified.size - cacheHits);
+        finalizeStreamQuota(newlyTranslated > 0, newlyTranslated > 0 ? undefined : 0);
         safeClose();
       } catch (err) {
         upstreamAbort.abort(err);
@@ -4543,7 +4544,8 @@ export async function handleLiveBlockTranslation(
 
       const totalMs = Math.max(0, Date.now() - startedAt);
       const isFullHit = !bypassSharedCache && cacheMisses === 0 && cacheHits > 0;
-      await finalizeQuota(true, cacheMisses === 0 ? 0 : undefined);
+      const newlyTranslated = Math.max(0, verified.size - cacheHits);
+      await finalizeQuota(newlyTranslated > 0, newlyTranslated > 0 ? undefined : 0);
       return Response.json(
         {
           target_lang: targetLang,
@@ -7325,19 +7327,38 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         forceRefresh: forceQuotaRefresh,
       });
       const statusPath = paidTier === null ? EXISTING_TRIAL_STATUS_PATH : "/status";
-      const statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
-      });
-      if (!statusResp.ok) {
+      let statusResp: Response;
+      try {
+        statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
+        });
+      } catch {
         if (paidTier === null) return quotaMembershipUnavailable(env);
         return Response.json(
           { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
           { status: 503, headers: { "Cache-Control": "no-store" } }
         );
       }
-      const snap = (await statusResp.json()) as QuotaStatusResponse;
+      if (!statusResp.ok) {
+        await statusResp.body?.cancel().catch(() => undefined);
+        if (paidTier === null) return quotaMembershipUnavailable(env);
+        return Response.json(
+          { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      let snap: QuotaStatusResponse;
+      try {
+        snap = (await statusResp.json()) as QuotaStatusResponse;
+      } catch {
+        if (paidTier === null) return quotaMembershipUnavailable(env);
+        return Response.json(
+          { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
       if (paidTier === null && !snap.trialActive) return quotaMembershipUnavailable(env);
       const fallbackPolicy = DEFAULT_TIER_QUOTA_POLICIES[snap.effectiveTier] ?? DEFAULT_TIER_QUOTA_POLICIES.free;
       const allowStandardTts = snap.allowStandardTts ?? fallbackPolicy.allowStandardTts;

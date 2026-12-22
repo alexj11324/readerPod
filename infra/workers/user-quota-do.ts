@@ -1666,8 +1666,14 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
     this.sqliteStore = new SqliteQuotaLedgerStore(ctx.storage.sql);
     this.core = new UserQuotaLedgerCore(this.sqliteStore, resolveQuotaPoliciesFromEnv(env));
     ctx.blockConcurrencyWhile(async () => {
-      this.sqliteStore.initSchema();
+      this.runAtomic(() => this.sqliteStore.initSchema());
     });
+  }
+
+  private runAtomic<T>(fn: () => T): T {
+    return typeof this.ctx.storage.transactionSync === "function"
+      ? this.ctx.storage.transactionSync(fn)
+      : fn();
   }
 
   private jsonResponse(body: unknown, status = 200): Response {
@@ -1689,15 +1695,17 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
       if (url.pathname === "/reserve" || url.pathname === EXISTING_TRIAL_RESERVE_PATH) {
         const body = (await request.json()) as QuotaReservationRequest;
         if (url.pathname === "/reserve" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
-        const result = this.core.reserve({
-          ...body,
-          paidTier: url.pathname === EXISTING_TRIAL_RESERVE_PATH ? null : body.paidTier,
-        });
+        const result = this.runAtomic(() =>
+          this.core.reserve({
+            ...body,
+            paidTier: url.pathname === EXISTING_TRIAL_RESERVE_PATH ? null : body.paidTier,
+          })
+        );
         return this.jsonResponse(result, 200);
       }
       if (url.pathname === "/reconcile") {
         const body = (await request.json()) as QuotaReconcileRequest;
-        const updated = this.core.reconcile(body);
+        const updated = this.runAtomic(() => this.core.reconcile(body));
         return this.jsonResponse({ updated }, 200);
       }
       if (url.pathname === "/status" || url.pathname === EXISTING_TRIAL_STATUS_PATH) {
@@ -1707,10 +1715,12 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           nowMs?: number;
         };
         if (url.pathname === "/status" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
-        const status = this.core.status({
-          ...body,
-          paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
-        });
+        const status = this.runAtomic(() =>
+          this.core.status({
+            ...body,
+            paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
+          })
+        );
         return this.jsonResponse(status, 200);
       }
       const v2Cache = url.pathname.startsWith("/tier-cache-v2/");
@@ -1789,11 +1799,7 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           nowMs = Math.floor(rawNowMs);
         }
 
-        const runAtomic = <T>(fn: () => T): T =>
-          typeof this.ctx.storage.transactionSync === "function"
-            ? this.ctx.storage.transactionSync(fn)
-            : fn();
-        const result = runAtomic(() =>
+        const result = this.runAtomic(() =>
           this.sqliteStore.acquireSourceRefreshCooldown({
             feedSourceId,
             userId,
@@ -1843,11 +1849,7 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           );
         }
         const lastTriggeredAtMs = Math.floor(rawLastTriggeredAtMs);
-        const runAtomic = <T>(fn: () => T): T =>
-          typeof this.ctx.storage.transactionSync === "function"
-            ? this.ctx.storage.transactionSync(fn)
-            : fn();
-        const released = runAtomic(() =>
+        const released = this.runAtomic(() =>
           this.sqliteStore.releaseSourceRefreshCooldown({
             feedSourceId,
             userId,
@@ -2209,27 +2211,14 @@ export async function enforceEdgeUserQuota(params: {
     nowMs: params.nowMs,
   });
 
-  const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";
-  const resp = await stub.fetch(`https://quota-do.internal${reservePath}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      skuId: params.skuId,
-      capability: params.capability,
-      estimatedUnits: params.estimatedUnits,
-      estimatedOutputUnits: params.estimatedOutputUnits,
-      cacheHit: Boolean(params.cacheHit),
-      articleKey: params.articleKey,
-      estimatedAudioDurationMs: params.estimatedAudioDurationMs,
-      skipCapabilityQuota: params.skipCapabilityQuota,
-      paidTier,
-      isAuthenticated: Boolean(params.userId),
-      nowMs: params.nowMs,
-    } satisfies QuotaReservationRequest),
-  });
-
-  if (!resp.ok) {
-    if (paidTier === null) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
+  const quotaLedgerUnavailable = (): EdgeQuotaGateBlocked => {
+    if (paidTier === null) {
+      return {
+        allowed: false,
+        ...(degradedReason ? { degradedReason } : {}),
+        response: quotaMembershipUnavailable(params.env),
+      };
+    }
     const headers: Record<string, string> = { "Cache-Control": "no-store" };
     if (degradedReason) {
       headers[QUOTA_DEGRADED_HEADER] = degradedReason;
@@ -2245,9 +2234,43 @@ export async function enforceEdgeUserQuota(params: {
         { status: 503, headers }
       ),
     };
+  };
+
+  const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";
+  let resp: Response;
+  try {
+    resp = await stub.fetch(`https://quota-do.internal${reservePath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        skuId: params.skuId,
+        capability: params.capability,
+        estimatedUnits: params.estimatedUnits,
+        estimatedOutputUnits: params.estimatedOutputUnits,
+        cacheHit: Boolean(params.cacheHit),
+        articleKey: params.articleKey,
+        estimatedAudioDurationMs: params.estimatedAudioDurationMs,
+        skipCapabilityQuota: params.skipCapabilityQuota,
+        paidTier,
+        isAuthenticated: Boolean(params.userId),
+        nowMs: params.nowMs,
+      } satisfies QuotaReservationRequest),
+    });
+  } catch {
+    return quotaLedgerUnavailable();
   }
 
-  const result = (await resp.json()) as QuotaReservationResult;
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => undefined);
+    return quotaLedgerUnavailable();
+  }
+
+  let result: QuotaReservationResult;
+  try {
+    result = (await resp.json()) as QuotaReservationResult;
+  } catch {
+    return quotaLedgerUnavailable();
+  }
   if (!result.allowed) {
     return {
       allowed: false,
@@ -2303,7 +2326,7 @@ export async function reconcileEdgeUserQuota(
 ): Promise<void> {
   if (!handle.stub || !handle.reservationId) return;
   try {
-    await handle.stub.fetch("https://quota-do.internal/reconcile", {
+    const resp = await handle.stub.fetch("https://quota-do.internal/reconcile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2315,6 +2338,7 @@ export async function reconcileEdgeUserQuota(
         nowMs: params.nowMs,
       } satisfies QuotaReconcileRequest),
     });
+    await resp.body?.cancel().catch(() => undefined);
   } catch {
     // Stale reservation auto-reclaims after 5 minutes if reconcile fails.
   }
