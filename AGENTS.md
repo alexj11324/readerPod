@@ -25,6 +25,8 @@ Only the [owner’s paywall list](docs/adr/ADR-0301-runtime-policy-and-durable-a
 
 The coordinator delegates each change, including docs and infra, to a dedicated worker. Use one isolated worktree, one branch from fresh `origin/main` and one PR per task. Preserve unrelated work. Remove the worktree after merge.
 
+**Owner-reported defects execute directly.** When the owner reports a bug, performance issue, or visual/UX defect, diagnose the root cause and launch the full fix immediately (isolated worktree, whole-family audit, tests, blind review, PR) without asking permission to proceed — pausing only for explicitly gated owner approvals (§2 paywall list, §3 production DB/infra mutations, §7 App Store/release-state changes) or genuine ambiguous product-design forks.
+
 For features and architecture, follow the [roadmap](specs/ROADMAP.md) and [Spec Kit skills](docs/development.md#standard-feature-lifecycle). Update `spec.md` and acceptance criteria first, then plan, contracts and tasks. Complete required spikes, ADRs and analysis before coding. Verify against the spec and include all [required PR links](.github/pull_request_template.md).
 
 **Blind review before push or PR.** Authors verify locally, commit and hand off worktree, commit and evidence. A fresh independent reviewer without author history checks Git status, the full diff against `origin/main`, actual test runs and any UI changes in live Simulator screenshots for visual, network and copy defects. Require a binary verdict. On `FAIL`, fix every finding, retest, commit and repeat with a fresh reviewer. Only the coordinator may push or open a PR, and only after explicit `PASS`.
