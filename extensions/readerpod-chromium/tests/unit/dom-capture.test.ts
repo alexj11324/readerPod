@@ -69,6 +69,10 @@ describe('Authorized DOM capture & sanitization', () => {
               <source srcset="/media/pic-400.webp 400w, /media/pic-1200.webp 1200w" type="image/webp" />
               <img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" alt="Pic" />
             </picture>
+            <picture>
+              <source data-srcset="javascript:alert(1) 2000w, /media/safe-lazy.webp 800w" type="image/webp" />
+              <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="LazyPic" />
+            </picture>
             <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="Placeholder" />
             <noscript><img src="/media/noscript-real.png" alt="Real Noscript" /></noscript>
           </article>
@@ -83,6 +87,8 @@ describe('Authorized DOM capture & sanitization', () => {
     expect(html).toContain('src="https://journal.example.com/media/hero.jpg"');
     expect(html).toContain('src="https://cdn.example.com/wx.png"');
     expect(html).toContain('src="https://journal.example.com/media/pic-1200.webp"');
+    expect(html).toContain('src="https://journal.example.com/media/safe-lazy.webp"');
+    expect(html).not.toContain('javascript:alert(1)');
     expect(html).toContain('src="https://journal.example.com/media/noscript-real.png"');
     // Blurred LQIP without a real lazy source must be removed
     expect(html).not.toContain('tiny.jpg');
@@ -108,6 +114,15 @@ describe('Authorized DOM capture & sanitization', () => {
             <embed src="https://evil.example/emb" />
             <img src="https://journal.example.com/ok.png" onerror="alert(1)" />
             <a href="javascript:alert(2)" onclick="alert(3)">Bad link</a>
+            <picture>
+              <source srcset="javascript:alert(4)" type="image/webp" />
+              <source srcset="data:text/html,<script>alert(5)</script>" />
+              <source srcset="/media/desc-test.webp 800w injected-junk" />
+              <img src="https://journal.example.com/ok-pic.png" alt="OkPic" />
+            </picture>
+            <source srcset="javascript:alert(6)" src="javascript:alert(7)" />
+            <img src="https://journal.example.com/a'b.png" alt="SingleQuoteImg" />
+            <a href="mailto:a'b@example.com">SingleQuoteMail</a>
             <svg id="giant-svg"><path d="${hugeSvgPath}" /></svg>
             <img id="giant-data" src="${hugeDataUri}" alt="Giant" />
           </article>
@@ -128,6 +143,11 @@ describe('Authorized DOM capture & sanitization', () => {
     expect(html).not.toContain('onerror');
     expect(html).not.toContain('onclick');
     expect(html).not.toContain('javascript:');
+    expect(html).not.toContain('data:text/html');
+    expect(html).not.toContain('injected-junk');
+    expect(html).toContain('srcset="https://journal.example.com/media/desc-test.webp"');
+    expect(html).toContain('src="https://journal.example.com/a%27b.png"');
+    expect(html).toContain('href="mailto:a%27b@example.com"');
     expect(html).not.toContain('giant-svg');
     expect(html).not.toContain('giant-data');
   });

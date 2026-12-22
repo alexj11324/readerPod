@@ -86,25 +86,50 @@ function isBlurredLqip(el: Element): boolean {
   return false;
 }
 
-function resolveAbsoluteUrl(raw: string, baseUri: string): string | null {
+const URL_HTML_META_ENCODE: Record<string, string> = {
+  '<': '%3C',
+  '>': '%3E',
+  '"': '%22',
+  "'": '%27',
+};
+
+const SRCSET_DESCRIPTOR_RE = /^\d+(?:\.\d+)?[wx]$/;
+
+function encodeUrlHtmlMeta(input: string): string {
+  return input.replace(/[<>"']/g, (ch) => URL_HTML_META_ENCODE[ch] ?? ch);
+}
+
+function resolveSafeHttpUrl(raw: string, baseUri: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^(?:javascript|vbscript):/i.test(trimmed)) return null;
-  if (trimmed.startsWith('data:')) {
-    return utf8ByteLength(trimmed) <= MAX_DATA_URI_BYTES ? trimmed : null;
-  }
-  if (trimmed.startsWith('mailto:') || trimmed.startsWith('tel:') || trimmed.startsWith('#')) {
-    return trimmed;
-  }
+  if (!trimmed || /[<>]/.test(trimmed)) return null;
   try {
-    return new URL(trimmed, baseUri).href;
+    const parsed = new URL(trimmed, baseUri);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return encodeUrlHtmlMeta(parsed.href);
   } catch {
     return null;
   }
 }
 
+function resolveAbsoluteUrl(raw: string, baseUri: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(trimmed)) {
+    return utf8ByteLength(trimmed) <= MAX_DATA_URI_BYTES ? trimmed : null;
+  }
+  if (trimmed.startsWith('mailto:') || trimmed.startsWith('tel:') || trimmed.startsWith('#')) {
+    return encodeUrlHtmlMeta(trimmed);
+  }
+  return resolveSafeHttpUrl(trimmed, baseUri);
+}
+
 function absolutizeSrcset(srcset: string, baseUri: string): string {
-  const candidates = srcset
+  const trimmedSrcset = srcset.trim();
+  if (!trimmedSrcset || /^data:/i.test(trimmedSrcset)) return '';
+
+  const candidates = trimmedSrcset
     .split(',')
     .map((part) => part.trim())
     .filter(Boolean);
@@ -113,10 +138,11 @@ function absolutizeSrcset(srcset: string, baseUri: string): string {
   for (const candidate of candidates) {
     const tokens = candidate.split(/\s+/);
     const rawUrl = tokens[0];
-    if (!rawUrl) continue;
-    const abs = resolveAbsoluteUrl(rawUrl, baseUri);
+    if (!rawUrl || /^data:/i.test(rawUrl)) continue;
+    const abs = resolveSafeHttpUrl(rawUrl, baseUri);
     if (!abs) continue;
-    const descriptor = tokens.slice(1).join(' ');
+    const rawDesc = tokens.length === 2 ? tokens[1] : undefined;
+    const descriptor = rawDesc && SRCSET_DESCRIPTOR_RE.test(rawDesc) ? rawDesc : '';
     resolved.push(descriptor ? `${abs} ${descriptor}` : abs);
   }
   return resolved.join(', ');
@@ -135,7 +161,7 @@ function pickBestSrcFromSrcset(srcset: string, baseUri: string): string | null {
     const tokens = candidate.split(/\s+/);
     const rawUrl = tokens[0];
     if (!rawUrl) continue;
-    const abs = resolveAbsoluteUrl(rawUrl, baseUri);
+    const abs = resolveSafeHttpUrl(rawUrl, baseUri);
     if (!abs) continue;
     const desc = tokens[1] ?? '';
     let score = 1;
@@ -517,12 +543,48 @@ function processImagesAndMedia(root: Element, baseUri: string): void {
           if (!bestSourceUrl) {
             bestSourceUrl = pickBestSrcFromSrcset(absSrcset, baseUri);
           }
+        } else {
+          source.removeAttribute('srcset');
         }
+      } else {
+        source.removeAttribute('srcset');
+      }
+      for (const attr of [...LAZY_SRC_ATTRS, ...LAZY_SRCSET_ATTRS]) {
+        source.removeAttribute(attr);
       }
     }
 
     if (img && bestSourceUrl && isPlaceholderImageSrc(img.getAttribute('src'))) {
-      img.setAttribute('src', bestSourceUrl);
+      const safeUrl = resolveSafeHttpUrl(bestSourceUrl, baseUri);
+      if (safeUrl && (safeUrl.startsWith('https://') || safeUrl.startsWith('http://'))) {
+        img.setAttribute('src', safeUrl);
+      }
+    }
+  }
+
+  // 1b. Sanitize every <source> element (including standalone <source> outside <picture>)
+  const allSources = Array.from(root.querySelectorAll('source'));
+  for (const source of allSources) {
+    const rawSrcset = source.getAttribute('srcset');
+    if (rawSrcset !== null) {
+      const absSrcset = absolutizeSrcset(rawSrcset, baseUri);
+      if (absSrcset) {
+        source.setAttribute('srcset', absSrcset);
+      } else {
+        source.removeAttribute('srcset');
+      }
+    }
+    const rawSrc = source.getAttribute('src');
+    if (rawSrc !== null) {
+      const safeSrc = resolveSafeHttpUrl(rawSrc, baseUri);
+      if (safeSrc) {
+        source.setAttribute('src', safeSrc);
+      } else {
+        source.removeAttribute('src');
+      }
+    }
+    for (const attr of [...LAZY_SRC_ATTRS, ...LAZY_SRCSET_ATTRS]) {
+      source.removeAttribute(attr);
     }
   }
 
@@ -535,8 +597,9 @@ function processImagesAndMedia(root: Element, baseUri: string): void {
     if (isPlaceholderImageSrc(currentSrc) || isBlurredLqip(img)) {
       for (const attr of LAZY_SRC_ATTRS) {
         const candidate = img.getAttribute(attr)?.trim();
-        if (candidate && !isPlaceholderImageSrc(candidate)) {
-          img.setAttribute('src', candidate);
+        const safeCandidate = candidate ? resolveSafeHttpUrl(candidate, baseUri) : null;
+        if (safeCandidate && !isPlaceholderImageSrc(safeCandidate)) {
+          img.setAttribute('src', safeCandidate);
           promoted = true;
           break;
         }
@@ -546,12 +609,15 @@ function processImagesAndMedia(root: Element, baseUri: string): void {
     for (const attr of LAZY_SRCSET_ATTRS) {
       const candidateSrcset = img.getAttribute(attr)?.trim();
       if (candidateSrcset && !img.getAttribute('srcset')) {
-        img.setAttribute('srcset', candidateSrcset);
-        if (isPlaceholderImageSrc(img.getAttribute('src'))) {
-          const picked = pickBestSrcFromSrcset(candidateSrcset, baseUri);
-          if (picked) {
-            img.setAttribute('src', picked);
-            promoted = true;
+        const safeSrcset = absolutizeSrcset(candidateSrcset, baseUri);
+        if (safeSrcset) {
+          img.setAttribute('srcset', safeSrcset);
+          if (isPlaceholderImageSrc(img.getAttribute('src'))) {
+            const picked = pickBestSrcFromSrcset(safeSrcset, baseUri);
+            if (picked && (picked.startsWith('https://') || picked.startsWith('http://'))) {
+              img.setAttribute('src', picked);
+              promoted = true;
+            }
           }
         }
       }

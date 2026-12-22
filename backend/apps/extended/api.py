@@ -870,18 +870,48 @@ def import_from_browser_extension_endpoint(
             idempotency_key=idempotency_key.strip(),
             pre_extracted=trusted_pre,
         )
-    except InvalidExtensionKeyError as exc:
-        return _private_json({"error_code": "invalid_idempotency_key", "message": str(exc)}, status=400)
-    except InvalidAuthorizedCaptureError as exc:
-        return _private_json({"error_code": "content_not_ready", "message": str(exc)}, status=400)
-    except ExtensionPayloadTooLargeError as exc:
-        return _private_json({"error_code": "payload_too_large", "message": str(exc)}, status=413)
+    except InvalidExtensionKeyError:
+        return _private_json(
+            {
+                "error_code": "invalid_idempotency_key",
+                "message": "Idempotency-Key header is required (8-128 chars).",
+            },
+            status=400,
+        )
+    except InvalidAuthorizedCaptureError:
+        return _private_json(
+            {
+                "error_code": "content_not_ready",
+                "message": "Authorized page capture did not contain readable article content.",
+            },
+            status=400,
+        )
+    except ExtensionPayloadTooLargeError:
+        return _private_json(
+            {
+                "error_code": "payload_too_large",
+                "message": "Authorized DOM payload exceeds the maximum supported size.",
+            },
+            status=413,
+        )
     except ExtensionValidationError as exc:
         return _private_json({"error_code": exc.error_code, "message": exc.message}, status=400)
-    except ExtractionPolicyBlockedError as exc:
-        return _private_json({"error_code": "domain_blocklisted", "message": str(exc)}, status=403)
-    except UnsafeURLError as exc:
-        return _private_json({"error_code": "invalid_url", "message": str(exc)}, status=400)
+    except ExtractionPolicyBlockedError:
+        return _private_json(
+            {
+                "error_code": "domain_blocklisted",
+                "message": "This URL cannot be imported under ReaderPod extraction policy.",
+            },
+            status=403,
+        )
+    except UnsafeURLError:
+        return _private_json(
+            {
+                "error_code": "invalid_url",
+                "message": "The supplied URL is not a valid public http(s) address.",
+            },
+            status=400,
+        )
 
     return _private_json(
         {
@@ -931,8 +961,10 @@ def update_extension_library_item_endpoint(
         )
     except ExtensionValidationError as exc:
         return _private_json({"error_code": exc.error_code, "message": exc.message}, status=400)
-    except AudioNotFoundError as exc:
-        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+    except AudioNotFoundError:
+        return _private_json(
+            {"error_code": "not_found", "message": "Library item not found."}, status=404
+        )
 
     return _private_json(
         {
@@ -964,8 +996,14 @@ def lookup_browser_extension_url_endpoint(request: Any, url: str):
         return scope_denied
     try:
         result = lookup_browser_extension_url(user=user, raw_url=url)
-    except UnsafeURLError as exc:
-        return _private_json({"error_code": "invalid_url", "message": str(exc)}, status=400)
+    except UnsafeURLError:
+        return _private_json(
+            {
+                "error_code": "invalid_url",
+                "message": "The supplied URL is not a valid public http(s) address.",
+            },
+            status=400,
+        )
     return _private_json(result, status=200)
 
 
@@ -995,10 +1033,18 @@ def list_browser_extension_highlights_endpoint(
         )
     except ExtensionValidationError as exc:
         return _private_json({"error_code": exc.error_code, "message": exc.message}, status=400)
-    except UnsafeURLError as exc:
-        return _private_json({"error_code": "invalid_url", "message": str(exc)}, status=400)
-    except AudioNotFoundError as exc:
-        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+    except UnsafeURLError:
+        return _private_json(
+            {
+                "error_code": "invalid_url",
+                "message": "The supplied URL is not a valid public http(s) address.",
+            },
+            status=400,
+        )
+    except AudioNotFoundError:
+        return _private_json(
+            {"error_code": "not_found", "message": "Library item not found."}, status=404
+        )
     return _private_json({"highlights": highlights}, status=200)
 
 
@@ -1048,19 +1094,52 @@ def create_browser_extension_highlight_endpoint(
             dom_html=payload.dom_html,
             idempotency_key=idempotency_key.strip(),
         )
-    except InvalidExtensionKeyError as exc:
-        return _private_json({"error_code": "invalid_idempotency_key", "message": str(exc)}, status=400)
-    except InvalidAuthorizedCaptureError as exc:
-        return _private_json({"error_code": "content_not_ready", "message": str(exc)}, status=400)
-    except ExtensionPayloadTooLargeError as exc:
-        return _private_json({"error_code": "payload_too_large", "message": str(exc)}, status=413)
-    except ExtractionPolicyBlockedError as exc:
-        return _private_json({"error_code": "domain_blocklisted", "message": str(exc)}, status=403)
-    except (ExtensionValidationError, UnsafeURLError, AudioValidationError) as exc:
-        err_code = exc.error_code if isinstance(exc, ExtensionValidationError) else "invalid_request"
-        return _private_json({"error_code": err_code, "message": str(exc)}, status=400)
-    except AudioNotFoundError as exc:
-        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+    except InvalidExtensionKeyError:
+        return _private_json(
+            {
+                "error_code": "invalid_idempotency_key",
+                "message": "Idempotency-Key header is required (8-128 chars).",
+            },
+            status=400,
+        )
+    except InvalidAuthorizedCaptureError:
+        return _private_json(
+            {
+                "error_code": "content_not_ready",
+                "message": "Authorized page capture did not contain readable article content.",
+            },
+            status=400,
+        )
+    except ExtensionPayloadTooLargeError:
+        return _private_json(
+            {
+                "error_code": "payload_too_large",
+                "message": "Authorized DOM payload exceeds the maximum supported size.",
+            },
+            status=413,
+        )
+    except ExtractionPolicyBlockedError:
+        return _private_json(
+            {
+                "error_code": "domain_blocklisted",
+                "message": "This URL cannot be imported under ReaderPod extraction policy.",
+            },
+            status=403,
+        )
+    except ExtensionValidationError as exc:
+        return _private_json({"error_code": exc.error_code, "message": exc.message}, status=400)
+    except (UnsafeURLError, AudioValidationError):
+        return _private_json(
+            {
+                "error_code": "invalid_request",
+                "message": "Invalid highlight request or URL.",
+            },
+            status=400,
+        )
+    except AudioNotFoundError:
+        return _private_json(
+            {"error_code": "not_found", "message": "Library item not found."}, status=404
+        )
 
     return _private_json(
         {
@@ -1099,8 +1178,10 @@ def update_browser_extension_highlight_endpoint(
             color=payload.color,
             presentation_style=payload.presentation_style,
         )
-    except AudioNotFoundError as exc:
-        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+    except AudioNotFoundError:
+        return _private_json(
+            {"error_code": "not_found", "message": "Highlight not found."}, status=404
+        )
     return _private_json(
         {"highlight": _serialize_extension_highlight(highlight)},
         status=200,
@@ -1127,8 +1208,10 @@ def delete_browser_extension_highlight_endpoint(
         return scope_denied
     try:
         delete_extension_highlight(user=user, highlight_id=highlight_id)
-    except AudioNotFoundError as exc:
-        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+    except AudioNotFoundError:
+        return _private_json(
+            {"error_code": "not_found", "message": "Highlight not found."}, status=404
+        )
     return _private_no_content()
 
 

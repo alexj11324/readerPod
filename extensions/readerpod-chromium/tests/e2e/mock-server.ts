@@ -290,10 +290,28 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
         used: false,
       });
 
-      const callbackUrl = new URL(redirectUri || `http://127.0.0.1:${port}/oauth/callback`);
+      const defaultCallback = `http://127.0.0.1:${port}/oauth/callback`;
+      let callbackUrl: URL;
+      try {
+        const candidate = new URL(redirectUri || defaultCallback);
+        callbackUrl =
+          candidate.origin === `http://127.0.0.1:${port}` && candidate.pathname === '/oauth/callback'
+            ? candidate
+            : new URL(defaultCallback);
+      } catch {
+        callbackUrl = new URL(defaultCallback);
+      }
       callbackUrl.searchParams.set('code', code);
       callbackUrl.searchParams.set('state', state);
       callbackUrl.searchParams.set('extension_id', extensionId);
+
+      const escapeHtml = (val: string): string =>
+        val
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html>
@@ -301,19 +319,15 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
         <head><title>Authorize ReaderPod Browser Extension</title></head>
         <body style="font-family:-apple-system,sans-serif;padding:40px;">
           <h1>Authorize ReaderPod Browser Extension</h1>
-          <p id="client-info">Client: ${clientId}</p>
-          <a id="approve-oauth" href="${callbackUrl.toString()}">Authorize</a>
+          <p id="client-info">Client: ${escapeHtml(clientId)}</p>
+          <a id="approve-oauth" href="${escapeHtml(callbackUrl.toString())}">Authorize</a>
         </body>
       </html>`);
       return;
     }
 
-    // 3. Mock OAuth /oauth/callback handoff page (calls chrome.runtime.sendMessage)
+    // 3. Mock OAuth /oauth/callback handoff page (reads query params client-side, zero reflection)
     if (req.method === 'GET' && pathname === '/oauth/callback') {
-      const code = reqUrl.searchParams.get('code') ?? '';
-      const state = reqUrl.searchParams.get('state') ?? '';
-      const extensionId = reqUrl.searchParams.get('extension_id') ?? '';
-
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(`<!doctype html>
       <html>
@@ -322,9 +336,10 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
           <div id="oauth-status">Connecting…</div>
           <script>
             (function() {
-              const extId = ${JSON.stringify(extensionId)};
-              const code = ${JSON.stringify(code)};
-              const state = ${JSON.stringify(state)};
+              const params = new URLSearchParams(window.location.search);
+              const extId = params.get('extension_id') || '';
+              const code = params.get('code') || '';
+              const state = params.get('state') || '';
               const statusEl = document.getElementById('oauth-status');
               if (!window.chrome || !chrome.runtime || !chrome.runtime.sendMessage) {
                 statusEl.textContent = 'NO_EXTENSION_RUNTIME';
