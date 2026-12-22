@@ -4,8 +4,8 @@ import SwiftUI
 // MARK: - Multi-Language Feed Discovery Picker Sheet
 
 /// Native multi-select language sheet for RSS & RSSHub discovery.
-/// Allows toggling "All Languages", picking any combination of languages available in the
-/// feed directory (with live feed counts), or adding any ISO-639 language via a searchable picker.
+/// Allows toggling "All Languages", picking any combination of preferred and available
+/// feed languages, or adding any ISO-639 language via a searchable picker.
 public struct FeedLanguagesPickerSheet: View {
     @Bindable var preferences: LanguagePreferences
     @Bindable var directory: FeedDirectoryService
@@ -21,29 +21,27 @@ public struct FeedLanguagesPickerSheet: View {
         self.directory = directory
     }
 
-    /// Primary feed languages derived dynamically from `directory.availableLanguages`
-    /// (device preferred languages surfaced first, then ordered by live feed count).
-    private var primaryLanguages: [String] {
+    /// Orders primary feed languages for the picker sheet:
+    /// 1. Device preferred and default languages (normalized & deduplicated) always stay at the top,
+    ///    even when the directory currently has zero feeds for them.
+    /// 2. Remaining non-`"und"` directory languages with `count > 0`, sorted by count descending
+    ///    then code ascending.
+    public nonisolated static func orderedPrimaryLanguages(
+        availableLanguages: [FeedDirectoryLanguageCountDTO],
+        preferredLanguages: [String] = Locale.preferredLanguages,
+        defaultLanguages: [String] = LanguagePreferences.defaultFeedDiscoveryLanguages()
+    ) -> [String] {
         var countsByCode: [String: Int] = [:]
-        for entry in directory.availableLanguages where entry.count > 0 {
+        for entry in availableLanguages where entry.count > 0 {
             let normalized = LanguagePreferences.normalizeLanguageCode(entry.code)
             guard !normalized.isEmpty, normalized != "und" else { continue }
             countsByCode[normalized] = max(countsByCode[normalized] ?? 0, entry.count)
         }
-        guard !countsByCode.isEmpty else {
-            return LanguagePreferences.sanitizeDiscoveryLanguages(
-                preferences.feedDiscoveryLanguages + LanguagePreferences.defaultFeedDiscoveryLanguages()
-            )
-        }
 
-        var ordered: [String] = []
-        var seen = Set<String>()
-        for preferred in Locale.preferredLanguages {
-            let normalized = LanguagePreferences.normalizeLanguageCode(preferred)
-            if countsByCode[normalized] != nil, seen.insert(normalized).inserted {
-                ordered.append(normalized)
-            }
-        }
+        let prioritized = LanguagePreferences.sanitizeDiscoveryLanguages(
+            preferredLanguages + defaultLanguages
+        )
+        let seen = Set(prioritized)
         let remaining = countsByCode
             .filter { !seen.contains($0.key) }
             .sorted { lhs, rhs in
@@ -51,8 +49,32 @@ public struct FeedLanguagesPickerSheet: View {
                 return lhs.key < rhs.key
             }
             .map(\.key)
-        ordered.append(contentsOf: remaining)
-        return ordered
+        return prioritized + remaining
+    }
+
+    /// VoiceOver label for a language row: uses the native display name (plus localized name
+    /// when distinct), never exposing internal directory counts.
+    public nonisolated static func languageRowAccessibilityLabel(
+        code: String,
+        locale: Locale = .current
+    ) -> String {
+        let nativeName = LanguagePreferences.displayName(for: code)
+        if let localizedName = locale.localizedString(forIdentifier: code),
+           !localizedName.isEmpty,
+           localizedName.caseInsensitiveCompare(nativeName) != .orderedSame {
+            return "\(nativeName), \(localizedName.localizedCapitalized)"
+        }
+        return nativeName
+    }
+
+    /// Primary feed languages surfacing device preferred/default languages first,
+    /// followed by remaining directory languages ordered by live feed count.
+    private var primaryLanguages: [String] {
+        Self.orderedPrimaryLanguages(
+            availableLanguages: directory.availableLanguages,
+            preferredLanguages: Locale.preferredLanguages,
+            defaultLanguages: LanguagePreferences.defaultFeedDiscoveryLanguages()
+        )
     }
 
     private var customSelectedLanguages: [String] {
@@ -156,7 +178,6 @@ public struct FeedLanguagesPickerSheet: View {
     private func languageRow(code: String) -> some View {
         let isSelected = !preferences.feedDiscoveryShowAllLanguages
             && preferences.feedDiscoveryLanguages.contains(code)
-        let feedCount = directory.feedCount(forLanguageCode: code)
         let nativeName = LanguagePreferences.displayName(for: code)
         let localizedName = Locale.current.localizedString(forIdentifier: code)
 
@@ -179,12 +200,6 @@ public struct FeedLanguagesPickerSheet: View {
 
                 Spacer(minLength: DesignTokens.Spacing.sm)
 
-                if feedCount > 0 {
-                    Text(verbatim: "\(feedCount)")
-                        .font(DesignTokens.Typography.footnote.monospacedDigit())
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                }
-
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                     .font(.body)
                     .foregroundStyle(isSelected ? DesignTokens.Colors.accent : DesignTokens.Colors.textSecondary.opacity(0.45))
@@ -194,7 +209,7 @@ public struct FeedLanguagesPickerSheet: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(nativeName), \(feedCount) feeds")
+        .accessibilityLabel(Self.languageRowAccessibilityLabel(code: code))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("feedLanguages.row.\(code)")
     }
