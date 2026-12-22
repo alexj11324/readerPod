@@ -204,6 +204,13 @@ struct WriterCategoryListView: View {
                                 self.localToastUndoAction = nil
                             }
                         }
+                    },
+                    onDismiss: {
+                        self.localToastDismissTask?.cancel()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            self.localToastMessage = nil
+                            self.localToastUndoAction = nil
+                        }
                     }
                 )
                 .padding(.horizontal, 16)

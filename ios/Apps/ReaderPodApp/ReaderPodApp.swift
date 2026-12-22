@@ -1061,6 +1061,13 @@ private struct AdaptiveRootView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.requestReview) private var requestReview
+    @State private var isDraggingBannerMessage: Bool = false
+    @State private var lastBannerDragEndedAt: ContinuousClock.Instant? = nil
+
+    private struct BannerAutoDismissKey: Equatable {
+        let message: String?
+        let isDragging: Bool
+    }
 
     #if DEBUG
     @State private var debugRoute: String? = {
@@ -1092,6 +1099,10 @@ private struct AdaptiveRootView: View {
                store.undoSnapshot == nil,
                !store.isAddingArticleToastVisible {
                 Button {
+                    guard !isDraggingBannerMessage,
+                          lastBannerDragEndedAt.map({ ContinuousClock.now - $0 > .milliseconds(250) }) ?? true else {
+                        return
+                    }
                     withAnimation(.easeOut(duration: 0.2)) {
                         store.bannerMessage = nil
                     }
@@ -1112,6 +1123,19 @@ private struct AdaptiveRootView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .toastSwipeToDismiss(
+                    onDragChanged: { dragging in
+                        isDraggingBannerMessage = dragging
+                        if !dragging {
+                            lastBannerDragEndedAt = ContinuousClock.now
+                        }
+                    },
+                    onDismiss: {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            store.bannerMessage = nil
+                        }
+                    }
+                )
                 .padding(.horizontal, 20)
                 .padding(
                     .bottom,
@@ -1129,10 +1153,10 @@ private struct AdaptiveRootView: View {
             guard newValue > oldValue else { return }
             requestReview()
         }
-        .task(id: store.bannerMessage) {
-            guard let message = store.bannerMessage else { return }
+        .task(id: BannerAutoDismissKey(message: store.bannerMessage, isDragging: isDraggingBannerMessage)) {
+            guard let message = store.bannerMessage, !isDraggingBannerMessage else { return }
             try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !isDraggingBannerMessage else { return }
             if store.bannerMessage == message {
                 withAnimation(.easeOut(duration: 0.2)) {
                     store.bannerMessage = nil

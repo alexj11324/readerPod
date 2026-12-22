@@ -342,12 +342,25 @@ public struct InboxListView: View {
                                     self.statusToastActionTitle = nil
                                     self.statusToastAction = nil
                                     action()
+                                },
+                                onDismiss: {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        self.statusToastMessage = nil
+                                        self.statusToastActionTitle = nil
+                                        self.statusToastAction = nil
+                                    }
                                 }
                             )
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         } else {
-                            DarkStatusToast(message: statusToastMessage)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                            DarkStatusToast(message: statusToastMessage) {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    self.statusToastMessage = nil
+                                    self.statusToastActionTitle = nil
+                                    self.statusToastAction = nil
+                                }
+                            }
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
 

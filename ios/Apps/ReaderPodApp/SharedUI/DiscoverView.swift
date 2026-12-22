@@ -268,7 +268,10 @@ public struct DiscoverView: View {
                                     }
                                 }
                             },
-                            onDismiss: { dismissActiveToast() }
+                            onDismiss: { dismissActiveToast() },
+                            onDragChanged: { isDragging in
+                                handleActiveToastDragChanged(isDragging)
+                            }
                         )
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else if let dismissed = store.lastDismissedTarget {
@@ -668,6 +671,34 @@ public struct DiscoverView: View {
         }
     }
 
+    private func handleActiveToastDragChanged(_ isDragging: Bool) {
+        if isDragging {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
+        } else if let toast = activeToast {
+            scheduleActiveToastAutoDismiss(for: toast)
+        }
+    }
+
+    private func scheduleActiveToastAutoDismiss(for toast: DiscoverToastState) {
+        #if DEBUG
+        // A simulator can finish the menu tap after a transient toast has disappeared.
+        // In the explicit UI scenario, let the reader dismiss the same toast by tapping it.
+        if ProcessInfo.processInfo.arguments.contains("--hold-discover-feedback") { return }
+        #endif
+        let dwellSeconds: Double = toast.isError ? 5.5 : 2.5
+        let toastID = toast.id
+        toastDismissTask?.cancel()
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(dwellSeconds))
+            guard !Task.isCancelled, activeToast?.id == toastID else { return }
+            withAnimation(.snappy) {
+                activeToast = nil
+            }
+            toastDismissTask = nil
+        }
+    }
+
     private func showFeedbackToast(
         _ message: String,
         systemImage: String? = nil,
@@ -688,21 +719,7 @@ public struct DiscoverView: View {
         #if canImport(UIKit)
         UIAccessibility.post(notification: .announcement, argument: message)
         #endif
-        #if DEBUG
-        // A simulator can finish the menu tap after a transient toast has disappeared.
-        // In the explicit UI scenario, let the reader dismiss the same toast by tapping it.
-        if ProcessInfo.processInfo.arguments.contains("--hold-discover-feedback") { return }
-        #endif
-        let dwellSeconds: Double = isError ? 5.5 : 2.5
-        let toastID = toast.id
-        toastDismissTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(dwellSeconds))
-            guard !Task.isCancelled, activeToast?.id == toastID else { return }
-            withAnimation(.snappy) {
-                activeToast = nil
-            }
-            toastDismissTask = nil
-        }
+        scheduleActiveToastAutoDismiss(for: toast)
     }
 
     private func restoreHiddenPicks() async {
@@ -962,21 +979,26 @@ public struct DiscoverDarkToastBar: View {
     public let message: String
     public let undoTitle: String?
     public let onUndo: (() -> Void)?
-    public let onDismiss: (() -> Void)?
+    public let onDismiss: () -> Void
+    public let onDragChanged: ((Bool) -> Void)?
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isDraggingToast: Bool = false
+    @State private var lastDragEndedAt: ContinuousClock.Instant? = nil
 
     public init(
         systemImage: String? = "checkmark.circle.fill",
         message: String,
         undoTitle: String? = nil,
         onUndo: (() -> Void)? = nil,
-        onDismiss: (() -> Void)? = nil
+        onDismiss: @escaping () -> Void,
+        onDragChanged: ((Bool) -> Void)? = nil
     ) {
         self.systemImage = systemImage
         self.message = message
         self.undoTitle = undoTitle
         self.onUndo = onUndo
         self.onDismiss = onDismiss
+        self.onDragChanged = onDragChanged
     }
 
     public var body: some View {
@@ -1029,8 +1051,22 @@ public struct DiscoverDarkToastBar: View {
         .shadow(color: Color.black.opacity(0.24), radius: 12, y: 4)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onTapGesture {
-            onDismiss?()
+            guard !isDraggingToast,
+                  lastDragEndedAt.map({ ContinuousClock.now - $0 > .milliseconds(250) }) ?? true else {
+                return
+            }
+            onDismiss()
         }
+        .toastSwipeToDismiss(
+            onDragChanged: { dragging in
+                isDraggingToast = dragging
+                if !dragging {
+                    lastDragEndedAt = ContinuousClock.now
+                }
+                onDragChanged?(dragging)
+            },
+            onDismiss: onDismiss
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("discover.toast.bar")
     }

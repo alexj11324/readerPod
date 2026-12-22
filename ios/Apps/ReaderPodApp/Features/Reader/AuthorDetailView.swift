@@ -445,6 +445,10 @@ public struct AuthorDetailView: View {
                             action()
                             withAnimation(.snappy) { self.toastMessage = nil; self.toastUndoAction = nil }
                         }
+                    },
+                    onDismiss: {
+                        self.toastDismissTask?.cancel()
+                        withAnimation(.snappy) { self.toastMessage = nil; self.toastUndoAction = nil }
                     }
                 )
                 .padding(.horizontal, 16)

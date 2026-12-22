@@ -193,7 +193,20 @@ public struct UndoToastBar: View {
     public let message: String
     public let onUndo: () -> Void
     public let onDismiss: () -> Void
+    public let onDragChanged: ((Bool) -> Void)?
     @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        message: String,
+        onUndo: @escaping () -> Void,
+        onDismiss: @escaping () -> Void,
+        onDragChanged: ((Bool) -> Void)? = nil
+    ) {
+        self.message = message
+        self.onUndo = onUndo
+        self.onDismiss = onDismiss
+        self.onDragChanged = onDragChanged
+    }
 
     public var body: some View {
         HStack(spacing: 12) {
@@ -237,6 +250,8 @@ public struct UndoToastBar: View {
                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
         )
         .shadow(color: .black.opacity(0.24), radius: 12, y: 4)
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .toastSwipeToDismiss(onDragChanged: onDragChanged, onDismiss: onDismiss)
     }
 }
 

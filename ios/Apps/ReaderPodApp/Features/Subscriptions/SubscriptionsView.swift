@@ -252,6 +252,13 @@ public struct SubscriptionsView: View {
                                 self.toastUndoAction = nil
                             }
                         }
+                    },
+                    onDismiss: {
+                        self.toastDismissTask?.cancel()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            self.toastMessage = nil
+                            self.toastUndoAction = nil
+                        }
                     }
                 )
                 .padding(.horizontal, 16)

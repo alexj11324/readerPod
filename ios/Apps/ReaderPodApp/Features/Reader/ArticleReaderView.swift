@@ -418,6 +418,9 @@ public struct ArticleReaderView: View {
                                 }
                                 withAnimation(.snappy) { toastState = nil }
                             }
+                        },
+                        onDismiss: {
+                            withAnimation(.snappy) { toastState = nil }
                         }
                     )
                     .padding(.horizontal, 16)
