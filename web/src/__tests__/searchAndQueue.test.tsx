@@ -10,15 +10,19 @@ import { SearchPage } from '../pages/SearchPage';
 import { HighlightsPage } from '../pages/HighlightsPage';
 import type { LibraryItem } from '../types/api';
 
+const mockGetToken = async () => 'test-token';
+const mockSignOut = async () => {};
+const mockAuthValue = {
+  mode: 'local-dev' as const,
+  isLoaded: true,
+  isSignedIn: true,
+  user: { id: 'u1', email: 'alex@getreaderpod.app', fullName: 'Alex Jiang', initials: 'AJ' },
+  getToken: mockGetToken,
+  signOut: mockSignOut,
+};
+
 vi.mock('../lib/auth', () => ({
-  useReaderPodAuth: () => ({
-    mode: 'local-dev',
-    isLoaded: true,
-    isSignedIn: true,
-    user: { id: 'u1', email: 'alex@getreaderpod.app', fullName: 'Alex Jiang', initials: 'AJ' },
-    getToken: async () => 'test-token',
-    signOut: async () => {},
-  }),
+  useReaderPodAuth: () => mockAuthValue,
   ReaderPodAccountMenu: () => <div data-testid="mock-account-menu">AJ</div>,
 }));
 

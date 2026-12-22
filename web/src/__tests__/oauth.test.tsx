@@ -2,7 +2,24 @@ import { describe, expect, it, vi, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { STAGING_WEB_ORIGIN, validateOAuthAuthorizeParams } from '../lib/oauth';
+import { OAuthAuthorizePage } from '../pages/OAuthAuthorizePage';
 import { OAuthCallbackPage } from '../pages/OAuthCallbackPage';
+
+const mockGetToken = async () => 'test-token';
+const mockSignOut = async () => {};
+const mockAuthValue = {
+  mode: 'local-dev' as const,
+  isLoaded: true,
+  isSignedIn: true,
+  user: { id: 'u1', email: 'alex@getreaderpod.app', fullName: 'Alex Jiang', initials: 'AJ' },
+  getToken: mockGetToken,
+  signOut: mockSignOut,
+};
+
+vi.mock('../lib/auth', () => ({
+  useReaderPodAuth: () => mockAuthValue,
+  ReaderPodSignInBox: () => <div data-testid="mock-sign-in-box" />,
+}));
 
 const VALID_CHALLENGE = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM';
 const VALID_STATE = 'rp_state_0123456789abcdefABCDEF';
@@ -168,5 +185,48 @@ describe('OAuthCallbackPage browser-neutral extension handoff', () => {
     expect(screen.getByText(/ReaderPod Browser Extension was not detected/i)).toBeInTheDocument();
     expect(screen.queryByText(/for Chrome/i)).not.toBeInTheDocument();
     expect(document.querySelectorAll('input, textarea')).toHaveLength(0);
+  });
+});
+
+describe('OAuthAuthorizePage consent screen', () => {
+  it('renders a single official app icon, unified hairline permission list, and browser-neutral copy', () => {
+    const query = makeValidParams({
+      redirect_uri: `${window.location.origin}/oauth/callback`,
+    }).toString();
+
+    render(
+      <MemoryRouter initialEntries={[`/oauth/authorize?${query}`]}>
+        <Routes>
+          <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const card = screen.getByTestId('oauth-consent-card');
+    expect(card).toBeInTheDocument();
+
+    // Single official ReaderPod app icon (no duplicate floating BrandMark)
+    const icons = document.querySelectorAll('img[src="/app-icon.png"]');
+    expect(icons).toHaveLength(1);
+    expect(card.contains(icons[0])).toBe(true);
+
+    // Clean identity header & browser-neutral title
+    expect(screen.getByRole('heading', { name: /Authorize ReaderPod Browser Extension/i })).toBeInTheDocument();
+    expect(screen.getByText('alex@getreaderpod.app')).toBeInTheDocument();
+    expect(screen.queryByText(/for Chrome/i)).not.toBeInTheDocument();
+
+    // Single unified hairline permission list (3 scopes, no nested .rp-card boxes or puzzle/sparkles icons)
+    const items = card.querySelectorAll('ul > li');
+    expect(items).toHaveLength(3);
+    expect(card.querySelectorAll('.rp-card')).toHaveLength(0);
+    expect(card.querySelector('.lucide-puzzle')).toBeNull();
+    expect(card.querySelector('.lucide-sparkles')).toBeNull();
+    expect(screen.getByText('Save web pages & clips')).toBeInTheDocument();
+    expect(screen.getByText('Read highlights on saved pages')).toBeInTheDocument();
+    expect(screen.getByText('Create & edit highlights')).toBeInTheDocument();
+
+    // Cancel & Authorize actions
+    expect(screen.getByTestId('oauth-cancel-button')).toBeInTheDocument();
+    expect(screen.getByTestId('oauth-authorize-button')).toBeInTheDocument();
   });
 });

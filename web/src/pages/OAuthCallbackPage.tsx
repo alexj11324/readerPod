@@ -147,7 +147,7 @@ export function OAuthCallbackPage() {
   }, [searchParams]);
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-canvas)] px-4 py-12">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-sidebar)] px-4 py-12">
       <div className="mb-6">
         <BrandMark />
       </div>

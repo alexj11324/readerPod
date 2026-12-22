@@ -123,6 +123,7 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
 
     const sidebar = screen.getByTestId('app-sidebar');
     expect(sidebar).toBeInTheDocument();
+    expect(sidebar.querySelector('img[src="/app-icon.png"]')).toBeInTheDocument();
 
     // Exact 4 primary tabs in AGENTS.md §1 canonical order
     const primaryNav = screen.getByTestId('sidebar-primary-nav');

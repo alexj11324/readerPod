@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { BookmarkPlus, Highlighter, Keyboard, Puzzle, ShieldCheck, X } from 'lucide-react';
+import { BookmarkPlus, Highlighter, Keyboard, ShieldCheck, X } from 'lucide-react';
 
 interface BrowserSaveGuideModalProps {
   open: boolean;
@@ -37,9 +37,13 @@ export function BrowserSaveGuideModal({ open, onClose }: BrowserSaveGuideModalPr
       <div className="rp-card relative z-10 w-full max-w-[500px] p-6 shadow-2xl">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-link-bg)] text-[var(--accent-link)]">
-              <Puzzle className="h-5 w-5" />
-            </div>
+            <img
+              src="/app-icon.png"
+              alt="ReaderPod"
+              width={40}
+              height={40}
+              className="h-10 w-10 shrink-0 rounded-xl object-cover ring-1 ring-black/10 dark:ring-white/15"
+            />
             <div>
               <h2
                 id="browser-save-guide-title"

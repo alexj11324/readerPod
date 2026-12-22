@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   LayoutList,
-  Puzzle,
   RefreshCw,
   Rows3,
   Rss,
@@ -512,7 +511,14 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-subtle)]/75 px-3.5 py-2 text-xs text-[var(--text-secondary)]"
         >
           <div className="flex min-w-0 items-center gap-2">
-            <Puzzle className="h-3.5 w-3.5 shrink-0 text-[var(--accent-link)]" />
+            <img
+              src="/app-icon.png"
+              alt=""
+              aria-hidden="true"
+              width={20}
+              height={20}
+              className="h-5 w-5 shrink-0 rounded-[5px] object-cover ring-1 ring-black/10 dark:ring-white/15"
+            />
             <p className="truncate">
               <span className="font-medium text-[var(--text-primary)]">Save from your browser</span>
               <span className="hidden sm:inline">
