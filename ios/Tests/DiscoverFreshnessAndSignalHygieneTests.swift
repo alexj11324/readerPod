@@ -2085,7 +2085,79 @@ struct DiscoverFreshnessAndSignalHygieneTests {
             #expect(appliedPreview.accessState == .publicFull)
             #expect(appliedPreview.importStatus == "ready")
             #expect(appliedPreview.blocks.count == 3)
+            #expect(appliedPreview.fallbackReason == nil, "Healthy public_full preview must not stamp paywallPolicy into fallbackReason")
         }
+
+        // Verify Zone C authorized_full preserves .authorizedFull end-to-end (never downgraded to .publicFull).
+        let authorizedURL = try #require(URL(string: "https://www.wsj.com/tech/authorized-subscriber-capture"))
+        let authorizedPayload: [String: Any] = [
+            "title": "Authorized Subscriber Briefing",
+            "authors": ["Markets Desk"],
+            "summary": "Authorized Zone C copy.",
+            "access_state": "authorized_full",
+            "paywall_policy": "authorized_web",
+            "estimated_reading_minutes": 5,
+            "canonical_url": authorizedURL.absoluteString,
+            "blocks": [
+                [
+                    "locator_id": "blk_auth_0",
+                    "position": 0,
+                    "block_type": "paragraph",
+                    "plain_text": "First full authorized paragraph captured with explicit user session permission for private reading."
+                ],
+                [
+                    "locator_id": "blk_auth_1",
+                    "position": 1,
+                    "block_type": "paragraph",
+                    "plain_text": "Second full authorized paragraph remaining strictly inside Zone C isolation without downgrading access state."
+                ]
+            ]
+        ]
+        let authorizedData = try JSONSerialization.data(withJSONObject: authorizedPayload)
+        let authorizedExtracted = try #require(
+            LiveWebArticleExtractor.decodeEdgeExtractResponse(data: authorizedData, requestedURL: authorizedURL)
+        )
+        #expect(authorizedExtracted.accessState == .authorizedFull)
+        #expect(authorizedExtracted.blocks.count == 2)
+
+        let authItem = LibraryItemViewModel(
+            id: "queued-auth",
+            articleID: "art-queued-auth",
+            sourceType: .web,
+            canonicalURL: authorizedURL.absoluteString,
+            sourceDomain: "wsj.com",
+            title: "Queued Authorized",
+            authors: [],
+            summary: "",
+            state: .queue,
+            queueOrder: 99,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 0,
+            publishedAt: nil,
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+        store.items.append(authItem)
+        store.applyExtractedWebArticle(authorizedExtracted, targetID: authItem.id, fallbackLocalID: authItem.id)
+        let updatedAuth = try #require(store.items.first(where: { $0.id == authItem.id }))
+        #expect(updatedAuth.accessState == .authorizedFull)
+        #expect(updatedAuth.importStatus == "ready")
+        #expect(updatedAuth.fallbackReason == nil)
+
+        let previewAuth = store.applyPreviewExtractionResult(authorizedExtracted, to: authItem)
+        #expect(previewAuth.accessState == .authorizedFull)
+        #expect(previewAuth.importStatus == "ready")
+        #expect(previewAuth.fallbackReason == nil)
     }
 
     @Test("Factual paywall_preview, paywall_direct, HTTP 401/402/403, and paywalled HTML cleanly render Safari paywall handoff")
@@ -2214,6 +2286,51 @@ struct DiscoverFreshnessAndSignalHygieneTests {
             #expect(result == .failure(.httpStatus(nonPaywallStatus)))
         }
 
+        // 2b. Cloudflare/WAF HTTP 403 challenge classifies as .fetchFailed (NOT .paywallPreview)
+        //     and strips generic WAF/Access Denied titles in favor of the URL slug fallback.
+        let wafURL = try #require(URL(string: "https://public-magazine.example.com/2026/grid-architecture-deep-dive"))
+        let cloudflareChallengeHTML = Data(
+            """
+            <html><head><title>Attention Required! | Cloudflare</title></head>
+            <body><div class="cf-error-details"><p>Please enable cookies.</p>
+            <script src="/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1"></script>
+            <span>Cloudflare Ray ID: 987654321</span></div></body></html>
+            """.utf8
+        )
+        let wafResult = LiveWebArticleExtractor.classifyDirectHTTPResponse(
+            statusCode: 403,
+            data: cloudflareChallengeHTML,
+            contentType: "text/html; charset=utf-8",
+            effectiveURL: wafURL
+        )
+        guard case .success(let wafArticle) = wafResult else {
+            Issue.record("Expected WAF 403 challenge to return clean .fetchFailed article, got \(wafResult)")
+            return
+        }
+        #expect(wafArticle.accessState == .fetchFailed)
+        #expect(wafArticle.fallbackReason == "http_403_waf_challenge")
+        #expect(wafArticle.blocks.isEmpty)
+        #expect(wafArticle.title == "Grid Architecture Deep Dive")
+        #expect(!wafArticle.title.localizedCaseInsensitiveContains("cloudflare"))
+        #expect(!wafArticle.title.localizedCaseInsensitiveContains("attention required"))
+
+        let prefixedDeniedHTML = Data(
+            "<html><head><title>Access Denied | The Economist</title></head><body><p>Sign in</p></body></html>".utf8
+        )
+        let prefixedDeniedResult = LiveWebArticleExtractor.classifyDirectHTTPResponse(
+            statusCode: 403,
+            data: prefixedDeniedHTML,
+            contentType: "text/html",
+            effectiveURL: wallURL
+        )
+        guard case .success(let prefixedPaywall) = prefixedDeniedResult else {
+            Issue.record("Expected non-WAF 403 to return .paywallPreview, got \(prefixedDeniedResult)")
+            return
+        }
+        #expect(prefixedPaywall.accessState == .paywallPreview)
+        #expect(prefixedPaywall.title == "Central Bank Outlook")
+        #expect(!prefixedPaywall.title.localizedCaseInsensitiveContains("access denied"))
+
         // 3. Offline HTML paywall/teaser detection honors Constitution IV while allowing full public articles.
         let paywalledJSONLDHTML = """
         <html><head>
@@ -2233,6 +2350,66 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(lockedArticle.accessState == .paywallPreview)
         #expect(lockedArticle.fallbackReason == "jsonld_not_accessible_for_free")
         #expect(lockedArticle.estimatedReadingMinutes == 0)
+
+        // 3b. Paid meta tags without JSON-LD/English CTA fail closed to .paywallPreview on anonymous extraction.
+        let paidMetaOnlyHTML = """
+        <html><head>
+        <title>Locked Non-English Investigation</title>
+        <meta property="article:content_tier" content="locked" />
+        </head><body><article>
+        <p>Une courte introduction avant le mur payant rendu en JavaScript.</p>
+        </article></body></html>
+        """
+        let paidMetaArticle = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: paidMetaOnlyHTML, baseURL: wallURL)
+        )
+        #expect(paidMetaArticle.accessState == .paywallPreview)
+        #expect(paidMetaArticle.fallbackReason == "publisher_paid_metadata")
+
+        // 3c. Nested JSON-LD mainEntity isAccessibleForFree: false + comma-formatted wordCount.
+        let nestedMainEntityHTML = """
+        <html><head>
+        <title>Nested Schema Paywall</title>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"WebPage","mainEntity":{"@type":"NewsArticle","isAccessibleForFree":false,"wordCount":"1,200"}}
+        </script>
+        </head><body><article>
+        <p>Opening teaser paragraph for the nested schema article.</p>
+        </article></body></html>
+        """
+        let nestedLocked = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: nestedMainEntityHTML, baseURL: wallURL)
+        )
+        #expect(nestedLocked.accessState == .paywallPreview)
+        #expect(nestedLocked.fallbackReason == "jsonld_not_accessible_for_free")
+
+        let commaWordCountHTML = """
+        <html><head>
+        <title>Comma Word Count Truncated</title>
+        <meta name="lp.article:access" content="subscriber" />
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"NewsArticle","wordCount":"1,200"}
+        </script>
+        </head><body><article>
+        <p>Short subscriber teaser paragraph covering only a small fraction of the full declared article length.</p>
+        </article></body></html>
+        """
+        let commaTruncated = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: commaWordCountHTML, baseURL: wallURL)
+        )
+        #expect(commaTruncated.accessState == .paywallPreview)
+        #expect(commaTruncated.fallbackReason == "metadata_preview_truncated")
+
+        // 3d. Explicit authorized Safari DOM capture preserves full blocks as .authorizedFull.
+        let authorizedCaptured = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(
+                html: paywalledJSONLDHTML,
+                baseURL: wallURL,
+                isAuthorizedCapture: true
+            )
+        )
+        #expect(authorizedCaptured.accessState == .authorizedFull)
+        #expect(authorizedCaptured.blocks.count >= 2)
 
         let teaserOnlyHTML = """
         <html><head><title>Teaser Article</title></head>

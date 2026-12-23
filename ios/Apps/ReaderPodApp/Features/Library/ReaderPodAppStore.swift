@@ -2902,7 +2902,7 @@ public final class ReaderPodAppStore {
                 mediaHealAttemptedItemIDs.insert(itemID)
             }
             switch await LiveWebArticleExtractor.fetchAndExtractResult(url: targetURL) {
-            case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
+            case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview || extracted.accessState == .fetchFailed:
                 applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
             case .success:
                 markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
@@ -3222,7 +3222,7 @@ public final class ReaderPodAppStore {
                 }
             }
             if extracted.isPodcast || extractedTextBlocks.count >= 2 || extractedChars >= 240 {
-                updated.accessState = .publicFull
+                updated.accessState = extracted.accessState == .authorizedFull ? .authorizedFull : .publicFull
                 updated.fallbackReason = nil
             }
         }

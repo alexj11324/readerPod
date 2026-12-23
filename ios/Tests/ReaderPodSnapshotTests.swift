@@ -1965,7 +1965,7 @@ extension AccountErasureAcknowledgementTests {
 
 extension DiscoverPublicationTimeTests {
     func testAdaptiveLayoutsRetainEveryItemAndUseStableRowIdentities() throws {
-        let ratios = [0.5, 0.91, 1.0, 1.4, 1.74, 1.75, 2.5, 4.0]
+        let ratios = [0.5, 0.91, 1.0, 1.4, 1.778, 1.89, 1.9, 2.5, 4.0]
         let cards = try (0..<32).map { index -> DiscoverCardItem in
             let record: [String: Any] = [
                 "id": "story-\(index)",

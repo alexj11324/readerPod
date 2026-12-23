@@ -378,6 +378,15 @@ public enum LiveWebArticleExtractor {
                 !data.isEmpty
                     && (lowerContentType.isEmpty || lowerContentType.contains("html") || lowerContentType.contains("xhtml"))
             ) ? decodeText(from: data) : nil
+            if statusCode == 403, let htmlPayload, isWAFOrBotChallengeHTML(htmlPayload) {
+                return .success(
+                    makeFetchFailedArticle(
+                        url: effectiveURL,
+                        html: htmlPayload,
+                        fallbackReason: "http_403_waf_challenge"
+                    )
+                )
+            }
             return .success(
                 makePaywallHandoffArticle(
                     url: effectiveURL,
@@ -421,18 +430,107 @@ public enum LiveWebArticleExtractor {
     private static func isGenericAccessWallTitle(_ rawTitle: String) -> Bool {
         let lower = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return true }
-        return lower == "401 unauthorized"
+        if lower == "401 unauthorized"
             || lower == "402 payment required"
             || lower == "403 forbidden"
             || lower == "forbidden"
             || lower == "unauthorized"
             || lower == "access denied"
-            || lower == "just a moment..."
-            || lower == "just a moment"
-            || lower == "attention required!"
             || lower == "sign in"
             || lower == "log in"
-            || lower == "subscribe"
+            || lower == "subscribe" {
+            return true
+        }
+        if lower.hasPrefix("attention required")
+            || lower.hasPrefix("just a moment")
+            || lower.hasPrefix("access denied")
+            || lower.hasPrefix("403 forbidden")
+            || lower.hasPrefix("401 unauthorized")
+            || lower.hasPrefix("402 payment required")
+            || lower.contains("verify you are human")
+            || lower.contains("checking your browser")
+            || lower.contains("pardon our interruption")
+            || lower.contains("robot or human")
+            || lower.contains("ddos-guard") {
+            return true
+        }
+        return lower.contains("cloudflare")
+            && (lower.contains("blocked") || lower.contains("challenge") || lower.contains("verify"))
+    }
+
+    private static func isWAFOrBotChallengeHTML(_ html: String) -> Bool {
+        let lower = html.lowercased()
+        if let rawTitle = extractFirstTagText(in: html, tag: "title")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawTitle.isEmpty {
+            if rawTitle.hasPrefix("attention required")
+                || rawTitle.hasPrefix("just a moment")
+                || rawTitle.contains("verify you are human")
+                || rawTitle.contains("checking your browser")
+                || rawTitle.contains("pardon our interruption")
+                || rawTitle.contains("robot or human")
+                || rawTitle.contains("ddos-guard") {
+                return true
+            }
+        }
+        let wafMarkers = [
+            "/cdn-cgi/challenge-platform",
+            "cf-browser-verification",
+            "cf-error-details",
+            "cf-chl-",
+            "checking your browser before accessing",
+            "verify you are human",
+            "please enable js and disable any ad blocker",
+            "px-captcha",
+            "perimeterx",
+            "pardon our interruption"
+        ]
+        if wafMarkers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if lower.contains("cloudflare") && lower.contains("ray id") {
+            return true
+        }
+        return lower.contains("datadome") && lower.contains("captcha")
+    }
+
+    private static func makeFetchFailedArticle(
+        url: URL,
+        html: String?,
+        fallbackReason: String
+    ) -> ExtractedWebArticle {
+        let cleanHost = cleanPublisherHost(for: url.host ?? "")
+        let publisher = publisherDisplayName(for: cleanHost)
+        var resolvedTitle = cleanFallbackTitle(for: url)
+        if let html, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let ogTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"])
+            let tagTitle = extractFirstTagText(in: html, tag: "title")
+            for candidate in [ogTitle, tagTitle].compactMap({ $0 }) {
+                let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty,
+                   !hasOpaqueTrailingSlugHash(trimmed),
+                   !isGenericAccessWallTitle(trimmed),
+                   !isInterstitialOrPaywallBoilerplate(trimmed) {
+                    resolvedTitle = trimmed
+                    break
+                }
+            }
+        }
+        return ExtractedWebArticle(
+            title: resolvedTitle,
+            authors: [publisher],
+            summary: "",
+            heroImageURL: nil,
+            blocks: [],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            discoveredFeedURL: nil,
+            authorAvatarURL: nil,
+            publishedAt: nil,
+            accessState: .fetchFailed,
+            paywallPolicy: nil,
+            fallbackReason: fallbackReason
+        )
     }
 
     private static func makePaywallHandoffArticle(
@@ -639,6 +737,7 @@ public enum LiveWebArticleExtractor {
             || (rawAccessState != "public_full"
                 && rawAccessState != "authorized_full"
                 && paywallPolicy == "allowlist_handoff")
+        let isAuthorizedFull = rawAccessState == "authorized_full"
         let isFetchFailed = rawAccessState == "fetch_failed"
         let isPartialExtraction = rawAccessState == "partial_extraction"
 
@@ -889,6 +988,8 @@ public enum LiveWebArticleExtractor {
             finalAccessState = .fetchFailed
         } else if isPartialExtraction {
             finalAccessState = .partialExtraction
+        } else if isAuthorizedFull {
+            finalAccessState = .authorizedFull
         } else {
             finalAccessState = .publicFull
         }
@@ -2760,11 +2861,21 @@ public enum LiveWebArticleExtractor {
     // MARK: - HTML Extraction
 
     /// Public HTML extractor for captured Safari DOM or offline HTML payloads.
-    public static func extractFromCapturedHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {
-        extractHTML(html: html, baseURL: baseURL)
+    /// Pass `isAuthorizedCapture: true` only when the caller holds an explicitly user-authorized
+    /// Safari DOM capture; anonymous offline fetches (`false`, the default) fail closed on paid metadata.
+    public static func extractFromCapturedHTML(
+        html: String,
+        baseURL: URL,
+        isAuthorizedCapture: Bool = false
+    ) -> ExtractedWebArticle? {
+        extractHTML(html: html, baseURL: baseURL, isAuthorizedCapture: isAuthorizedCapture)
     }
 
-    private static func extractHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {
+    private static func extractHTML(
+        html: String,
+        baseURL: URL,
+        isAuthorizedCapture: Bool = false
+    ) -> ExtractedWebArticle? {
         let cleanHost = AuthorDirectory.normalizedDomain(from: baseURL.host ?? "")
 
         // Metadata
@@ -2965,6 +3076,9 @@ public enum LiveWebArticleExtractor {
             .lowercased()
         let hasPaywallTeaserMarker = containsPaywallTeaserMarker(combinedProseLower)
         let paywallFallbackReason: String? = {
+            if isAuthorizedCapture {
+                return nil
+            }
             if jsonLD.isAccessibleForFree == false {
                 return "jsonld_not_accessible_for_free"
             }
@@ -2980,8 +3094,8 @@ public enum LiveWebArticleExtractor {
             if hasPaywallTeaserMarker && (isPaidMeta || wordCount < 220) {
                 return "paywall_teaser_detected"
             }
-            if isPaidMeta && !hasExtractedText {
-                return "publisher_locked_metadata"
+            if isPaidMeta {
+                return "publisher_paid_metadata"
             }
             return nil
         }()
@@ -3073,7 +3187,8 @@ public enum LiveWebArticleExtractor {
             audioStreamURL: articleAudioURL,
             isPodcast: false,
             discoveredFeedURL: discoveredFeedURL,
-            authorAvatarURL: authorAvatarURL
+            authorAvatarURL: authorAvatarURL,
+            accessState: (isAuthorizedCapture && isPaidMeta) ? .authorizedFull : .publicFull
         )
     }
 
@@ -3104,10 +3219,16 @@ public enum LiveWebArticleExtractor {
         return result
     }
 
-    private static func collectJSONLDMetadata(from node: Any, baseURL: URL, into result: inout JSONLDMetadata) {
+    private static func collectJSONLDMetadata(
+        from node: Any,
+        baseURL: URL,
+        into result: inout JSONLDMetadata,
+        depth: Int = 0
+    ) {
+        guard depth < 8 else { return }
         if let array = node as? [Any] {
             for element in array {
-                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result)
+                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result, depth: depth + 1)
             }
             return
         }
@@ -3116,8 +3237,14 @@ public enum LiveWebArticleExtractor {
 
         if let graph = dict["@graph"] as? [Any] {
             for element in graph {
-                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result)
+                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result, depth: depth + 1)
             }
+        }
+        if let mainEntity = dict["mainEntity"] {
+            collectJSONLDMetadata(from: mainEntity, baseURL: baseURL, into: &result, depth: depth + 1)
+        }
+        if let mainEntityOfPage = dict["mainEntityOfPage"], !(mainEntityOfPage is String) {
+            collectJSONLDMetadata(from: mainEntityOfPage, baseURL: baseURL, into: &result, depth: depth + 1)
         }
 
         if let authorField = dict["author"] {
@@ -3149,10 +3276,13 @@ public enum LiveWebArticleExtractor {
         if result.declaredWordCount == nil, let rawWordCount = dict["wordCount"] {
             if let intVal = rawWordCount as? Int, intVal > 0 {
                 result.declaredWordCount = intVal
-            } else if let strVal = rawWordCount as? String,
-                      let intVal = Int(strVal.trimmingCharacters(in: .whitespacesAndNewlines)),
-                      intVal > 0 {
-                result.declaredWordCount = intVal
+            } else if let strVal = rawWordCount as? String {
+                let normalized = strVal
+                    .replacingOccurrences(of: ",", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let intVal = Int(normalized), intVal > 0 {
+                    result.declaredWordCount = intVal
+                }
             }
         }
 

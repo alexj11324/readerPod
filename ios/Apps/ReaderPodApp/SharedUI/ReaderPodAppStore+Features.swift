@@ -589,7 +589,7 @@ public extension ReaderPodAppStore {
 
         var updated = item
         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
-        case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
+        case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview || extracted.accessState == .fetchFailed:
             updated = applyPreviewExtractionResult(extracted, to: updated)
         case .success:
             updated.accessState = .fetchFailed
@@ -704,7 +704,9 @@ public extension ReaderPodAppStore {
         )
         persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
         updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
-        updated.fallbackReason = extracted.fallbackReason ?? extracted.paywallPolicy
+        updated.fallbackReason = (updated.accessState == .publicFull || updated.accessState == .authorizedFull)
+            ? nil
+            : (extracted.fallbackReason ?? extracted.paywallPolicy)
         updated.bodyCompleteness = decision.nextCompleteness
         updated.contentVersion = decision.nextContentVersion
         updated.importStatus = updated.accessState == .fetchFailed
