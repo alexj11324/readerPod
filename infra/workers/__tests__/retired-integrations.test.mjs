@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
-import { handleIntegrationsRoute, verifyPersonalApiToken, sha256Hex } from "../integrations.ts";
+import { handleIntegrationsRoute } from "../integrations.ts";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 const api="https://api.readerpod.invalid/v1/";
@@ -72,50 +72,62 @@ test("retired mail setup never substitutes welcome or sends, unrelated digest st
   assert.doesNotMatch(await preview.text(),/kindle|notion/i);
 });
 
-test("old scopes cannot be issued or upgraded, and only the owner can revoke the retained legacy token",async()=>{
-  const cache=new Map();
-  const env={ WORKER_SHARED_SECRET:secret,
-    CONTENT_BUCKET:{ get:async key=>cache.has(key)?{
-      json:async()=>JSON.parse(cache.get(key)),text:async()=>cache.get(key)}:null,
-      put:async(key,value)=>cache.set(key,value),delete:async key=>cache.delete(key) } };
-  const issue=scopes=>handleIntegrationsRoute(request("integrations/tokens",{name:"old app",scopes},workerAuth),env);
-  for(const scopes of [["kindle"],["read","Kindle"],["notion"]]) await rejected(await issue(scopes));
-  assert.equal((await issue("kindle")).status,400);
-  assert.equal(cache.size,0);
-  const value=await issue(["read"]);
-  assert.equal(value.status,201);
-  const created=await value.json();
-  const ownerKey="integrations/tokens/actor-a.json";
-  const owner=JSON.parse(cache.get(ownerKey));
-  assert.equal(owner.tokens[0].token_hash,await sha256Hex(created.secret));
-  const verify=()=>verifyPersonalApiToken(new Request(api+"library/items",
-    {headers:{Authorization:"Bearer "+created.secret}}),env);
-  for(const scopes of [["kindle"],["kindle","read"]]){
-    owner.tokens[0].scopes=scopes;
-    const before=JSON.stringify(owner);
-    cache.set(ownerKey,before);
-    const result=await verify();
-    assert.equal(result.ok,scopes.length>1);
-    if(result.ok)assert.deepEqual(result.scopes,["read"]);
-    const listing=await handleIntegrationsRoute(new Request(api+"integrations/tokens",{headers:workerAuth}),env);
-    assert.equal(listing.status,200);
-    const rows=(await listing.json()).tokens;
-    assert.equal(rows.length,1);
-    assert.deepEqual(rows[0].scopes,scopes.length>1?["read"]:[]);
-    assert.equal(cache.get(ownerKey),before);
+test("personal API token endpoints and CLI /v1/library alias are permanently retired with zero R2 or Django I/O",async t=>{
+  syntheticClerk(t);
+  let calls=0;
+  const stop=async()=>{calls++;throw new Error("unexpected dispatch");};
+  setContainerFetchForTests(stop);
+  t.after(()=>setContainerFetchForTests(null));
+  const env={ WORKER_SHARED_SECRET:secret, CONTENT_BUCKET:{ get:stop, put:stop, delete:stop } };
+
+  // Unauthenticated and X-Worker-Secret bypass attempts fail closed with 401
+  for (const [method, route, headers] of [
+    ["GET", "integrations/tokens", {}],
+    ["POST", "integrations/tokens", {}],
+    ["DELETE", "integrations/tokens/tok_legacy_1", {}],
+    ["GET", "library", {}],
+    ["GET", "integrations/tokens", workerAuth],
+    ["POST", "integrations/tokens", workerAuth],
+    ["DELETE", "integrations/tokens/tok_legacy_1", workerAuth],
+    ["GET", "library", { Authorization: "Bearer rp_live_legacy0123456789abcdef" }],
+    ["GET", "library", { Authorization: "Bearer rp_pat_legacy0123456789abcdef" }],
+  ]) {
+    const resp = await worker.fetch(
+      new Request(api + route, { method, headers, ...(method === "POST" ? { body: "{}" } : {}) }),
+      env,
+      {}
+    );
+    assert.equal(resp.status, 401, `${method} ${route} must fail closed with 401`);
+    assert.match(resp.headers.get("Cache-Control") || "", /no-store/);
   }
-  const revoke = headers => handleIntegrationsRoute(
-    new Request(api+"integrations/tokens/"+created.id,{method:"DELETE",headers}),env);
-  assert.equal((await revoke({...workerAuth,"X-ReaderPod-User-Id":"actor-b"})).status,404);
-  assert.equal((await verify()).ok,true);
-  const revoked = await revoke(workerAuth);
-  assert.equal(revoked.status,200);
-  assert.equal((await revoked.json()).revoked,true);
-  assert.equal((await verify()).ok,false);
-  const historical = JSON.parse(cache.get(ownerKey)).tokens[0];
-  assert.equal(historical.id,created.id);
-  assert.deepEqual(historical.scopes,["kindle","read"]);
-  assert.ok(historical.revoked_at);
+
+  // Authenticated GET /v1/integrations/tokens -> 404 API_TOKENS_RETIRED (iOS 1.0.0 erasure safety)
+  const getTokens = await worker.fetch(new Request(api + "integrations/tokens", { method: "GET", headers: auth }), env, {});
+  assert.equal(getTokens.status, 404);
+  assert.equal(getTokens.headers.get("Cache-Control"), "private, no-store");
+  assert.equal((await getTokens.json()).code, "API_TOKENS_RETIRED");
+
+  // Authenticated POST/DELETE /v1/integrations/tokens* -> 410 API_TOKENS_RETIRED
+  const postTokens = await worker.fetch(request("integrations/tokens", { name: "old app", scopes: ["read"] }), env, {});
+  assert.equal(postTokens.status, 410);
+  assert.equal((await postTokens.json()).code, "API_TOKENS_RETIRED");
+
+  const delTokens = await worker.fetch(new Request(api + "integrations/tokens/tok_legacy_1", { method: "DELETE", headers: auth }), env, {});
+  assert.equal(delTokens.status, 410);
+  assert.equal((await delTokens.json()).code, "API_TOKENS_RETIRED");
+
+  // Direct handleIntegrationsRoute also enforces fail-closed 401 unauth / 404 GET / 410 POST
+  assert.equal((await handleIntegrationsRoute(new Request(api + "integrations/tokens"), env)).status, 401);
+  assert.equal((await handleIntegrationsRoute(new Request(api + "integrations/tokens", { headers: auth }), env)).status, 404);
+  assert.equal((await handleIntegrationsRoute(request("integrations/tokens", { name: "old" }), env)).status, 410);
+
+  // Authenticated GET /v1/library -> 410 CLI_API_RETIRED
+  const cliLib = await worker.fetch(new Request(api + "library", { method: "GET", headers: auth }), env, {});
+  assert.equal(cliLib.status, 410);
+  assert.equal(cliLib.headers.get("Cache-Control"), "private, no-store");
+  assert.equal((await cliLib.json()).code, "CLI_API_RETIRED");
+
+  assert.equal(calls, 0, "Retired token and CLI routes must perform zero R2 or Django calls");
 });
 
 // The decommissioning Worker must be safe before the Django rollout, during

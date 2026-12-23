@@ -11,7 +11,11 @@ from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
 
-from apps.accounts.auth import ClerkBearerAuth, ExistingClerkBearerAuth, _clerk_identity
+from apps.accounts.auth import (
+    ClerkBearerAuth,
+    DirectClerkSessionBearerAuth,
+    _clerk_identity,
+)
 from apps.accounts.membership import uses_verified_membership, verified_membership
 from apps.accounts.models import UserProfile
 from apps.sync.models import ErasureRequest, ExportJob
@@ -544,7 +548,7 @@ def _set_private_no_store(response: HttpResponse) -> None:
 
 @router.post(
     "/account/erasure-requests",
-    auth=ExistingClerkBearerAuth(),
+    auth=DirectClerkSessionBearerAuth(),
     response={
         202: ErasureRequestStatusSchema,
         400: ErrorResponseSchema,
