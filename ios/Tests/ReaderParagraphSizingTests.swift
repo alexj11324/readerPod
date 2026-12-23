@@ -437,6 +437,225 @@ final class ReaderParagraphSizingTests: XCTestCase {
         XCTAssertEqual(resolvedMyLang, SupportedLanguage.zhHans)
     }
 
+    func testReaderThemeTranslationTextColorMeetsWCAGAAAContrastAcrossEveryTheme() {
+        func relativeLuminance(_ color: Color) -> Double {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            UIColor(color).resolvedColor(with: UITraitCollection(userInterfaceStyle: .light)).getRed(&r, green: &g, blue: &b, alpha: &a)
+            func linearize(_ channel: Double) -> Double {
+                channel <= 0.03928 ? (channel / 12.92) : pow((channel + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linearize(Double(r)) + 0.7152 * linearize(Double(g)) + 0.0722 * linearize(Double(b))
+        }
+        func contrastRatio(_ c1: Color, _ c2: Color) -> Double {
+            let l1 = relativeLuminance(c1)
+            let l2 = relativeLuminance(c2)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+
+        let cases: [(ReaderPod.ReaderTheme, ColorScheme, Double)] = [
+            (.light, .light, 11.0),
+            (.matchSystem, .light, 11.0),
+            (.matchSystem, .dark, 10.5),
+            (.sepia, .light, 9.0),
+            (.dawn, .light, 9.0),
+            (.paper, .light, 10.5),
+            (.carbon, .dark, 10.5),
+            (.dark, .dark, 11.0),
+            (.pureBlack, .dark, 11.0),
+            (.winter, .dark, 10.5),
+            (.forest, .dark, 10.5)
+        ]
+
+        for (theme, scheme, minContrast) in cases {
+            let bg = theme.backgroundColor(for: scheme)
+            let primary = theme.primaryTextColor(for: scheme)
+            let translation = theme.translationTextColor(for: scheme)
+            let secondary = theme.secondaryTextColor(for: scheme)
+
+            let primaryRatio = contrastRatio(bg, primary)
+            let translationRatio = contrastRatio(bg, translation)
+            let secondaryRatio = contrastRatio(bg, secondary)
+
+            XCTAssertGreaterThanOrEqual(
+                translationRatio,
+                minContrast,
+                "Theme \(theme.rawValue) (\(scheme)) translation contrast \(translationRatio) fell below \(minContrast):1"
+            )
+            XCTAssertLessThan(
+                translationRatio,
+                primaryRatio,
+                "Theme \(theme.rawValue) translation should remain subtly softer than primary prose"
+            )
+            XCTAssertGreaterThan(
+                translationRatio,
+                secondaryRatio + 2.0,
+                "Theme \(theme.rawValue) translation must be substantially clearer than muted metadata grey"
+            )
+        }
+    }
+
+    func testTextKit2CJKOpticalKerningPreservesHighlightOffsetsAndZeroClippingMeasurement() throws {
+        let text = "超过43万人玩了这个游戏，在UK App Store上冲上榜首。我的足球游戏 38-0-0 在上线首周就获得了热烈反响。"
+        var appearance = ReaderAppearanceSettings()
+        appearance.fontFamily = .newsreader
+        appearance.chineseFontFamily = .notoSerifSC
+        appearance.fontSize = 19
+        appearance.lineSpacing = 8
+
+        let styleContext = ReaderParagraphStyleContext(appearance: appearance, systemColorScheme: .light)
+        let latinFont = styleContext.bodyFont
+        let cjkFont = try XCTUnwrap(styleContext.cjkTranslationFont)
+        XCTAssertEqual(styleContext.cjkBodyFont?.pointSize, styleContext.cjkTranslationFont?.pointSize)
+        XCTAssertEqual(appearance.opticalChineseBodySize, 18.0, accuracy: 0.001)
+
+        // 1. Verify render-layer .kern attributes on exact boundaries without mutating text or UTF-16 offsets.
+        let (_, paragraphStyle) = TextKit2ParagraphView.buildMetricsKeyAndParagraphStyle(
+            text: text, font: latinFont, cjkFont: cjkFont, lineSpacing: 8,
+            paragraphRole: .prose, isNarrationCaption: false, richSpans: []
+        )
+        let paragraph = TextKit2ParagraphView(
+            text: text, font: latinFont, cjkFont: cjkFont, lineSpacing: 8,
+            primaryColor: styleContext.translationUIColor, dimmedColor: styleContext.translationDimmedUIColor,
+            locatorID: "blk_cjk_kern", track: .translation, viewLanguage: "zh-Hans", isNarrationTrack: false
+        )
+        let attributed = paragraph.buildBaseMutableAttributedString(
+            paragraphStyle: paragraphStyle, foregroundColor: styleContext.translationUIColor
+        )
+        XCTAssertEqual(attributed.string, text)
+        XCTAssertEqual(attributed.length, text.utf16.count)
+
+        let expectedBoundary = CJKOpticalKerning.boundaryKern(forFontSize: Double(cjkFont.pointSize))
+        func kernValue(at loc: Int) -> Double {
+            let raw = attributed.attribute(.kern, at: loc, effectiveRange: nil)
+            if let cg = raw as? CGFloat { return Double(cg) }
+            if let dbl = raw as? Double { return dbl }
+            return 0
+        }
+        XCTAssertEqual(kernValue(at: 1), expectedBoundary, accuracy: 0.01)
+        XCTAssertEqual(kernValue(at: 3), expectedBoundary, accuracy: 0.01)
+        XCTAssertEqual(kernValue(at: 13), expectedBoundary, accuracy: 0.01)
+        XCTAssertEqual(kernValue(at: 25), expectedBoundary, accuracy: 0.01)
+
+        // Spaced " 38-0-0 " MUST NOT receive extra boundary kerning or ideograph tracking.
+        let spacedRange = NSRange(try XCTUnwrap(text.range(of: " 38-0-0 ")), in: text)
+        for loc in spacedRange.location..<(spacedRange.location + spacedRange.length) {
+            XCTAssertNil(attributed.attribute(.kern, at: loc, effectiveRange: nil), "Spaced ASCII run at \(loc) must have 0 kern")
+        }
+
+        // HighlightAnchorResolver UTF-16 ranges stay 100% bit-exact.
+        let appStoreNSRange = NSRange(try XCTUnwrap(text.range(of: "UK App Store")), in: text)
+        let anchor = try XCTUnwrap(
+            HighlightAnchorResolver.makeAnchor(
+                locatorID: "blk_cjk_kern",
+                in: attributed.string,
+                selectedUTF16Range: UTF16TextRange(nsRange: appStoreNSRange),
+                track: .translation,
+                viewLanguage: "zh-Hans",
+                contentVersion: 1
+            )
+        )
+        XCTAssertEqual(anchor.quotedText, "UK App Store")
+        XCTAssertEqual(anchor.utf16Start, appStoreNSRange.location)
+        XCTAssertEqual(anchor.utf16Length, appStoreNSRange.length)
+
+        // 2. Code role and inline code spans must NEVER receive CJK kerning or tracking.
+        let codeParagraph = TextKit2ParagraphView(
+            text: "超过43万人", font: latinFont, cjkFont: cjkFont, lineSpacing: 8,
+            primaryColor: .label, dimmedColor: .secondaryLabel, isNarrationTrack: false, paragraphRole: .code
+        )
+        let codeAttr = codeParagraph.buildBaseMutableAttributedString(paragraphStyle: paragraphStyle, foregroundColor: .label)
+        for loc in 0..<codeAttr.length {
+            XCTAssertNil(codeAttr.attribute(.kern, at: loc, effectiveRange: nil))
+        }
+
+        // 3. Measured height matches live TextKit 2 sizeThatFits with zero clipping across widths.
+        for width: CGFloat in [280, 353, 430] {
+            let premeasured = TextKit2ParagraphView.measureHeight(
+                text: text, font: latinFont, cjkFont: cjkFont, lineSpacing: 8,
+                primaryColor: styleContext.translationUIColor, paragraphRole: .prose, richSpans: [], width: width
+            )
+            let textView = UITextView(usingTextLayoutManager: true)
+            textView.textContainerInset = .zero
+            textView.textContainer.lineFragmentPadding = 0
+            textView.textContainer.widthTracksTextView = false
+            let coordinator = paragraph.makeCoordinator()
+            paragraph.applyToTextView(textView, coordinator: coordinator, onOpenLink: { _ in })
+            let liveSize = try XCTUnwrap(
+                paragraph.measuredSize(.init(width: width, height: nil), textView: textView, coordinator: coordinator)
+            )
+            XCTAssertEqual(premeasured, liveSize.height, accuracy: 0.001)
+            let layoutManager = try XCTUnwrap(textView.textLayoutManager)
+            layoutManager.ensureLayout(for: layoutManager.documentRange)
+            XCTAssertGreaterThanOrEqual(premeasured, layoutManager.usageBoundsForTextContainer.maxY)
+        }
+
+        // 4. Verify bilingual ReaderParagraphCollectionCell uses high-contrast translationUIColor (not muted secondaryUIColor).
+        let cell = ReaderParagraphCollectionCell(frame: CGRect(x: 0, y: 0, width: 353, height: 120))
+        let block = ContentBlock(
+            locatorID: "blk_cjk_cell_color",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "Over 430,000 people played this game on the UK App Store."
+        )
+        LiveTranslationCache.shared.commitTranslationForTesting(
+            locatorID: block.locatorID,
+            text: text,
+            targetLanguage: .zhHans,
+            articleID: "art-cjk-cell-color"
+        )
+        cell.configure(
+            with: ReaderParagraphCollectionCell.Configuration(
+                block: block,
+                languageMode: .bilingual,
+                targetLanguage: .zhHans,
+                articleDetectedLanguage: "en",
+                contentVersion: 1,
+                locatorAliases: nil,
+                appearance: appearance,
+                styleContext: styleContext,
+                isDarkSurface: false,
+                isDarkSystemColorScheme: false,
+                paragraphAnnotations: [],
+                isAudioPlayingBlock: false,
+                isPlayingAudio: false,
+                audioTickState: nil,
+                isCenteredAudioPreview: false,
+                followsSpokenLine: false,
+                originalSearchMatchRanges: [],
+                activeOriginalSearchMatchRange: nil,
+                translationSearchMatchRanges: [],
+                activeTranslationSearchMatchRange: nil,
+                isCitationFlash: false,
+                columnWidth: 353,
+                actions: ReaderParagraphCollectionCell.Actions(
+                    onQuickHighlight: { _, _, _ in },
+                    onEditNote: { _, _ in },
+                    onCopyText: {},
+                    onAskFolio: { _ in },
+                    onRemoveHighlight: {},
+                    onChangeHighlightColor: { _, _ in },
+                    onChangeHighlightStyle: { _, _ in },
+                    onRemoveSpecificHighlight: { _ in },
+                    onListenFromHere: {},
+                    onOpenLink: { _ in },
+                    onMeasuredHeightChanged: { _, _ in }
+                )
+            )
+        )
+        let secondaryTV = try XCTUnwrap(cell.secondaryTextViewForTesting)
+        let renderedSecondaryColor = try XCTUnwrap(
+            secondaryTV.attributedText?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
+        )
+        XCTAssertEqual(
+            TextKit2ParagraphView.colorKey(renderedSecondaryColor),
+            TextKit2ParagraphView.colorKey(styleContext.translationUIColor)
+        )
+        XCTAssertNotEqual(
+            TextKit2ParagraphView.colorKey(renderedSecondaryColor),
+            TextKit2ParagraphView.colorKey(styleContext.secondaryUIColor)
+        )
+    }
+
     private func findFirstTextView(in view: UIView) -> UITextView? {
         if let textView = view as? UITextView { return textView }
         for subview in view.subviews {
