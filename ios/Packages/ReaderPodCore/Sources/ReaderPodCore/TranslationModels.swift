@@ -591,6 +591,38 @@ public struct TranslationOrderedRevealBuffer: Sendable {
         return emitted
     }
 
+    /// Drains every already-received buffered translation across all remaining batches in top-down
+    /// order regardless of frontier blockers or gaps. Intended for teardown/exit paths where there
+    /// is no active viewport to suffer layout shifts, ensuring ahead-of-frontier translated blocks
+    /// are persisted to local cache instead of being discarded.
+    public mutating func drainAllBufferedTranslations() -> [RevealedTranslationPair] {
+        var emitted: [RevealedTranslationPair] = []
+        guard nextRevealBatchIndex < batchStates.count else { return emitted }
+        for batchIndex in nextRevealBatchIndex..<batchStates.count {
+            var state = batchStates[batchIndex]
+            for idx in state.nextExpectedBlockIndex..<state.expectedOrder.count {
+                let locatorID = state.expectedOrder[idx]
+                if let text = state.receivedByLocator.removeValue(forKey: locatorID) {
+                    emitted.append(RevealedTranslationPair(locatorID: locatorID, text: text))
+                }
+            }
+            if !state.receivedByLocator.isEmpty {
+                for (locatorID, text) in state.receivedByLocator.sorted(by: { $0.key < $1.key }) {
+                    emitted.append(RevealedTranslationPair(locatorID: locatorID, text: text))
+                }
+                state.receivedByLocator.removeAll()
+            }
+            if !state.overflowPairs.isEmpty {
+                emitted.append(contentsOf: state.overflowPairs)
+                state.overflowPairs.removeAll()
+            }
+            state.isFinished = true
+            batchStates[batchIndex] = state
+        }
+        nextRevealBatchIndex = batchStates.count
+        return emitted
+    }
+
     private mutating func drainFrontier() -> [RevealedTranslationPair] {
         var emitted: [RevealedTranslationPair] = []
         while nextRevealBatchIndex < batchStates.count {

@@ -857,6 +857,9 @@ private struct MockEdgeBatchRequestBody: Decodable {
         let text: String
     }
     let target_lang: String
+    let article_id: String?
+    let article_title: String?
+    let article_context: String?
     let blocks: [Block]
 }
 
@@ -879,6 +882,8 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
         var jsonBatches: [[String]] = []
         var sseTimeouts: [TimeInterval] = []
         var jsonTimeouts: [TimeInterval] = []
+        var sseArticleIDs: [String] = []
+        var sseArticleContexts: [String] = []
     }
 
     private let state = OSAllocatedUnfairLock<Telemetry>(initialState: Telemetry())
@@ -940,12 +945,13 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
         return try JSONSerialization.data(withJSONObject: ["blocks": blocks])
     }
 
+    private static func decodeRequestBody(from request: URLRequest) -> MockEdgeBatchRequestBody? {
+        guard let body = request.httpBody else { return nil }
+        return try? JSONDecoder().decode(MockEdgeBatchRequestBody.self, from: body)
+    }
+
     private static func decodeLocatorIDs(from request: URLRequest) -> [String] {
-        guard let body = request.httpBody,
-              let decoded = try? JSONDecoder().decode(MockEdgeBatchRequestBody.self, from: body) else {
-            return []
-        }
-        return decoded.blocks.map(\.locator_id)
+        decodeRequestBody(from: request)?.blocks.map(\.locator_id) ?? []
     }
 
     func streamSSE(
@@ -953,10 +959,17 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
         onResponse: @Sendable (URLResponse) async throws -> Bool,
         onEvent: @Sendable (SSEEvent) async throws -> Bool
     ) async throws {
-        let locators = Self.decodeLocatorIDs(from: request)
+        let decoded = Self.decodeRequestBody(from: request)
+        let locators = decoded?.blocks.map(\.locator_id) ?? []
         state.withLock {
             $0.sseBatches.append(locators)
             $0.sseTimeouts.append(request.timeoutInterval)
+            if let articleID = decoded?.article_id {
+                $0.sseArticleIDs.append(articleID)
+            }
+            if let ctx = decoded?.article_context {
+                $0.sseArticleContexts.append(ctx)
+            }
         }
         do {
             try await sseHandler(locators, request, onResponse, onEvent)
@@ -1829,5 +1842,255 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
         for idx in 10..<14 {
             #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == "直达-p\(idx)")
         }
+    }
+
+    @Test("Multi-batch long article translated in front + middle + tail persists 100% across immediate exit and re-entry with 0 re-translation requests")
+    func longArticleFrontMiddleTailPersistsAcrossImmediateExitAndReentry() async throws {
+        let tempFile = makeTempCacheURL("long-article-reentry")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "持久译文-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+
+        // Deliberately use a 60-second debounce so ONLY explicit exit/cycle flush can persist to disk!
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempFile,
+            persistenceDebounce: .seconds(60),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        let blocks = makeBlocks(count: 42)
+        let articleID = "art-long-persist-42"
+
+        // Translate front (p0..p13), middle (p14..p27), and tail (p28..p41)
+        for anchor in ["p0", "p14", "p28"] {
+            await cache.requestArticleTranslation(
+                articleID: articleID,
+                blocks: blocks,
+                targetLanguage: .zhHans,
+                articleTitle: "Long Article Persistence Test",
+                priorityLocatorID: anchor,
+                sourceLanguage: "en"
+            )
+        }
+        // Simulate immediate reader exit (onDisappear -> cancelArticleTranslation)
+        cache.cancelArticleTranslation(articleID: articleID)
+        await cache.flushPendingPersistence()
+
+        // Reload a completely fresh LiveTranslationCache from disk (simulating cold re-entry)
+        let reopenTransport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "不应重译-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+        let reloaded = LiveTranslationCache(
+            cacheFileURL: tempFile,
+            persistenceDebounce: .seconds(60),
+            migrateLegacyUserDefaults: false,
+            networkTransport: reopenTransport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+
+        for idx in 0..<42 {
+            #expect(
+                reloaded.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == "持久译文-p\(idx)",
+                "Block p\(idx) must survive exit and cold reload"
+            )
+        }
+        #expect(
+            reloaded.translatedTitle(
+                for: articleID,
+                originalTitle: "Long Article Persistence Test",
+                targetLanguage: .zhHans
+            ) != nil
+        )
+
+        // Re-entering and requesting translation across front, middle, and tail MUST send 0 network requests!
+        for anchor in ["p0", "p14", "p28", "p38"] {
+            await reloaded.requestArticleTranslation(
+                articleID: articleID,
+                blocks: blocks,
+                targetLanguage: .zhHans,
+                articleTitle: "Long Article Persistence Test",
+                priorityLocatorID: anchor,
+                sourceLanguage: "en"
+            )
+        }
+        #expect(reopenTransport.telemetry.sseBatches.isEmpty)
+        #expect(reopenTransport.telemetry.jsonBatches.isEmpty)
+    }
+
+    @Test("Exiting Reader mid-cycle via cancelArticleTranslation drains buffered ahead-of-frontier blocks and flushes to disk immediately")
+    func exitMidCycleDrainsBufferedAheadOfFrontierBlocksAndFlushesToDisk() async throws {
+        let tempFile = makeTempCacheURL("exit-mid-cycle-drain")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+
+        let batch0Started = SignalLatch()
+        let batch0StallGate = CancellationSafeGate()
+        let batch1Buffered = SignalLatch()
+
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            if locators.first == "p0" {
+                await batch0Started.signal()
+                try await batch0StallGate.wait()
+            } else {
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "缓冲-\(id)"))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+                if locators.first == "p4" {
+                    await batch1Buffered.signal()
+                }
+            }
+        }
+
+        // 60-second debounce proves cancelArticleTranslation itself triggers immediate flush!
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempFile,
+            persistenceDebounce: .seconds(60),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(15)
+        )
+        let blocks = makeBlocks(count: 8)
+        let articleID = "art-exit-buffered"
+
+        let worker = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: articleID,
+                blocks: blocks,
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "p0",
+                sourceLanguage: "en"
+            )
+        }
+
+        await batch0Started.wait()
+        await batch1Buffered.wait()
+        await Task.yield()
+
+        // While Batch 0 is still stalled, Batch 1 (p4..p7) is held in revealBuffer (not yet visible)
+        for idx in 4..<8 {
+            #expect(cache.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == nil)
+        }
+
+        // User exits Reader immediately (`onDisappear` -> `cancelArticleTranslation`)
+        cache.cancelArticleTranslation(articleID: articleID)
+        await worker.value
+
+        // Wait briefly for the scheduled off-MainActor flush triggered by cancelArticleTranslation to land (without waiting 60s!)
+        var metrics = await cache.persistedWriteMetricsForTesting()
+        for _ in 0..<40 where metrics.writes == 0 {
+            try await Task.sleep(for: .milliseconds(25))
+            metrics = await cache.persistedWriteMetricsForTesting()
+        }
+        #expect(metrics.writes >= 1, "cancelArticleTranslation must flush dirty buffered blocks immediately")
+        #expect(metrics.lastWriteOffMain)
+
+        // Fresh LiveTranslationCache reloaded from disk MUST retain every buffered Batch 1 block!
+        let reloaded = LiveTranslationCache(
+            cacheFileURL: tempFile,
+            persistenceDebounce: .seconds(60),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        for idx in 4..<8 {
+            #expect(reloaded.committedTranslatedText(for: blocks[idx], targetLanguage: .zhHans) == "缓冲-p\(idx)")
+        }
+    }
+
+    @Test("buildArticleContext stays identical regardless of transient ArticleDocumentProjectionCache state and sends article_id")
+    func articleContextIsDeterministicAcrossMarkdownCacheEvictionAndIncludesArticleID() async throws {
+        let tempFile1 = makeTempCacheURL("ctx-det-1")
+        let tempFile2 = makeTempCacheURL("ctx-det-2")
+        defer {
+            try? FileManager.default.removeItem(at: tempFile1)
+            try? FileManager.default.removeItem(at: tempFile2)
+        }
+
+        let articleID = "art-ctx-determinism-\(UUID().uuidString)"
+        let blocks = makeBlocks(count: 4)
+
+        let transport1 = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+        let transport2 = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+
+        // Pass 1: ArticleDocumentProjectionCache HAS raw Markdown with images/links for this articleID
+        ArticleDocumentProjectionCache.shared.cacheExtracted(
+            articleID: articleID,
+            blocks: blocks,
+            markdownBody: "# Raw Markdown Title\n\n![hero](https://cdn.example.com/a.jpg)\n\n[Link](https://example.com) different raw markdown.",
+            contentSha256: "sha-test",
+            tables: [:],
+            codeLanguages: [:]
+        )
+        let cache1 = LiveTranslationCache(
+            cacheFileURL: tempFile1,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport1,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        await cache1.requestArticleTranslation(
+            articleID: articleID,
+            blocks: blocks,
+            targetLanguage: .zhHans,
+            articleTitle: "Determinism Test",
+            priorityLocatorID: "p0",
+            sourceLanguage: "en"
+        )
+
+        // Pass 2: ArticleDocumentProjectionCache was cleared/evicted (cold restart)
+        ArticleDocumentProjectionCache.shared.clearAll()
+        let cache2 = LiveTranslationCache(
+            cacheFileURL: tempFile2,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport2,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        await cache2.requestArticleTranslation(
+            articleID: articleID,
+            blocks: blocks,
+            targetLanguage: .zhHans,
+            articleTitle: "Determinism Test",
+            priorityLocatorID: "p0",
+            sourceLanguage: "en"
+        )
+
+        // 4 body blocks + prepended title => 2 SSE batches; both must send the exact same article_id and article_context
+        #expect(transport1.telemetry.sseArticleIDs == [articleID, articleID])
+        #expect(transport2.telemetry.sseArticleIDs == [articleID, articleID])
+        #expect(transport1.telemetry.sseArticleContexts.count == 2)
+        #expect(
+            Set(transport1.telemetry.sseArticleContexts).count == 1,
+            "All batches within an article must send an identical article_context"
+        )
+        #expect(
+            transport1.telemetry.sseArticleContexts == transport2.telemetry.sseArticleContexts,
+            "article_context must be identical whether or not in-memory Markdown projection cache is warm"
+        )
     }
 }

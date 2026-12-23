@@ -643,6 +643,7 @@ public struct ArticleReaderView: View {
             }
             .onDisappear {
                 flushPendingReadingProgress(force: true)
+                LiveTranslationCache.shared.scheduleFlushPendingPersistence()
                 dismissFindAndKeyboardForNavigation()
                 // Keep `activeReaderDepth` stable when pushing AuthorDetailView / similar article
                 // so interactive swipe-back never thrashes root TabView layout.
@@ -668,7 +669,10 @@ public struct ArticleReaderView: View {
                 if isShowing { dismissFindAndKeyboardForNavigation() }
                 if wasShowing && !isShowing { refreshAuthorIdentityState() }
             }
-            .onChange(of: readerArticleTaskKey) { oldArticleID, _ in LiveTranslationCache.shared.cancelArticleTranslation(articleID: oldArticleID) }
+            .onChange(of: readerArticleTaskKey) { oldArticleID, _ in
+                LiveTranslationCache.shared.cancelArticleTranslation(articleID: oldArticleID)
+                LiveTranslationCache.shared.scheduleFlushPendingPersistence()
+            }
             .onChange(of: item.id) { _, _ in
                 previewItem = nil; completedExtractionTaskKey = nil; didApplyDefaultReaderMode = false; hasRestoredSavedPosition = false
                 isScrolledPastMasthead = false; heroLoadFailed = false; initialRestoreLocatorID = nil

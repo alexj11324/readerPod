@@ -4252,4 +4252,196 @@ ${normalizeCacheText(cachedSrc)}`);
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("multi-batch SSE and JSON translation persists 100% of later batches and partial batches to R2 before done (even with ctx.waitUntil and slow/transient R2 put) and hits 100% R2 on re-entry despite title/context drift", async () => {
+    const originalFetch = globalThis.fetch;
+    const baseBucket = createInMemoryR2Bucket();
+    let putCalls = 0;
+    let simulatedTransientFailureFired = false;
+    const delayedBucket = {
+      ...baseBucket,
+      async put(key, value, options) {
+        const thisCall = (putCalls += 1);
+        // Simulate real async R2 latency so returning Promise.resolve() via scheduleR2Write would race past done
+        await new Promise((r) => setTimeout(r, 25));
+        // Simulate a single transient R2 error on a later-batch write (must recover via bounded retry)
+        if (!simulatedTransientFailureFired && thisCall === 7) {
+          simulatedTransientFailureFired = true;
+          throw new Error("Transient R2 503 during later-batch put");
+        }
+        return baseBucket.put(key, value, options);
+      },
+    };
+
+    const waitUntilTasks = [];
+    const ctx = {
+      waitUntil(promise) {
+        waitUntilTasks.push(promise);
+      },
+    };
+
+    // 4 full batches (16 paragraphs: front, middle, later, tail) + 1 partial batch (2 valid + 1 permanently failing)
+    const allBatches = Array.from({ length: 4 }, (_, batchIdx) =>
+      Array.from({ length: 4 }, (_, offset) => {
+        const n = batchIdx * 4 + offset;
+        return {
+          locator_id: `p_${n}`,
+          text: `Paragraph ${n}: Long-form persistence verification across batch ${batchIdx + 1} ensures tail blocks remain cached in R2.`,
+        };
+      })
+    );
+    const partialBatch = [
+      { locator_id: "p_partial_ok_1", text: "Partial batch paragraph one should still persist cleanly to R2." },
+      { locator_id: "p_partial_fail", text: "Partial batch paragraph two intentionally fails quality validation." },
+      { locator_id: "p_partial_ok_2", text: "Partial batch paragraph three should also persist cleanly to R2." },
+    ];
+
+    let upstreamCalls = 0;
+    globalThis.fetch = async (_input, init) => {
+      upstreamCalls += 1;
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const userText = body.messages?.find((m) => m.role === "user")?.content || "";
+      const parsedBlocks = JSON.parse(
+        userText.replace(/^<source_blocks>\n/, "").replace(/\n<\/source_blocks>$/, "")
+      );
+      const elements = parsedBlocks.map((b) => ({
+        locator_id: b.locator_id,
+        translated_text:
+          b.locator_id === "p_partial_fail"
+            ? "untranslated english failure"
+            : `第${b.locator_id}段中文持久化译文。`,
+      }));
+      if (body.stream === true) {
+        return makeOpenAICompatibleSseResponse(
+          splitForOpenAIStreaming(JSON.stringify({ elements }), 12)
+        );
+      }
+      return makeOpenAICompatibleJsonResponse({ elements });
+    };
+
+    try {
+      // 1. Stream batches 1..4 (front -> middle -> later -> tail) with initial RSS title & raw Markdown context
+      for (let i = 0; i < allBatches.length; i += 1) {
+        const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_lang: "zh-Hans",
+            article_id: "art_long_r2_persist",
+            article_title: "Discover RSS Short Title",
+            article_context: "# Discover RSS Short Title\n\n![hero](https://cdn.example.com/hero.jpg)\n\nInitial markdown context.",
+            blocks: allBatches[i],
+          }),
+        });
+        const resp = await handleLiveBlockTranslationStream(
+          req,
+          { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: delayedBucket },
+          ctx
+        );
+        assert.equal(resp.status, 200);
+        const events = await parseSseEvents(resp);
+        assert.equal(events.at(-1)?.type, "done");
+        assert.equal(events.at(-1)?.validated_count, 4);
+
+        // Immediately upon receiving SSE `done` (WITHOUT awaiting ctx.waitUntil separately!),
+        // every block from this batch MUST already be durably stored in R2!
+        for (const block of allBatches[i]) {
+          const { v2Key } = await computeTranslationCacheKeys({
+            targetLang: "zh-Hans",
+            text: block.text,
+          });
+          const saved = await baseBucket.get(v2Key);
+          assert.ok(saved, `Batch ${i + 1} block ${block.locator_id} must be in R2 before SSE done closes`);
+        }
+      }
+
+      // 2. Partial batch: 2 valid blocks + 1 failing block -> the 2 valid blocks MUST still persist to R2!
+      const partialReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          article_id: "art_long_r2_persist",
+          article_title: "Discover RSS Short Title",
+          article_context: "Initial markdown context.",
+          blocks: partialBatch,
+        }),
+      });
+      const partialResp = await handleLiveBlockTranslationStream(
+        partialReq,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: delayedBucket },
+        ctx
+      );
+      const partialEvents = await parseSseEvents(partialResp);
+      assert.deepEqual(
+        partialEvents.filter((e) => e.type === "block").map((e) => e.locator_id),
+        ["p_partial_ok_1", "p_partial_ok_2"]
+      );
+      assert.ok(waitUntilTasks.length >= 18, "Every R2 put must also be registered on ctx.waitUntil");
+      assert.equal(simulatedTransientFailureFired, true, "Transient R2 failure path must have been exercised");
+
+      const upstreamCallsAfterFirstPass = upstreamCalls;
+
+      // 3. Re-entry with DIFFERENT extracted HTML title and DIFFERENT synthesized plainText article_context!
+      //    ALL 16 blocks across batches 1..4 AND both valid partial-batch blocks MUST hit R2 with 0 LLM calls!
+      for (let i = 0; i < allBatches.length; i += 1) {
+        const reopenStreamReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_lang: "zh-Hans",
+            article_id: "art_long_r2_persist",
+            article_title: "Full Extracted HTML Title | Editorial Magazine",
+            article_context: "Completely different synthesized plainText excerpt after cold app restart.",
+            blocks: allBatches[i],
+          }),
+        });
+        const reopenResp = await handleLiveBlockTranslationStream(
+          reopenStreamReq,
+          { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: delayedBucket },
+          ctx
+        );
+        assert.equal(reopenResp.headers.get("X-ReaderPod-Cache"), "HIT");
+        const reopenEvents = await parseSseEvents(reopenResp);
+        const blockEvts = reopenEvents.filter((e) => e.type === "block");
+        assert.equal(blockEvts.length, 4);
+        assert.ok(blockEvts.every((e) => e.cached === true));
+        assert.deepEqual(reopenEvents.at(-1), {
+          type: "done",
+          validated_count: 4,
+          cache_hits: 4,
+          cache_misses: 0,
+        });
+      }
+
+      // Also verify JSON endpoint hits 100% R2 on the 2 valid partial-batch blocks with drifted title/context
+      const reopenJsonReq = new Request("https://api.readerpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          article_id: "art_long_r2_persist",
+          article_title: "Another Title Variant",
+          article_context: "Another Context Variant",
+          blocks: [partialBatch[0], partialBatch[2]],
+        }),
+      });
+      const reopenJsonResp = await handleLiveBlockTranslation(
+        reopenJsonReq,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: delayedBucket },
+        ctx
+      );
+      assert.equal(reopenJsonResp.headers.get("X-ReaderPod-Cache"), "HIT");
+      const reopenJsonData = await reopenJsonResp.json();
+      assert.equal(reopenJsonData.cache_hits, 2);
+      assert.equal(reopenJsonData.cache_misses, 0);
+      assert.equal(
+        upstreamCalls,
+        upstreamCallsAfterFirstPass,
+        "Re-entry across all batches must trigger 0 upstream LLM calls"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
