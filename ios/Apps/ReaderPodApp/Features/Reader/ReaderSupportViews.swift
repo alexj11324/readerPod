@@ -318,7 +318,8 @@ struct EmbeddedTweetCardView: View {
             if let videoStr = payload.videoURL, let videoURL = URL(string: videoStr) {
                 InlineVideoBlockView(
                     videoURL: videoURL,
-                    posterURL: payload.videoPosterURL.flatMap(URL.init(string:)),
+                    posterURL: InlineVideoPlaybackHandoffState.sanitizedPosterURL(from: payload.videoPosterURL),
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: payload.tweetURL),
                     surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
                     height: 200
                 )
@@ -471,7 +472,8 @@ struct EmbeddedTweetCardView: View {
             if let videoStr = quoted.videoURL, let videoURL = URL(string: videoStr) {
                 InlineVideoBlockView(
                     videoURL: videoURL,
-                    posterURL: quoted.videoPosterURL.flatMap(URL.init(string:)),
+                    posterURL: InlineVideoPlaybackHandoffState.sanitizedPosterURL(from: quoted.videoPosterURL),
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: quoted.tweetURL),
                     surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
                     height: 170
                 )
