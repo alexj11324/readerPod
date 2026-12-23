@@ -1,7 +1,7 @@
 import { storedArticleUrl, storedArticleDigests } from "./public-reading";
 import { publisherAddress } from "./article-address";
 import { fetchOriginMetadata, type ExtractEnv } from "./extract";
-import { enqueueDiscoverCatalogPgSync } from "./discover-catalog-sync";
+import { enqueueDiscoverCatalogPgSync, isDiscoverCatalogPgSyncConfigured } from "./discover-catalog-sync";
 import { sha256Hex } from "./r2-cache";
 import { rssOnly, rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
@@ -23,6 +23,8 @@ const DISCOVER_METADATA_TERMINAL_RETRY_MS = 30 * 24 * 60 * 60 * 1000;
 const DISCOVER_METADATA_RETRY_DELAYS_SECONDS = [60, 300, 900, 3600, 7200];
 const DISCOVER_METADATA_MAX_ATTEMPTS = 5;
 const DISCOVER_METADATA_BATCH_SIZE = 6;
+const DISCOVER_METADATA_MAX_CONCURRENT_HOSTS = 4;
+const DISCOVER_METADATA_CAS_MAX_ATTEMPTS = 6;
 
 const JSON_METADATA = { contentType: "application/json; charset=utf-8" };
 
@@ -334,29 +336,77 @@ async function finishTaskRecord(
   await writeTaskRecord(env.CONTENT_BUCKET, finalRecord, current);
 }
 
-async function patchCatalogItem(
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function casRetryBackoffMs(attempt: number): number {
+  const jitter = crypto.getRandomValues(new Uint32Array(1))[0] % 35;
+  return 25 * attempt + jitter;
+}
+
+interface BatchCatalogPatchResult {
+  patchedUrls: Set<string>;
+  capturedByUrl: Map<string, DiscoverCatalogArticle> | null;
+}
+
+/**
+ * Coalesce all metadata updates and PG-sync snapshots for a queue invocation into a single R2
+ * conditional CAS read-modify-write on `discover/catalog_v1.json` (plus at most one read-only scan
+ * when zero updates are staged but PG outbox capture is needed).
+ */
+async function patchCatalogItems(
   env: DiscoverMetadataEnv,
-  canonicalUrl: string,
-  mutate: (item: DiscoverCatalogArticle) => void
-): Promise<boolean> {
+  updatesByUrl: ReadonlyMap<string, ReadonlyArray<(item: DiscoverCatalogArticle) => void>>,
+  captureUrls: ReadonlySet<string>
+): Promise<BatchCatalogPatchResult> {
   const bucket = env.CONTENT_BUCKET;
-  if (!bucket) return false;
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  if (!bucket) return { patchedUrls: new Set(), capturedByUrl: null };
+
+  if (updatesByUrl.size === 0) {
+    if (captureUrls.size === 0) return { patchedUrls: new Set(), capturedByUrl: null };
     const read = await readJsonObject<DiscoverCatalogSnapshot>(bucket, DISCOVER_CATALOG_R2_KEY);
     const snapshot = read.value;
-    if (!snapshot || !Array.isArray(snapshot.items)) return false;
-    const item = snapshot.items.find((candidate) => candidate.canonical_url === canonicalUrl);
-    if (!item) return false;
-    mutate(item);
+    if (!snapshot || !Array.isArray(snapshot.items)) return { patchedUrls: new Set(), capturedByUrl: null };
+    const capturedByUrl = new Map<string, DiscoverCatalogArticle>();
+    for (const item of snapshot.items) {
+      if (captureUrls.has(item.canonical_url)) {
+        capturedByUrl.set(item.canonical_url, structuredClone(item));
+      }
+    }
+    return { patchedUrls: new Set(), capturedByUrl };
+  }
+
+  for (let attempt = 0; attempt < DISCOVER_METADATA_CAS_MAX_ATTEMPTS; attempt += 1) {
+    if (attempt > 0) await sleepMs(casRetryBackoffMs(attempt));
+    const read = await readJsonObject<DiscoverCatalogSnapshot>(bucket, DISCOVER_CATALOG_R2_KEY);
+    const snapshot = read.value;
+    if (!snapshot || !Array.isArray(snapshot.items)) return { patchedUrls: new Set(), capturedByUrl: null };
+
+    const patchedUrls = new Set<string>();
+    const capturedByUrl = captureUrls.size > 0 ? new Map<string, DiscoverCatalogArticle>() : null;
+    for (const item of snapshot.items) {
+      const mutators = updatesByUrl.get(item.canonical_url);
+      if (mutators && mutators.length > 0) {
+        for (const mutate of mutators) mutate(item);
+        patchedUrls.add(item.canonical_url);
+      }
+      if (capturedByUrl && captureUrls.has(item.canonical_url)) {
+        capturedByUrl.set(item.canonical_url, structuredClone(item));
+      }
+    }
+    if (patchedUrls.size === 0) {
+      return { patchedUrls, capturedByUrl };
+    }
     snapshot.generated_at = new Date().toISOString();
     try {
       const result = await bucket.put(DISCOVER_CATALOG_R2_KEY, JSON.stringify(snapshot), conditionalWriteOptions(read.object));
-      if (!writeDidLoseRace(result)) return true;
+      if (!writeDidLoseRace(result)) return { patchedUrls, capturedByUrl };
     } catch {
       // Conditional-write conflict or transient R2 failure; retry with a fresh object/ETag.
     }
   }
-  return false;
+  return { patchedUrls: new Set(), capturedByUrl: null };
 }
 
 function applyMetadataToItem(item: DiscoverCatalogArticle, metadata: Awaited<ReturnType<typeof fetchOriginMetadata>>): void {
@@ -434,21 +484,33 @@ async function resolveAndProbeCover(
   };
 }
 
-async function processOneMetadataTask(
+type PreparedMetadataTaskResult =
+  | { kind: "unacquired"; outcome: "retry" | "skipped"; retryDelaySeconds: number; reason: string }
+  | {
+      kind: "staged";
+      canonicalUrl: string;
+      leaseRecord: DiscoverMetadataTaskRecord | null;
+      state: DiscoverMetadataEnrichmentState;
+      failureReason: string | null;
+      taskAttempts: number;
+      mutate: (item: DiscoverCatalogArticle) => void;
+    };
+
+async function prepareMetadataTaskUpdate(
   env: DiscoverMetadataEnv,
   task: DiscoverMetadataTaskItem,
   runDate: string,
   facts: ReadonlySet<string>,
   settled: ReadonlySet<string>,
   ctx?: ExecutionContext
-): Promise<{ outcome: "done" | "retry" | "skipped"; retryDelaySeconds: number; reason: string }> {
+): Promise<PreparedMetadataTaskResult> {
   const lease = await acquireTaskLease(env, task, runDate);
   if (!lease.acquired) {
     if (lease.reason === "backoff_active" && lease.record?.next_retry_at_ms) {
       const remainingSeconds = Math.min(43_200, Math.max(30, Math.ceil((lease.record.next_retry_at_ms - Date.now()) / 1000)));
-      return { outcome: "retry", retryDelaySeconds: remainingSeconds, reason: lease.reason };
+      return { kind: "unacquired", outcome: "retry", retryDelaySeconds: remainingSeconds, reason: lease.reason };
     }
-    return { outcome: "skipped", retryDelaySeconds: 0, reason: lease.reason };
+    return { kind: "unacquired", outcome: "skipped", retryDelaySeconds: 0, reason: lease.reason };
   }
 
   const address = publisherAddress(task.canonical_url, task.feed_trailing_slash);
@@ -497,50 +559,33 @@ async function processOneMetadataTask(
     ? new Date(terminalRetryAt(Date.now())).toISOString()
     : new Date(Date.now() + DISCOVER_METADATA_RETRY_DELAYS_SECONDS[Math.min((lease.record?.attempts || 1) - 1, DISCOVER_METADATA_RETRY_DELAYS_SECONDS.length - 1)] * 1000).toISOString();
 
-  const patched = await patchCatalogItem(env, task.canonical_url, (item) => {
-    if (metadata.extraction_status !== "failed") {
-      applyMetadataToItem(item, metadata);
-      item.metadata_completed_at = nowIso;
-    }
-    if (cover) {
-      item.cover_image_url = cover.url;
-      item.cover_image_width = cover.width;
-      item.cover_image_height = cover.height;
-      item.cover_image_aspect_ratio = cover.aspectRatio;
-      item.cover_image_probed = true;
-    } else if (state === "no_cover" || state === "access_restricted") {
-      item.cover_image_probed = true;
-    }
-    item.metadata_enrichment_state = state;
-    item.metadata_enriched_at = nowIso;
-    item.metadata_next_retry_at = nextRetryAt;
-    item.metadata_failure_reason = failureReason;
-  });
-
-  if (!patched && env.CONTENT_BUCKET) {
-    state = taskAttempts >= DISCOVER_METADATA_MAX_ATTEMPTS ? "failed" : "retryable_failed";
-    failureReason = "catalog_patch_failed";
-  }
-  await finishTaskRecord(
-    env,
-    lease.record,
+  return {
+    kind: "staged",
+    canonicalUrl: task.canonical_url,
+    leaseRecord: lease.record,
     state,
     failureReason,
-    state === "retryable_failed"
-      ? DISCOVER_METADATA_RETRY_DELAYS_SECONDS[Math.min((lease.record?.attempts || 1) - 1, DISCOVER_METADATA_RETRY_DELAYS_SECONDS.length - 1)]
-      : 0
-  );
-
-  if (state === "retryable_failed" || state === "failed") {
-    return {
-      outcome: "retry",
-      retryDelaySeconds: state === "failed"
-        ? 0
-        : DISCOVER_METADATA_RETRY_DELAYS_SECONDS[Math.min((lease.record?.attempts || 1) - 1, DISCOVER_METADATA_RETRY_DELAYS_SECONDS.length - 1)],
-      reason: failureReason || state,
-    };
-  }
-  return { outcome: "done", retryDelaySeconds: 0, reason: failureReason || state };
+    taskAttempts,
+    mutate: (item: DiscoverCatalogArticle) => {
+      if (metadata.extraction_status !== "failed") {
+        applyMetadataToItem(item, metadata);
+        item.metadata_completed_at = nowIso;
+      }
+      if (cover) {
+        item.cover_image_url = cover.url;
+        item.cover_image_width = cover.width;
+        item.cover_image_height = cover.height;
+        item.cover_image_aspect_ratio = cover.aspectRatio;
+        item.cover_image_probed = true;
+      } else if (state === "no_cover" || state === "access_restricted") {
+        item.cover_image_probed = true;
+      }
+      item.metadata_enrichment_state = state;
+      item.metadata_enriched_at = nowIso;
+      item.metadata_next_retry_at = nextRetryAt;
+      item.metadata_failure_reason = failureReason;
+    },
+  };
 }
 
 export async function handleDiscoverMetadataEnrichQueue(
@@ -550,51 +595,151 @@ export async function handleDiscoverMetadataEnrichQueue(
 ): Promise<void> {
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
   const settled = await storedArticleDigests(env.CONTENT_BUCKET);
+
+  interface ActiveMessageState {
+    message: Message<DiscoverMetadataEnrichQueueMessage>;
+    body: DiscoverMetadataEnrichQueueMessage;
+    eligible: DiscoverMetadataTaskItem[];
+    staged: Array<Extract<PreparedMetadataTaskResult, { kind: "staged" }>>;
+    retryDelaySeconds: number;
+    shouldRetry: boolean;
+  }
+
+  const activeMessages: ActiveMessageState[] = [];
   for (const message of messages) {
     const body = message.body;
     if (!body || body.kind !== "discover_metadata_enrich" || !Array.isArray(body.items)) {
       message.ack();
       continue;
     }
-
     const eligible = body.items.filter(item => !storedArticleUrl(settled, item.canonical_url) && !rssOnly(item.canonical_url, facts));
     if (!eligible.length) {
       message.ack();
       continue;
     }
-    let retryDelaySeconds = 0;
-    let shouldRetry = false;
-    // Items are grouped by publisher host at enqueue time; process them serially so one queue
-    // invocation cannot burst a single origin domain. At-least-once duplicates are made safe by
-    // deterministic task keys + conditional R2 leases/catalog patches.
-    for (const item of eligible) {
-      try {
-        const result = await processOneMetadataTask(env, item, body.run_date, facts, settled, ctx);
-        if (result.outcome === "retry") {
-          shouldRetry = true;
-          retryDelaySeconds = Math.max(retryDelaySeconds, result.retryDelaySeconds);
-        }
-      } catch {
-        shouldRetry = true;
-        retryDelaySeconds = Math.max(retryDelaySeconds, DISCOVER_METADATA_RETRY_DELAYS_SECONDS[0]);
-      }
+    activeMessages.push({
+      message,
+      body,
+      eligible,
+      staged: [],
+      retryDelaySeconds: 0,
+      shouldRetry: false,
+    });
+  }
+  if (!activeMessages.length) return;
+
+  // Serialize work per publisher host across the whole queue batch so an origin domain is never
+  // bursted, while overlapping up to DISCOVER_METADATA_MAX_CONCURRENT_HOSTS distinct hosts so a
+  // full batch completes well inside the 90s lease window.
+  const tasksByHost = new Map<string, Array<{ msgState: ActiveMessageState; item: DiscoverMetadataTaskItem }>>();
+  for (const msgState of activeMessages) {
+    for (const item of msgState.eligible) {
+      const host = taskHost(item.canonical_url);
+      const lane = tasksByHost.get(host) || [];
+      lane.push({ msgState, item });
+      tasksByHost.set(host, lane);
     }
+  }
+  const hostLanes = Array.from(tasksByHost.values());
+  let nextLaneIdx = 0;
+  const workerCount = Math.min(DISCOVER_METADATA_MAX_CONCURRENT_HOSTS, hostLanes.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextLaneIdx < hostLanes.length) {
+        const lane = hostLanes[nextLaneIdx++];
+        for (const { msgState, item } of lane) {
+          try {
+            const prepared = await prepareMetadataTaskUpdate(env, item, msgState.body.run_date, facts, settled, ctx);
+            if (prepared.kind === "unacquired") {
+              if (prepared.outcome === "retry") {
+                msgState.shouldRetry = true;
+                msgState.retryDelaySeconds = Math.max(msgState.retryDelaySeconds, prepared.retryDelaySeconds);
+              }
+            } else {
+              msgState.staged.push(prepared);
+            }
+          } catch {
+            msgState.shouldRetry = true;
+            msgState.retryDelaySeconds = Math.max(msgState.retryDelaySeconds, DISCOVER_METADATA_RETRY_DELAYS_SECONDS[0]);
+          }
+        }
+      }
+    })
+  );
+
+  const updatesByUrl = new Map<string, Array<(item: DiscoverCatalogArticle) => void>>();
+  for (const msgState of activeMessages) {
+    for (const staged of msgState.staged) {
+      const list = updatesByUrl.get(staged.canonicalUrl) || [];
+      list.push(staged.mutate);
+      updatesByUrl.set(staged.canonicalUrl, list);
+    }
+  }
+
+  const pgSyncEnabled = isDiscoverCatalogPgSyncConfigured(env);
+  const captureUrls = new Set<string>();
+  if (pgSyncEnabled) {
+    for (const msgState of activeMessages) {
+      for (const item of msgState.eligible) captureUrls.add(item.canonical_url);
+    }
+  }
+
+  // Apply all staged patches in ONE CAS round-trip on discover/catalog_v1.json instead of N*retries
+  // 11MB parses per batch, capturing fresh items for PG outbox replication at the same time.
+  const { patchedUrls, capturedByUrl } = await patchCatalogItems(env, updatesByUrl, captureUrls);
+
+  for (const msgState of activeMessages) {
+    await Promise.all(
+      msgState.staged.map(async (staged) => {
+        let state = staged.state;
+        let failureReason = staged.failureReason;
+        if (!patchedUrls.has(staged.canonicalUrl) && env.CONTENT_BUCKET) {
+          state = staged.taskAttempts >= DISCOVER_METADATA_MAX_ATTEMPTS ? "failed" : "retryable_failed";
+          failureReason = "catalog_patch_failed";
+        }
+        const retryDelay =
+          state === "retryable_failed"
+            ? DISCOVER_METADATA_RETRY_DELAYS_SECONDS[
+                Math.min(Math.max(0, staged.taskAttempts - 1), DISCOVER_METADATA_RETRY_DELAYS_SECONDS.length - 1)
+              ]
+            : 0;
+        await finishTaskRecord(env, staged.leaseRecord, state, failureReason, retryDelay);
+        if (state === "retryable_failed" || state === "failed") {
+          msgState.shouldRetry = true;
+          if (retryDelay > 0) {
+            msgState.retryDelaySeconds = Math.max(msgState.retryDelaySeconds, retryDelay);
+          }
+        }
+      })
+    );
 
     // Replicate the latest metadata projection into PostgreSQL through the same idempotent queue.
-    // This covers asynchronous completions that happen after the daily full-catalog sync.
-    await enqueueDiscoverCatalogPgSync(env, {
-      sync_key: `metadata:${body.batch_key}:attempt:${message.attempts || 1}`,
-      run_date: body.run_date,
-      canonical_urls: eligible.map((item) => item.canonical_url),
-    });
+    // Pass already-captured catalog items so writeCatalogSyncOutbox never re-reads catalog_v1.json.
+    let syncCapturedItems: DiscoverCatalogArticle[] | undefined;
+    if (capturedByUrl) {
+      syncCapturedItems = [];
+      for (const item of msgState.eligible) {
+        const captured = capturedByUrl.get(item.canonical_url);
+        if (captured) syncCapturedItems.push(captured);
+      }
+    }
+    await enqueueDiscoverCatalogPgSync(
+      env,
+      {
+        sync_key: `metadata:${msgState.body.batch_key}:attempt:${msgState.message.attempts || 1}`,
+        run_date: msgState.body.run_date,
+        canonical_urls: msgState.eligible.map((item) => item.canonical_url),
+      },
+      syncCapturedItems ? { capturedItems: syncCapturedItems } : undefined
+    );
 
-    if (shouldRetry) {
+    if (msgState.shouldRetry) {
       // Let the queue transport exhaust max_retries and route genuinely unrecoverable batches to
       // the configured dead-letter queue. Application-level attempt state remains in the task ledger;
       // swallowing the final retry here would hide exactly the jobs operators need to inspect/replay.
-      message.retry({ delaySeconds: retryDelaySeconds });
+      msgState.message.retry({ delaySeconds: msgState.retryDelaySeconds });
     } else {
-      message.ack();
+      msgState.message.ack();
     }
   }
 }

@@ -678,6 +678,217 @@ describe("Discover persistent metadata enrichment queue", () => {
     assert.equal(record.status, "failed");
   });
 
+  it("coalesces a 10-message (60-item) batch into 1 catalog RMW + 0 extra PG-outbox catalog reads while keeping host access serial", async () => {
+    const rawBucket = makeCasMemoryR2Bucket();
+    let catalogReads = 0;
+    let catalogWrites = 0;
+    const bucket = {
+      ...rawBucket,
+      async get(key) {
+        if (key === DISCOVER_CATALOG_R2_KEY) catalogReads += 1;
+        return rawBucket.get(key);
+      },
+      async put(key, value, options) {
+        if (key === DISCOVER_CATALOG_R2_KEY) catalogWrites += 1;
+        return rawBucket.put(key, value, options);
+      },
+    };
+    const queue = makeMemoryQueue();
+    const hosts = ["alpha.example", "beta.example", "gamma.example", "delta.example", "epsilon.example"];
+    const items = [];
+    const messages = [];
+    for (let m = 0; m < 10; m += 1) {
+      // Intentionally place the same host in multiple separate queue messages too
+      const host = hosts[m % hosts.length];
+      const taskItems = [];
+      for (let k = 0; k < 6; k += 1) {
+        const url = `https://${host}/stories/m${m}-i${k}`;
+        items.push(catalogItem(url));
+        taskItems.push({
+          task_key: await sha256Hex(`discover-metadata-v1:${url}`),
+          canonical_url: url,
+          source_slug: "example-source",
+        });
+      }
+      messages.push({
+        id: `batch-msg-${m}`,
+        timestamp: new Date(),
+        attempts: 1,
+        body: {
+          kind: "discover_metadata_enrich",
+          batch_key: `batch-${m}`,
+          run_date: "2026-12-23",
+          queued_at: "2026-12-23T05:00:00.000Z",
+          items: taskItems,
+        },
+        acked: false,
+        retried: false,
+        ack() { this.acked = true; },
+        retry() { this.retried = true; },
+      });
+    }
+
+    await rawBucket.put(
+      DISCOVER_CATALOG_R2_KEY,
+      JSON.stringify({ version: 1, generated_at: "2026-12-23T05:00:00.000Z", items, item_count: items.length })
+    );
+
+    const activeByHost = new Map();
+    const maxInFlightByHost = new Map();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const u = new URL(target);
+      const cur = (activeByHost.get(u.host) || 0) + 1;
+      activeByHost.set(u.host, cur);
+      maxInFlightByHost.set(u.host, Math.max(maxInFlightByHost.get(u.host) || 0, cur));
+      await new Promise((r) => setTimeout(r, 1));
+      activeByHost.set(u.host, cur - 1);
+      return new Response(
+        `<!doctype html><html lang="en"><head><title>Updated ${u.pathname}</title><meta name="author" content="Staff Writer"></head><body></body></html>`,
+        { status: 200, headers: { "content-type": "text/html" } }
+      );
+    };
+
+    try {
+      await handleDiscoverMetadataEnrichQueue(
+        messages,
+        { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://backend.example" },
+        undefined
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    assert.equal(catalogReads, 1, "entire 60-item batch + 10 PG outboxes must read discover/catalog_v1.json exactly once");
+    assert.equal(catalogWrites, 1, "entire 60-item batch must write discover/catalog_v1.json exactly once");
+    for (const host of hosts) {
+      assert.equal(maxInFlightByHost.get(host), 1, `host ${host} must stay strictly serial across messages`);
+    }
+    assert.ok(messages.every((m) => m.acked && !m.retried));
+    const storedSnapshot = JSON.parse(rawBucket.store.get(DISCOVER_CATALOG_R2_KEY).raw);
+    assert.equal(storedSnapshot.items.length, 60);
+    assert.ok(storedSnapshot.items.every((it) => it.metadata_enrichment_state === "no_cover" && it.author_name === "Staff Writer"));
+    const syncMsgs = queue.messages().filter((m) => m.kind === "discover_catalog_pg_sync");
+    assert.equal(syncMsgs.length, 10);
+    const outbox0 = JSON.parse(rawBucket.store.get(`discover/pg_sync_outbox/${encodeURIComponent(syncMsgs[0].sync_key)}.json`).raw);
+    assert.equal(outbox0.captured_items.length, 6);
+    assert.ok(outbox0.captured_items.every((it) => it.author_name === "Staff Writer"));
+  });
+
+  it("retries staged tasks as catalog_patch_failed when batched catalog CAS exhausts", async () => {
+    const rawBucket = makeCasMemoryR2Bucket();
+    const url = "https://cas-fail.example/story-1";
+    const taskKey = await sha256Hex(`discover-metadata-v1:${url}`);
+    await rawBucket.put(
+      DISCOVER_CATALOG_R2_KEY,
+      JSON.stringify({ version: 1, generated_at: "2026-12-23T05:00:00.000Z", items: [catalogItem(url)], item_count: 1 })
+    );
+    const bucket = {
+      ...rawBucket,
+      async get(key) { return rawBucket.get(key); },
+      async put(key, value, options) {
+        if (key === DISCOVER_CATALOG_R2_KEY) return null; // force persistent CAS mismatch
+        return rawBucket.put(key, value, options);
+      },
+    };
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response(`<html><head><title>Story Title Long</title></head><body></body></html>`, {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    const message = {
+      attempts: 1,
+      body: {
+        kind: "discover_metadata_enrich",
+        batch_key: "batch-cas-fail",
+        run_date: "2026-12-23",
+        queued_at: "2026-12-23T05:00:00.000Z",
+        items: [{ task_key: taskKey, canonical_url: url, source_slug: "example-source" }],
+      },
+      acked: false,
+      retried: false,
+      ack() { this.acked = true; },
+      retry() { this.retried = true; },
+    };
+    try {
+      await handleDiscoverMetadataEnrichQueue([message], { CONTENT_BUCKET: bucket }, undefined);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(message.acked, false);
+    assert.equal(message.retried, true);
+    const record = JSON.parse(rawBucket.store.get(`discover/metadata-tasks/v1/${taskKey}.json`).raw);
+    assert.equal(record.status, "retryable_failed");
+    assert.equal(record.failure_reason, "catalog_patch_failed");
+  });
+
+  it("all-terminal duplicate batch with PG sync reads catalog_v1.json at most once across all messages", async () => {
+    const rawBucket = makeCasMemoryR2Bucket();
+    let catalogReads = 0;
+    const bucket = {
+      ...rawBucket,
+      async get(key) {
+        if (key === DISCOVER_CATALOG_R2_KEY) catalogReads += 1;
+        return rawBucket.get(key);
+      },
+      async put(key, value, options) { return rawBucket.put(key, value, options); },
+    };
+    const queue = makeMemoryQueue();
+    const urls = ["https://dup-a.example/s1", "https://dup-b.example/s2"];
+    await rawBucket.put(
+      DISCOVER_CATALOG_R2_KEY,
+      JSON.stringify({ version: 1, generated_at: "2026-12-23T05:00:00.000Z", items: urls.map((u) => catalogItem(u)), item_count: 2 })
+    );
+    const futureRetry = Date.now() + 86_400_000;
+    const messages = [];
+    for (let i = 0; i < urls.length; i += 1) {
+      const taskKey = await sha256Hex(`discover-metadata-v1:${urls[i]}`);
+      await rawBucket.put(
+        `discover/metadata-tasks/v1/${taskKey}.json`,
+        JSON.stringify({
+          schema_version: 1,
+          task_key: taskKey,
+          canonical_url: urls[i],
+          source_slug: "example-source",
+          operation: "origin_metadata_cover",
+          status: "succeeded",
+          attempts: 1,
+          lease_token: null,
+          lease_expires_at_ms: 0,
+          next_retry_at_ms: futureRetry,
+          failure_reason: null,
+          last_run_date: "2026-12-23",
+          created_at: "2026-12-23T05:00:00.000Z",
+          updated_at: "2026-12-23T05:00:00.000Z",
+        })
+      );
+      messages.push({
+        attempts: 2,
+        body: {
+          kind: "discover_metadata_enrich",
+          batch_key: `dup-batch-${i}`,
+          run_date: "2026-12-23",
+          queued_at: "2026-12-23T05:00:00.000Z",
+          items: [{ task_key: taskKey, canonical_url: urls[i], source_slug: "example-source" }],
+        },
+        acked: false,
+        retried: false,
+        ack() { this.acked = true; },
+        retry() { this.retried = true; },
+      });
+    }
+    await handleDiscoverMetadataEnrichQueue(
+      messages,
+      { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, BACKEND_ORIGIN: "https://backend.example" },
+      undefined
+    );
+    assert.ok(messages.every((m) => m.acked && !m.retried));
+    assert.equal(catalogReads, 1, "all-skipped multi-message batch must read catalog_v1.json once total");
+    assert.equal(queue.messages().filter((m) => m.kind === "discover_catalog_pg_sync").length, 2);
+  });
+
 });
 
 for (const path of ["2026/12/news", "stories/67", "essay-title"]) {
