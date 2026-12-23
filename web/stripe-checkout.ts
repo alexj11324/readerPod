@@ -103,9 +103,26 @@ function isPreExecutionRejection(status: number, requestId: string | undefined, 
 type StripeSession = {
   id?: string; url?: string; livemode?: boolean; mode?: string; status?: string; subscription?: string;
   client_reference_id?: string;
-  automatic_tax?: { enabled?: boolean }; managed_payments?: { enabled?: boolean };
+  automatic_tax?: unknown; managed_payments?: { enabled?: boolean };
   metadata?: { readerpod_app_user_id?: string };
 };
+
+// The request must not enable Stripe Tax. The Managed Payments response may
+// independently enable Stripe-owned tax calculation before billing address is
+// known. This does not establish final tax, coverage, or payment.
+function hasCompatibleManagedTax(value: unknown): boolean {
+  if (value == null) return true;
+  if (typeof value !== 'object' || Array.isArray(value)) return false;
+  const { enabled, provider, liability } = value as Record<string, unknown>;
+  if (enabled !== undefined && typeof enabled !== 'boolean') return false;
+  if (provider != null && provider !== 'stripe') return false;
+  if (liability != null) {
+    if (typeof liability !== 'object' || Array.isArray(liability) ||
+        (liability as { type?: unknown }).type !== 'stripe' ||
+        (liability as { account?: unknown }).account != null) return false;
+  }
+  return enabled !== true || (provider === 'stripe' && liability != null);
+}
 
 function isBoundManagedSession(session: StripeSession, mode: BillingMode, subject: string, reference: string):
     session is StripeSession & { id: string } {
@@ -113,7 +130,7 @@ function isBoundManagedSession(session: StripeSession, mode: BillingMode, subjec
   return typeof session.id === 'string' && new RegExp('^cs_' + env + '_[A-Za-z0-9]{1,256}$').test(session.id) &&
     session.livemode === (mode === 'live') && session.mode === 'subscription' &&
     session.client_reference_id === reference && session.metadata?.readerpod_app_user_id === subject &&
-    session.managed_payments?.enabled === true && session.automatic_tax?.enabled !== true;
+    session.managed_payments?.enabled === true && hasCompatibleManagedTax(session.automatic_tax);
 }
 
 // Recovery accepts only a positive Stripe match for this server attempt;

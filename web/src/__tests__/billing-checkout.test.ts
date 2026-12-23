@@ -67,6 +67,13 @@ function fixtures(mode: BillingMode = 'sandbox', changes: Record<string, unknown
   env.BILLING_CHECKOUT_SLOTS = { idFromName: slotName, get: () => slot };
   return { env, api, slotName, resetInMemory: () => { slot = new CheckoutSlot(state, env); } };
 }
+// Sanitized initial Stripe Managed Payments Checkout response observed in
+// ReaderPod staging on #1015 (before address inputs and successful payment).
+const stripeOwnedTax = {
+  enabled: true, provider: 'stripe', liability: { type: 'stripe' },
+  status: 'requires_location_inputs',
+};
+
 function stripe(mode: BillingMode = 'sandbox', changes: Record<string, unknown> = {}) {
   let createFailure: Response | undefined;
   let quoteAdjustment = 0;
@@ -191,7 +198,14 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
   it('never redirects or falls back for unconfirmed Managed Payments, cross-account, mode-mismatched and unsafe Stripe responses', async () => {
     for (const patch of [
       { managed_payments: undefined }, { managed_payments: { enabled: false } },
-      { automatic_tax: { enabled: true } }, { livemode: true }, { metadata: { readerpod_app_user_id: 'user_Different' } },
+      { managed_payments: undefined, automatic_tax: stripeOwnedTax },
+      { automatic_tax: { enabled: true } },
+      { automatic_tax: { ...stripeOwnedTax, provider: 'other' } },
+      { automatic_tax: { ...stripeOwnedTax, liability: { type: 'self' } } },
+      { automatic_tax: { ...stripeOwnedTax, liability: { type: 'account', account: 'acct_fixture' } } },
+      { automatic_tax: { ...stripeOwnedTax, liability: { type: 'stripe', account: 'acct_fixture' } } },
+      { automatic_tax: { enabled: false, liability: { type: 'self' } } },
+      { livemode: true }, { metadata: { readerpod_app_user_id: 'user_Different' } },
       { status: 'complete' }, { url: 'https://checkout.stripe.com/g/pay/cs_test_other' },
       { url: 'https://checkout.stripe.com.evil.example/g/pay/cs_test_fixture1' },
     ]) {
@@ -211,11 +225,14 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
     expect(provider.creates[0].redirect).toBe('manual');
   });
 
-  it('reopens one cross-tab checkout, blocks overlapping or pending sessions, and permits retry only after provider-terminal state', async () => {
+  it('creates and reopens one Stripe-owned tax checkout, blocks overlapping or pending sessions, then verifies terminal state', async () => {
     const { env, resetInMemory } = fixtures();
-    const provider = stripe();
+    const provider = stripe('sandbox', { automatic_tax: stripeOwnedTax, payment_status: 'unpaid' });
     const [one, two] = await Promise.all([worker.fetch(request(), env), worker.fetch(request(), env)]);
-    expect(await one.json()).toEqual(await two.json());
+    const first = await one.json();
+    expect(first).toEqual({ id: 'cs_test_fixture1', url: 'https://checkout.stripe.com/g/pay/cs_test_fixture1#StripeHostedData' });
+    expect(await two.json()).toEqual(first);
+    expect((provider.creates[0].body as URLSearchParams).has('automatic_tax[enabled]')).toBe(false);
     expect(provider.creates).toHaveLength(1);
     resetInMemory();
     expect((await worker.fetch(request('sandbox', { plan: 'plus-monthly' }), env)).status).toBe(409);
@@ -293,7 +310,7 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
 
   it('recovers a positively matched late session without another create, then starts fresh after verified expiration', async () => {
     const { env, resetInMemory } = fixtures();
-    const provider = stripe('sandbox', { url: 'https://untrusted.example/checkout' });
+    const provider = stripe('sandbox', { url: 'https://untrusted.example/checkout', automatic_tax: stripeOwnedTax });
     const clock = vi.spyOn(Date, 'now');
     const start = 1800000000000;
     clock.mockReturnValue(start);
@@ -308,6 +325,25 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
     provider.session({ status: 'expired', url: null });
     expect((await worker.fetch(request(), env)).status).toBe(503); // second mocked create also has bad hosted URL
     expect(provider.creates).toHaveLength(2);
+  });
+
+
+  it('does not recover or reopen a matched Stripe session if Stripe owns neither the tax nor the managed sale', async () => {
+    const { env } = fixtures();
+    const provider = stripe('sandbox', { managed_payments: undefined, automatic_tax: stripeOwnedTax });
+    const clock = vi.spyOn(Date, 'now');
+    const start = 1800000000000;
+    clock.mockReturnValue(start);
+    expect((await worker.fetch(request(), env)).status).toBe(503);
+    clock.mockReturnValue(start + 7 * 60 * 1000);
+    expect((await worker.fetch(request(), env)).status).toBe(409);
+    provider.session({ managed_payments: { enabled: true }, automatic_tax: stripeOwnedTax });
+    expect((await worker.fetch(request(), env)).status).toBe(200);
+    provider.session({ automatic_tax: { ...stripeOwnedTax, liability: { type: 'self' } } });
+    const blocked = await worker.fetch(request(), env);
+    expect(blocked.status).toBe(409);
+    expect(await blocked.json()).toEqual({ code: 'checkout_in_progress' });
+    expect(provider.creates).toHaveLength(1);
   });
 
 });
