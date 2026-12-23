@@ -5,20 +5,15 @@ import { sendMessage } from '../../lib/messaging';
 import type { ExtensionHighlight, ItemState } from '../../lib/types';
 import { checkUrlRestrictions, type UrlCheckResult } from '../../lib/url';
 import {
-  IconAlertCircle,
   IconArchive,
   IconArrowLeft,
-  IconArrowRight,
-  IconArrowUpRight,
   IconCheck,
   IconClose,
-  IconCloudOff,
+  IconFullPage,
   IconHighlighter,
-  IconLock,
-  IconPageCapture,
-  IconPageFallback,
-  IconPlus,
+  IconNote,
   IconSettings,
+  IconTag,
 } from './icons';
 
 declare const __READERPOD_TEST_MODE__: boolean | undefined;
@@ -27,7 +22,6 @@ interface ActiveTabInfo {
   id: number;
   url: string;
   title: string;
-  favIconUrl: string | null;
 }
 
 type SaveBannerKind =
@@ -39,18 +33,7 @@ type SaveBannerKind =
   | 'queued_offline'
   | 'error';
 
-function sanitizeFaviconUrl(raw: string | undefined): string | null {
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.href;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
+type SubView = 'main' | 'tags' | 'note' | 'settings';
 
 async function resolveTargetTab(): Promise<ActiveTabInfo | null> {
   if (typeof __READERPOD_TEST_MODE__ !== 'undefined' && __READERPOD_TEST_MODE__) {
@@ -64,7 +47,6 @@ async function resolveTargetTab(): Promise<ActiveTabInfo | null> {
             id: tab.id,
             url: tab.url ?? '',
             title: tab.title ?? '',
-            favIconUrl: sanitizeFaviconUrl(tab.favIconUrl),
           };
         }
       } catch {
@@ -81,17 +63,14 @@ async function resolveTargetTab(): Promise<ActiveTabInfo | null> {
       id: tab.id,
       url: tab.url ?? '',
       title: tab.title ?? '',
-      favIconUrl: sanitizeFaviconUrl(tab.favIconUrl),
     };
   } catch {
     return null;
   }
 }
 
-function formatKb(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const kb = bytes / 1024;
-  return kb < 100 ? `${kb.toFixed(1)} KB` : `${Math.round(kb)} KB`;
+function formatDisplayHost(hostname: string): string {
+  return hostname.replace(/^www\./i, '');
 }
 
 export function App() {
@@ -103,7 +82,6 @@ export function App() {
 
   const [tabInfo, setTabInfo] = useState<ActiveTabInfo | null>(null);
   const [urlCheck, setUrlCheck] = useState<UrlCheckResult | null>(null);
-  const [faviconFailed, setFaviconFailed] = useState(false);
 
   const [bannerKind, setBannerKind] = useState<SaveBannerKind>('saving');
   const [bannerError, setBannerError] = useState<string | null>(null);
@@ -114,17 +92,14 @@ export function App() {
 
   const [tags, setTags] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState('');
-  const [tagsOpen, setTagsOpen] = useState(false);
 
   const [note, setNote] = useState('');
-  const [savedNoteRef, setSavedNoteRef] = useState('');
-  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteDraft, setNoteDraft] = useState('');
 
   const [savingMeta, setSavingMeta] = useState(false);
-  const [metaFeedback, setMetaFeedback] = useState<string | null>(null);
+  const [statusWhisper, setStatusWhisper] = useState<string | null>(null);
 
   const [capturingDom, setCapturingDom] = useState(false);
-  const [capturedBytes, setCapturedBytes] = useState<number | null>(null);
   const [domError, setDomError] = useState<string | null>(null);
 
   const [highlights, setHighlights] = useState<ExtensionHighlight[]>([]);
@@ -132,12 +107,12 @@ export function App() {
   const [autoRestore, setAutoRestore] = useState(false);
   const [toggleError, setToggleError] = useState<string | null>(null);
 
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [subView, setSubView] = useState<SubView>('main');
 
   const autoSaveStartedRef = useRef(false);
   const tagInputRef = useRef<HTMLInputElement | null>(null);
   const noteTextareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const feedbackTimerRef = useRef<number | null>(null);
+  const whisperTimerRef = useRef<number | null>(null);
 
   const loadSessionAndTab = async () => {
     setLoadingAuth(true);
@@ -149,7 +124,6 @@ export function App() {
       setAuthenticated(status.authenticated);
       setUserEmail(status.userEmail);
       setTabInfo(tab);
-      setFaviconFailed(false);
 
       if (tab) {
         setUrlCheck(checkUrlRestrictions(tab.url));
@@ -171,41 +145,42 @@ export function App() {
   useEffect(() => {
     void loadSessionAndTab();
     return () => {
-      if (feedbackTimerRef.current !== null) {
-        window.clearTimeout(feedbackTimerRef.current);
+      if (whisperTimerRef.current !== null) {
+        window.clearTimeout(whisperTimerRef.current);
       }
     };
   }, []);
 
-  // Auto-focus inline editors when expanded via progressive disclosure
+  // Auto-focus inputs when navigating into dedicated Tag or Note sub-views
   useEffect(() => {
-    if (tagsOpen) {
+    if (subView === 'tags') {
       tagInputRef.current?.focus();
-    }
-  }, [tagsOpen]);
-
-  useEffect(() => {
-    if (noteOpen) {
+    } else if (subView === 'note') {
       const el = noteTextareaRef.current;
       if (el) {
         el.focus();
         el.setSelectionRange(el.value.length, el.value.length);
       }
     }
-  }, [noteOpen]);
+  }, [subView]);
 
-  // Escape closes Preferences sub-view cleanly without dismissing the extension popup
+  // Escape cleanly returns from any sub-view back to main without dismissing the popup
   useEffect(() => {
-    if (!settingsOpen) return;
+    if (subView === 'main') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        setSettingsOpen(false);
+        if (subView === 'tags') {
+          setTagInput('');
+        } else if (subView === 'note') {
+          setNoteDraft(note);
+        }
+        setSubView('main');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settingsOpen]);
+  }, [subView, note]);
 
   // Auto-save immediately on popup open when signed in on a valid http(s) tab
   useEffect(() => {
@@ -224,7 +199,7 @@ export function App() {
       if (res.authExpired) {
         setAuthenticated(false);
         setUserEmail(null);
-        setAuthNotice('Your session expired. Sign in with ReaderPod to continue.');
+        setAuthNotice('Your session expired. Sign in to continue.');
         autoSaveStartedRef.current = false;
         return;
       }
@@ -241,7 +216,7 @@ export function App() {
       setVisibilityZone(res.visibilityZone);
       setTags(res.tags);
       setNote(res.note);
-      setSavedNoteRef(res.note);
+      setNoteDraft(res.note);
       setHighlights(res.highlights);
 
       if (res.queued) {
@@ -258,15 +233,15 @@ export function App() {
     });
   }, [loadingAuth, authenticated, tabInfo, urlCheck]);
 
-  const showTransientFeedback = (message: string) => {
-    if (feedbackTimerRef.current !== null) {
-      window.clearTimeout(feedbackTimerRef.current);
+  const showStatusWhisper = (message: string) => {
+    if (whisperTimerRef.current !== null) {
+      window.clearTimeout(whisperTimerRef.current);
     }
-    setMetaFeedback(message);
-    feedbackTimerRef.current = window.setTimeout(() => {
-      setMetaFeedback(null);
-      feedbackTimerRef.current = null;
-    }, 1800);
+    setStatusWhisper(message);
+    whisperTimerRef.current = window.setTimeout(() => {
+      setStatusWhisper(null);
+      whisperTimerRef.current = null;
+    }, 2000);
   };
 
   const handleSignIn = async () => {
@@ -275,10 +250,10 @@ export function App() {
     try {
       const res = await sendMessage('startOAuthSignIn');
       if (!res.ok) {
-        setAuthNotice(res.error ?? 'Could not start OAuth sign-in.');
+        setAuthNotice(res.error ?? 'Could not start sign-in.');
       }
     } catch {
-      setAuthNotice('Could not reach the extension background worker.');
+      setAuthNotice('Could not reach ReaderPod. Please try again.');
     } finally {
       setLaunchingSignIn(false);
     }
@@ -288,19 +263,21 @@ export function App() {
     await sendMessage('signOut');
     setAuthenticated(false);
     setUserEmail(null);
-    setSettingsOpen(false);
+    setSubView('main');
     autoSaveStartedRef.current = false;
     setAuthNotice(null);
   };
 
-  const persistMetadata = async (patch: {
-    tags?: string[];
-    note?: string;
-    state?: 'queue' | 'archive';
-  }) => {
-    if (!tabInfo) return;
+  const persistMetadata = async (
+    patch: {
+      tags?: string[];
+      note?: string;
+      state?: 'queue' | 'archive';
+    },
+    whisperOnSuccess?: string,
+  ): Promise<boolean> => {
+    if (!tabInfo) return false;
     setSavingMeta(true);
-    setMetaFeedback(null);
 
     const res = await sendMessage('updateSavedItem', {
       libraryItemId,
@@ -313,14 +290,16 @@ export function App() {
     if (res.authExpired) {
       setAuthenticated(false);
       setUserEmail(null);
-      setSettingsOpen(false);
+      setSubView('main');
       setAuthNotice('Your session expired. Sign in again.');
-      return;
+      return false;
     }
     if (!res.ok) {
-      showTransientFeedback(res.error ?? 'Update failed');
-      return;
+      setDomError(res.error ?? 'Could not update item.');
+      return false;
     }
+
+    setDomError(null);
     if (res.libraryItemId) {
       setLibraryItemId(res.libraryItemId);
     }
@@ -329,9 +308,10 @@ export function App() {
     }
     if (res.note !== undefined) {
       setNote(res.note);
-      setSavedNoteRef(res.note);
+      setNoteDraft(res.note);
     } else if (patch.note !== undefined) {
-      setSavedNoteRef(patch.note);
+      setNote(patch.note);
+      setNoteDraft(patch.note);
     }
     if (patch.state !== undefined) {
       setItemState(patch.state);
@@ -343,28 +323,39 @@ export function App() {
             : 'saved_queue',
       );
     }
-    showTransientFeedback(res.queued ? 'Queued offline' : 'Saved');
+
+    if (res.queued) {
+      showStatusWhisper('Queued offline');
+    } else if (whisperOnSuccess) {
+      showStatusWhisper(whisperOnSuccess);
+    }
+    return true;
   };
 
-  const addTagFromInput = (collapseIfEmpty = false) => {
-    const cleaned = tagInput
+  const parseTagTokens = (raw: string): string[] =>
+    raw
       .split(',')
-      .map((t) => t.trim().toLowerCase())
+      .map((t) => t.trim().replace(/^#+/, '').toLowerCase())
       .filter((t) => t.length > 0 && t.length <= 40);
 
-    if (cleaned.length === 0) {
-      setTagInput('');
-      if (collapseIfEmpty) {
-        setTagsOpen(false);
-      }
-      return;
-    }
+  const addTagFromInput = (): boolean => {
+    const cleaned = parseTagTokens(tagInput);
+    setTagInput('');
+    if (cleaned.length === 0) return false;
 
     const merged = Array.from(new Set([...tags, ...cleaned]));
+    if (merged.length === tags.length) return false;
+
     setTags(merged);
-    setTagInput('');
-    if (merged.length !== tags.length) {
-      void persistMetadata({ tags: merged, note });
+    void persistMetadata({ tags: merged, note });
+    return true;
+  };
+
+  const handleTagsDone = () => {
+    const added = addTagFromInput();
+    setSubView('main');
+    if (added) {
+      showStatusWhisper('Tags saved');
     }
   };
 
@@ -376,12 +367,30 @@ export function App() {
 
   const handleToggleArchive = () => {
     const nextState: 'queue' | 'archive' = itemState === 'archive' ? 'queue' : 'archive';
-    void persistMetadata({ tags, note, state: nextState });
+    void persistMetadata(
+      { tags, note, state: nextState },
+      nextState === 'archive' ? 'Moved to Archive' : 'Moved to Queue',
+    );
   };
 
-  const handleSaveNote = () => {
-    if (note === savedNoteRef) return;
-    void persistMetadata({ tags, note });
+  const openNoteSubView = () => {
+    setNoteDraft(note);
+    setSubView('note');
+  };
+
+  const handleSaveNote = async () => {
+    const trimmed = noteDraft.trim();
+    if (trimmed === note.trim() && noteDraft === note) {
+      setSubView('main');
+      return;
+    }
+    const ok = await persistMetadata(
+      { tags, note: trimmed },
+      trimmed.length > 0 ? 'Note saved' : 'Note cleared',
+    );
+    if (ok) {
+      setSubView('main');
+    }
   };
 
   const handleCaptureAuthorizedDom = async () => {
@@ -402,20 +411,20 @@ export function App() {
     if (res.authExpired) {
       setAuthenticated(false);
       setUserEmail(null);
-      setSettingsOpen(false);
+      setSubView('main');
       setAuthNotice('Your session expired. Sign in again.');
       return;
     }
     if (!res.ok) {
-      setDomError(res.error ?? 'Could not capture page content.');
+      setDomError(res.error ?? 'Could not capture full page.');
       return;
     }
 
     setVisibilityZone('private');
     setBannerKind(res.queued ? 'queued_offline' : 'saved_private');
     if (res.libraryItemId) setLibraryItemId(res.libraryItemId);
-    if (res.byteLength) setCapturedBytes(res.byteLength);
     if (res.readerUrl) setReaderUrl(res.readerUrl);
+    showStatusWhisper(res.queued ? 'Queued offline' : 'Full page saved');
   };
 
   const handleToggleHighlighterMode = async () => {
@@ -431,6 +440,7 @@ export function App() {
       return;
     }
     setHighlighterMode(res.enabled);
+    showStatusWhisper(res.enabled ? 'Highlighter on' : 'Highlighter off');
   };
 
   const handleToggleAutoRestore = async () => {
@@ -438,7 +448,6 @@ export function App() {
     const next = !autoRestore;
 
     if (next) {
-      // Request optional_host_permissions cleanly within the popup click user gesture
       let originsToRequest = ['https://*/*', 'http://*/*'];
       if (typeof __READERPOD_TEST_MODE__ !== 'undefined' && __READERPOD_TEST_MODE__) {
         const isLocalTab = Boolean(
@@ -463,7 +472,7 @@ export function App() {
 
       if (!granted) {
         setToggleError(
-          'Site permission declined. Highlights can still be restored when opening ReaderPod.',
+          'Site permission declined. Highlights still restore whenever you open ReaderPod.',
         );
         return;
       }
@@ -474,7 +483,7 @@ export function App() {
       tabId: tabInfo?.id,
     });
     if (!res.ok) {
-      setToggleError(res.error ?? 'Could not update auto-restore setting.');
+      setToggleError(res.error ?? 'Could not update auto-restore.');
       return;
     }
     setAutoRestore(res.enabled);
@@ -489,667 +498,653 @@ export function App() {
   // --- Initial Session Check ---
   if (loadingAuth) {
     return (
-      <div class="px-4 py-8 flex items-center justify-center">
-        <div class="flex items-center gap-2 text-[12.5px] text-zinc-500 dark:text-zinc-400">
-          <span class="w-3.5 h-3.5 rounded-full border-[1.5px] border-zinc-300 dark:border-zinc-600 border-t-zinc-800 dark:border-t-zinc-100 animate-spin" />
-          <span>Connecting…</span>
-        </div>
+      <div class="px-6 py-12 flex items-center justify-center bg-white dark:bg-[#161618]">
+        <span
+          aria-label="Loading"
+          class="w-5 h-5 rounded-full border-2 border-black/10 dark:border-white/15 border-t-[#111113] dark:border-t-[#F5F5F7] animate-spin"
+        />
       </div>
     );
   }
 
-  // --- Signed-Out View (Pure OAuth 2.0 + PKCE — ZERO manual token input!) ---
+  // --- Signed-Out View (Pure Centered Sculptural Canvas — ZERO protocol jargon) ---
   if (!authenticated) {
-    const webHost = new URL(getWebAppOrigin()).host;
     return (
-      <main class="px-5 py-5 flex flex-col gap-4" data-testid="popup-signed-out">
-        <div class="space-y-2.5">
-          <div class="flex items-center gap-2.5">
-            <img
-              src="/icons/icon-128.png"
-              alt="ReaderPod"
-              class="w-10 h-10 shrink-0"
-            />
-            <div class="flex items-baseline gap-2 min-w-0">
-              <h1 class="text-[16px] font-semibold tracking-[-0.02em] text-[#111113] dark:text-[#F4F4F5] leading-tight">
-                ReaderPod
-              </h1>
-              {staging && (
-                <span class="text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400">
-                  Staging
-                </span>
-              )}
-            </div>
-          </div>
-          <p class="text-[12.5px] text-zinc-500 dark:text-zinc-400 leading-snug">
-            Save articles and highlight anywhere on the web.
-          </p>
-        </div>
+      <main
+        class="px-6 py-7 flex flex-col items-center text-center bg-white dark:bg-[#161618]"
+        data-testid="popup-signed-out"
+      >
+        {staging && (
+          <span class="mb-3 inline-flex items-center rounded-full bg-black/[0.05] dark:bg-white/[0.09] px-2.5 py-0.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+            Staging
+          </span>
+        )}
+
+        <img
+          src="/icons/icon-128.png"
+          alt="ReaderPod"
+          class="h-14 w-14 select-none drop-shadow-[0_6px_14px_rgba(0,0,0,0.16)] dark:drop-shadow-[0_8px_18px_rgba(0,0,0,0.5)]"
+        />
+
+        <h1 class="mt-3.5 text-[18px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#111113] dark:text-[#F5F5F7]">
+          ReaderPod
+        </h1>
+
+        <p class="mt-1.5 max-w-[236px] text-[13px] leading-[1.45] text-zinc-500 dark:text-zinc-400 text-balance">
+          Save articles and highlight anywhere on the web.
+        </p>
 
         {authNotice && (
           <div
             role="alert"
-            class="rounded-lg bg-amber-50 dark:bg-amber-950/35 px-3 py-2 text-[12px] leading-snug text-amber-800 dark:text-amber-200 ring-1 ring-amber-500/20"
+            class="mt-4 w-full rounded-2xl bg-amber-500/[0.10] dark:bg-amber-400/[0.14] px-3.5 py-2.5 text-[12px] leading-[1.4] text-amber-800 dark:text-amber-200"
           >
             {authNotice}
           </div>
         )}
 
-        <div class="space-y-2.5">
-          <button
-            type="button"
-            disabled={launchingSignIn}
-            onClick={handleSignIn}
-            data-testid="oauth-signin-btn"
-            class="w-full h-10 px-4 rounded-full bg-[#111113] hover:bg-zinc-800 active:scale-[0.99] dark:bg-[#F4F4F5] dark:hover:bg-white text-white dark:text-[#111113] font-medium text-[13px] transition cursor-pointer disabled:opacity-60 inline-flex items-center justify-center gap-1.5"
-          >
-            <span>{launchingSignIn ? 'Opening ReaderPod…' : 'Sign in with ReaderPod'}</span>
-            <IconArrowRight class="w-3.5 h-3.5" />
-          </button>
-
-          <p class="text-[11px] text-center text-zinc-500 dark:text-zinc-400">
-            OAuth 2.0 + PKCE via {webHost}
-          </p>
-        </div>
+        <button
+          type="button"
+          disabled={launchingSignIn}
+          onClick={handleSignIn}
+          data-testid="oauth-signin-btn"
+          class="mt-6 h-11 w-full rounded-full bg-[#111113] hover:bg-[#27272A] dark:bg-[#F5F5F7] dark:hover:bg-white text-white dark:text-[#111113] font-semibold text-[14px] tracking-[-0.01em] flex items-center justify-center transition active:scale-[0.985] cursor-pointer disabled:opacity-60"
+        >
+          {launchingSignIn ? 'Opening ReaderPod…' : 'Sign in with ReaderPod'}
+        </button>
       </main>
     );
   }
 
-  // --- Restricted URL View (browser-internal / non-HTTP tabs) ---
+  // --- Restricted URL View (Serene Centered Canvas — ZERO full-bleed borders) ---
   if (!urlCheck?.allowed) {
     return (
-      <main class="flex flex-col" data-testid="popup-restricted-url">
-        <header class="h-11 px-4 border-b border-black/[0.07] dark:border-white/[0.08] flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2 min-w-0">
-            <img src="/icons/icon-48.png" alt="ReaderPod" class="w-5 h-5 shrink-0" />
-            <span class="text-[13px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-[#F4F4F5]">
-              ReaderPod
-            </span>
-            {staging && (
-              <span class="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
-                Staging
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            onClick={() => openUrlInNewTab(getWebAppOrigin())}
-            class="inline-flex items-center gap-1 h-7 -mr-2 px-2 rounded-md text-[12px] font-medium text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <span>Open ReaderPod</span>
-            <IconArrowUpRight class="w-3 h-3 opacity-75" />
-          </button>
-        </header>
+      <main
+        class="px-6 pt-6 pb-5 flex flex-col items-center text-center bg-white dark:bg-[#161618]"
+        data-testid="popup-restricted-url"
+      >
+        <img
+          src="/icons/icon-128.png"
+          alt="ReaderPod"
+          class="h-14 w-14 select-none drop-shadow-[0_6px_14px_rgba(0,0,0,0.16)] dark:drop-shadow-[0_8px_18px_rgba(0,0,0,0.5)]"
+        />
 
-        <section class="px-4 py-4 space-y-1">
-          <div class="text-[13.5px] font-semibold tracking-[-0.01em] text-[#111113] dark:text-[#F4F4F5]">
-            This page cannot be saved
-          </div>
-          <p class="text-[12px] leading-[1.5] text-zinc-500 dark:text-zinc-400">
-            {urlCheck?.message ?? 'Open an http:// or https:// webpage to save or highlight it.'}
-          </p>
-        </section>
+        <h1 class="mt-3.5 text-[17px] font-semibold tracking-[-0.02em] leading-[1.25] text-[#111113] dark:text-[#F5F5F7]">
+          Can’t Save This Page
+        </h1>
 
-        <footer class="border-t border-black/[0.07] dark:border-white/[0.08] bg-zinc-50/70 dark:bg-white/[0.025] px-4 py-2.5 flex items-center justify-between gap-2 text-[12px]">
+        <p class="mt-1.5 max-w-[264px] text-[13px] leading-[1.45] text-zinc-500 dark:text-zinc-400">
+          {urlCheck?.message ?? 'Open an article or webpage to save or highlight it.'}
+        </p>
+
+        <button
+          type="button"
+          onClick={() => openUrlInNewTab(getWebAppOrigin())}
+          class="mt-5 h-10 w-full rounded-full bg-black/[0.06] hover:bg-black/[0.10] dark:bg-white/[0.10] dark:hover:bg-white/[0.16] text-[#111113] dark:text-[#F5F5F7] font-semibold text-[13.5px] tracking-[-0.01em] flex items-center justify-center transition active:scale-[0.985] cursor-pointer"
+        >
+          Open ReaderPod
+        </button>
+
+        <div class="mt-4 flex items-center justify-center gap-2 text-[12px] text-zinc-400 dark:text-zinc-500 max-w-full">
           <span
-            class="truncate text-zinc-500 dark:text-zinc-400 min-w-0"
+            class="truncate max-w-[180px]"
             data-testid="connected-email"
             title={userEmail || 'Connected'}
           >
             {userEmail || 'Connected'}
           </span>
+          <span aria-hidden="true">·</span>
           <button
             type="button"
             onClick={handleSignOut}
             data-testid="signout-btn"
-            class="text-zinc-600 hover:text-red-600 dark:text-zinc-300 dark:hover:text-red-400 font-medium transition-colors cursor-pointer shrink-0"
+            class="font-medium text-zinc-500 hover:text-red-600 dark:text-zinc-400 dark:hover:text-red-400 transition-colors cursor-pointer shrink-0"
           >
             Sign out
           </button>
-        </footer>
+        </div>
       </main>
     );
   }
 
-  // --- Preferences Sub-View (toggled via top-right gear button) ---
-  if (settingsOpen) {
+  // --- Dedicated Tag Sub-View (Mirrors iOS ShareTagPickerSheet) ---
+  if (subView === 'tags') {
     return (
-      <main class="flex flex-col rp-panel-enter" data-testid="popup-settings-view">
-        <header class="h-11 px-4 border-b border-black/[0.07] dark:border-white/[0.08] grid grid-cols-[1fr_auto_1fr] items-center">
+      <main
+        class="px-5 pt-4 pb-5 min-h-[208px] flex flex-col bg-white dark:bg-[#161618] rp-panel-enter"
+        data-testid="popup-tags-view"
+      >
+        <header class="grid grid-cols-[1fr_auto_1fr] items-center">
           <button
             type="button"
-            onClick={() => setSettingsOpen(false)}
-            data-testid="popup-settings-back-btn"
-            class="justify-self-start inline-flex items-center gap-1 h-7 -ml-1.5 px-2 rounded-md text-[12px] font-medium text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
+            onClick={() => {
+              setTagInput('');
+              setSubView('main');
+            }}
+            data-testid="subview-back-btn"
+            aria-label="Back"
+            class="justify-self-start h-8 w-8 rounded-full bg-black/[0.05] hover:bg-black/[0.09] active:scale-95 dark:bg-white/[0.10] dark:hover:bg-white/[0.16] text-[#111113] dark:text-[#F5F5F7] inline-flex items-center justify-center transition cursor-pointer"
           >
-            <IconArrowLeft class="w-3.5 h-3.5" />
-            <span>Back</span>
+            <IconArrowLeft class="w-4 h-4" />
           </button>
-          <span class="text-[13px] font-semibold tracking-[-0.01em] text-[#111113] dark:text-[#F4F4F5]">
+
+          <h1 class="text-[15px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-[#F5F5F7]">
+            Tags
+          </h1>
+
+          <button
+            type="button"
+            onClick={handleTagsDone}
+            data-testid="tags-done-btn"
+            class="justify-self-end h-8 px-3.5 rounded-full bg-[#111113] hover:bg-[#27272A] dark:bg-[#F5F5F7] dark:hover:bg-white text-white dark:text-[#111113] text-[13px] font-semibold transition active:scale-95 cursor-pointer"
+          >
+            Done
+          </button>
+        </header>
+
+        <input
+          ref={tagInputRef}
+          id="rp-tag-input"
+          data-testid="tag-input"
+          aria-label="Add a tag"
+          type="text"
+          value={tagInput}
+          onInput={(e) => setTagInput((e.target as HTMLInputElement).value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ',') {
+              e.preventDefault();
+              addTagFromInput();
+            } else if (e.key === 'Backspace' && tagInput === '' && tags.length > 0) {
+              const lastTag = tags[tags.length - 1];
+              if (lastTag !== undefined) removeTag(lastTag);
+            }
+          }}
+          placeholder="Add a tag…"
+          class="mt-4 h-10 w-full rounded-full bg-black/[0.05] dark:bg-white/[0.08] px-4 text-[13.5px] text-[#111113] dark:text-[#F5F5F7] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-black/15 dark:focus:ring-white/20 transition"
+        />
+
+        {tags.length > 0 ? (
+          <div class="mt-4 flex flex-wrap gap-2 content-start flex-1">
+            {tags.map((tag) => (
+              <span
+                key={tag}
+                data-testid="tag-chip"
+                class="inline-flex items-center gap-1.5 rounded-full bg-[#111113] text-white dark:bg-[#F5F5F7] dark:text-[#111113] pl-3 pr-2 py-1.5 text-[12.5px] font-medium leading-none"
+              >
+                <span>#{tag}</span>
+                <button
+                  type="button"
+                  onClick={() => removeTag(tag)}
+                  aria-label={`Remove tag ${tag}`}
+                  class="w-4 h-4 rounded-full inline-flex items-center justify-center text-white/70 hover:text-white hover:bg-white/15 dark:text-[#111113]/65 dark:hover:text-[#111113] dark:hover:bg-black/10 transition-colors cursor-pointer"
+                >
+                  <IconClose class="w-2.5 h-2.5" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : (
+          <div class="flex-1 flex items-center justify-center py-8 px-4 text-center">
+            <p class="text-[12.5px] leading-[1.45] text-zinc-400 dark:text-zinc-500 max-w-[230px]">
+              Press Enter to add tags for organizing your library.
+            </p>
+          </div>
+        )}
+      </main>
+    );
+  }
+
+  // --- Dedicated Note Sub-View (Mirrors iOS ShareNoteEditorSheet) ---
+  if (subView === 'note') {
+    const noteDirty = noteDraft.trim() !== note.trim();
+    return (
+      <main
+        class="px-5 pt-4 pb-5 flex flex-col bg-white dark:bg-[#161618] rp-panel-enter"
+        data-testid="popup-note-view"
+      >
+        <header class="grid grid-cols-[1fr_auto_1fr] items-center">
+          <button
+            type="button"
+            onClick={() => {
+              setNoteDraft(note);
+              setSubView('main');
+            }}
+            data-testid="subview-back-btn"
+            aria-label="Back"
+            class="justify-self-start h-8 w-8 rounded-full bg-black/[0.05] hover:bg-black/[0.09] active:scale-95 dark:bg-white/[0.10] dark:hover:bg-white/[0.16] text-[#111113] dark:text-[#F5F5F7] inline-flex items-center justify-center transition cursor-pointer"
+          >
+            <IconArrowLeft class="w-4 h-4" />
+          </button>
+
+          <h1 class="text-[15px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-[#F5F5F7]">
+            Note
+          </h1>
+
+          <button
+            type="button"
+            disabled={!noteDirty || savingMeta}
+            onClick={() => void handleSaveNote()}
+            data-testid="save-note-btn"
+            class={`justify-self-end h-8 px-3.5 rounded-full text-[13px] font-semibold transition ${
+              noteDirty && !savingMeta
+                ? 'bg-[#111113] hover:bg-[#27272A] dark:bg-[#F5F5F7] dark:hover:bg-white text-white dark:text-[#111113] active:scale-95 cursor-pointer'
+                : 'bg-black/[0.06] dark:bg-white/[0.08] text-zinc-400 dark:text-zinc-500 cursor-default'
+            }`}
+          >
+            {savingMeta ? 'Saving…' : 'Save'}
+          </button>
+        </header>
+
+        <textarea
+          ref={noteTextareaRef}
+          id="rp-note-input"
+          data-testid="note-textarea"
+          aria-label="Note"
+          value={noteDraft}
+          onInput={(e) => setNoteDraft((e.target as HTMLTextAreaElement).value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              if (noteDirty && !savingMeta) {
+                void handleSaveNote();
+              }
+            }
+          }}
+          placeholder="Write a note about why you saved this…"
+          class="mt-4 w-full rounded-2xl bg-black/[0.045] dark:bg-white/[0.07] p-3.5 text-[13.5px] leading-[1.5] text-[#111113] dark:text-[#F5F5F7] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 min-h-[124px] resize-none focus:outline-none focus:ring-2 focus:ring-black/15 dark:focus:ring-white/20 transition"
+        />
+      </main>
+    );
+  }
+
+  // --- Inset-Grouped Preferences Sub-View (Native Apple HIG Settings) ---
+  if (subView === 'settings') {
+    const avatarInitial = (userEmail?.trim()[0] ?? 'R').toUpperCase();
+    return (
+      <main
+        class="bg-[#F5F5F7] dark:bg-[#111113] px-4 pt-4 pb-5 flex flex-col rp-panel-enter"
+        data-testid="popup-settings-view"
+      >
+        <header class="grid grid-cols-[1fr_auto_1fr] items-center">
+          <button
+            type="button"
+            onClick={() => setSubView('main')}
+            data-testid="popup-settings-back-btn"
+            aria-label="Back"
+            class="justify-self-start h-8 w-8 rounded-full bg-black/[0.06] hover:bg-black/[0.10] active:scale-95 dark:bg-white/[0.10] dark:hover:bg-white/[0.16] text-[#111113] dark:text-[#F5F5F7] inline-flex items-center justify-center transition cursor-pointer"
+          >
+            <IconArrowLeft class="w-4 h-4" />
+          </button>
+
+          <h1 class="text-[15px] font-semibold tracking-[-0.015em] text-[#111113] dark:text-[#F5F5F7]">
             Preferences
-          </span>
-          <div class="justify-self-end">
+          </h1>
+
+          <div class="justify-self-end w-8 flex justify-end">
             {staging && (
-              <span class="text-[10px] font-medium text-zinc-500 dark:text-zinc-400">
+              <span class="inline-flex items-center rounded-full bg-black/[0.06] dark:bg-white/[0.10] px-2 py-0.5 text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400">
                 Staging
               </span>
             )}
           </div>
         </header>
 
-        <div class="divide-y divide-black/[0.07] dark:divide-white/[0.08]">
-          {/* Row 1: Auto-restore highlights */}
-          <div class="px-4 py-3.5 space-y-2">
-            <div class="flex items-center justify-between gap-3">
-              <div class="min-w-0">
-                <div class="text-[13px] font-medium text-[#111113] dark:text-[#F4F4F5] leading-snug">
-                  Auto-restore highlights
-                </div>
-                <div class="text-[11.5px] leading-[1.4] text-zinc-500 dark:text-zinc-400 mt-0.5">
-                  Automatically paint highlights when revisiting saved pages
-                </div>
+        {/* Inset Group Card 1: Auto-restore highlights */}
+        <section class="mt-4 rounded-2xl bg-white dark:bg-[#1C1C1E] p-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-none">
+          <div class="flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="text-[13.5px] font-medium leading-[1.3] text-[#111113] dark:text-[#F5F5F7]">
+                Auto-restore highlights
               </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={autoRestore}
-                aria-label="Auto-restore highlights"
-                data-testid="auto-restore-toggle"
-                onClick={handleToggleAutoRestore}
-                class={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 cursor-pointer ${
-                  autoRestore ? 'bg-emerald-500' : 'bg-zinc-200 dark:bg-zinc-700'
-                }`}
-              >
-                <span
-                  class={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform duration-150 ${
-                    autoRestore ? 'translate-x-[18px]' : 'translate-x-[2px]'
-                  }`}
-                />
-              </button>
-            </div>
-            {toggleError && (
-              <p class="text-[11.5px] leading-snug text-amber-700 dark:text-amber-300">
-                {toggleError}
+              <p class="mt-0.5 text-[12px] leading-[1.35] text-zinc-500 dark:text-zinc-400">
+                Automatically show highlights on revisited pages
               </p>
-            )}
-          </div>
-
-          {/* Row 2: Account */}
-          <div class="px-4 py-3 flex items-center justify-between gap-3">
-            <div class="min-w-0 flex items-center gap-2">
-              <span class="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-              <span
-                class="text-[12.5px] font-medium text-[#111113] dark:text-[#F4F4F5] truncate"
-                data-testid="connected-email"
-                title={userEmail || 'Connected'}
-              >
-                {userEmail || 'Connected'}
-              </span>
             </div>
+
             <button
               type="button"
-              onClick={handleSignOut}
-              data-testid="signout-btn"
-              class="h-7 -mr-2 px-2 rounded-md text-[12px] font-medium text-zinc-600 hover:text-red-600 hover:bg-red-50 dark:text-zinc-300 dark:hover:text-red-400 dark:hover:bg-red-950/35 transition-colors cursor-pointer shrink-0"
+              role="switch"
+              aria-checked={autoRestore}
+              aria-label="Auto-restore highlights"
+              data-testid="auto-restore-toggle"
+              onClick={handleToggleAutoRestore}
+              class={`relative inline-flex h-[24px] w-[42px] shrink-0 items-center rounded-full p-[2px] transition-colors duration-200 cursor-pointer ${
+                autoRestore
+                  ? 'bg-[#34C759]'
+                  : 'bg-black/[0.14] dark:bg-white/[0.18]'
+              }`}
             >
-              Sign out
+              <span
+                class={`inline-block h-[20px] w-[20px] rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.22)] transition-transform duration-200 ${
+                  autoRestore ? 'translate-x-[18px]' : 'translate-x-0'
+                }`}
+              />
             </button>
           </div>
 
-          {/* Row 3: Keyboard shortcuts */}
-          <div class="px-4 py-3 bg-zinc-50/70 dark:bg-white/[0.025] space-y-1.5">
-            <div class="flex items-center justify-between text-[12px]">
-              <span class="text-zinc-500 dark:text-zinc-400">Save page</span>
-              <kbd class="px-1.5 py-0.5 rounded-[5px] bg-white dark:bg-white/[0.07] border border-black/[0.09] dark:border-white/[0.1] text-[11px] font-mono text-zinc-600 dark:text-zinc-300">
-                Alt+Shift+S
-              </kbd>
-            </div>
-            <div class="flex items-center justify-between text-[12px]">
-              <span class="text-zinc-500 dark:text-zinc-400">Toggle highlighter</span>
-              <kbd class="px-1.5 py-0.5 rounded-[5px] bg-white dark:bg-white/[0.07] border border-black/[0.09] dark:border-white/[0.1] text-[11px] font-mono text-zinc-600 dark:text-zinc-300">
-                Alt+Shift+H
-              </kbd>
-            </div>
+          {toggleError && (
+            <p class="mt-2.5 text-[12px] leading-[1.4] text-amber-700 dark:text-amber-300">
+              {toggleError}
+            </p>
+          )}
+        </section>
+
+        {/* Inset Group Card 2: Account */}
+        <section class="mt-3 rounded-2xl bg-white dark:bg-[#1C1C1E] p-3.5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-none flex items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <span
+              aria-hidden="true"
+              class="h-[30px] w-[30px] rounded-full bg-[#111113] text-white dark:bg-[#F5F5F7] dark:text-[#111113] text-[12px] font-semibold inline-flex items-center justify-center shrink-0 select-none"
+            >
+              {avatarInitial}
+            </span>
+            <span
+              class="text-[13px] font-medium text-[#111113] dark:text-[#F5F5F7] truncate"
+              data-testid="connected-email"
+              title={userEmail || 'Connected'}
+            >
+              {userEmail || 'Connected'}
+            </span>
           </div>
-        </div>
+
+          <button
+            type="button"
+            onClick={handleSignOut}
+            data-testid="signout-btn"
+            class="text-[12.5px] font-medium text-red-600 dark:text-red-400 hover:opacity-75 transition-opacity cursor-pointer shrink-0"
+          >
+            Sign out
+          </button>
+        </section>
       </main>
     );
   }
 
-  // --- Signed-In Valid Webpage Popup (Single Continuous Surface) ---
-  const statusContent = (() => {
+  // --- Main Saved View (Mirrors Native iOS InstantShareSheetView) ---
+  const statusHeadline = (() => {
     switch (bannerKind) {
       case 'saving':
-        return {
-          label: 'Saving…',
-          textClass: 'text-zinc-500 dark:text-zinc-400',
-          icon: (
-            <span class="w-3 h-3 rounded-full border-[1.5px] border-zinc-300 dark:border-zinc-600 border-t-zinc-700 dark:border-t-zinc-200 animate-spin shrink-0" />
-          ),
-        };
+        return (
+          <span class="inline-flex items-center gap-2">
+            <span class="w-3.5 h-3.5 rounded-full border-[1.75px] border-black/15 dark:border-white/20 border-t-[#111113] dark:border-t-[#F5F5F7] animate-spin shrink-0" />
+            <span>Saving to ReaderPod…</span>
+          </span>
+        );
       case 'saved_queue':
-        return {
-          label: 'Saved to Queue',
-          textClass: 'text-[#111113] dark:text-[#F4F4F5]',
-          icon: <IconCheck class="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />,
-        };
+        return 'Saved to ReaderPod';
       case 'already_queue':
-        return {
-          label: 'In Queue',
-          textClass: 'text-[#111113] dark:text-[#F4F4F5]',
-          icon: <IconCheck class="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />,
-        };
+        return 'Already in ReaderPod';
       case 'saved_private':
-        return {
-          label: 'Saved privately',
-          textClass: 'text-[#111113] dark:text-[#F4F4F5]',
-          icon: <IconLock class="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />,
-        };
+        return 'Saved Privately';
       case 'archived':
-        return {
-          label: 'Archived',
-          textClass: 'text-zinc-600 dark:text-zinc-300',
-          icon: <IconArchive class="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />,
-        };
+        return 'Archived';
       case 'queued_offline':
-        return {
-          label: 'Queued offline',
-          textClass: 'text-zinc-700 dark:text-zinc-200',
-          icon: <IconCloudOff class="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />,
-        };
+        return 'Queued Offline';
       case 'error':
-        return {
-          label: 'Save failed',
-          textClass: 'text-red-600 dark:text-red-400',
-          icon: <IconAlertCircle class="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />,
-        };
+        return <span class="text-red-600 dark:text-red-400">Couldn’t Save Page</span>;
     }
   })();
 
   const hasNote = note.trim().length > 0;
-  const noteDirty = note !== savedNoteRef;
-  const showCompactEmptyTriggers = tags.length === 0 && !tagsOpen && !hasNote && !noteOpen;
+  const isSavingInitial = bannerKind === 'saving';
+  const displayHost = formatDisplayHost(urlCheck.hostname);
+  const inlineError = bannerError ?? domError ?? toggleError;
+
+  const circleInactive =
+    'bg-black/[0.055] text-[#111113] hover:bg-black/[0.10] dark:bg-white/[0.10] dark:text-[#F5F5F7] dark:hover:bg-white/[0.16]';
+  const circleActive =
+    'bg-[#111113] text-white hover:bg-[#27272A] dark:bg-[#F5F5F7] dark:text-[#111113] dark:hover:bg-white';
+  const circleHighlightActive =
+    'bg-[#F5C518] text-[#111113] hover:bg-[#EAB308] dark:bg-[#FACC15] dark:text-[#111113] dark:hover:bg-[#FDE047]';
 
   return (
-    <main class="flex flex-col" data-testid="popup-saved">
-      {/* Zone 1: Quiet Top Bar */}
-      <header class="h-11 px-4 border-b border-black/[0.07] dark:border-white/[0.08] flex items-center justify-between gap-2">
-        <div class="flex items-center gap-2 min-w-0">
-          <img src="/icons/icon-48.png" alt="ReaderPod" class="w-5 h-5 shrink-0" />
-          <span
-            data-testid="save-status-banner"
-            class={`inline-flex items-center gap-1.5 text-[12.5px] font-medium whitespace-nowrap truncate ${statusContent.textClass}`}
-          >
-            {statusContent.icon}
-            <span class="truncate">{statusContent.label}</span>
-          </span>
-          {staging && (
-            <span class="text-[10px] font-medium text-zinc-500 dark:text-zinc-400 shrink-0">
-              Staging
-            </span>
-          )}
-        </div>
+    <main
+      class="relative px-5 pt-6 pb-5 flex flex-col bg-white dark:bg-[#161618]"
+      data-testid="popup-saved"
+    >
+      {/* Floating Corner Controls (ZERO divider border, zero forehead waste) */}
+      {staging && (
+        <span class="absolute top-4 left-4 inline-flex items-center rounded-full bg-black/[0.05] dark:bg-white/[0.09] px-2.5 py-0.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+          Staging
+        </span>
+      )}
 
-        <div class="flex items-center gap-0.5 -mr-1.5 shrink-0">
-          {readerUrl && (
-            <a
-              href={readerUrl}
-              onClick={(e) => {
-                e.preventDefault();
-                openUrlInNewTab(readerUrl);
-              }}
-              data-testid="open-in-readerpod-link"
-              class="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] font-medium text-zinc-600 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors whitespace-nowrap"
-            >
-              <span>Open</span>
-              <IconArrowUpRight class="w-3 h-3 opacity-75" />
-            </a>
-          )}
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            data-testid="popup-settings-btn"
-            aria-label="Preferences"
-            title="Preferences"
-            class="h-7 w-7 rounded-md inline-flex items-center justify-center text-zinc-500 hover:text-zinc-950 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
-          >
-            <IconSettings class="w-[15px] h-[15px]" />
-          </button>
-        </div>
-      </header>
+      <button
+        type="button"
+        onClick={() => setSubView('settings')}
+        data-testid="popup-settings-btn"
+        aria-label="Preferences"
+        title="Preferences"
+        class="absolute top-3.5 right-3.5 h-8 w-8 rounded-full bg-black/[0.05] hover:bg-black/[0.09] active:scale-95 dark:bg-white/[0.09] dark:hover:bg-white/[0.15] text-zinc-600 hover:text-[#111113] dark:text-zinc-300 dark:hover:text-white inline-flex items-center justify-center transition cursor-pointer"
+      >
+        <IconSettings class="w-[15px] h-[15px]" />
+      </button>
 
-      {/* Zone 2: Clean Article Identity */}
-      <section class="px-4 pt-3.5 pb-3">
-        <div class="flex items-start gap-2.5">
-          <div class="mt-[2px] w-4 h-4 shrink-0 rounded-[4px] overflow-hidden flex items-center justify-center">
-            {tabInfo?.favIconUrl && !faviconFailed ? (
-              <img
-                src={tabInfo.favIconUrl}
-                alt=""
-                referrerPolicy="no-referrer"
-                onError={() => setFaviconFailed(true)}
-                class="w-4 h-4 object-contain"
-              />
-            ) : (
-              <span class="w-4 h-4 rounded-[4px] bg-zinc-100 dark:bg-white/[0.07] text-zinc-400 dark:text-zinc-500 flex items-center justify-center">
-                <IconPageFallback class="w-3 h-3" />
-              </span>
+      {/* Centered Hero Block */}
+      <section class="flex flex-col items-center text-center">
+        <img
+          src="/icons/icon-128.png"
+          alt="ReaderPod"
+          class="h-14 w-14 select-none drop-shadow-[0_6px_14px_rgba(0,0,0,0.16)] dark:drop-shadow-[0_8px_18px_rgba(0,0,0,0.5)]"
+        />
+
+        <h1
+          data-testid="save-status-banner"
+          class="mt-3.5 text-[17px] font-semibold leading-[1.25] tracking-[-0.02em] text-[#111113] dark:text-[#F5F5F7]"
+        >
+          {statusHeadline}
+        </h1>
+
+        {statusWhisper && (
+          <p
+            data-testid="status-whisper"
+            class="mt-1 text-[12px] font-medium text-emerald-600 dark:text-emerald-400 rp-fade-in"
+          >
+            {statusWhisper}
+          </p>
+        )}
+
+        <div class="mt-1.5 max-w-[288px]">
+          <p class="text-[13px] leading-[1.35] text-zinc-600 dark:text-zinc-300 line-clamp-2 break-words text-balance">
+            {tabInfo?.title || displayHost}
+          </p>
+
+          <div class="mt-1 flex items-center justify-center gap-1.5 text-[12px] text-zinc-400 dark:text-zinc-500">
+            <span class="truncate max-w-[180px]">{displayHost}</span>
+            {highlights.length > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  data-testid="highlight-count-pill"
+                  class="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400 tabular-nums shrink-0"
+                >
+                  <span class="w-1.5 h-1.5 rounded-full bg-amber-400 dark:bg-amber-300 shrink-0" />
+                  <span>
+                    {highlights.length} {highlights.length === 1 ? 'highlight' : 'highlights'}
+                  </span>
+                </span>
+              </>
             )}
           </div>
-          <h1 class="text-[14px] font-semibold leading-[1.35] tracking-[-0.015em] text-[#111113] dark:text-[#F4F4F5] line-clamp-2 min-w-0 flex-1">
-            {tabInfo?.title || urlCheck.hostname}
-          </h1>
         </div>
 
-        <div class="mt-1.5 pl-[26px] flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">
-          <span class="truncate max-w-[180px]">{urlCheck.hostname}</span>
-          {visibilityZone === 'private' && (
-            <>
-              <span aria-hidden="true" class="text-zinc-300 dark:text-zinc-600">
-                ·
-              </span>
-              <span class="shrink-0">Full page</span>
-            </>
-          )}
-          {highlights.length > 0 && (
-            <>
-              <span aria-hidden="true" class="text-zinc-300 dark:text-zinc-600">
-                ·
-              </span>
-              <span
-                data-testid="highlight-count-pill"
-                class="inline-flex items-center gap-1 shrink-0 font-medium text-[#855800] dark:text-[#FFE15D] tabular-nums"
-              >
-                <span class="w-1.5 h-1.5 rounded-full bg-amber-400 dark:bg-amber-300 shrink-0" />
-                <span>
-                  {highlights.length} {highlights.length === 1 ? 'highlight' : 'highlights'}
-                </span>
-              </span>
-            </>
-          )}
-        </div>
-
-        {bannerError && (
-          <div class="mt-2.5 rounded-lg bg-red-50 dark:bg-red-950/35 px-2.5 py-1.5 text-[12px] text-red-700 dark:text-red-300 ring-1 ring-red-500/15">
-            {bannerError}
-          </div>
-        )}
-      </section>
-
-      {/* Zone 3: Progressive Disclosure Tags & Note */}
-      <section class="px-4 pb-3.5 space-y-2.5">
-        {showCompactEmptyTriggers ? (
-          <div class="flex items-center gap-1.5">
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setTagsOpen(true)}
-              data-testid="expand-tags-btn"
-              class="inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[12px] font-medium text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 hover:bg-zinc-200/75 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] hover:text-zinc-950 dark:hover:text-white transition-colors cursor-pointer"
-            >
-              <IconPlus class="w-3 h-3 opacity-75" />
-              <span>Tag</span>
-            </button>
-            <button
-              type="button"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => setNoteOpen(true)}
-              data-testid="expand-note-btn"
-              class="inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[12px] font-medium text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 hover:bg-zinc-200/75 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] hover:text-zinc-950 dark:hover:text-white transition-colors cursor-pointer"
-            >
-              <IconPlus class="w-3 h-3 opacity-75" />
-              <span>Note</span>
-            </button>
-          </div>
-        ) : (
-          <>
-            {/* Tags Inline Row */}
-            <div class="flex flex-wrap items-center gap-1.5">
-              {tags.map((tag) => (
-                <span
-                  key={tag}
-                  data-testid="tag-chip"
-                  class="inline-flex items-center gap-1 bg-zinc-100 dark:bg-white/[0.08] text-zinc-800 dark:text-zinc-200 text-[11.5px] font-medium pl-2 pr-1 py-0.5 rounded-md"
-                >
-                  <span>#{tag}</span>
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => removeTag(tag)}
-                    aria-label={`Remove tag ${tag}`}
-                    class="w-3.5 h-3.5 rounded-xs inline-flex items-center justify-center text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-100 hover:bg-black/[0.06] dark:hover:bg-white/[0.1] transition-colors cursor-pointer"
+        {/* Populated Metadata Preview (ZERO clutter when empty) */}
+        {(tags.length > 0 || hasNote) && (
+          <div class="mt-3 flex flex-col items-center w-full">
+            {tags.length > 0 && (
+              <div class="flex flex-wrap justify-center gap-1.5 max-w-[296px]">
+                {tags.map((tag) => (
+                  <span
+                    key={tag}
+                    data-testid="tag-chip"
+                    class="inline-flex items-center gap-1 rounded-full bg-black/[0.055] dark:bg-white/[0.10] pl-2.5 pr-1.5 py-1 text-[11.5px] font-medium text-[#111113] dark:text-[#F5F5F7] leading-none"
                   >
-                    <IconClose class="w-2.5 h-2.5" />
-                  </button>
-                </span>
-              ))}
-
-              {tagsOpen ? (
-                <input
-                  ref={tagInputRef}
-                  id="rp-tag-input"
-                  data-testid="tag-input"
-                  aria-label="Add tag"
-                  type="text"
-                  value={tagInput}
-                  onInput={(e) => setTagInput((e.target as HTMLInputElement).value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ',') {
-                      e.preventDefault();
-                      addTagFromInput(false);
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setTagInput('');
-                      setTagsOpen(false);
-                    } else if (e.key === 'Backspace' && tagInput === '' && tags.length > 0) {
-                      const lastTag = tags[tags.length - 1];
-                      if (lastTag !== undefined) removeTag(lastTag);
-                    }
-                  }}
-                  onBlur={() => addTagFromInput(true)}
-                  placeholder="Add tag, press Enter…"
-                  class="h-7 min-w-[132px] flex-1 bg-transparent px-2 text-[12px] text-[#111113] dark:text-[#F4F4F5] placeholder:text-zinc-500 dark:placeholder:text-zinc-400 rounded-md border border-black/[0.1] dark:border-white/[0.12] focus:border-zinc-900/35 dark:focus:border-white/30 outline-none"
-                />
-              ) : tags.length > 0 ? (
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setTagsOpen(true)}
-                  data-testid="expand-tags-btn"
-                  aria-label="Add tag"
-                  title="Add tag"
-                  class="inline-flex items-center justify-center h-[22px] w-[22px] rounded-md border border-dashed border-zinc-300 dark:border-white/[0.16] text-zinc-500 hover:text-zinc-950 hover:border-zinc-400 hover:bg-zinc-100/70 dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
-                >
-                  <IconPlus class="w-3 h-3" />
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setTagsOpen(true)}
-                  data-testid="expand-tags-btn"
-                  class="inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[12px] font-medium text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 hover:bg-zinc-200/75 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] hover:text-zinc-950 dark:hover:text-white transition-colors cursor-pointer"
-                >
-                  <IconPlus class="w-3 h-3 opacity-75" />
-                  <span>Tag</span>
-                </button>
-              )}
-            </div>
-
-            {/* Note Row (Always stable DOM slot: Expanded Textarea, Clickable Preview, or + Note Trigger) */}
-            {noteOpen ? (
-              <div class="space-y-1.5">
-                <textarea
-                  ref={noteTextareaRef}
-                  id="rp-note-input"
-                  data-testid="note-textarea"
-                  aria-label="Note"
-                  rows={2}
-                  value={note}
-                  onInput={(e) => setNote((e.target as HTMLTextAreaElement).value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                      e.preventDefault();
-                      handleSaveNote();
-                    } else if (e.key === 'Escape' && !noteDirty) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setNoteOpen(false);
-                    }
-                  }}
-                  onBlur={() => {
-                    if (noteDirty) {
-                      handleSaveNote();
-                    }
-                  }}
-                  placeholder="Add a note…"
-                  class="block w-full resize-none rounded-lg bg-zinc-50/90 dark:bg-white/[0.04] px-2.5 py-2 text-[12.5px] leading-[1.45] text-[#111113] dark:text-[#F4F4F5] placeholder:text-zinc-500 dark:placeholder:text-zinc-400 border border-black/[0.09] dark:border-white/[0.11] focus:bg-white dark:focus:bg-white/[0.06] focus:border-zinc-900/30 dark:focus:border-white/30 outline-none transition-colors"
-                />
-                {noteDirty && (
-                  <div class="flex items-center justify-end">
+                    <span>#{tag}</span>
                     <button
                       type="button"
-                      disabled={savingMeta}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={handleSaveNote}
-                      data-testid="save-note-btn"
-                      class="h-6 px-2.5 rounded-md bg-[#111113] hover:bg-zinc-800 dark:bg-[#F4F4F5] dark:hover:bg-white text-white dark:text-[#111113] text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50"
+                      onClick={() => removeTag(tag)}
+                      aria-label={`Remove tag ${tag}`}
+                      class="w-4 h-4 -mr-0.5 rounded-full inline-flex items-center justify-center text-zinc-400 hover:text-[#111113] hover:bg-black/[0.08] dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
                     >
-                      {savingMeta ? 'Saving…' : 'Save'}
+                      <IconClose class="w-2.5 h-2.5" />
                     </button>
-                  </div>
-                )}
-              </div>
-            ) : hasNote ? (
-              <button
-                type="button"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  if (tagsOpen) addTagFromInput(true);
-                  setNoteOpen(true);
-                }}
-                data-testid="note-preview-btn"
-                title="Edit note"
-                class="w-full text-left text-[12.5px] leading-[1.45] text-zinc-600 dark:text-zinc-300 bg-zinc-50 hover:bg-zinc-100/85 dark:bg-white/[0.04] dark:hover:bg-white/[0.07] rounded-lg px-2.5 py-2 transition-colors cursor-pointer line-clamp-2"
-              >
-                {note}
-              </button>
-            ) : (
-              <div>
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => {
-                    if (tagsOpen) addTagFromInput(true);
-                    setNoteOpen(true);
-                  }}
-                  data-testid="expand-note-btn"
-                  class="inline-flex items-center gap-1 h-7 px-2.5 rounded-md text-[12px] font-medium text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 hover:bg-zinc-200/75 dark:bg-white/[0.06] dark:hover:bg-white/[0.1] hover:text-zinc-950 dark:hover:text-white transition-colors cursor-pointer"
-                >
-                  <IconPlus class="w-3 h-3 opacity-75" />
-                  <span>Note</span>
-                </button>
+                  </span>
+                ))}
               </div>
             )}
-          </>
+
+            {hasNote && (
+              <button
+                type="button"
+                onClick={openNoteSubView}
+                data-testid="note-preview-btn"
+                aria-label="Edit note"
+                class={`max-w-[276px] line-clamp-2 text-center text-[12px] leading-[1.4] italic text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors cursor-pointer text-balance ${
+                  tags.length > 0 ? 'mt-2' : ''
+                }`}
+              >
+                “{note.trim()}”
+              </button>
+            )}
+          </div>
         )}
 
-        {(domError || toggleError) && (
-          <div class="text-[11.5px] leading-snug text-red-600 dark:text-red-400">
-            {domError ?? toggleError}
+        {inlineError && (
+          <div
+            role="alert"
+            class="mt-3 w-full rounded-2xl bg-red-500/[0.08] dark:bg-red-500/[0.14] px-3 py-2 text-[12px] leading-[1.35] text-red-600 dark:text-red-300"
+          >
+            {inlineError}
           </div>
         )}
       </section>
 
-      {/* Zone 4a: Single-Line Highlighter Strip */}
-      <div class="border-t border-black/[0.07] dark:border-white/[0.08] px-4 h-10 flex items-center justify-between gap-2">
-        <div class="flex items-center gap-2 min-w-0">
-          <IconHighlighter
-            class={`w-3.5 h-3.5 shrink-0 transition-colors ${
-              highlighterMode
-                ? 'text-amber-600 dark:text-amber-400'
-                : 'text-zinc-500 dark:text-zinc-400'
-            }`}
-          />
-          <span class="text-[12.5px] font-medium text-[#111113] dark:text-[#F4F4F5]">
-            Highlighter
-          </span>
-          <span class="text-[11px] text-zinc-500 dark:text-zinc-400">Alt+Shift+H</span>
-        </div>
+      {/* Primary Full-Width Pill CTA */}
+      <a
+        href={readerUrl ?? getWebAppOrigin()}
+        onClick={(e) => {
+          e.preventDefault();
+          if (isSavingInitial) return;
+          openUrlInNewTab(readerUrl ?? getWebAppOrigin());
+        }}
+        data-testid="open-in-readerpod-link"
+        aria-disabled={isSavingInitial}
+        class={`mt-5 h-11 w-full rounded-full bg-[#111113] text-white hover:bg-[#27272A] dark:bg-[#F5F5F7] dark:text-[#111113] dark:hover:bg-white font-semibold text-[14px] tracking-[-0.01em] flex items-center justify-center transition active:scale-[0.985] ${
+          isSavingInitial ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
+        }`}
+      >
+        Read Now
+      </a>
 
-        <button
-          type="button"
-          role="switch"
-          aria-checked={highlighterMode}
-          aria-label="Highlighter"
-          data-testid="highlighter-mode-toggle"
-          onClick={handleToggleHighlighterMode}
-          class={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 cursor-pointer ${
-            highlighterMode ? 'bg-zinc-900 dark:bg-zinc-100' : 'bg-zinc-200 dark:bg-zinc-700'
-          }`}
-        >
-          <span
-            class={`inline-block h-4 w-4 transform rounded-full shadow-xs transition-transform duration-150 ${
-              highlighterMode
-                ? 'translate-x-[18px] bg-white dark:bg-[#161618]'
-                : 'translate-x-[2px] bg-white'
-            }`}
-          />
-        </button>
-      </div>
-
-      {/* Zone 4b: Compact Footer Actions */}
-      <footer class="border-t border-black/[0.07] dark:border-white/[0.08] bg-zinc-50/70 dark:bg-white/[0.025] px-2 py-2 flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1 min-w-0">
+      {/* 5 Symmetrical Circular Quick-Action Buttons (Mirrors iOS InstantShareSheetView) */}
+      <div
+        class={`mt-5 grid grid-cols-5 gap-1 ${
+          isSavingInitial ? 'opacity-45 pointer-events-none' : ''
+        }`}
+      >
+        {/* 1. Tag */}
+        <div class="flex flex-col items-center gap-1.5">
           <button
             type="button"
-            onClick={handleToggleArchive}
-            data-testid="archive-toggle-btn"
-            title={itemState === 'archive' ? 'Move back to Queue' : 'Archive item'}
-            class={`inline-flex items-center gap-1.5 h-7 px-2 rounded-md text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
-              itemState === 'archive'
-                ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                : 'text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.05] dark:text-zinc-300 dark:hover:text-white dark:hover:bg-white/[0.07]'
+            onClick={() => setSubView('tags')}
+            data-testid="expand-tags-btn"
+            aria-label="Tag"
+            aria-pressed={tags.length > 0}
+            class={`h-11 w-11 rounded-full flex items-center justify-center transition-all duration-150 active:scale-95 cursor-pointer ${
+              tags.length > 0 ? circleActive : circleInactive
             }`}
           >
-            <IconArchive class="w-3.5 h-3.5 shrink-0" />
-            <span>{itemState === 'archive' ? 'Archived' : 'Archive'}</span>
+            <IconTag class="w-[18px] h-[18px]" filled={tags.length > 0} />
           </button>
+          <span class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+            Tag
+          </span>
+        </div>
 
+        {/* 2. Note */}
+        <div class="flex flex-col items-center gap-1.5">
+          <button
+            type="button"
+            onClick={openNoteSubView}
+            data-testid="expand-note-btn"
+            aria-label="Note"
+            aria-pressed={hasNote}
+            class={`h-11 w-11 rounded-full flex items-center justify-center transition-all duration-150 active:scale-95 cursor-pointer ${
+              hasNote ? circleActive : circleInactive
+            }`}
+          >
+            <IconNote class="w-[18px] h-[18px]" filled={hasNote} />
+          </button>
+          <span class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+            Note
+          </span>
+        </div>
+
+        {/* 3. Highlight */}
+        <div class="flex flex-col items-center gap-1.5">
+          <button
+            type="button"
+            role="switch"
+            aria-checked={highlighterMode}
+            aria-label="Highlight"
+            data-testid="highlighter-mode-toggle"
+            onClick={handleToggleHighlighterMode}
+            class={`h-11 w-11 rounded-full flex items-center justify-center transition-all duration-150 active:scale-95 cursor-pointer ${
+              highlighterMode ? circleHighlightActive : circleInactive
+            }`}
+          >
+            <IconHighlighter class="w-[18px] h-[18px]" filled={highlighterMode} />
+          </button>
+          <span class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+            Highlight
+          </span>
+        </div>
+
+        {/* 4. Full Page */}
+        <div class="flex flex-col items-center gap-1.5">
           <button
             type="button"
             disabled={capturingDom}
             onClick={handleCaptureAuthorizedDom}
             data-testid="capture-dom-btn"
-            title="Capture full page content privately (ideal for subscriber-only articles)"
-            class="inline-flex items-center gap-1.5 h-7 px-2 rounded-md text-[12px] font-medium text-zinc-600 hover:text-zinc-950 hover:bg-black/[0.05] dark:text-zinc-300 dark:hover:text-white dark:hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-55 whitespace-nowrap"
+            aria-label="Full Page"
+            aria-pressed={visibilityZone === 'private'}
+            class={`h-11 w-11 rounded-full flex items-center justify-center transition-all duration-150 active:scale-95 cursor-pointer disabled:opacity-60 ${
+              visibilityZone === 'private' ? circleActive : circleInactive
+            }`}
           >
             {capturingDom ? (
-              <>
-                <span class="w-3 h-3 rounded-full border-[1.5px] border-zinc-400 border-t-zinc-800 dark:border-t-zinc-100 animate-spin shrink-0" />
-                <span>Capturing…</span>
-              </>
-            ) : capturedBytes !== null ? (
-              <>
-                <IconCheck class="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span class="tabular-nums">Saved · {formatKb(capturedBytes)}</span>
-              </>
+              <span class="w-4 h-4 rounded-full border-[1.75px] border-current/25 border-t-current animate-spin" />
+            ) : visibilityZone === 'private' ? (
+              <IconCheck class="w-[18px] h-[18px]" />
             ) : (
-              <>
-                <IconPageCapture class="w-3.5 h-3.5 shrink-0" />
-                <span>Save full page</span>
-              </>
+              <IconFullPage class="w-[18px] h-[18px]" />
             )}
           </button>
+          <span class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+            Full Page
+          </span>
         </div>
 
-        {metaFeedback && (
-          <span class="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 shrink-0 pr-2">
-            {metaFeedback}
+        {/* 5. Archive */}
+        <div class="flex flex-col items-center gap-1.5">
+          <button
+            type="button"
+            onClick={handleToggleArchive}
+            data-testid="archive-toggle-btn"
+            aria-label={itemState === 'archive' ? 'Archived' : 'Archive'}
+            aria-pressed={itemState === 'archive'}
+            class={`h-11 w-11 rounded-full flex items-center justify-center transition-all duration-150 active:scale-95 cursor-pointer ${
+              itemState === 'archive' ? circleActive : circleInactive
+            }`}
+          >
+            <IconArchive class="w-[18px] h-[18px]" filled={itemState === 'archive'} />
+          </button>
+          <span class="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+            Archive
           </span>
-        )}
-      </footer>
+        </div>
+      </div>
     </main>
   );
 }
