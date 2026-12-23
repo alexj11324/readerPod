@@ -215,6 +215,7 @@ struct ArticleHeroVideoBannerView: View {
             CachedRemoteImage(
                 url: posterURL,
                 refererURL: ImageRefererPolicy.originReferer(forArticleURL: video.canonicalURL),
+                keepsPlaceholderDuringReveal: true,
                 content: { image in
                     image
                         .resizable()
@@ -244,8 +245,7 @@ struct ArticleHeroVideoBannerView: View {
                 endPoint: .bottomTrailing
             )
             if showSpinner {
-                ProgressView()
-                    .tint(.white)
+                DelayedInlineImageProgress(tint: .white)
             }
         }
     }
