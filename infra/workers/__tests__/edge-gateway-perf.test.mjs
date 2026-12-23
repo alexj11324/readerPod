@@ -1536,7 +1536,7 @@ describe("P2-1 & P2-2: JWT CryptoKey cache, deduped verifyOptionalEdgeAuth, and 
 
     const env = { WORKER_SHARED_SECRET: "worker-secret-dedup" };
     const resp = await worker.fetch(
-      new Request("https://api.getreaderpod.app/v1/library", {
+      new Request("https://api.getreaderpod.app/v1/library/items", {
         headers: { Authorization: `Bearer ${subject}` },
       }),
       env,

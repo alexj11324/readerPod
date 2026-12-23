@@ -11,6 +11,7 @@ const product = [
   ["GET","/v1/discover/related?url=https%3A%2F%2Fexample.invalid%2Farticle"],
   ["POST","/v1/discovery/search"], ["POST","/v1/discover/signals"], ["POST","/v1/discover/reading-events"],
   ["GET","/v1/library"], ["GET","/v1/library/items"], ["POST","/v1/library/imports"],
+  ["GET","/v1/integrations/tokens"], ["POST","/v1/integrations/tokens"], ["DELETE","/v1/integrations/tokens/tok_1"],
   ["POST","/v1/translations/blocks"], ["POST","/v1/ai/coreader/ask"], ["POST","/v1/tts"],
   ["POST","/v1/stt/transcribe"], ["GET","/v1/reader-audio/audio/voices"],
   ["GET","/v1/reader-audio/audio/voices/en-US-AriaNeural/preview"],
@@ -80,6 +81,9 @@ test("product routes stop before all cache/provider/origin work; only a fresh pa
   assert.equal((await send("GET","/v1/discover/feed","fixture.synthetic.expired")).status,401);
   assert.equal((await send("GET","/v1/discover/feed",null,{headers:{
     "X-Worker-Secret":"synthetic-only-worker-key","X-ReaderPod-Api-User-Id":owner,
+  }})).status,401);
+  assert.equal((await send("POST","/v1/integrations/tokens",null,{headers:{
+    "X-Worker-Secret":"synthetic-only-worker-key","X-ReaderPod-User-Id":owner,
   }})).status,401);
   assert.equal((await send("GET",proof,owner)).status,404);
   assert.deepEqual([logs,cache,providers],[[],[],[]]);

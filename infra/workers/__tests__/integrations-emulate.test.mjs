@@ -5,12 +5,10 @@ import { after, before, beforeEach, describe, it } from "node:test";
 
 import {
   resetClerkJwksCacheForTests,
-  resolveAuthenticatedTokenOwner,
   sanitizeReadwiseSourceUrl,
   setClerkJwtVerifierForTests,
   sha256Hex,
   verifyClerkJWT,
-  verifyPersonalApiToken,
 } from "../integrations.ts";
 import worker, {
   buildContainerForwardRequest,
@@ -1367,8 +1365,8 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(privateBodyReads, readsBeforeDenied, "Denied reads must NEVER read private bodies");
     assert.equal(legacyR2Touches, 0, "Worker must NEVER read or list legacy unowned R2 forwarding/inbox/*");
 
-    // 5. Personal API tokens (rp_live_*) obey scope & owner isolation
-    const mintInboxToken = await worker.fetch(
+    // 5. Personal API tokens (rp_live_*, rp_pat_*) and MCP-audience JWTs fail closed on forwarding inbox (401)
+    const mintRetired = await worker.fetch(
       new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
         method: "POST",
         headers: { Authorization: `Bearer ${aliceJwt}`, "Content-Type": "application/json" },
@@ -1377,40 +1375,34 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
       env,
       createFakeCtx()
     );
-    assert.equal(mintInboxToken.status, 201);
-    const inboxPat = await mintInboxToken.json();
+    assert.equal(mintRetired.status, 410);
+    assert.equal((await mintRetired.json()).code, "API_TOKENS_RETIRED");
 
-    const patOk = await worker.fetch(
+    for (const badToken of [
+      "rp_live_0123456789abcdef0123456789abcdef",
+      "rp_pat_0123456789abcdef0123456789abcdef",
+    ]) {
+      const patDenied = await worker.fetch(
+        new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice11111", {
+          headers: { Authorization: `Bearer ${badToken}` },
+        }),
+        env,
+        createFakeCtx()
+      );
+      assert.equal(patDenied.status, 401);
+    }
+
+    const mcpAudienceJwt = await signValidClerkJwt("user_alice_fwd", {
+      aud: "https://getreaderpod.app/v1/mcp",
+    });
+    const mcpInboxDenied = await worker.fetch(
       new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice11111", {
-        headers: { Authorization: `Bearer ${inboxPat.secret}` },
+        headers: { Authorization: `Bearer ${mcpAudienceJwt}` },
       }),
       env,
       createFakeCtx()
     );
-    assert.equal(patOk.status, 200);
-    assert.equal((await patOk.json()).count, 1);
-
-    const mintWriteOnlyToken = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${aliceJwt}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ name: "Write Only", scopes: ["write"] }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(mintWriteOnlyToken.status, 201);
-    const writePat = await mintWriteOnlyToken.json();
-
-    const patDeniedScope = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/forwarding/inbox?token=rp-alice11111", {
-        headers: { Authorization: `Bearer ${writePat.secret}` },
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(patDeniedScope.status, 403);
-    assert.equal((await patDeniedScope.json()).code, "INSUFFICIENT_SCOPE");
+    assert.equal(mcpInboxDenied.status, 401);
 
     // 6. Distinct support transactional email auth (INTERNAL_WORKER_SECRET) remains intact
     const supportResp = await worker.fetch(
@@ -1579,12 +1571,23 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
   // 4. Personal API Tokens (Fail-Closed Auth + RS256 JWKS + R2 Persistence + Django Forwarding)
   // --------------------------------------------------------------------------
 
-  it("GET/POST/DELETE /v1/integrations/tokens ALWAYS fails closed (401) for raw X-ReaderPod-User-Id and forged unsigned JWTs, and succeeds with valid X-Worker-Secret", async () => {
-    const bucket = createMemoryR2Bucket();
-    // Note: EDGE_REQUIRE_AUTH is intentionally UNSET (production default) — /v1/integrations/tokens* MUST still fail closed!
+  it("GET/POST/DELETE /v1/integrations/tokens ALWAYS fails closed (401) for unauth, raw headers, forged JWTs, and X-Worker-Secret, and returns deterministic retirement responses (404 GET / 410 POST & DELETE) with zero R2 I/O", async () => {
+    let r2Ops = 0;
+    const bucket = {
+      async get() {
+        r2Ops += 1;
+        return null;
+      },
+      async put() {
+        r2Ops += 1;
+      },
+      async delete() {
+        r2Ops += 1;
+      },
+    };
     const env = buildEnv({ CONTENT_BUCKET: bucket });
 
-    // P0 #1: Raw X-ReaderPod-User-Id without auth -> 401
+    // Unauthenticated raw X-ReaderPod-User-Id -> 401
     const rawHeaderPost = await worker.fetch(
       new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
         method: "POST",
@@ -1605,7 +1608,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     );
     assert.equal(rawHeaderList.status, 401);
 
-    // P0 #1: Forged unsigned JWT (a.<base64>.b) -> 401
+    // Forged unsigned JWT -> 401
     const forgedJwt = `${toBase64Url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "kid_emu_1" }))}.${toBase64Url(
       JSON.stringify({ sub: "user_victim", iss: emulator.baseUrl, exp: Math.floor(Date.now() / 1000) + 3600 })
     )}.forged_sig_bytes`;
@@ -1623,127 +1626,75 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     );
     assert.equal(forgedResp.status, 401);
 
-    // Wrong X-Worker-Secret -> 401
-    const wrongWorkerSecret = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
-        headers: {
-          "X-Worker-Secret": "wrong-secret",
-          "X-ReaderPod-User-Id": "user_alex_42",
-        },
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(wrongWorkerSecret.status, 401);
+    // X-Worker-Secret is NO LONGER accepted on /v1/integrations/tokens* (Spec 009 FR-002)
+    for (const [method, path] of [
+      ["GET", "/v1/integrations/tokens"],
+      ["POST", "/v1/integrations/tokens"],
+      ["DELETE", "/v1/integrations/tokens/tok_123"],
+    ]) {
+      const workerAttempt = await worker.fetch(
+        new Request(`https://edge.getreaderpod.app${path}`, {
+          method,
+          headers: {
+            "X-Worker-Secret": env.WORKER_SHARED_SECRET,
+            "X-ReaderPod-User-Id": "user_alex_42",
+          },
+        }),
+        env,
+        createFakeCtx()
+      );
+      assert.equal(workerAttempt.status, 401, `X-Worker-Secret must fail closed on ${method} ${path}`);
+    }
 
-    // Valid X-Worker-Secret + X-ReaderPod-User-Id works cleanly for internal/test calls
-    const userHeaders = {
+    // Authenticated Clerk session JWT -> 404 on GET (shipped iOS 1.0.0 erasure safety), 410 on POST & DELETE, 0 R2 I/O
+    const aliceJwt = await signValidClerkJwt("user_alex_42");
+    const authedHeaders = {
       "Content-Type": "application/json",
-      "X-Worker-Secret": env.WORKER_SHARED_SECRET,
-      "X-ReaderPod-User-Id": "user_alex_42",
+      Authorization: `Bearer ${aliceJwt}`,
     };
 
-    // Initially empty
-    const list0 = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", { headers: userHeaders }),
+    const getResp = await worker.fetch(
+      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", { headers: authedHeaders }),
       env,
       createFakeCtx()
     );
-    assert.equal(list0.status, 200);
-    assert.deepEqual((await list0.json()).tokens, []);
+    assert.equal(getResp.status, 404);
+    assert.equal((await getResp.json()).code, "API_TOKENS_RETIRED");
 
-    // Create token
-    const createResp = await worker.fetch(
+    const postResp = await worker.fetch(
       new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
         method: "POST",
-        headers: userHeaders,
+        headers: authedHeaders,
         body: JSON.stringify({ name: "Obsidian Sync CLI", scopes: ["read", "sync"] }),
       }),
       env,
       createFakeCtx()
     );
-    assert.equal(createResp.status, 201);
-    const created = await createResp.json();
-    assert.equal(created.ok, true);
-    assert.ok(created.secret.startsWith("rp_live_"), "Secret must start with rp_live_");
-    assert.equal(created.token.name, "Obsidian Sync CLI");
-    assert.equal(created.token.prefix, created.secret.slice(0, 16));
-    assert.deepEqual(created.token.scopes, ["read", "sync"]);
+    assert.equal(postResp.status, 410);
+    assert.equal((await postResp.json()).code, "API_TOKENS_RETIRED");
 
-    // Verify R2 stored SHA-256 hash and NEVER plaintext secret
-    const r2Key = "integrations/tokens/user_alex_42.json";
-    assert.ok(bucket.store.has(r2Key), "Token metadata must be persisted in R2");
-    const rawR2 = bucket.store.get(r2Key);
-    assert.equal(rawR2.includes(created.secret), false, "Plaintext secret MUST NEVER be stored in R2");
-    const expectedHash = await sha256Hex(created.secret);
-    assert.ok(rawR2.includes(expectedHash), "SHA-256 hash must be stored in R2");
-
-    // List tokens returns metadata without secret or hash
-    const list1 = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", { headers: userHeaders }),
-      env,
-      createFakeCtx()
-    );
-    const list1Data = await list1.json();
-    assert.equal(list1Data.tokens.length, 1);
-    assert.equal(list1Data.tokens[0].id, created.token.id);
-    assert.equal(list1Data.tokens[0].secret, undefined);
-    assert.equal(list1Data.tokens[0].token_hash, undefined);
-
-    // Other user cannot see alex's tokens
-    const otherUserList = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
-        headers: {
-          "X-Worker-Secret": env.WORKER_SHARED_SECRET,
-          "X-ReaderPod-User-Id": "user_other_99",
-        },
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.deepEqual((await otherUserList.json()).tokens, []);
-
-    // Revoke token
     const delResp = await worker.fetch(
-      new Request(`https://edge.getreaderpod.app/v1/integrations/tokens/${created.token.id}`, {
+      new Request("https://edge.getreaderpod.app/v1/integrations/tokens/tok_legacy", {
         method: "DELETE",
-        headers: userHeaders,
+        headers: authedHeaders,
       }),
       env,
       createFakeCtx()
     );
-    assert.equal(delResp.status, 200);
-    const delData = await delResp.json();
-    assert.equal(delData.ok, true);
-    assert.equal(delData.revoked, true);
+    assert.equal(delResp.status, 410);
+    assert.equal((await delResp.json()).code, "API_TOKENS_RETIRED");
 
-    // List is empty again, and revoking twice returns 404
-    const list2 = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", { headers: userHeaders }),
-      env,
-      createFakeCtx()
-    );
-    assert.deepEqual((await list2.json()).tokens, []);
-
-    const delAgain = await worker.fetch(
-      new Request(`https://edge.getreaderpod.app/v1/integrations/tokens/${created.token.id}`, {
-        method: "DELETE",
-        headers: userHeaders,
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(delAgain.status, 404);
+    assert.equal(r2Ops, 0, "Retired token endpoints must perform zero R2 operations");
   });
 
-  it("verifies Clerk RS256 JWKS signatures (with 5-min cache, exp/nbf/iss checks), R2 token-index lifecycle, and forwards rp_live_* to Django with X-Worker-Secret without swallowing 401", async () => {
+  it("verifies Clerk RS256 JWKS signatures (with 5-min cache, exp/nbf/iss/aud checks), retires GET /v1/library (410), and strips spoofed headers on /v1/library/items", async () => {
     const bucket = createMemoryR2Bucket();
     const env = buildEnv({ CONTENT_BUCKET: bucket, EDGE_REQUIRE_AUTH: "true" });
 
     const aliceJwt = await signValidClerkJwt("user_alice_jwt");
     const bobJwt = await signValidClerkJwt("user_bob_jwt");
 
-    // 0. Direct verifyClerkJWT negative checks: expired, future nbf, alg:none, untrusted iss
+    // 0. Direct verifyClerkJWT negative checks: expired, future nbf, alg:none, untrusted iss, MCP audience isolation
     const nowSec = Math.floor(Date.now() / 1000);
     const expiredJwt = await signValidClerkJwt("user_alice_jwt", { exp: nowSec - 30 });
     assert.equal((await verifyClerkJWT(expiredJwt, env)).ok, false);
@@ -1764,83 +1715,26 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(evilRes.ok, false);
     assert.equal(evilRes.reason, "untrusted_issuer");
 
-    // 1. Fail-closed (401) when no Authorization header is sent (even with spoofed X-ReaderPod-User-Id)
-    const noAuthOwner = await resolveAuthenticatedTokenOwner(
-      new Request("https://getreaderpod.app/v1/integrations/tokens", {
-        headers: { "X-ReaderPod-User-Id": "user_bob_jwt" },
-      }),
-      env
-    );
-    assert.equal(noAuthOwner.ok, false);
-    if (!noAuthOwner.ok) assert.equal(noAuthOwner.response.status, 401);
+    // MCP-audience JWT rejected by default when requiredAudience is omitted
+    const mcpOnlyJwt = await signValidClerkJwt("user_alice_jwt", {
+      aud: "https://getreaderpod.app/v1/mcp",
+    });
+    const mcpDefaultRes = await verifyClerkJWT(mcpOnlyJwt, env);
+    assert.equal(mcpDefaultRes.ok, false);
+    assert.equal(mcpDefaultRes.reason, "mcp_audience_not_allowed");
 
-    const existingClerkOwners = async request => {
-      const authorization = request.headers.get("Authorization");
-      assert.ok([aliceJwt, bobJwt].some(jwt => authorization === `Bearer ${jwt}`));
-      return existingOwnerReceipt(request,authorization) ?? assert.fail("Unexpected origin call");
-    };
-    setContainerFetchForTests(existingClerkOwners);
-
-    // 2. A request-supplied owner hint never changes the verified JWT identity.
-    const createResp = await worker.fetch(
-      new Request("https://getreaderpod.app/v1/integrations/tokens", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${aliceJwt}`,
-          "X-ReaderPod-User-Id": "user_bob_jwt",
-        },
-        body: JSON.stringify({ name: "CLI Agent", scopes: ["read", "sync"] }),
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(createResp.status, 201);
-    const created = await createResp.json();
-    assert.equal(created.ok, true);
-    assert.equal(created.id, created.token.id);
-    assert.equal(created.name, "CLI Agent");
-    assert.ok(created.secret.startsWith("rp_live_"));
-
-    // Stored under Alice (verified JWT sub), NOT spoofed Bob
-    assert.ok(bucket.store.has("integrations/tokens/user_alice_jwt.json"));
-    assert.equal(bucket.store.has("integrations/tokens/user_bob_jwt.json"), false);
-
-    // Reverse-lookup hash index stored in R2 without plaintext secret
-    const tokenHash = await sha256Hex(created.secret);
-    const indexKey = `integrations/token-index/${tokenHash}.json`;
-    assert.ok(bucket.store.has(indexKey), "Reverse-lookup hash index must be written on token creation");
-    const indexRecord = JSON.parse(bucket.store.get(indexKey));
-    assert.equal(indexRecord.user_id, "user_alice_jwt");
-    assert.equal(indexRecord.token_id, created.token.id);
-    assert.equal(indexRecord.prefix, created.secret.slice(0, 16));
-    assert.equal(bucket.store.get(indexKey).includes(created.secret), false);
-
-    // Bob cannot see Alice's tokens — and 2nd JWT verification MUST hit 5-minute in-memory JWKS cache!
-    const bobList = await worker.fetch(
-      new Request("https://getreaderpod.app/v1/integrations/tokens", {
-        headers: { Authorization: `Bearer ${bobJwt}` },
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(bobList.status, 200);
-    assert.deepEqual((await bobList.json()).tokens, []);
+    // 1. JWKS 5-minute in-memory cache verified across two Clerk JWT verifications
+    const v1 = await verifyClerkJWT(aliceJwt, env);
+    assert.equal(v1.ok, true);
+    assert.equal(v1.sub, "user_alice_jwt");
+    const v2 = await verifyClerkJWT(bobJwt, env);
+    assert.equal(v2.ok, true);
+    assert.equal(v2.sub, "user_bob_jwt");
     assert.equal(emulator.recorded.jwks.length, 1, "JWKS response must be cached in memory for 5 minutes");
 
-    // 3. verifyPersonalApiToken validates Bearer rp_live_* against R2 hash index
-    const verified = await verifyPersonalApiToken(
-      new Request("https://getreaderpod.app/v1/library", {
-        headers: { Authorization: `Bearer ${created.secret}` },
-      }),
-      env
-    );
-    assert.equal(verified.ok, true);
-    assert.equal(verified.userId, "user_alice_jwt");
-
-    // 4a. P1 #8: buildContainerForwardRequest strips spoofed client headers and injects verified headers
+    // 2. buildContainerForwardRequest strips spoofed client headers
     const rawForwarded = buildContainerForwardRequest(
-      new Request("https://getreaderpod.app/v1/library", {
+      new Request("https://getreaderpod.app/v1/library/items", {
         headers: {
           "X-Worker-Secret": "attacker-secret",
           "X-ReaderPod-Api-User-Id": "attacker-victim",
@@ -1851,25 +1745,45 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(rawForwarded.headers.get("X-Worker-Secret"), null);
     assert.equal(rawForwarded.headers.get("X-ReaderPod-Api-User-Id"), null);
 
-    // 4b. Without DJANGO_BACKEND binding, GET /v1/library returns clean 503 (NEVER fake 200 { items: [] })
-    const noBackendResp = await worker.fetch(
+    // 3. Retired CLI alias GET /v1/library: 401 unauth, 401 on rp_live_*, 410 CLI_API_RETIRED when authenticated (0 Django calls)
+    let djangoCalls = 0;
+    setContainerFetchForTests(async () => {
+      djangoCalls += 1;
+      return Response.json({ items: [] });
+    });
+
+    const unauthLib = await worker.fetch(
+      new Request("https://getreaderpod.app/v1/library"),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(unauthLib.status, 401);
+
+    const patLib = await worker.fetch(
       new Request("https://getreaderpod.app/v1/library", {
-        headers: { Authorization: `Bearer ${created.secret}` },
+        headers: { Authorization: "Bearer rp_live_000000000000000000000000" },
       }),
       env,
       createFakeCtx()
     );
-    assert.equal(noBackendResp.status, 503);
+    assert.equal(patLib.status, 401);
 
-    // 4c. With Django container mock: GET /v1/library forwards to /v1/library/items with X-Worker-Secret + verified X-ReaderPod-Api-User-Id
+    const authedRetiredLib = await worker.fetch(
+      new Request("https://getreaderpod.app/v1/library", {
+        headers: { Authorization: `Bearer ${aliceJwt}` },
+      }),
+      env,
+      createFakeCtx()
+    );
+    assert.equal(authedRetiredLib.status, 410);
+    assert.equal((await authedRetiredLib.json()).code, "CLI_API_RETIRED");
+    assert.equal(djangoCalls, 0, "Retired GET /v1/library must never invoke Django");
+
+    // 4. Active native route GET /v1/library/items forwards verified Clerk session cleanly and NEVER swallows Django 401
     const capturedForwardRequests = [];
     setContainerFetchForTests(async (forwardedReq) => {
-      const receipt=existingOwnerReceipt(forwardedReq,`Bearer ${created.secret}`);
-      if(receipt){
-        assert.equal(forwardedReq.headers.get("X-ReaderPod-Api-User-Id"),"user_alice_jwt");
-        assert.equal(forwardedReq.headers.get("X-Worker-Secret"),env.WORKER_SHARED_SECRET);
-        return receipt;
-      }
+      const receipt = existingOwnerReceipt(forwardedReq, `Bearer ${aliceJwt}`);
+      if (receipt) return receipt;
       capturedForwardRequests.push(forwardedReq);
       return Response.json(
         {
@@ -1880,10 +1794,10 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
       );
     });
 
-    const libResp = await worker.fetch(
-      new Request("https://getreaderpod.app/v1/library", {
+    const libItemsResp = await worker.fetch(
+      new Request("https://getreaderpod.app/v1/library/items", {
         headers: {
-          Authorization: `Bearer ${created.secret}`,
+          Authorization: `Bearer ${aliceJwt}`,
           "X-ReaderPod-Api-User-Id": "spoofed_attacker",
           "X-Worker-Secret": "spoofed_secret",
         },
@@ -1891,8 +1805,8 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
       env,
       createFakeCtx()
     );
-    assert.equal(libResp.status, 200);
-    const libData = await libResp.json();
+    assert.equal(libItemsResp.status, 200);
+    const libData = await libItemsResp.json();
     assert.equal(libData.items.length, 1);
     assert.equal(libData.items[0].id, "item-real-1");
     assert.equal(capturedForwardRequests.length, 1);
@@ -1900,88 +1814,20 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
     assert.equal(capturedForwardRequests[0].headers.get("X-ReaderPod-Api-User-Id"), "user_alice_jwt");
     assert.equal(capturedForwardRequests[0].headers.get("X-Worker-Secret"), env.WORKER_SHARED_SECRET);
 
-    // 4d. P1 #8: NEVER swallow Django 401 into fake HTTP 200 { items: [] }!
-    setContainerFetchForTests(async req => existingOwnerReceipt(req,`Bearer ${created.secret}`) ??
-      Response.json({ detail: "Unauthorized" }, { status: 401 }));
+    setContainerFetchForTests(
+      async (req) =>
+        existingOwnerReceipt(req, `Bearer ${aliceJwt}`) ??
+        Response.json({ detail: "Unauthorized" }, { status: 401 })
+    );
     const upstream401Resp = await worker.fetch(
-      new Request("https://getreaderpod.app/v1/library", {
-        headers: { Authorization: `Bearer ${created.secret}` },
+      new Request("https://getreaderpod.app/v1/library/items", {
+        headers: { Authorization: `Bearer ${aliceJwt}` },
       }),
       env,
       createFakeCtx()
     );
     assert.equal(upstream401Resp.status, 401);
     setContainerFetchForTests(null);
-
-    // Unauthenticated GET /v1/library fails closed with 401
-    const unauthLib = await worker.fetch(
-      new Request("https://getreaderpod.app/v1/library"),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(unauthLib.status, 401);
-
-    // Invalid rp_live_* fails closed with 401 on /v1/library and /v1/integrations/tokens
-    const badLib = await worker.fetch(
-      new Request("https://getreaderpod.app/v1/library", {
-        headers: { Authorization: "Bearer rp_live_000000000000000000000000" },
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(badLib.status, 401);
-
-    // Token management still requires the existing authenticated owner.
-    setContainerFetchForTests(async request => {
-      if (request.headers.get("Authorization") === `Bearer ${created.secret}`) {
-        assert.equal(request.headers.get("X-ReaderPod-Api-User-Id"),"user_alice_jwt");
-        return existingOwnerReceipt(request,`Bearer ${created.secret}`) ?? assert.fail("Unexpected origin call");
-      }
-      return existingClerkOwners(request);
-    });
-    const tokenListWithApiKey = await worker.fetch(
-      new Request("https://getreaderpod.app/v1/integrations/tokens", {
-        headers: {
-          Authorization: `Bearer ${created.secret}`,
-          "X-ReaderPod-User-Id": "user_bob_jwt",
-        },
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(tokenListWithApiKey.status, 200);
-    const tokenListBody = await tokenListWithApiKey.json();
-    assert.equal(tokenListBody.tokens.length, 1);
-    assert.equal(tokenListBody.tokens[0].id, created.token.id);
-
-    // 5. Revoking deletes the R2 reverse-lookup index and immediately rejects further requests with 401
-    const revokeResp = await worker.fetch(
-      new Request(`https://getreaderpod.app/v1/integrations/tokens/${created.token.id}`, {
-        method: "DELETE",
-        headers: { Authorization: `Bearer ${aliceJwt}` },
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(revokeResp.status, 200);
-    assert.equal(bucket.store.has(indexKey), false, "R2 reverse-lookup index MUST be deleted on revoke");
-
-    const revokedVerify = await verifyPersonalApiToken(
-      new Request("https://getreaderpod.app/v1/library", {
-        headers: { Authorization: `Bearer ${created.secret}` },
-      }),
-      env
-    );
-    assert.equal(revokedVerify.ok, false);
-
-    const revokedLibResp = await worker.fetch(
-      new Request("https://getreaderpod.app/v1/library", {
-        headers: { Authorization: `Bearer ${created.secret}` },
-      }),
-      env,
-      createFakeCtx()
-    );
-    assert.equal(revokedLibResp.status, 401);
   });
 
   // --------------------------------------------------------------------------
@@ -1993,7 +1839,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
     // Unauthenticated request rejected with 401
     const unauth = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens"),
+      new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect"),
       env,
       createFakeCtx()
     );
@@ -2001,7 +1847,7 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
     // Arbitrary non-JWT opaque Bearer token rejected with 401
     const fakeBearer = await worker.fetch(
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
+      new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect", {
         headers: { Authorization: "Bearer valid_test_token_12345678" },
       }),
       env,
@@ -2011,10 +1857,13 @@ describe("ReaderPod Edge Integrations — Local API Emulator E2E Suite", () => {
 
     // Real RS256-signed Clerk JWT succeeds up to rate limit, then 429
     const validJwt = await signValidClerkJwt("user_rate_limit_1");
-    setContainerFetchForTests(async req=>existingOwnerReceipt(req,`Bearer ${validJwt}`) ??
-      assert.fail("Unexpected Django request in rate limit fixture"));
+    setContainerFetchForTests(
+      async (req) =>
+        existingOwnerReceipt(req, `Bearer ${validJwt}`) ??
+        assert.fail("Unexpected Django request in rate limit fixture")
+    );
     const authedReq = () =>
-      new Request("https://edge.getreaderpod.app/v1/integrations/tokens", {
+      new Request("https://edge.getreaderpod.app/v1/integrations/gmail/connect", {
         headers: {
           Authorization: `Bearer ${validJwt}`,
           "CF-Connecting-IP": "203.0.113.10",

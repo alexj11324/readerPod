@@ -12,12 +12,14 @@ import {
 } from "./folio-memory";
 import {
   extractBearerToken,
-  isPersonalApiTokenValue,
   sha256Hex,
   timingSafeStringEqual,
-  verifyClerkJWT,
-  verifyPersonalApiToken,
 } from "./integrations";
+import {
+  mcpUnauthorizedResponse,
+  verifyMcpOAuthJwt,
+  type McpOAuthEnv,
+} from "./mcp-oauth";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import {
   enforceEdgeMcpDailyQuota,
@@ -25,8 +27,8 @@ import {
   type QuotaLedgerEnv,
 } from "./user-quota-do";
 
-export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
-export const MCP_DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
+export const MCP_DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 export const MCP_SERVER_NAME = "readerpod";
 export const MCP_SERVER_VERSION = "1.1.0";
 export const MCP_MAX_REQUEST_BODY_BYTES = 256 * 1024;
@@ -44,12 +46,10 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const VALID_LIBRARY_STATES = new Set(["inbox", "queue", "archive"]);
 
 export type McpBackendFetcher = (request: Request) => Promise<Response>;
-export type McpEnv = FolioMemoryEnv & QuotaLedgerEnv;
+export type McpEnv = FolioMemoryEnv & QuotaLedgerEnv & McpOAuthEnv;
 
 export interface McpRouteOptions {
   authenticatedUserId?: string;
-  authType?: "personal_api_token" | "bearer";
-  tokenScopes?: string[];
   fetchBackend?: McpBackendFetcher;
   importUrl?: (request: Request) => Promise<Response>;
   /** Optional custom MCP daily quota gate override (defaults to `enforceEdgeMcpDailyQuota`). */
@@ -94,8 +94,6 @@ interface McpToolExecutionResult {
 
 interface VerifiedMcpAuth {
   userId: string;
-  authType: "personal_api_token" | "bearer";
-  tokenScopes?: string[];
 }
 
 export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
@@ -390,15 +388,9 @@ function toolErr(code: string, message: string): McpToolExecutionResult {
   };
 }
 
-function hasScope(auth: VerifiedMcpAuth, required: "read" | "write"): boolean {
-  if (auth.authType !== "personal_api_token") return true;
-  if (!auth.tokenScopes) return true;
-  return auth.tokenScopes.includes(required);
-}
-
 async function resolveStrictMcpAuth(
   request: Request,
-  env: FolioMemoryEnv,
+  env: McpEnv,
   options: McpRouteOptions
 ): Promise<{ ok: true; auth: VerifiedMcpAuth } | { ok: false; response: Response }> {
   if (options.authenticatedUserId) {
@@ -406,19 +398,18 @@ async function resolveStrictMcpAuth(
     if (!validUserId) {
       return {
         ok: false,
-        response: mcpJsonResponse(
-          { code: "UNAUTHORIZED", message: "Invalid authenticated user identifier." },
-          401,
-          { "WWW-Authenticate": "Bearer" }
-        ),
+        response: mcpUnauthorizedResponse(env, {
+          code: "UNAUTHORIZED",
+          message: "Invalid authenticated user identifier.",
+          error: "invalid_token",
+          errorDescription: "Invalid authenticated user identifier.",
+        }),
       };
     }
     return {
       ok: true,
       auth: {
         userId: validUserId,
-        authType: options.authType ?? "bearer",
-        tokenScopes: options.tokenScopes,
       },
     };
   }
@@ -427,49 +418,27 @@ async function resolveStrictMcpAuth(
   if (!token) {
     return {
       ok: false,
-      response: mcpJsonResponse(
-        { code: "UNAUTHORIZED", message: "Authorization Bearer token is required for MCP access." },
-        401,
-        { "WWW-Authenticate": "Bearer" }
-      ),
+      response: mcpUnauthorizedResponse(env, {
+        code: "UNAUTHORIZED",
+        message: "OAuth 2.1 Bearer access token is required for MCP access.",
+      }),
     };
   }
 
-  if (isPersonalApiTokenValue(token)) {
-    const verified = await verifyPersonalApiToken(request, env);
-    const validUserId = verified.ok ? validateFolioMemoryUserId(verified.userId) : null;
-    if (!validUserId) {
-      return {
-        ok: false,
-        response: mcpJsonResponse(
-          { code: "UNAUTHORIZED", message: "Invalid or revoked personal API token." },
-          401,
-          { "WWW-Authenticate": 'Bearer error="invalid_token"' }
-        ),
-      };
-    }
-    return {
-      ok: true,
-      auth: {
-        userId: validUserId,
-        authType: "personal_api_token",
-        tokenScopes: verified.scopes,
-      },
-    };
-  }
-
-  const verifiedJwt = await verifyClerkJWT(token, env);
-  const validUserId = verifiedJwt.ok ? validateFolioMemoryUserId(verifiedJwt.sub) : null;
-  if (!validUserId) {
-    const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
+  const verifiedOAuth = await verifyMcpOAuthJwt(token, env);
+  if (!verifiedOAuth.ok) {
+    const code = verifiedOAuth.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
     const message =
-      verifiedJwt.reason === "token_expired"
+      verifiedOAuth.reason === "token_expired"
         ? "Authorization token has expired."
-        : "Invalid or unverified Clerk JWT.";
+        : "Invalid or unverified MCP OAuth 2.1 access token.";
     return {
       ok: false,
-      response: mcpJsonResponse({ code, message }, 401, {
-        "WWW-Authenticate": 'Bearer error="invalid_token"',
+      response: mcpUnauthorizedResponse(env, {
+        code,
+        message,
+        error: "invalid_token",
+        errorDescription: message,
       }),
     };
   }
@@ -477,8 +446,7 @@ async function resolveStrictMcpAuth(
   return {
     ok: true,
     auth: {
-      userId: validUserId,
-      authType: "bearer",
+      userId: verifiedOAuth.sub,
     },
   };
 }
@@ -1270,9 +1238,6 @@ async function executeMcpTool(
 ): Promise<McpToolExecutionResult> {
   switch (toolName) {
     case "search_library": {
-      if (!hasScope(auth, "read")) {
-        return toolErr("FORBIDDEN", "Personal API token requires 'read' scope.");
-      }
       const query = typeof args.query === "string" ? args.query.trim().slice(0, 256) : undefined;
       const rawState = typeof args.state === "string" ? args.state.trim().toLowerCase() : undefined;
       if (rawState && !VALID_LIBRARY_STATES.has(rawState)) {
@@ -1293,9 +1258,6 @@ async function executeMcpTool(
     }
 
     case "get_article": {
-      if (!hasScope(auth, "read")) {
-        return toolErr("FORBIDDEN", "Personal API token requires 'read' scope.");
-      }
       const itemId = typeof args.item_id === "string" ? args.item_id.trim() : "";
       if (!UUID_RE.test(itemId)) {
         return toolErr("INVALID_ITEM_ID", "item_id must be a valid LibraryItem UUID.");
@@ -1358,9 +1320,6 @@ async function executeMcpTool(
     }
 
     case "list_highlights": {
-      if (!hasScope(auth, "read")) {
-        return toolErr("FORBIDDEN", "Personal API token requires 'read' scope.");
-      }
       const query = typeof args.query === "string" ? args.query.trim().slice(0, 256) : undefined;
       const itemId = typeof args.item_id === "string" && args.item_id.trim() ? args.item_id.trim() : undefined;
       const limit = clampLimit(args.limit, 20, 50);
@@ -1377,9 +1336,6 @@ async function executeMcpTool(
     }
 
     case "save_url": {
-      if (!hasScope(auth, "write")) {
-        return toolErr("FORBIDDEN", "Personal API token requires 'write' scope.");
-      }
       const rawUrl = typeof args.url === "string" ? args.url.trim() : "";
       const safe = validateSafePublicHttpUrl(rawUrl);
       if (!safe.ok) {
@@ -1433,9 +1389,6 @@ async function executeMcpTool(
     }
 
     case "get_reading_memory": {
-      if (!hasScope(auth, "read")) {
-        return toolErr("FORBIDDEN", "Personal API token requires 'read' scope.");
-      }
       const doc = await readUserFolioMemory(env.CONTENT_BUCKET, auth.userId);
       return toolOk({
         content_markdown: doc.content_markdown,
@@ -1448,9 +1401,6 @@ async function executeMcpTool(
     }
 
     case "update_reading_memory": {
-      if (!hasScope(auth, "write")) {
-        return toolErr("FORBIDDEN", "Personal API token requires 'write' scope.");
-      }
       const autoInject =
         typeof args.auto_inject_enabled === "boolean" ? args.auto_inject_enabled : undefined;
 
@@ -1515,9 +1465,6 @@ async function executeMcpTool(
     }
 
     case "recall_reading_context": {
-      if (!hasScope(auth, "read")) {
-        return toolErr("FORBIDDEN", "Personal API token requires 'read' scope.");
-      }
       const query = typeof args.query === "string" ? args.query.trim().slice(0, 500) : "";
       if (!query) {
         return toolErr("INVALID_QUERY", "query must be a non-empty string.");
@@ -1553,10 +1500,6 @@ async function readMcpResource(
   | { ok: true; contents: Array<{ uri: string; mimeType: string; text: string }> }
   | { ok: false; code: number; message: string }
 > {
-  if (!hasScope(auth, "read")) {
-    return { ok: false, code: -32001, message: "Personal API token requires 'read' scope." };
-  }
-
   if (uri === "readerpod://memory") {
     const doc = await readUserFolioMemory(env.CONTENT_BUCKET, auth.userId);
     return {
