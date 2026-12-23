@@ -103,7 +103,7 @@ extension ReaderFontFamily {
     @MainActor
     public func bodyUIFont(
         size: CGFloat, italic: Bool = false,
-        chineseFont: ReaderChineseFontFamily = .notoSerifSC, cjkOpticalScale: CGFloat = 0.92
+        chineseFont: ReaderChineseFontFamily = .notoSerifSC, cjkOpticalScale: CGFloat = 0.95
     ) -> UIFont {
         ReaderFontCache.shared.pairedFont(
             family: self, chineseFont: chineseFont, size: size,
@@ -127,7 +127,7 @@ extension ReaderFontFamily {
     /// Returns a paired bold title/heading `UIFont` cascading Latin -> Chinese script font.
     @MainActor
     public func titleUIFont(
-        size: CGFloat, chineseFont: ReaderChineseFontFamily = .notoSerifSC, cjkOpticalScale: CGFloat = 0.94
+        size: CGFloat, chineseFont: ReaderChineseFontFamily = .notoSerifSC, cjkOpticalScale: CGFloat = 0.95
     ) -> UIFont {
         ReaderFontCache.shared.pairedFont(
             family: self, chineseFont: chineseFont, size: size,
@@ -192,11 +192,11 @@ extension ReaderFontFamily {
 extension ReaderAppearanceSettings {
     @MainActor
     public func pairedBodyUIFont(size: CGFloat? = nil, italic: Bool = false) -> UIFont {
-        fontFamily.bodyUIFont(size: size ?? CGFloat(fontSize), italic: italic, chineseFont: chineseFontFamily, cjkOpticalScale: 0.92)
+        fontFamily.bodyUIFont(size: size ?? CGFloat(fontSize), italic: italic, chineseFont: chineseFontFamily, cjkOpticalScale: 0.95)
     }
 
     @MainActor
-    public func chineseBodyUIFont(size: CGFloat? = nil, bold: Bool = false, opticalScale: CGFloat = 0.92) -> UIFont {
+    public func chineseBodyUIFont(size: CGFloat? = nil, bold: Bool = false, opticalScale: CGFloat = 0.95) -> UIFont {
         let baseSize = size ?? CGFloat(fontSize)
         return ReaderFontCache.shared.chineseBodyFont(
             chineseFont: chineseFontFamily, size: baseSize, bold: bold, opticalScale: opticalScale
@@ -219,7 +219,7 @@ extension ReaderAppearanceSettings {
         let cjkRatio = opticalChineseBodySize / max(1, latinTranslationSize)
         return fontFamily.bodyUIFont(
             size: latinTranslationSize, italic: false,
-            chineseFont: chineseFontFamily, cjkOpticalScale: min(0.95, max(0.84, cjkRatio))
+            chineseFont: chineseFontFamily, cjkOpticalScale: min(0.96, max(0.88, cjkRatio))
         )
     }
 
@@ -239,7 +239,24 @@ struct TextKit2LayoutMetricsKey: Hashable {
     let cjkFontName: String?; let cjkFontSizeTenths: Int; let lineSpacingTenths: Int
     let targetLineHeightTenths: Int; let minimumLineHeightTenths: Int; let maximumLineHeightTenths: Int
     let alignmentRawValue: Int; let lineBreakStrategyRawValue: UInt; let cjkPunctuationCompression: Bool
-    let richSpans: [RichSpan]
+    let cjkTrackingHundredths: Int; let cjkOpticalKernHundredths: Int; let richSpans: [RichSpan]
+
+    init(
+        text: String, fontName: String, fontSizeTenths: Int, cascadePrimaryName: String?, cjkFontName: String?,
+        cjkFontSizeTenths: Int, lineSpacingTenths: Int, targetLineHeightTenths: Int, minimumLineHeightTenths: Int,
+        maximumLineHeightTenths: Int, alignmentRawValue: Int, lineBreakStrategyRawValue: UInt,
+        cjkPunctuationCompression: Bool, cjkTrackingHundredths: Int = 0, cjkOpticalKernHundredths: Int = 0,
+        richSpans: [RichSpan]
+    ) {
+        self.text = text; self.fontName = fontName; self.fontSizeTenths = fontSizeTenths
+        self.cascadePrimaryName = cascadePrimaryName; self.cjkFontName = cjkFontName
+        self.cjkFontSizeTenths = cjkFontSizeTenths; self.lineSpacingTenths = lineSpacingTenths
+        self.targetLineHeightTenths = targetLineHeightTenths; self.minimumLineHeightTenths = minimumLineHeightTenths
+        self.maximumLineHeightTenths = maximumLineHeightTenths; self.alignmentRawValue = alignmentRawValue
+        self.lineBreakStrategyRawValue = lineBreakStrategyRawValue; self.cjkPunctuationCompression = cjkPunctuationCompression
+        self.cjkTrackingHundredths = cjkTrackingHundredths; self.cjkOpticalKernHundredths = cjkOpticalKernHundredths
+        self.richSpans = richSpans
+    }
 }
 
 struct TextKit2AttributedKey: Hashable { let metrics: TextKit2LayoutMetricsKey; let primaryColorRGBA: UInt32 }
@@ -1002,6 +1019,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 attributed.addAttribute(.font, value: cjkFont, range: NSRange(range, in: text))
             }
         }
+        applyCJKOpticalKerning(to: attributed)
         if !richSpans.isEmpty { applyRichSpans(to: attributed, baseFont: font) }
         return attributed
     }
@@ -1022,6 +1040,10 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         let resolvedLineBreakStrategy: NSParagraphStyle.LineBreakStrategy = [.standard, .pushOut]
         let cjkPunctuationCompressed = cjkFont.map { ReaderFontCache.shared.isCJKPunctuationCompressed(for: $0) }
             ?? ReaderFontCache.shared.isCJKPunctuationCompressed(for: font)
+        let cjkOptical = resolvedCJKOpticalParameters(
+            text: text, font: font, cjkFont: cjkFont,
+            paragraphRole: paragraphRole, isNarrationCaption: isNarrationCaption
+        )
         let metricsKey = TextKit2LayoutMetricsKey(
             text: text, fontName: font.fontName, fontSizeTenths: safeMetricInt(font.pointSize, scale: 10),
             cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: font), cjkFontName: cjkFont?.fontName,
@@ -1031,7 +1053,10 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             minimumLineHeightTenths: safeMetricInt(CGFloat(lineMetrics.minimumLineHeight), scale: 10),
             maximumLineHeightTenths: safeMetricInt(CGFloat(lineMetrics.maximumLineHeight), scale: 10),
             alignmentRawValue: resolvedAlignment.rawValue, lineBreakStrategyRawValue: resolvedLineBreakStrategy.rawValue,
-            cjkPunctuationCompression: cjkPunctuationCompressed, richSpans: richSpans
+            cjkPunctuationCompression: cjkPunctuationCompressed,
+            cjkTrackingHundredths: safeMetricInt(CGFloat(cjkOptical.ideographTracking), scale: 100),
+            cjkOpticalKernHundredths: safeMetricInt(CGFloat(cjkOptical.boundaryKern), scale: 100),
+            richSpans: richSpans
         )
         let style = NSMutableParagraphStyle()
         style.minimumLineHeight = CGFloat(lineMetrics.minimumLineHeight)
@@ -1129,30 +1154,10 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     }
 
     fileprivate static func fallbackMetricsKey(for attributed: NSAttributedString) -> TextKit2LayoutMetricsKey {
-        let primaryFont = (attributed.length > 0 ? attributed.attribute(.font, at: 0, effectiveRange: nil) as? UIFont : nil)
-            ?? UIFont.systemFont(ofSize: 17)
-        let style = (attributed.length > 0 ? attributed.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle : nil)
-        var secondaryFont: UIFont?
-        if attributed.length > 0 {
-            attributed.enumerateAttribute(.font, in: NSRange(location: 0, length: attributed.length), options: []) { value, _, stop in
-                if let candidate = value as? UIFont, candidate.fontName != primaryFont.fontName { secondaryFont = candidate; stop.pointee = true }
-            }
-        }
-        return TextKit2LayoutMetricsKey(
-            text: attributed.string, fontName: primaryFont.fontName, fontSizeTenths: safeMetricInt(primaryFont.pointSize, scale: 10),
-            cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: primaryFont), cjkFontName: secondaryFont?.fontName,
-            cjkFontSizeTenths: secondaryFont.map { safeMetricInt($0.pointSize, scale: 10) } ?? 0,
-            lineSpacingTenths: safeMetricInt(style?.lineSpacing ?? 0, scale: 10),
-            targetLineHeightTenths: safeMetricInt(style?.minimumLineHeight ?? 0, scale: 10),
-            minimumLineHeightTenths: safeMetricInt(style?.minimumLineHeight ?? 0, scale: 10),
-            maximumLineHeightTenths: safeMetricInt(style?.maximumLineHeight ?? 0, scale: 10),
-            alignmentRawValue: (style?.alignment ?? .natural).rawValue,
-            lineBreakStrategyRawValue: (style?.lineBreakStrategy ?? []).rawValue,
-            cjkPunctuationCompression: ReaderFontCache.shared.isCJKPunctuationCompressed(for: primaryFont), richSpans: []
-        )
+        makeFallbackMetricsKey(for: attributed)
     }
 
-    private static func safeMetricInt(_ value: CGFloat, scale: CGFloat) -> Int {
+    static func safeMetricInt(_ value: CGFloat, scale: CGFloat) -> Int {
         let scaled = value * scale
         guard scaled.isFinite else { return 0 }
         let clamped = min(max(scaled.rounded(), -1_000_000), 1_000_000)

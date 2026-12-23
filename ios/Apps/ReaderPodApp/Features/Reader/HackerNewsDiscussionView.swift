@@ -826,7 +826,7 @@ private struct HackerNewsCommentRowView: View {
     private func bilingualTranslationBlock(_ translated: String) -> some View {
         HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
             RoundedRectangle(cornerRadius: 1, style: .continuous)
-                .fill(DesignTokens.Colors.warning.opacity(0.65))
+                .fill(DesignTokens.Colors.warning.opacity(0.38))
                 .frame(width: 2)
                 .accessibilityHidden(true)
 
@@ -838,7 +838,7 @@ private struct HackerNewsCommentRowView: View {
     private func commentParagraphs(_ rawText: String, isTranslated: Bool) -> some View {
         let segments = parseCommentSegments(rawText)
         let inkColor = isTranslated
-            ? theme.secondaryTextColor(for: systemColorScheme)
+            ? theme.translationTextColor(for: systemColorScheme)
             : theme.primaryTextColor(for: systemColorScheme)
 
         return VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {

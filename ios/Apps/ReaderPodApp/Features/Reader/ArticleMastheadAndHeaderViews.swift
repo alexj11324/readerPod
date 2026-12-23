@@ -589,7 +589,7 @@ struct ArticleReaderHeaderView: View {
                     && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
                     && articleTitle == item.title && translatedTitle != item.title {
                     Text(appearance.pairedTitleAttributed(translatedTitle, size: 21))
-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .foregroundStyle(theme.translationTextColor(for: systemColorScheme))
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity)
