@@ -609,8 +609,50 @@ def test_trusted_former_roster_author_feed_allows_metadata_not_body(client, doma
     assert receive(client, payload(profile, source, item(canonical_url=url))) == {
         "accepted": 1, "skipped": 0,
     }
-    assert client.post(READINGS, headers=AUTH, json={"lane": "recent"}).json()["items"] == []
+    # Non-owner-held publishers are no longer excluded by shadow KNOWN_PAYWALLED_DOMAINS:
+    # newly ingested metadata_only arrivals qualify for both metadata and factual reading checks.
+    recent_reading = client.post(READINGS, headers=AUTH, json={"lane": "recent"}).json()["items"]
+    assert [row["canonical_url"] for row in recent_reading] == [url]
     rows = client.post(
         READINGS, headers=AUTH, json={"lane": "recent", "purpose": "metadata"},
     ).json()["items"]
     assert [row["canonical_url"] for row in rows] == [url]
+
+    # Once factually classified as paywall_preview / partial_preview, full-body verify fails closed
+    # while metadata review remains permitted.
+    catalog_item = CatalogItem.objects.get(canonical_url=url)
+    CatalogItem.objects.filter(pk=catalog_item.pk).update(
+        rights_state=CatalogItem.RightsState.PARTIAL_PREVIEW,
+    )
+    CanonicalArticle.objects.filter(pk=catalog_item.article_id).update(
+        access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW,
+    )
+    assert (
+        client.post(
+            READINGS, headers=AUTH, json={"lane": "verify", "ids": [str(catalog_item.pk)]},
+        ).json()["items"]
+        == []
+    )
+    metadata_verify = client.post(
+        READINGS,
+        headers=AUTH,
+        json={"lane": "verify", "ids": [str(catalog_item.pk)], "purpose": "metadata"},
+    ).json()["items"]
+    assert [row["canonical_url"] for row in metadata_verify] == [url]
+
+    # Owner-paywall domains remain excluded at both feed-directory and arrival boundaries.
+    owner_profile = author("wsj.com", name="WSJ Writer", feed="https://wsj.com/rss")
+    owner_source = provenance(owner_profile)
+    assert str(owner_source.pk) not in {row["source_id"] for row in feeds(client)}
+    assert (
+        client.post(
+            ARRIVALS,
+            headers=AUTH,
+            json=payload(
+                owner_profile,
+                owner_source,
+                item(canonical_url="https://wsj.com/articles/owner-held"),
+            ),
+        ).status_code
+        == 409
+    )

@@ -305,12 +305,16 @@ test("primary JSON-LD paid checks ignore hasPart emailwall popups, and accept sa
   const paidHtml = await page(`<script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>`).text();
   assert.equal((await inspectPublicHtml(url, paidHtml, false)).reason, "declared_paid");
 
-  // Same-publisher canonical path (Mongabay) and verified aliases (BBC, CNN, Reuters) pass.
+  // Same-publisher canonical path (Mongabay) and verified single-source aliases (article-address.ts) pass.
   for (const [pageUrl, canonicalHref] of [
     ["https://news.mongabay.com/short-article/2026/12/forest-study", "https://news.mongabay.com/short-article/forest-study/"],
     ["https://www.bbc.co.uk/news/articles/c123456", "https://www.bbc.com/news/articles/c123456"],
+    ["https://news.bbc.co.uk/news/articles/c123456", "https://www.bbc.com/news/articles/c123456"],
     ["https://edition.cnn.com/2026/12/20/world/story/index.html", "https://www.cnn.com/2026/12/20/world/story/index.html"],
+    ["https://amp.cnn.com/2026/12/20/world/story/index.html", "https://www.cnn.com/2026/12/20/world/story/index.html"],
     ["https://uk.reuters.com/world/europe/story-2026-12-20/", "https://www.reuters.com/world/europe/story-2026-12-20/"],
+    ["https://ca.reuters.com/world/americas/story-2026-12-20/", "https://www.reuters.com/world/americas/story-2026-12-20/"],
+    ["https://vitalik.eth.limo/general/2026/12/20/essay.html", "https://vitalik.ca/general/2026/12/20/essay.html"],
   ]) {
     const htmlDoc = await page(`<link rel="canonical" href="${canonicalHref}">`).text();
     const res = await inspectPublicHtml(pageUrl, htmlDoc, false);

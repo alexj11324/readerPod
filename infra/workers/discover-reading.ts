@@ -7,8 +7,7 @@ import {
   countEffectiveWords, extractArticleFromHtml, isBlocklistedDomain, type WebExtractResponse,
 } from "./extract";
 import { extractFigureCaptionsFromDom } from "./markdown-content";
-import { articleRedirect, publicArticleUrl, publisherAddress } from "./article-address";
-import { publisherHost } from "./rss-only";
+import { articleRedirect, canonicalPublisherHost, publicArticleUrl, publisherAddress } from "./article-address";
 import { readBoundedHtml } from "./url-resolver";
 import { READING_PREFIX, storedArticleDigests, readingDigest, readingKey, reviewedArticle, firstPartyArticle, validPublicText } from "./public-reading";
 
@@ -42,17 +41,6 @@ function diagnosticUrl(url: string): boolean {
 
 const READERPOD_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
 const STANDARD_ACCEPT_HEADER = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
-
-const VERIFIED_PUBLISHER_HOST_ALIASES: ReadonlyMap<string, string> = new Map([
-  ["bbc.co.uk", "bbc.com"],
-  ["edition.cnn.com", "cnn.com"],
-  ["uk.reuters.com", "reuters.com"],
-]);
-
-function canonicalPublisherHost(urlOrHost: string): string {
-  const host = publisherHost(urlOrHost);
-  return VERIFIED_PUBLISHER_HOST_ALIASES.get(host) ?? host;
-}
 
 export function isSamePublisherArticleUrl(candidateUrl: string, targetUrl: string): boolean {
   if (!publicArticleUrl(candidateUrl)) return false;

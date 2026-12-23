@@ -2672,6 +2672,7 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
   const f=await setup(t,["control"]);
   f.items[0].jev_triage_action="suppress_from_discover";
   await f.save();
+  f.env.EXTRACTION_DOMAIN_BLOCKLIST="blocked.example.org";
   const host="www.economist.com";
   const catalogSourceID=randomUUID();
   const item=article("metadata-policy",{
@@ -2680,7 +2681,22 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
     // The Django wire format uses source_id; fromRow maps it to catalog_source_id.
     source_id:catalogSourceID,published_at:aged(320),
   });
-  f.history.priority.push(item);
+  const ownerHeld=article("owner-held-policy",{
+    canonical_url:"https://www.wsj.com/articles/synthetic-owner-held",
+    source_domain:"wsj.com",source_name:"Owner held fixture",
+    source_id:randomUUID(),published_at:aged(320),
+  });
+  const adminBlocked=article("admin-blocked-policy",{
+    canonical_url:"https://blocked.example.org/articles/synthetic-admin-blocked",
+    source_domain:"blocked.example.org",source_name:"Admin blocklisted fixture",
+    source_id:randomUUID(),published_at:aged(320),
+  });
+  f.history.priority.push(item,ownerHeld,adminBlocked);
+  f.syntheticOrigins=new Set([host]);
+  f.origin=url=>{
+    assert.equal(url,item.canonical_url);
+    return new Response(html(false),{headers:{"content-type":"text/html"}});
+  };
   let persisted=0;
   f.feedback=data=>{
     assert.equal(data.items.length,1);
@@ -2692,16 +2708,18 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
   };
   await f.execute({kind:"discover_cycle",day});
   const sel=await f.read(base+"selection.json");
-  assert.equal(sel.items.length,0);
-  assert.deepEqual(sel.metadataDecisions.map(i=>[i.id,i.catalog_source_id,i.canonical_url]),
+  // Owner-paywall (wsj.com) and admin-blocklisted domains are excluded before selection
+  // and cannot dispatch body jobs; non-owner-held economist.com passes metadata & factual checks.
+  assert.deepEqual(sel.items.map(i=>[i.id,i.catalog_source_id,i.canonical_url]),
     [[item.id,catalogSourceID,item.canonical_url]]);
-  assert.equal(persisted,1);
   assert.equal(f.assessments.length,2);
-  assert.equal(f.tasks.length,0);
-  assert.equal(f.calls.length,0);
+  await f.drain();
+  assert.equal(persisted,1);
+  assert.deepEqual(f.calls,[item.canonical_url]);
   assert.equal(f.posts.length,0);
   const completed=await f.read(base+"complete.json");
-  assert.equal(completed.selected,0);
+  assert.equal(completed.selected,1);
+  assert.equal(completed.free.declared_paid,1);
   assert.equal(completed.published.articles,0);
 });
 
