@@ -1,7 +1,7 @@
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import type { WebExtractResponse } from "./extract";
-import { publicArticleUrl } from "./article-address";
+import { decodeSafePublicPath, publicArticleUrl } from "./article-address";
 import { canonicalizeUrl } from "./article-identity";
 export { publicArticleUrl, firstPartyArticle } from "./article-address";
 import { sha256HexSync } from "./markdown-content";
@@ -9,6 +9,56 @@ import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 
 // Reviewed anonymous article paths only. The URL itself, never the curator's domain,
 // determines eligibility. No short links, credentials, signed queries or preview paths.
+const BBC_ARTICLE_PATH =
+  /^\/(?:news|weather|sport|business|innovation|culture|arts|travel|earth|future|worklife)(?:\/[\w-]+)*\/(?:articles?|resources)\/[\w-]+\/?$|^\/(?:news|sport)\/[a-z][\w-]*-\d{6,}\/?$/i;
+const REUTERS_ARTICLE_PATH =
+  /^\/(?:world|business|markets|technology|sustainability|legal|science|lifestyle|investigations|sports)\/(?:[\w-]+\/)*[\w]+-[\w-]+\/?$/;
+const APNEWS_ARTICLE_PATH = /^\/article\/[\w]+-[\w-]+\/?$/;
+const NPR_ARTICLE_PATH =
+  /^\/(?:20\d\d\/\d\d\/\d\d\/\d+\/[\w-]+|nx-s1-\d+\/[\w-]+|sections\/[\w-]+\/20\d\d\/\d\d\/\d\d\/\d+\/[\w-]+)\/?$/;
+const PBS_ARTICLE_PATH = /^\/newshour\/[\w-]+\/[\w]+-[\w-]+\/?$/;
+const CBS_ARTICLE_PATH = /^\/(?:[\w-]+\/)?news\/[\w]+-[\w-]+\/?$/;
+const CNN_ARTICLE_PATH = /^\/20\d\d\/\d\d\/\d\d\/(?:[\w-]+\/)+[\w-]+(?:\/index\.html)?\/?$/;
+const AXIOS_ARTICLE_PATH = /^\/(?:local\/[\w-]+\/)?20\d\d\/\d\d\/\d\d\/[\w-]+\/?$/;
+const POLITICO_ARTICLE_PATH = /^\/(?:news|newsletters|magazine)\/(?:[\w-]+\/)*20\d\d\/\d\d\/\d\d\/[\w-]+\/?$/;
+const PROPUBLICA_ARTICLE_PATH = /^\/(?:article|series)\/[\w-]+\/?$/;
+const DW_ARTICLE_PATH = /^\/[a-z]{2}\/[^/]+\/a-\d+\/?$/i;
+const FRANCE24_ARTICLE_PATH = /^\/[a-z]{2}\/(?:[\w-]+\/)*20\d{6}-[^/]+\/?$/i;
+const SEMAFOR_ARTICLE_PATH = /^\/article\/\d\d\/\d\d\/20\d\d\/[\w-]+\/?$/;
+const NATURE_ARTICLE_PATH = /^\/articles\/[\w-]+\/?$/;
+const SCIENCE_ARTICLE_PATH = /^\/(?:content\/article|doi)\/[^/]+(?:\/[^/]+)*\/?$/;
+const ARS_ARTICLE_PATH = /^\/[\w-]+\/20\d\d\/\d\d\/[\w-]+\/?$/;
+const VERGE_ARTICLE_PATH = /^\/(?:20\d\d\/\d+\/\d+\/\d+\/[\w-]+|[\w-]+\/\d+\/[\w-]+)\/?$/;
+const MIT_TECH_REVIEW_PATH = /^\/20\d\d\/\d\d\/\d\d\/\d+\/[\w-]+\/?$/;
+const BELLINGCAT_ARTICLE_PATH = /^\/news\/(?:[\w-]+\/)*20\d\d\/\d\d\/\d\d\/[\w-]+\/?$/;
+const INTERCEPT_ARTICLE_PATH = /^\/20\d\d\/\d\d\/\d\d\/[\w-]+\/?$/;
+const NYTIMES_ARTICLE_PATH = /^\/(?:interactive\/)?20\d\d\/\d\d\/\d\d\/(?:[\w-]+\/)+[\w-]+\.html$/;
+const BLOOMBERG_ARTICLE_PATH = /^\/(?:news|opinion)\/(?:articles|features|newsletters)\/20\d\d-\d\d-\d\d\/[\w-]+\/?$/;
+const ATLANTIC_ARTICLE_PATH = /^\/[\w-]+\/archive\/20\d\d\/\d\d\/[\w-]+\/\d+\/?$/;
+const NEWYORKER_ARTICLE_PATH =
+  /^\/(?:magazine\/20\d\d\/\d\d\/\d\d|news\/[\w-]+|culture\/[\w-]+|books\/[\w-]+|science\/[\w-]+|tech\/[\w-]+|business\/[\w-]+)\/[\w-]+\/?$/;
+const ECONOMIST_ARTICLE_PATH = /^\/[\w-]+\/20\d\d\/\d\d\/\d\d\/[\w-]+\/?$/;
+const WIRED_ARTICLE_PATH = /^\/story\/[\w-]+\/?$/;
+const FORBES_ARTICLE_PATH = /^\/sites\/[\w-]+\/20\d\d\/\d\d\/\d\d\/[\w-]+\/?$/;
+const FORTUNE_ARTICLE_PATH = /^\/(?:20\d\d\/\d\d\/\d\d\/[\w-]+|article\/[\w]+-[\w-]+)\/?$/;
+const FASTCOMPANY_ARTICLE_PATH = /^\/\d{6,}\/[\w-]+\/?$/;
+const BUSINESSINSIDER_ARTICLE_PATH = /^\/(?:news\/[\w-]+\/)?[\w]+-[\w-]+(?:-\d{4}-\d{1,2})?\/?$/;
+const SCIAM_ARTICLE_PATH = /^\/article\/[\w-]+\/?$/;
+const VANITYFAIR_ARTICLE_PATH = /^\/(?:[\w-]+\/)*story\/[\w-]+\/?$|^\/[\w-]+\/20\d\d\/\d\d\/[\w-]+\/?$/;
+const NYMAG_ARTICLE_PATH = /^\/(?:intelligencer|strategist)\/(?:article\/)?20\d\d\/\d\d\/[\w-]+(?:\.html)?\/?$/;
+const FOREIGNPOLICY_ARTICLE_PATH = /^\/20\d\d\/\d\d\/\d\d\/[\w-]+\/?$/;
+const SCMP_ARTICLE_PATH = /^\/(?:[\w-]+\/)*article\/\d+\/[\w-]+\/?$/;
+const LATIMES_ARTICLE_PATH = /^\/(?:[\w-]+\/)*story\/20\d\d-\d\d-\d\d\/[\w-]+\/?$/;
+const GLOBEMAIL_ARTICLE_PATH = /^\/(?:[\w-]+\/)*article-[\w-]+\/?$/;
+const PROJECT_SYNDICATE_PATH = /^\/(?:commentary|onpoint|bigpicture)\/[\w-]+\/?$/;
+const THEHINDU_ARTICLE_PATH = /^\/(?:[\w-]+\/)+article\d+\.ece$/;
+const NEWSTATESMAN_ARTICLE_PATH = /^\/(?:[\w-]+\/)*20\d\d\/\d\d\/[\w-]+\/?$/;
+const MARKETWATCH_ARTICLE_PATH = /^\/story\/[\w-]+\/?$/;
+const INC_ARTICLE_PATH = /^\/[\w-]+\/[\w]+-[\w-]+\.html$/;
+const NEWSCIENTIST_ARTICLE_PATH = /^\/article\/[\w-]+\/?$/;
+const BARRONS_ARTICLE_PATH = /^\/articles\/[\w-]+\/?$/;
+const CAIXINGLOBAL_ARTICLE_PATH = /^\/(?:20\d\d-\d\d-\d\d|20\d\d)\/[\w-]+\.html$/;
+
 const articlePaths = new Map<string, RegExp>([
   ["worksinprogress.co", /^\/issue\//],
   ["martinfowler.com", /^\/(articles|bliki|architecture|eaaCatalog)\//],
@@ -20,6 +70,7 @@ const articlePaths = new Map<string, RegExp>([
   ["www.quantamagazine.org", /^\/[\w-]+-\d{8}\/?$/],
 
   ["www.nasa.gov", /^\/(aeronautics|science|missions|news-release|technology|solar-system)\//],
+  ["science.nasa.gov", /^\/[\w-]+(?:\/[\w-]+)+\/?$/],
   ["www.themarginalian.org", /^\/20\d\d\/\d\d\/\d\d\//],
   ["thenarwhal.ca", /^\/[\w-]+\/?$/],
   ["www.universetoday.com", /^\/articles\//],
@@ -28,16 +79,120 @@ const articlePaths = new Map<string, RegExp>([
   ["www.theguardian.com", /^\/[\w-]+\/20\d\d\/[a-z]{3}\/\d\d\//],
   ["newrepublic.com", /^\/(article|post)\/\d+\//],
   ["www.cnbc.com", /^\/(?:make-it\/)?20\d\d\/\d\d\/\d\d\/[\w-]+\.html$/],
+  ["make-it.cnbc.com", /^\/20\d\d\/\d\d\/\d\d\/[\w-]+\.html$/],
   ["www.aljazeera.com", /^\/(news|economy|features|opinions)\//],
   ["www.nationalgeographic.com", /^\/[\w-]+\/article\/[\w-]+\/?$/],
+
+  // Verified open and major outlets discovered via link aggregators and public indexes
+  ["www.bbc.com", BBC_ARTICLE_PATH],
+  ["bbc.com", BBC_ARTICLE_PATH],
+  ["www.bbc.co.uk", BBC_ARTICLE_PATH],
+  ["bbc.co.uk", BBC_ARTICLE_PATH],
+  ["www.reuters.com", REUTERS_ARTICLE_PATH],
+  ["reuters.com", REUTERS_ARTICLE_PATH],
+  ["uk.reuters.com", REUTERS_ARTICLE_PATH],
+  ["ca.reuters.com", REUTERS_ARTICLE_PATH],
+  ["apnews.com", APNEWS_ARTICLE_PATH],
+  ["www.apnews.com", APNEWS_ARTICLE_PATH],
+  ["www.npr.org", NPR_ARTICLE_PATH],
+  ["npr.org", NPR_ARTICLE_PATH],
+  ["www.pbs.org", PBS_ARTICLE_PATH],
+  ["pbs.org", PBS_ARTICLE_PATH],
+  ["www.cbsnews.com", CBS_ARTICLE_PATH],
+  ["cbsnews.com", CBS_ARTICLE_PATH],
+  ["www.cnn.com", CNN_ARTICLE_PATH],
+  ["cnn.com", CNN_ARTICLE_PATH],
+  ["edition.cnn.com", CNN_ARTICLE_PATH],
+  ["amp.cnn.com", CNN_ARTICLE_PATH],
+  ["www.axios.com", AXIOS_ARTICLE_PATH],
+  ["axios.com", AXIOS_ARTICLE_PATH],
+  ["www.politico.com", POLITICO_ARTICLE_PATH],
+  ["politico.com", POLITICO_ARTICLE_PATH],
+  ["www.propublica.org", PROPUBLICA_ARTICLE_PATH],
+  ["propublica.org", PROPUBLICA_ARTICLE_PATH],
+  ["projects.propublica.org", /^\/[\w-]+(?:\/[\w-]+)*\/?$/],
+  ["www.dw.com", DW_ARTICLE_PATH],
+  ["dw.com", DW_ARTICLE_PATH],
+  ["www.france24.com", FRANCE24_ARTICLE_PATH],
+  ["france24.com", FRANCE24_ARTICLE_PATH],
+  ["www.semafor.com", SEMAFOR_ARTICLE_PATH],
+  ["semafor.com", SEMAFOR_ARTICLE_PATH],
+  ["www.nature.com", NATURE_ARTICLE_PATH],
+  ["nature.com", NATURE_ARTICLE_PATH],
+  ["www.science.org", SCIENCE_ARTICLE_PATH],
+  ["science.org", SCIENCE_ARTICLE_PATH],
+  ["arstechnica.com", ARS_ARTICLE_PATH],
+  ["www.arstechnica.com", ARS_ARTICLE_PATH],
+  ["www.theverge.com", VERGE_ARTICLE_PATH],
+  ["theverge.com", VERGE_ARTICLE_PATH],
+  ["www.technologyreview.com", MIT_TECH_REVIEW_PATH],
+  ["technologyreview.com", MIT_TECH_REVIEW_PATH],
+  ["e360.yale.edu", /^\/(?:features|digest)\/[\w-]+\/?$/],
+  ["www.bellingcat.com", BELLINGCAT_ARTICLE_PATH],
+  ["bellingcat.com", BELLINGCAT_ARTICLE_PATH],
+  ["theintercept.com", INTERCEPT_ARTICLE_PATH],
+  ["www.theintercept.com", INTERCEPT_ARTICLE_PATH],
+  ["www.nytimes.com", NYTIMES_ARTICLE_PATH],
+  ["nytimes.com", NYTIMES_ARTICLE_PATH],
+  ["www.bloomberg.com", BLOOMBERG_ARTICLE_PATH],
+  ["bloomberg.com", BLOOMBERG_ARTICLE_PATH],
+  ["www.theatlantic.com", ATLANTIC_ARTICLE_PATH],
+  ["theatlantic.com", ATLANTIC_ARTICLE_PATH],
+  ["www.newyorker.com", NEWYORKER_ARTICLE_PATH],
+  ["newyorker.com", NEWYORKER_ARTICLE_PATH],
+  ["www.economist.com", ECONOMIST_ARTICLE_PATH],
+  ["economist.com", ECONOMIST_ARTICLE_PATH],
+  ["www.wired.com", WIRED_ARTICLE_PATH],
+  ["wired.com", WIRED_ARTICLE_PATH],
+  ["www.forbes.com", FORBES_ARTICLE_PATH],
+  ["forbes.com", FORBES_ARTICLE_PATH],
+  ["fortune.com", FORTUNE_ARTICLE_PATH],
+  ["www.fortune.com", FORTUNE_ARTICLE_PATH],
+  ["www.fastcompany.com", FASTCOMPANY_ARTICLE_PATH],
+  ["fastcompany.com", FASTCOMPANY_ARTICLE_PATH],
+  ["www.businessinsider.com", BUSINESSINSIDER_ARTICLE_PATH],
+  ["businessinsider.com", BUSINESSINSIDER_ARTICLE_PATH],
+  ["markets.businessinsider.com", BUSINESSINSIDER_ARTICLE_PATH],
+  ["www.scientificamerican.com", SCIAM_ARTICLE_PATH],
+  ["scientificamerican.com", SCIAM_ARTICLE_PATH],
+  ["www.vanityfair.com", VANITYFAIR_ARTICLE_PATH],
+  ["vanityfair.com", VANITYFAIR_ARTICLE_PATH],
+  ["nymag.com", NYMAG_ARTICLE_PATH],
+  ["www.nymag.com", NYMAG_ARTICLE_PATH],
+  ["foreignpolicy.com", FOREIGNPOLICY_ARTICLE_PATH],
+  ["www.foreignpolicy.com", FOREIGNPOLICY_ARTICLE_PATH],
+  ["www.scmp.com", SCMP_ARTICLE_PATH],
+  ["scmp.com", SCMP_ARTICLE_PATH],
+  ["asia.nikkei.com", /^\/(?:[\w-]+\/)+[\w]+-[\w-]+\/?$/],
+  ["www.latimes.com", LATIMES_ARTICLE_PATH],
+  ["latimes.com", LATIMES_ARTICLE_PATH],
+  ["www.theglobeandmail.com", GLOBEMAIL_ARTICLE_PATH],
+  ["theglobeandmail.com", GLOBEMAIL_ARTICLE_PATH],
+  ["www.project-syndicate.org", PROJECT_SYNDICATE_PATH],
+  ["project-syndicate.org", PROJECT_SYNDICATE_PATH],
+  ["www.thehindu.com", THEHINDU_ARTICLE_PATH],
+  ["thehindu.com", THEHINDU_ARTICLE_PATH],
+  ["www.newstatesman.com", NEWSTATESMAN_ARTICLE_PATH],
+  ["newstatesman.com", NEWSTATESMAN_ARTICLE_PATH],
+  ["www.marketwatch.com", MARKETWATCH_ARTICLE_PATH],
+  ["marketwatch.com", MARKETWATCH_ARTICLE_PATH],
+  ["www.inc.com", INC_ARTICLE_PATH],
+  ["inc.com", INC_ARTICLE_PATH],
+  ["www.newscientist.com", NEWSCIENTIST_ARTICLE_PATH],
+  ["newscientist.com", NEWSCIENTIST_ARTICLE_PATH],
+  ["www.barrons.com", BARRONS_ARTICLE_PATH],
+  ["barrons.com", BARRONS_ARTICLE_PATH],
+  ["www.caixinglobal.com", CAIXINGLOBAL_ARTICLE_PATH],
+  ["caixinglobal.com", CAIXINGLOBAL_ARTICLE_PATH],
 ]);
 
 export function reviewedArticle(url: string): boolean {
+  if (!publicArticleUrl(url) || discoverOwnerPaywallUrl(url)) return false;
   try {
     const u = new URL(url);
-    return u.protocol === "https:" && !u.port && !u.username && !u.password && !u.search &&
-      !u.hash && !/preview|%|\/\/|\/members\//i.test(u.pathname) &&
-      !!articlePaths.get(u.hostname)?.test(u.pathname);
+    const decoded = decodeSafePublicPath(u.pathname);
+    if (!decoded || /preview|\/\/|\/members?\//i.test(decoded)) return false;
+    return !!articlePaths.get(u.hostname)?.test(u.pathname);
   } catch { return false; }
 }
 

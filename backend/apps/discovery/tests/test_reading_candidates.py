@@ -405,12 +405,13 @@ def test_host_provenance_and_untrusted_url_rejection_advances_empty_page(client)
 def test_source_exclusions_are_additive_and_apply_to_subdomains(client):
     make_articles(1, "retired.example")
     make_articles(1, "blog.retired.example", start=2)
-    make_articles(1, "wired.com", start=3)
-    make_articles(1, "independent.example", start=4)
-    requested = [str(UUID(int=i)) for i in range(1, 5)]
-    assert ids(page(client, "verify", ids=requested)) == [1, 2, 4]
-    assert ids(page(client, exclude_domains=["WWW.Retired.Example"])) == [4]
-    assert ids(page(client, "verify", ids=requested, exclude_domains=["retired.example"])) == [4]
+    make_articles(1, "wsj.com", start=3)
+    make_articles(1, "wired.com", start=4)
+    make_articles(1, "independent.example", start=5)
+    requested = [str(UUID(int=i)) for i in range(1, 6)]
+    assert ids(page(client, "verify", ids=requested)) == [1, 2, 4, 5]
+    assert ids(page(client, exclude_domains=["WWW.Retired.Example"])) == [4, 5]
+    assert ids(page(client, "verify", ids=requested, exclude_domains=["retired.example"])) == [4, 5]
 
 
 def test_d_a01_non_author_recent_not_selected_in_any_supplemental_lane(client):
@@ -653,7 +654,6 @@ def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(clie
         discover_owner_paywall_held,
     )
     from apps.discovery.reading_candidates import review_inventory_page
-    from apps.extraction.policy import KNOWN_PAYWALLED_DOMAINS, evaluate_extraction_policy
 
     owner_held = frozenset({"ft.com", "washingtonpost.com", "wsj.com"})
     assert DISCOVER_OWNER_PAYWALL_DOMAINS == owner_held
@@ -664,7 +664,27 @@ def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(clie
         for hostname in (host, f"www.{host}"):
             assert discover_owner_paywall_held(hostname) is False, hostname
 
-    domains = sorted(KNOWN_PAYWALLED_DOMAINS)
+    domains = sorted(
+        {
+            "ft.com",
+            "washingtonpost.com",
+            "wsj.com",
+            "nytimes.com",
+            "economist.com",
+            "bloomberg.com",
+            "barrons.com",
+            "theathletic.com",
+            "theinformation.com",
+            "newyorker.com",
+            "theatlantic.com",
+            "wired.com",
+            "hbr.org",
+            "stratechery.com",
+            "scmp.com",
+            "nikkei.com",
+            "caixin.com",
+        }
+    )
     for key, host in enumerate(domains, start=1):
         make_articles(1, host, start=key)
     expected = [key for key, host in enumerate(domains, start=1) if host not in owner_held]
@@ -672,9 +692,10 @@ def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(clie
     assert ids(page(client, "archive", purpose="metadata")) == expected
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected
     assert ids(review_inventory_page().model_dump(mode="json")) == expected
-    assert ids(page(client, "verify", ids=requested)) == []  # old Worker/body check
-    assert ids(page(client, "archive")) == []
-    assert evaluate_extraction_policy("https://www.wsj.com/article/example").decision == "paywall_handoff"
+    # Non-owner-held publishers are no longer blocked by shadow KNOWN_PAYWALLED_DOMAINS;
+    # owner-held domains (ft.com, washingtonpost.com, wsj.com) remain strictly excluded.
+    assert ids(page(client, "verify", ids=requested)) == expected
+    assert ids(page(client, "archive")) == expected
 
     CatalogItem.objects.filter(pk=UUID(int=expected[0])).update(
         rights_state=CatalogItem.RightsState.WITHDRAWN,
@@ -683,8 +704,15 @@ def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(clie
     retired.is_active = False
     retired.save(update_fields=["is_active"])
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected[2:]
-    assert expected[2] not in ids(page(client, "verify", ids=requested, purpose="metadata",
-                                        exclude_domains=[domains[expected[2] - 1]]))
+    assert expected[2] not in ids(
+        page(
+            client,
+            "verify",
+            ids=requested,
+            purpose="metadata",
+            exclude_domains=[domains[expected[2] - 1]],
+        )
+    )
 
 
 def test_ordinary_publishers_remain_eligible_when_current_source_is_active(client, monkeypatch):
@@ -856,3 +884,112 @@ def test_article_and_source_withdrawal_change_only_the_affected_members(client, 
         assert ids(page(client, "archive", purpose="metadata")) == eligible
         reverse = [str(UUID(int=i)) for i in reversed(articles)]
         assert ids(page(client, "verify", ids=reverse, purpose="metadata")) == eligible
+
+
+def test_host_aliases_safe_subdomains_and_utf8_percent_encoding_in_reading_candidates(client):
+    from apps.discovery.public_metadata import first_party_host_matches, public_host
+
+    assert first_party_host_matches("bbc.co.uk", "bbc.com") is True
+    assert first_party_host_matches("news.bbc.co.uk", "bbc.com") is True
+    assert first_party_host_matches("edition.cnn.com", "cnn.com") is True
+    assert first_party_host_matches("amp.cnn.com", "cnn.com") is True
+    assert first_party_host_matches("uk.reuters.com", "reuters.com") is True
+    assert first_party_host_matches("ca.reuters.com", "reuters.com") is True
+    assert first_party_host_matches("vitalik.eth.limo", "vitalik.ca") is True
+    assert first_party_host_matches("science.nasa.gov", "nasa.gov") is True
+    assert first_party_host_matches("projects.propublica.org", "propublica.org") is True
+    assert first_party_host_matches("markets.businessinsider.com", "businessinsider.com") is True
+    assert first_party_host_matches("make-it.cnbc.com", "cnbc.com") is True
+    for shared in (
+        "substack.com",
+        "medium.com",
+        "github.io",
+        "wordpress.com",
+        "blogspot.com",
+        "ghost.io",
+        "beehiiv.com",
+        "notion.site",
+        "pages.dev",
+        "vercel.app",
+        "netlify.app",
+        "feedburner.com",
+    ):
+        assert first_party_host_matches(f"tenant.{shared}", shared) is False, shared
+
+    assert public_host("https://www.science.org/content/article/sj%C3%B6gren") == "science.org"
+    assert public_host("https://www.dw.com/en/m%C3%BCller-report/a-123") == "dw.com"
+    for bad_pct in (
+        "https://www.dw.com/en/bad%GG/a-123",
+        "https://www.dw.com/en/bad%2fadmin/a-123",
+        "https://www.dw.com/en/bad%5cadmin/a-123",
+        "https://www.dw.com/en/bad%00/a-123",
+        "https://www.dw.com/en/bad%252f/a-123",
+        "https://www.dw.com/en/bad%C3/a-123",
+    ):
+        assert public_host(bad_pct) == "", bad_pct
+
+    def create_row(index: int, *, url: str, source_site_domain: str, item_domain: str, article_domain: str):
+        source = DiscoverySource.objects.create(
+            name=f"Source {index}",
+            site_domain=source_site_domain,
+            feed_url=f"https://{source_site_domain}/rss/{index}",
+        )
+        canonical, digest = canonicalize_url(url)
+        article = CanonicalArticle.objects.create(
+            id=UUID(int=20_000 + index),
+            url_hash=digest,
+            canonical_url=canonical,
+            source_domain=article_domain,
+            title=f"Story {index}",
+            access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+        )
+        CatalogItem.objects.create(
+            id=UUID(int=200 + index),
+            source=source,
+            article=article,
+            url_hash=digest,
+            title=article.title,
+            canonical_url=canonical,
+            source_domain=item_domain,
+            source_name=f"Source {index}",
+            summary="Public summary",
+            discovered_at=NOW,
+        )
+
+    # 1: BBC host alias (bbc.co.uk article under bbc.com source)
+    create_row(
+        1,
+        url="https://www.bbc.co.uk/news/articles/c123456",
+        source_site_domain="bbc.com",
+        item_domain="bbc.com",
+        article_domain="bbc.com",
+    )
+    # 2: Safe first-party subdomain (science.nasa.gov under nasa.gov)
+    create_row(
+        2,
+        url="https://science.nasa.gov/missions/europa-clipper",
+        source_site_domain="nasa.gov",
+        item_domain="nasa.gov",
+        article_domain="nasa.gov",
+    )
+    # 3: Shared multi-tenant host must be rejected (alice.github.io under github.io)
+    create_row(
+        3,
+        url="https://alice.github.io/posts/hello",
+        source_site_domain="github.io",
+        item_domain="github.io",
+        article_domain="github.io",
+    )
+    # 4: Valid UTF-8 percent-encoded international slug
+    create_row(
+        4,
+        url="https://www.dw.com/en/m%C3%BCller-report/a-12345",
+        source_site_domain="dw.com",
+        item_domain="dw.com",
+        article_domain="dw.com",
+    )
+
+    requested = [str(UUID(int=200 + i)) for i in range(1, 5)]
+    assert ids(page(client, "verify", ids=requested)) == [201, 202, 204]
+    # Alias-aware exclusion: excluding bbc.com also excludes bbc.co.uk articles
+    assert ids(page(client, "verify", ids=requested, exclude_domains=["bbc.com"])) == [202, 204]

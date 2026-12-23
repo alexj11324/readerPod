@@ -2752,3 +2752,82 @@ def test_complete_answers_need_valid_evidence_before_recording_a_decision(catalo
     for evidence in (invalid, {"jev_evidence_hash": digest}, invalid):
         send(evidence, 0.01, "late-replay")
         assert ArticleDecision.objects.values().get() == original
+
+
+@pytest.mark.parametrize(
+    ("url", "source_domain", "feed_url", "should_accept"),
+    [
+        (
+            "https://www.bbc.co.uk/news/articles/alias-refresh",
+            "bbc.com",
+            "https://feeds.bbci.co.uk/news/rss.xml",
+            True,
+        ),
+        (
+            "https://science.nasa.gov/missions/europa-refresh",
+            "nasa.gov",
+            "https://www.nasa.gov/rss/dyn/breaking_news.rss",
+            True,
+        ),
+        (
+            "https://alice.github.io/posts/tenant-spoof",
+            "github.io",
+            "https://github.io/feed.xml",
+            False,
+        ),
+    ],
+)
+def test_reading_refresh_honors_verified_host_aliases_and_safe_subdomains(
+    catalog_sync_client, url, source_domain, feed_url, should_accept
+):
+    from apps.discovery.public_metadata import public_host
+
+    source = DiscoverySource.objects.create(
+        name="Publisher Source",
+        site_domain=source_domain,
+        feed_url=feed_url,
+        is_active=True,
+        is_withdrawn=False,
+    )
+    canonical, digest = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        url_hash=digest,
+        canonical_url=canonical,
+        source_domain=source_domain,
+        title="Verified Alias Story",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    row = CatalogItem.objects.create(
+        source=source,
+        article=article,
+        url_hash=digest,
+        canonical_url=canonical,
+        title="Verified Alias Story",
+        summary="Public summary text",
+        source_name="Publisher Source",
+        source_domain=source_domain,
+        published_at=None,
+    )
+
+    payload = _payload(canonical)
+    payload["sync_key"] = "jev-refresh:reading:2026-12-23:0"
+    item = payload["items"][0]
+    item.update(
+        source_slug=f"catalog-{source.pk}",
+        source_domain=public_host(canonical),
+        title=row.title,
+        summary=row.summary,
+        jev_primary_topic="science",
+        jev_evidence_hash="d" * 64,
+        jev_answers=_complete_jev_answers(),
+    )
+
+    response = catalog_sync_client.post(_BATCH, headers=_AUTH, json=payload)
+    assert response.status_code == 200
+    ack = response.json()
+    if should_accept:
+        assert ack["items_upserted"] == 1 and ack["blocked_items"] == 0
+        assert ArticleDecision.objects.filter(catalog_item=row).exists()
+    else:
+        assert ack["items_upserted"] == 0 and ack["blocked_items"] == 1
+        assert not ArticleDecision.objects.filter(catalog_item=row).exists()

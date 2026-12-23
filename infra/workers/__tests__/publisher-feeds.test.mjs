@@ -2,23 +2,64 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CURATED_DISCOVER_SOURCES, allocateDiscoverSourceCandidateBudgets, parseRssOrAtomFeed } from "../discover.ts";
 import { buildDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
-import { PUBLISHER_FEEDS } from "../publisher-feeds.ts";
+import { PUBLISHER_FEEDS, acceptPublisherEntry } from "../publisher-feeds.ts";
+
+const OWNER_HELD_PUBLISHER_SLUGS = new Set([
+  "washington-post-business",
+  "ft-technology",
+  "wsj-technology",
+  "wsj-world",
+  "wsj-markets",
+]);
 
 test("publisher sections have unique feed URLs and share the normal daily ceiling", () => {
   const active = CURATED_DISCOVER_SOURCES.filter(s => s.isActive !== false);
   const allocations = allocateDiscoverSourceCandidateBudgets(active);
   assert.ok([...allocations.values()].reduce((a,b) => a+b,0) <= 700);
-  assert.equal(PUBLISHER_FEEDS.length, 29);
+  assert.equal(PUBLISHER_FEEDS.length, 37);
+
+  const venturebeat = PUBLISHER_FEEDS.find(s => s.slug === "venturebeat");
+  assert.ok(venturebeat);
+  assert.equal(venturebeat.isActive, false);
+  const [vbAudit] = buildDiscoverSourceAccessRegistry([venturebeat]);
+  assert.equal(vbAudit.status, "candidate_unverified");
+  assert.equal(vbAudit.last_verified_at, null);
+
+  for (const expectedNewSlug of [
+    "the-economist",
+    "the-information",
+    "bloomberg-markets",
+    "nature",
+    "ars-technica",
+    "the-verge",
+    "stat-news",
+    "smithsonian",
+  ]) {
+    const entry = PUBLISHER_FEEDS.find(s => s.slug === expectedNewSlug);
+    assert.ok(entry, `Missing promoted major outlet ${expectedNewSlug}`);
+    assert.equal(entry.isActive, true);
+    assert.equal(entry.qualityWeight, 0.90);
+  }
+
   const retained = PUBLISHER_FEEDS.filter(s => active.includes(s));
-  assert.equal(retained.length,29);
+  assert.equal(retained.length, 36);
   for (const s of retained) {
+    assert.equal(s.qualityWeight, 0.90, `${s.slug} should carry neutral qualityWeight 0.90`);
     assert.equal(active.filter(x => x.feedUrl === s.feedUrl).length, 1);
     assert.ok(allocations.get(s.slug) > 0);
     const [audit] = buildDiscoverSourceAccessRegistry([s]);
-    const proven = ["techcrunch","time-magazine","al-jazeera","new-republic","guardian-technology"].includes(s.slug);
-    assert.equal(audit.status, proven ? "active_validated_free_public" : "active_legacy_unrevalidated");
-    assert.equal(audit.last_verified_at, proven ? "2026-12-12" : null);
+    const ownerHeld = OWNER_HELD_PUBLISHER_SLUGS.has(s.slug);
+    assert.equal(audit.status, ownerHeld ? "active_legacy_unrevalidated" : "active_validated_free_public", s.slug);
+    assert.equal(audit.last_verified_at, ownerHeld ? null : "2026-12-12", s.slug);
   }
+});
+
+test("acceptPublisherEntry accepts verified host aliases and safe subdomains while rejecting shared multi-tenant hosts", () => {
+  const now = "2026-12-23T12:00:00Z";
+  assert.equal(acceptPublisherEntry("https://www.bbc.co.uk/news/articles/c123", "bbc.com", now, now), true);
+  assert.equal(acceptPublisherEntry("https://markets.businessinsider.com/news/stocks/example", "businessinsider.com", now, now), true);
+  assert.equal(acceptPublisherEntry("https://alice.github.io/post/1", "github.io", now, now), false);
+  assert.equal(acceptPublisherEntry("https://notfortune.com/article/1", "fortune.com", now, now), false);
 });
 
 test("foreign syndication, stale pinned entries and duplicates never crowd out current reports", () => {

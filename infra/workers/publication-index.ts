@@ -1,3 +1,4 @@
+import { hostMatchesPublisher } from "./article-address";
 import type { DiscoverSourceDef } from "./discover";
 import { parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, stripHtmlToPlainText } from "./feed-parser";
 import { sha256HexSync } from "./markdown-content";
@@ -15,7 +16,7 @@ function indexed(slug: string, name: string, domain: string, topic: string, prim
     slug: "index-" + slug, name, domain, feedUrl: primary(domain),
     topics: [topic], kind: "curator", sourceCategory: "cross_media_curated",
     adapter: "publication_index", validationProvenance: INDEX_AUDIT,
-    qualityWeight: 0.85, typicalReadMinutes: 5, dailyCandidateBudget: 10,
+    qualityWeight: 0.90, typicalReadMinutes: 5, dailyCandidateBudget: 10,
     isActive: true, isLinkAggregator: true,
   };
 }
@@ -35,7 +36,7 @@ export const PUBLICATION_INDEXES: readonly DiscoverSourceDef[] = [
 ];
 
 export function isIndexedDomain(host: string): boolean {
-  return PUBLICATION_INDEXES.some(s => host === s.domain || host.endsWith("." + s.domain));
+  return PUBLICATION_INDEXES.some(s => hostMatchesPublisher(host, s.domain));
 }
 
 const shortHosts = new Map([["reuters.com", "reut.rs"], ["apnews.com", "bit.ly"], ["cnbc.com", "cnb.cx"]]);
@@ -101,14 +102,39 @@ async function readIndex(
   return { links, partial: envelope.clipped || !!feed.next_page_url || rawCount > links.length };
 }
 
+const INDEX_STRIPPED_QUERY_PARAMS = new Set([
+  "link_source",
+  "taid",
+  "date",
+  "profile",
+  "fbclid",
+  "gclid",
+  "mc_cid",
+  "mc_eid",
+  "maca",
+  "smid",
+  "ocid",
+  "pk_campaign",
+  "pk_kwd",
+  "at_medium",
+  "at_campaign",
+  "unlocked_article_code",
+  "accesstoken",
+  "view_token",
+  "gift_code",
+]);
+
 function destination(raw: string, domain: string): string | null {
   let u: URL;
   try { u = new URL(raw); } catch { return null; }
   if (u.protocol !== "https:" || u.username || u.password || u.port ||
-      (u.hostname !== domain && u.hostname !== "www." + domain) ||
+      !hostMatchesPublisher(u.hostname, domain) ||
       u.pathname.length < 12 || /^\/(video|videos|gallery|podcasts?|live|liveblog|pictures|games|hub|profile|authors?)\//i.test(u.pathname)) return null;
-  for (const key of ["link_source", "taid", "Date", "Profile", "utm_source", "utm_content", "utm_medium", "utm_campaign"]) {
-    u.searchParams.delete(key);
+  for (const key of [...u.searchParams.keys()]) {
+    const lower = key.toLowerCase();
+    if (lower.startsWith("utm_") || INDEX_STRIPPED_QUERY_PARAMS.has(lower)) {
+      u.searchParams.delete(key);
+    }
   }
   u.hash = "";
   return u.href;

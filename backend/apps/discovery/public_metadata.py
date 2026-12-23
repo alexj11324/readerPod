@@ -1,6 +1,7 @@
 """URL and identity checks shared by public catalog projections."""
 
-from urllib.parse import urlsplit
+import re
+from urllib.parse import unquote, urlsplit
 
 from apps.discovery.models import DiscoverySource
 from apps.discovery.registry import (
@@ -8,6 +9,69 @@ from apps.discovery.registry import (
     is_valid_normalized_publisher_domain,
 )
 from apps.extraction.security import _remove_dot_segments
+
+# Single-source verified first-party publisher host aliases (parity-tested with
+# infra/workers/article-address.ts). Never rewrite canonical URLs in place; use
+# this strictly for first-party host authority.
+VERIFIED_PUBLISHER_HOST_ALIASES: dict[str, str] = {
+    "bbc.co.uk": "bbc.com",
+    "news.bbc.co.uk": "bbc.com",
+    "edition.cnn.com": "cnn.com",
+    "amp.cnn.com": "cnn.com",
+    "uk.reuters.com": "reuters.com",
+    "ca.reuters.com": "reuters.com",
+    "vitalik.eth.limo": "vitalik.ca",
+}
+
+# Shared multi-tenant hosting roots must never grant first-party authority over
+# arbitrary tenant subdomains.
+SHARED_MULTI_TENANT_HOSTS: frozenset[str] = frozenset(
+    {
+        "substack.com",
+        "medium.com",
+        "github.io",
+        "wordpress.com",
+        "blogspot.com",
+        "ghost.io",
+        "beehiiv.com",
+        "notion.site",
+        "pages.dev",
+        "vercel.app",
+        "netlify.app",
+        "feedburner.com",
+    }
+)
+
+_SECOND_LEVEL_TLDS: frozenset[str] = frozenset(
+    {"co", "com", "org", "net", "gov", "edu", "ac", "ne", "or"}
+)
+_UNSAFE_PERCENT_RE = re.compile(
+    r"%(?![0-9a-f]{2})|%25|%2f|%5c|%00|%2e|%0[0-9a-f]|%1[0-9a-f]|%7f",
+    re.IGNORECASE,
+)
+
+
+def _is_bare_public_suffix(host: str) -> bool:
+    labels = host.split(".")
+    return len(labels) < 2 or (
+        len(labels) == 2 and len(labels[1]) == 2 and labels[0] in _SECOND_LEVEL_TLDS
+    )
+
+
+def _has_safe_public_path_encoding(path: str) -> bool:
+    if "%" not in path:
+        return True
+    if _UNSAFE_PERCENT_RE.search(path):
+        return False
+    try:
+        decoded = unquote(path, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in ("?", "#", "\\") for ch in decoded):
+        return False
+    if "/." in decoded and _remove_dot_segments(decoded) != decoded:
+        return False
+    return True
 
 
 def publisher_domain(raw: str) -> str:
@@ -19,6 +83,37 @@ def publisher_domain(raw: str) -> str:
     if normalized.endswith(".") or not is_valid_normalized_publisher_domain(normalized):
         return ""
     return normalized
+
+
+def canonical_publisher_domain(raw: str) -> str:
+    """Resolve verified first-party host aliases without altering canonical URLs."""
+    normalized = publisher_domain(raw)
+    if not normalized:
+        return ""
+    return VERIFIED_PUBLISHER_HOST_ALIASES.get(normalized, normalized)
+
+
+def first_party_host_matches(article_host_raw: str, publisher_domain_raw: str) -> bool:
+    """Return True when article_host belongs to publisher_domain via exact match,
+    verified host alias, or a safe non-shared first-party subdomain."""
+    article_host = publisher_domain(article_host_raw)
+    base_domain = publisher_domain(publisher_domain_raw)
+    if not article_host or not base_domain:
+        return False
+    article_canonical = VERIFIED_PUBLISHER_HOST_ALIASES.get(article_host, article_host)
+    domain_canonical = VERIFIED_PUBLISHER_HOST_ALIASES.get(base_domain, base_domain)
+    if article_canonical == domain_canonical:
+        return True
+    if (
+        base_domain in SHARED_MULTI_TENANT_HOSTS
+        or domain_canonical in SHARED_MULTI_TENANT_HOSTS
+        or _is_bare_public_suffix(base_domain)
+        or _is_bare_public_suffix(domain_canonical)
+    ):
+        return False
+    return article_canonical.endswith(f".{domain_canonical}") or article_host.endswith(
+        f".{base_domain}"
+    )
 
 
 def public_host(url: str) -> str:
@@ -40,6 +135,8 @@ def public_host(url: str) -> str:
         if not path or (path != "/" and path.endswith("/")):
             return ""
         if "/." in path and _remove_dot_segments(path) != path:
+            return ""
+        if not _has_safe_public_path_encoding(path):
             return ""
         if (
             host in {"localhost", "localhost.localdomain"}

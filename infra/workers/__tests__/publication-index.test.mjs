@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PUBLICATION_INDEXES, readPublicationLinks } from "../publication-index.ts";
+import { buildDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
 import { CURATED_DISCOVER_SOURCES, mergeDiscoverSourceDirectories, refreshDiscoverCatalog } from "../discover.ts";
 
 const reuters = PUBLICATION_INDEXES.find(s => s.domain === "reuters.com");
@@ -173,4 +174,43 @@ test("a bounded shortlink timeout never drops the rest of a fully received Reute
   const resumed=await readPublicationLinks(reuters,now,1,"test",captured.continuation);
   assert.deepEqual(new Set(resumed.links.map(item=>item.url)),new Set(destinations));
   assert.deepEqual(fetches,[[reuters.feedUrl,"GET"],[shorts[0],"HEAD"],[shorts[1],"HEAD"],[shorts[0],"HEAD"]]);
+});
+
+test("publication indexes carry neutral qualityWeight 0.90, validated audit status, alias/subdomain destinations, and gift-token stripping", async t => {
+  for (const source of PUBLICATION_INDEXES) {
+    assert.equal(source.qualityWeight, 0.90, source.slug);
+    const [audit] = buildDiscoverSourceAccessRegistry([source]);
+    assert.equal(audit.status, "active_validated_free_public", source.slug);
+    assert.equal(audit.last_verified_at, "2026-12-13", source.slug);
+  }
+  const cnn = PUBLICATION_INDEXES.find(s => s.domain === "cnn.com");
+  const urls = [
+    "https://edition.cnn.com/2026/12/23/world/climate-summit-deal/index.html?utm_term=hero&smid=share&unlocked_article_code=gift123",
+    "https://amp.cnn.com/2026/12/23/business/markets-report/index.html?fbclid=fb1&accessToken=tok1&ocid=msn",
+    "https://cnn.com.evil.example/2026/12/23/world/fake-story/index.html",
+  ];
+  t.mock.method(globalThis, "fetch", async () =>
+    new Response("<rss><channel>" + urls.map(target => `<item><title>${title}</title>
+      <pubDate>${new Date(now).toUTCString()}</pubDate>
+      <link>http://www.bing.com/news/apiclick.aspx?url=${encodeURIComponent(target)}</link></item>`).join("") + "</channel></rss>"),
+  );
+  const cnnRes = await readPublicationLinks(cnn, now, 10, "test");
+  assert.deepEqual(cnnRes.links.map(l => l.url), [
+    "https://edition.cnn.com/2026/12/23/world/climate-summit-deal/index.html",
+    "https://amp.cnn.com/2026/12/23/business/markets-report/index.html",
+  ]);
+
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({
+      feed: [
+        card("https://uk.reuters.com/world/uk/energy-transition-2026-12-23/?taid=1&gclid=g1&at_medium=RSS&at_campaign=rss&gift_code=secret"),
+        card("https://ca.reuters.com/business/finance/central-bank-2026-12-23/?pk_campaign=p1&pk_kwd=k1&view_token=vt1"),
+      ],
+    }),
+  );
+  const reutersRes = await readPublicationLinks(reuters, now, 10, "test");
+  assert.deepEqual(reutersRes.links.map(l => l.url), [
+    "https://uk.reuters.com/world/uk/energy-transition-2026-12-23/",
+    "https://ca.reuters.com/business/finance/central-bank-2026-12-23/",
+  ]);
 });

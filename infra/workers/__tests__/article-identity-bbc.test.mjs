@@ -42,3 +42,54 @@ test("RSS tracking is cosmetic only for exact BBC story links and never for the 
     }
   }
 });
+
+test("BBC RSS attribution covers weather, sport, and resource article paths without collapsing hostnames", () => {
+  const paths = [
+    "https://www.bbc.co.uk/weather/articles/cweather01",
+    "https://www.bbc.co.uk/sport/football/articles/csport01",
+    "https://www.bbc.com/sport/articles/csport02",
+    "https://www.bbc.co.uk/news/resources/idt-1234",
+  ];
+  for (const base of paths) {
+    assert.equal(canonicalizeUrl(base + "?" + attribution), base);
+  }
+  assert.notEqual(
+    canonicalizeUrl("https://www.bbc.co.uk/weather/articles/cweather01?" + attribution),
+    canonicalizeUrl("https://www.bbc.com/weather/articles/cweather01?" + attribution),
+  );
+  // Non-article promo paths remain untouched
+  assert.notEqual(
+    new URL(canonicalizeUrl("https://www.bbc.co.uk/iplayer/episode/m00123?" + attribution)).search,
+    "",
+  );
+});
+
+test("canonicalizeUrl strips DW maca, social tracking params, and share/gift tokens while preserving real query params", () => {
+  assert.equal(
+    canonicalizeUrl("https://www.dw.com/en/europe-energy-grid/a-71234567?maca=en-rss-en-all-1573-rdf"),
+    "https://www.dw.com/en/europe-energy-grid/a-71234567",
+  );
+  assert.equal(
+    canonicalizeUrl(
+      "https://www.nytimes.com/2026/12/23/technology/chip-supply.html?smid=url-share&unlocked_article_code=1.ABC.xyz",
+    ),
+    "https://www.nytimes.com/2026/12/23/technology/chip-supply.html",
+  );
+  assert.equal(
+    canonicalizeUrl(
+      "https://www.bloomberg.com/news/articles/2026-12-23/markets-outlook?accessToken=secret-gift-token&ocid=social",
+    ),
+    "https://www.bloomberg.com/news/articles/2026-12-23/markets-outlook",
+  );
+  assert.equal(
+    canonicalizeUrl(
+      "https://www.reuters.com/world/europe/trade-deal-2026-12-23/?taid=99&link_source=ta_bluesky&pk_campaign=rss&pk_kwd=news&view_token=v1&gift_code=g1",
+    ),
+    "https://www.reuters.com/world/europe/trade-deal-2026-12-23",
+  );
+  // Non-tracking edition parameter stays intact
+  assert.equal(
+    canonicalizeUrl("https://www.dw.com/en/story/a-123?maca=en-rss&edition=intl"),
+    "https://www.dw.com/en/story/a-123?edition=intl",
+  );
+});

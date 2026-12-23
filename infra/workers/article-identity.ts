@@ -1,5 +1,6 @@
 // Feed aliases and Discover share the same URL spelling rules. A comparison
 // key is not authority to fetch anything. Do not lowercase case-sensitive paths.
+// All keys are lowercase because canonicalizeUrl matches key.toLowerCase().
 const TRACKING_QUERY_PARAMS = new Set([
   "traffic_source",
   "utm_source",
@@ -15,6 +16,20 @@ const TRACKING_QUERY_PARAMS = new Set([
   "gclid",
   "mc_cid",
   "mc_eid",
+  // Verified feed/share attribution parameters (e.g., DW ?maca=, NYT ?smid=, Reuters ?taid=&link_source=).
+  "maca",
+  "smid",
+  "ocid",
+  "taid",
+  "link_source",
+  "pk_campaign",
+  "pk_kwd",
+  // Share/gift tokens stripped so aggregator links canonicalize to clean public URLs
+  // (never forward gift tokens to bypass paywalls).
+  "unlocked_article_code",
+  "accesstoken",
+  "view_token",
+  "gift_code",
 ]);
 
 function address(rawUrl: string): URL {
@@ -33,13 +48,19 @@ export function feedEntryIdentity(rawUrl: string) {
   return address(rawUrl).href;
 }
 
-// The BBC News RSS pair is attribution, not an edition selector. Keep the
+// BBC article paths eligible for cosmetic RSS attribution stripping
+// (strictly excluding /preview/, /iplayer/, /sounds/, /live/, etc.).
+const BBC_ARTICLE_PATH_RE =
+  /^\/(?:news|weather|sport|business|innovation|culture|arts|travel|earth|future|worklife)(?:\/[a-z0-9-]+)*\/(?:articles?|resources)\/[a-z0-9][a-z0-9-]*$|^\/(?:news|sport)\/[a-z][a-z0-9-]*-\d{6,}$/i;
+
+// The BBC RSS pair is attribution, not an edition selector. Keep the
 // rewrite exact: it never changes the publisher host, grants source authority,
 // or removes unknown, duplicate or non-RSS query parameters.
 function isBbcNewsRssAttribution(url: URL): boolean {
   return url.protocol === "https:" && !url.port && !url.username && !url.password &&
     /^(?:www\.)?bbc\.(?:co\.uk|com)$/.test(url.hostname) &&
-    /^\/news\/articles\/[a-z0-9]+$/.test(url.pathname) &&
+    !/\/preview(?:\/|$)/i.test(url.pathname) &&
+    BBC_ARTICLE_PATH_RE.test(url.pathname) &&
     [...url.searchParams].length === 2 &&
     url.searchParams.get("at_medium") === "RSS" &&
     url.searchParams.get("at_campaign") === "rss";
