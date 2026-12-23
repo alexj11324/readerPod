@@ -13,6 +13,7 @@ import { OAuthAuthorizePage } from './pages/OAuthAuthorizePage';
 import { OAuthCallbackPage } from './pages/OAuthCallbackPage';
 import { ReaderPage } from './pages/ReaderPage';
 import { SearchPage } from './pages/SearchPage';
+import { SandboxMembershipPage } from './pages/SandboxMembershipPage';
 import { SignInPage } from './pages/SignInPage';
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -70,6 +71,10 @@ export function AppRoutes() {
         <Route path="/article/:id" element={<ReaderPage key="library" />} />
       </Route>
 
+      {typeof window !== 'undefined' &&
+        window.location.origin === 'https://readerpod-web-staging.orvilo-preview.workers.dev' && (
+          <Route path="/membership" element={<RequireAuth><SandboxMembershipPage /></RequireAuth>} />
+        )}
       <Route path="*" element={<Navigate to="/queue" replace />} />
     </Routes>
   );

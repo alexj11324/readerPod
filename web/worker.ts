@@ -9,6 +9,8 @@
  *   (`env.ASSETS`) with defense-in-depth security headers.
  */
 
+import { BILLING_PREVIEW_PATH, sandboxCheckout } from './billing-preview';
+
 export interface WorkerAssetFetcher {
   fetch(request: Request): Promise<Response>;
 }
@@ -17,6 +19,8 @@ export interface WorkerEnv {
   ASSETS: WorkerAssetFetcher;
   API_GATEWAY: WorkerAssetFetcher;
   PUBLIC_APP_ORIGIN?: string;
+  RC_SANDBOX_WEB_PURCHASE_LINK?: string;
+  RC_SANDBOX_CHECKOUT_CLERK_SUBJECTS?: string;
 }
 
 const SPA_SECURITY_HEADERS: Record<string, string> = {
@@ -63,6 +67,8 @@ function withSecurityHeaders(response: Response, pathname: string): Response {
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === BILLING_PREVIEW_PATH) return sandboxCheckout(request, env);
 
     // Same-origin Service Binding proxy for all ReaderPod API routes (zero CORS)
     if (url.pathname === '/v1' || url.pathname.startsWith('/v1/')) {

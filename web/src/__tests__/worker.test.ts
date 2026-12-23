@@ -99,7 +99,7 @@ describe('Cloudflare Worker security headers & routing', () => {
       vars?: { PUBLIC_APP_ORIGIN?: string };
     };
     expect(staging.name).toBe('readerpod-web-staging');
-    expect(staging.assets?.run_worker_first).toEqual(['/v1/*', '/oauth/*']);
+    expect(staging.assets?.run_worker_first).toEqual(['/v1/*', '/oauth/*', '/billing/sandbox-checkout']);
     expect(staging.services).toContainEqual({
       binding: 'API_GATEWAY',
       service: 'readerpod-staging',
