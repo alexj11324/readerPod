@@ -40,6 +40,10 @@ struct FeatureFlagsTests {
         #expect(evaluator.isEnabled(.gmailNewsletterSyncEnabled) == false)
         #expect(evaluator.isEnabled(.dataExportEnabled) == false)
         #expect(evaluator.isEnabled(.mimoVoicesEnabled) == false)
+        #expect(evaluator.isEnabled(.feedsCloudSyncOnly) == false)
+        #expect(ReaderPodFeatureFlag.feedsCloudSyncOnly.rawValue == "feeds_cloud_sync_only")
+        #expect(evaluator.isEnabled(.proManualFeedRefreshEnabled) == false)
+        #expect(ReaderPodFeatureFlag.proManualFeedRefreshEnabled.rawValue == "pro_manual_feed_refresh_enabled")
     }
 
     @Test func remoteKillSwitchDisablesEveryFlagWhenOff() {
@@ -55,7 +59,9 @@ struct FeatureFlagsTests {
             ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.gmailNewsletterSyncEnabled.rawValue: .bool(false),
             ReaderPodFeatureFlag.dataExportEnabled.rawValue: .bool(false),
-            ReaderPodFeatureFlag.mimoVoicesEnabled.rawValue: .bool(false)
+            ReaderPodFeatureFlag.mimoVoicesEnabled.rawValue: .bool(false),
+            ReaderPodFeatureFlag.feedsCloudSyncOnly.rawValue: .bool(false),
+            ReaderPodFeatureFlag.proManualFeedRefreshEnabled.rawValue: .bool(false)
         ])
         let evaluator = FeatureFlagEvaluator(provider: provider)
 
@@ -77,7 +83,9 @@ struct FeatureFlagsTests {
             ReaderPodFeatureFlag.offerCodeRedemptionEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.gmailNewsletterSyncEnabled.rawValue: .bool(true),
             ReaderPodFeatureFlag.dataExportEnabled.rawValue: .bool(true),
-            ReaderPodFeatureFlag.mimoVoicesEnabled.rawValue: .bool(true)
+            ReaderPodFeatureFlag.mimoVoicesEnabled.rawValue: .bool(true),
+            ReaderPodFeatureFlag.feedsCloudSyncOnly.rawValue: .bool(true),
+            ReaderPodFeatureFlag.proManualFeedRefreshEnabled.rawValue: .bool(true)
         ])
         let evaluator = FeatureFlagEvaluator(provider: provider)
 

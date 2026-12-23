@@ -788,12 +788,30 @@ public struct ImportJobDTO: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+public enum FeedRouteKind: String, Codable, Equatable, Hashable, Sendable {
+    case direct
+    case rsshub
+}
+
+public enum FeedPollCadenceTier: String, Codable, Equatable, Hashable, Sendable {
+    case free
+    case pro
+}
+
 public struct FeedSubscriptionDTO: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let feedURL: String
     public let title: String
     public let status: FeedSubscriptionStatus
     public let lastErrorCode: String?
+    public let feedSourceID: String?
+    public let siteURL: String?
+    public let routeKind: FeedRouteKind?
+    public let pollCadenceTier: FeedPollCadenceTier?
+    public let pollIntervalMinutes: Int?
+    public let lastPolledAt: Date?
+    public let nextPollAt: Date?
+    public let consecutiveFailures: Int
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -801,6 +819,14 @@ public struct FeedSubscriptionDTO: Codable, Equatable, Sendable, Identifiable {
         case title
         case status
         case lastErrorCode = "last_error_code"
+        case feedSourceID = "feed_source_id"
+        case siteURL = "site_url"
+        case routeKind = "route_kind"
+        case pollCadenceTier = "poll_cadence_tier"
+        case pollIntervalMinutes = "poll_interval_minutes"
+        case lastPolledAt = "last_polled_at"
+        case nextPollAt = "next_poll_at"
+        case consecutiveFailures = "consecutive_failures"
     }
 
     public init(
@@ -808,14 +834,167 @@ public struct FeedSubscriptionDTO: Codable, Equatable, Sendable, Identifiable {
         feedURL: String,
         title: String,
         status: FeedSubscriptionStatus,
-        lastErrorCode: String? = nil
+        lastErrorCode: String? = nil,
+        feedSourceID: String? = nil,
+        siteURL: String? = nil,
+        routeKind: FeedRouteKind? = nil,
+        pollCadenceTier: FeedPollCadenceTier? = nil,
+        pollIntervalMinutes: Int? = nil,
+        lastPolledAt: Date? = nil,
+        nextPollAt: Date? = nil,
+        consecutiveFailures: Int = 0
     ) {
         self.id = id
         self.feedURL = feedURL
         self.title = title
         self.status = status
         self.lastErrorCode = lastErrorCode
+        self.feedSourceID = feedSourceID
+        self.siteURL = siteURL
+        self.routeKind = routeKind
+        self.pollCadenceTier = pollCadenceTier
+        self.pollIntervalMinutes = pollIntervalMinutes
+        self.lastPolledAt = lastPolledAt
+        self.nextPollAt = nextPollAt
+        self.consecutiveFailures = max(0, consecutiveFailures)
     }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.feedURL = try container.decode(String.self, forKey: .feedURL)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.status = try container.decode(FeedSubscriptionStatus.self, forKey: .status)
+        self.lastErrorCode = try container.decodeIfPresent(String.self, forKey: .lastErrorCode)
+        self.feedSourceID = try container.decodeIfPresent(String.self, forKey: .feedSourceID)
+        self.siteURL = try container.decodeIfPresent(String.self, forKey: .siteURL)
+        if let rawRoute = try container.decodeIfPresent(String.self, forKey: .routeKind) {
+            self.routeKind = FeedRouteKind(rawValue: rawRoute.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        } else {
+            self.routeKind = nil
+        }
+        if let rawTier = try container.decodeIfPresent(String.self, forKey: .pollCadenceTier) {
+            self.pollCadenceTier = FeedPollCadenceTier(rawValue: rawTier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        } else {
+            self.pollCadenceTier = nil
+        }
+        self.pollIntervalMinutes = try container.decodeIfPresent(Int.self, forKey: .pollIntervalMinutes)
+        self.lastPolledAt = try container.decodeIfPresent(Date.self, forKey: .lastPolledAt)
+        self.nextPollAt = try container.decodeIfPresent(Date.self, forKey: .nextPollAt)
+        self.consecutiveFailures = max(0, try container.decodeIfPresent(Int.self, forKey: .consecutiveFailures) ?? 0)
+    }
+}
+
+public struct FeedSubscriptionArticleDTO: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { article.id }
+    public let article: ArticleSummaryDTO
+    public let feedSourceID: String
+    public let publishedAt: Date?
+    public let discoveredAt: Date
+    public let libraryItemID: String?
+    public let state: LibraryState?
+    public let importStatus: ImportStatus?
+    public let savedAt: Date?
+    public let isCompleted: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case article
+        case feedSourceID = "feed_source_id"
+        case publishedAt = "published_at"
+        case discoveredAt = "discovered_at"
+        case libraryItemID = "library_item_id"
+        case state
+        case importStatus = "import_status"
+        case savedAt = "saved_at"
+        case isCompleted = "is_completed"
+    }
+
+    public init(
+        article: ArticleSummaryDTO,
+        feedSourceID: String,
+        publishedAt: Date? = nil,
+        discoveredAt: Date,
+        libraryItemID: String? = nil,
+        state: LibraryState? = nil,
+        importStatus: ImportStatus? = nil,
+        savedAt: Date? = nil,
+        isCompleted: Bool? = nil
+    ) {
+        self.article = article
+        self.feedSourceID = feedSourceID
+        self.publishedAt = publishedAt
+        self.discoveredAt = discoveredAt
+        self.libraryItemID = libraryItemID
+        self.state = state
+        self.importStatus = importStatus
+        self.savedAt = savedAt
+        self.isCompleted = isCompleted
+    }
+}
+
+public struct FeedSubscriptionArticlesResponseDTO: Codable, Equatable, Sendable {
+    public let subscriptionID: String
+    public let feedSourceID: String
+    public let feedURL: String
+    public let title: String
+    public let articles: [FeedSubscriptionArticleDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case subscriptionID = "subscription_id"
+        case feedSourceID = "feed_source_id"
+        case feedURL = "feed_url"
+        case title
+        case articles
+    }
+
+    public init(
+        subscriptionID: String,
+        feedSourceID: String,
+        feedURL: String,
+        title: String,
+        articles: [FeedSubscriptionArticleDTO]
+    ) {
+        self.subscriptionID = subscriptionID
+        self.feedSourceID = feedSourceID
+        self.feedURL = feedURL
+        self.title = title
+        self.articles = articles
+    }
+}
+
+public struct ManualFeedRefreshAcceptedDTO: Codable, Equatable, Sendable {
+    public let status: String
+    public let subscriptionID: String?
+    public let feedSourceID: String?
+    public let nextAllowedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case subscriptionID = "subscription_id"
+        case feedSourceID = "feed_source_id"
+        case nextAllowedAt = "next_allowed_at"
+    }
+
+    public init(
+        status: String = "queued",
+        subscriptionID: String? = nil,
+        feedSourceID: String? = nil,
+        nextAllowedAt: Date? = nil
+    ) {
+        self.status = status
+        self.subscriptionID = subscriptionID
+        self.feedSourceID = feedSourceID
+        self.nextAllowedAt = nextAllowedAt
+    }
+}
+
+public enum ManualFeedRefreshOutcome: Equatable, Sendable {
+    case queued(ManualFeedRefreshAcceptedDTO)
+    case rateLimited(retryAfterSeconds: Int, nextAllowedAt: Date?, message: String)
+    case tierRequired(message: String)
+    case featureDisabled(message: String)
+    case notFound(message: String)
+    case serviceUnavailable(message: String)
 }
 
 public struct LibraryItemListResponseDTO: Codable, Equatable, Sendable {
@@ -847,9 +1026,16 @@ public struct BulkUpdateResponseDTO: Codable, Equatable, Sendable {
 
 public struct FeedSubscriptionListResponseDTO: Codable, Equatable, Sendable {
     public let subscriptions: [FeedSubscriptionDTO]
+    public let subscriptionLimit: Int?
 
-    public init(subscriptions: [FeedSubscriptionDTO]) {
+    enum CodingKeys: String, CodingKey {
+        case subscriptions
+        case subscriptionLimit = "subscription_limit"
+    }
+
+    public init(subscriptions: [FeedSubscriptionDTO], subscriptionLimit: Int? = nil) {
         self.subscriptions = subscriptions
+        self.subscriptionLimit = subscriptionLimit
     }
 }
 

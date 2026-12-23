@@ -465,6 +465,73 @@ public struct PendingImportRecord: Codable, FetchableRecord, PersistableRecord, 
     }
 }
 
+/// GRDB persistence record for followed RSS/Atom/RSSHub feed subscriptions (Spec 011 / D3).
+public struct FeedSubscriptionRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable, Identifiable {
+    public static let databaseTableName = "local_feed_subscriptions"
+
+    public var id: String
+    public var feedURL: String
+    public var title: String
+    public var siteDomain: String
+    public var status: String
+    public var lastErrorCode: String?
+    public var consecutiveFailures: Int
+    public var unreadInboxCount: Int
+    public var sourceKind: String
+    public var authorID: String?
+    public var feedID: String
+    public var authorAvatarURL: String?
+    public var feedSourceID: String?
+    public var siteURL: String?
+    public var routeKind: String?
+    public var pollCadenceTier: String?
+    public var pollIntervalMinutes: Int?
+    public var lastPolledAt: Date?
+    public var nextPollAt: Date?
+
+    public init(
+        id: String,
+        feedURL: String,
+        title: String,
+        siteDomain: String,
+        status: String = "active",
+        lastErrorCode: String? = nil,
+        consecutiveFailures: Int = 0,
+        unreadInboxCount: Int = 0,
+        sourceKind: String = "feed",
+        authorID: String? = nil,
+        feedID: String = "",
+        authorAvatarURL: String? = nil,
+        feedSourceID: String? = nil,
+        siteURL: String? = nil,
+        routeKind: String? = nil,
+        pollCadenceTier: String? = nil,
+        pollIntervalMinutes: Int? = nil,
+        lastPolledAt: Date? = nil,
+        nextPollAt: Date? = nil
+    ) {
+        self.id = id
+        self.feedURL = feedURL
+        self.title = title
+        self.siteDomain = siteDomain
+        self.status = status
+        self.lastErrorCode = lastErrorCode
+        self.consecutiveFailures = max(0, consecutiveFailures)
+        self.unreadInboxCount = max(0, unreadInboxCount)
+        self.sourceKind = sourceKind
+        self.authorID = authorID
+        self.feedID = feedID
+        self.authorAvatarURL = authorAvatarURL
+        self.feedSourceID = feedSourceID
+        self.siteURL = siteURL
+        self.routeKind = routeKind
+        self.pollCadenceTier = pollCadenceTier
+        self.pollIntervalMinutes = pollIntervalMinutes
+        self.lastPolledAt = lastPolledAt
+        self.nextPollAt = nextPollAt
+    }
+}
+
 public final class ReaderPodDatabase: Sendable {
     public let dbWriter: any DatabaseWriter
 
@@ -821,6 +888,38 @@ public final class ReaderPodDatabase: Sendable {
                 index: "idx_local_article_reading_state_updated_at",
                 on: "local_article_reading_state",
                 columns: ["updatedAt"]
+            )
+        }
+        migrator.registerMigration("v10_feed_subscriptions") { db in
+            try db.create(table: "local_feed_subscriptions") { t in
+                t.primaryKey("id", .text)
+                t.column("feedURL", .text).notNull().indexed()
+                t.column("title", .text).notNull()
+                t.column("siteDomain", .text).notNull().defaults(to: "")
+                t.column("status", .text).notNull().defaults(to: "active")
+                t.column("lastErrorCode", .text)
+                t.column("consecutiveFailures", .integer).notNull().defaults(to: 0)
+                t.column("unreadInboxCount", .integer).notNull().defaults(to: 0)
+                t.column("sourceKind", .text).notNull().defaults(to: "feed")
+                t.column("authorID", .text)
+                t.column("feedID", .text).notNull().defaults(to: "")
+                t.column("authorAvatarURL", .text)
+            }
+        }
+        migrator.registerMigration("v11_feed_subscription_cloud_sync_metadata") { db in
+            try db.alter(table: "local_feed_subscriptions") { t in
+                t.add(column: "feedSourceID", .text)
+                t.add(column: "siteURL", .text)
+                t.add(column: "routeKind", .text)
+                t.add(column: "pollCadenceTier", .text)
+                t.add(column: "pollIntervalMinutes", .integer)
+                t.add(column: "lastPolledAt", .datetime)
+                t.add(column: "nextPollAt", .datetime)
+            }
+            try db.create(
+                index: "idx_local_feed_subscriptions_source_id",
+                on: "local_feed_subscriptions",
+                columns: ["feedSourceID"]
             )
         }
         return migrator
@@ -1307,6 +1406,79 @@ public final class ReaderPodDatabase: Sendable {
         }
     }
 
+    // MARK: - Feed Subscriptions (v10 / v11 Spec 011 Cloud Sync Metadata)
+
+    public func upsertFeedSubscription(_ record: FeedSubscriptionRecord) throws {
+        try dbWriter.write { db in
+            try record.save(db)
+        }
+    }
+
+    public func replaceAllFeedSubscriptions(_ records: [FeedSubscriptionRecord]) throws {
+        try dbWriter.write { db in
+            try db.execute(sql: "DELETE FROM local_feed_subscriptions")
+            for record in records {
+                try record.save(db)
+            }
+        }
+    }
+
+    public func fetchFeedSubscriptions() throws -> [FeedSubscriptionRecord] {
+        try dbWriter.read { db in
+            try FeedSubscriptionRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM local_feed_subscriptions ORDER BY rowid ASC"
+            )
+        }
+    }
+
+    public func deleteFeedSubscription(id: String) throws {
+        try dbWriter.write { db in
+            _ = try FeedSubscriptionRecord.deleteOne(db, key: id)
+        }
+    }
+
+    /// Creates an on-disk SQLite fixture migrated strictly up to `v10_feed_subscriptions` (pre-Spec 011
+    /// cloud-sync columns) and populated with legacy subscription rows for forward-migration testing.
+    public static func createPreV11FeedSubscriptionsFixture(
+        atPath path: String,
+        rows: [FeedSubscriptionRecord]
+    ) throws {
+        let url = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let pool = try DatabasePool(path: path)
+        try Self.migrator.migrate(pool, upTo: "v10_feed_subscriptions")
+        try pool.write { db in
+            for row in rows {
+                try db.execute(
+                    sql: """
+                    INSERT INTO local_feed_subscriptions
+                        (id, feedURL, title, siteDomain, status, lastErrorCode, consecutiveFailures, unreadInboxCount, sourceKind, authorID, feedID, authorAvatarURL)
+                    VALUES
+                        (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    arguments: [
+                        row.id,
+                        row.feedURL,
+                        row.title,
+                        row.siteDomain,
+                        row.status,
+                        row.lastErrorCode,
+                        row.consecutiveFailures,
+                        row.unreadInboxCount,
+                        row.sourceKind,
+                        row.authorID,
+                        row.feedID,
+                        row.authorAvatarURL
+                    ]
+                )
+            }
+        }
+    }
+
     /// Atomically deletes all rows across every local SQLite table inside a single write transaction.
     public func wipeAllTables() throws {
         try dbWriter.write { db in
@@ -1319,6 +1491,7 @@ public final class ReaderPodDatabase: Sendable {
                 "highlights",
                 "local_translations",
                 "local_article_reading_state",
+                "local_feed_subscriptions",
                 "local_sync_cursor",
                 "pending_import_queue"
             ]
