@@ -151,7 +151,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
                 || previousSnapshot.isSummaryExpanded != nextSnapshot.isSummaryExpanded
 
             if visualStyleChanged || annotationsChanged || findChanged || audioChanged || flashChanged || headerMetadataChanged {
-                reconfigureVisibleCells(forceHostedRefresh: visualStyleChanged || headerMetadataChanged)
+                reconfigureVisibleCells(forceHostedRefresh: visualStyleChanged)
             }
         }
 
