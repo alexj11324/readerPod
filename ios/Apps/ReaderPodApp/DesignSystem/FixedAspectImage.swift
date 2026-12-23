@@ -1106,15 +1106,70 @@ public final class RemoteImageCache: @unchecked Sendable {
     }
 }
 
-/// Zero-flicker SwiftUI remote image view backed by `RemoteImageCache`.
-/// Synchronously resolves memory-only (`NSCache`) hits in `init` and performs disk reads +
-/// ImageIO downsampling strictly off MainActor inside `.task(id:)`.
-public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
-    private struct LoadTaskID: Equatable {
-        let url: URL
-        let refererURL: URL?
-        let retryID: Int
+/// Pure, testable resolution & transition policy for `CachedRemoteImage` so synchronous memory hits,
+/// cell recycling across URLs, redundant updates, and restrained async reveals share one contract.
+public enum CachedRemoteImagePolicy {
+    public struct LoadKey: Equatable, Hashable, Sendable {
+        public let url: URL
+        public let refererURL: URL?
+        public let retryID: Int
+        public let maxPixelSize: Int
+
+        public init(url: URL, refererURL: URL?, retryID: Int, maxPixelSize: Int) {
+            self.url = url
+            self.refererURL = refererURL
+            self.retryID = retryID
+            self.maxPixelSize = maxPixelSize
+        }
     }
+
+    public struct FrameResolution {
+        public let image: UIImage?
+        public let isSynchronousMemoryHit: Bool
+    }
+
+    /// Resolves the Frame-0 image synchronously without resetting an already-loaded image for the same URL.
+    public static func resolveFrameImage(
+        url: URL,
+        retryID: Int,
+        maxPixelSize: Int,
+        loadedImage: UIImage?,
+        loadedURL: URL?,
+        memoryLookup: (URL, Int) -> UIImage?
+    ) -> FrameResolution {
+        if loadedURL == url, let loadedImage {
+            return FrameResolution(image: loadedImage, isSynchronousMemoryHit: false)
+        }
+        guard retryID == 0 else {
+            return FrameResolution(image: nil, isSynchronousMemoryHit: false)
+        }
+        if let cached = memoryLookup(url, maxPixelSize) {
+            return FrameResolution(image: cached, isSynchronousMemoryHit: true)
+        }
+        return FrameResolution(image: nil, isSynchronousMemoryHit: false)
+    }
+
+    /// Returns `true` when `.task(id:)` should keep the already-displayed image intact without resetting to `nil`.
+    public static func shouldPreserveLoadedImage(
+        for key: LoadKey,
+        loadedURL: URL?,
+        hasLoadedImage: Bool
+    ) -> Bool {
+        key.retryID == 0 && loadedURL == key.url && hasLoadedImage
+    }
+
+    /// Scopes failure presentation strictly to the active load key so recycled cells never flash a prior URL's error.
+    public static func isFailureVisible(failedKey: LoadKey?, currentKey: LoadKey) -> Bool {
+        failedKey == currentKey
+    }
+}
+
+/// Zero-flicker SwiftUI remote image view backed by `RemoteImageCache`.
+/// Synchronously resolves memory-only (`NSCache`) hits in `init` and `body`, scopes failure state to
+/// the active URL/retry key, and performs disk reads + ImageIO downsampling strictly off MainActor
+/// inside `.task(id:)` with a restrained, Reduce-Motion-respecting reveal over a theme-matched surface.
+public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
+    private typealias LoadTaskID = CachedRemoteImagePolicy.LoadKey
 
     private let url: URL
     private let refererURL: URL?
@@ -1122,15 +1177,21 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
     private let placeholderDelay: Duration?
     private let maxPixelSize: Int
     private let telemetrySurface: ReliabilityImageSurface?
+    private let revealSurfaceColor: Color?
+    private let revealCornerRadius: CGFloat
+    private let keepsPlaceholderDuringReveal: Bool
     private let onFailure: (() -> Void)?
     private let onOutcome: ((RemoteImageCache.ImageLoadOutcome) -> Void)?
     private let content: (Image) -> Content
     private let placeholder: () -> Placeholder
     private let failure: () -> Failure
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var loadedImage: UIImage?
     @State private var loadedURL: URL?
-    @State private var didFail: Bool = false
+    @State private var failedLoadKey: LoadTaskID?
+    @State private var revealedLoadKey: LoadTaskID?
+    @State private var completedRevealLoadKey: LoadTaskID?
     @State private var showDelayedPlaceholder: Bool
 
     public init(
@@ -1140,6 +1201,9 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
         placeholderDelay: Duration? = nil,
         maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize,
         telemetrySurface: ReliabilityImageSurface? = nil,
+        revealSurfaceColor: Color? = nil,
+        revealCornerRadius: CGFloat = 0,
+        keepsPlaceholderDuringReveal: Bool = false,
         onFailure: (() -> Void)? = nil,
         onOutcome: ((RemoteImageCache.ImageLoadOutcome) -> Void)? = nil,
         @ViewBuilder content: @escaping (Image) -> Content,
@@ -1152,6 +1216,9 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
         self.placeholderDelay = placeholderDelay
         self.maxPixelSize = maxPixelSize
         self.telemetrySurface = telemetrySurface
+        self.revealSurfaceColor = revealSurfaceColor
+        self.revealCornerRadius = revealCornerRadius
+        self.keepsPlaceholderDuringReveal = keepsPlaceholderDuringReveal
         self.onFailure = onFailure
         self.onOutcome = onOutcome
         self.content = content
@@ -1161,24 +1228,63 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
         let initial = retryID == 0
             ? RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
             : nil
+        let initialKey = LoadTaskID(url: url, refererURL: refererURL, retryID: retryID, maxPixelSize: maxPixelSize)
         self._loadedImage = State(initialValue: initial)
         self._loadedURL = State(initialValue: initial != nil ? url : nil)
+        self._failedLoadKey = State(initialValue: nil)
+        self._revealedLoadKey = State(initialValue: initial != nil ? initialKey : nil)
+        self._completedRevealLoadKey = State(initialValue: initial != nil ? initialKey : nil)
         self._showDelayedPlaceholder = State(initialValue: placeholderDelay == nil)
     }
 
-    private var resolvedImage: UIImage? {
-        if loadedURL == url, let loadedImage {
-            return loadedImage
-        }
-        guard retryID == 0 else { return nil }
-        return RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize)
+    private var currentTaskID: LoadTaskID {
+        LoadTaskID(url: url, refererURL: refererURL, retryID: retryID, maxPixelSize: maxPixelSize)
+    }
+
+    private var frameResolution: CachedRemoteImagePolicy.FrameResolution {
+        CachedRemoteImagePolicy.resolveFrameImage(
+            url: url,
+            retryID: retryID,
+            maxPixelSize: maxPixelSize,
+            loadedImage: loadedImage,
+            loadedURL: loadedURL,
+            memoryLookup: { targetURL, pixelSize in
+                RemoteImageCache.shared.memoryImage(for: targetURL, maxPixelSize: pixelSize)
+            }
+        )
+    }
+
+    private var isFailedForCurrentLoad: Bool {
+        CachedRemoteImagePolicy.isFailureVisible(failedKey: failedLoadKey, currentKey: currentTaskID)
     }
 
     public var body: some View {
+        let taskID = currentTaskID
+        let resolution = frameResolution
         Group {
-            if let uiImage = resolvedImage {
+            if let uiImage = resolution.image {
+                let isRevealed = resolution.isSynchronousMemoryHit
+                    || revealedLoadKey == taskID
+                    || (loadedURL == url && revealedLoadKey?.url == url && retryID == 0)
+                    || reduceMotion
+                let showsRevealBacking = !resolution.isSynchronousMemoryHit
+                    && !reduceMotion
+                    && completedRevealLoadKey != taskID
+                    && !(loadedURL == url && completedRevealLoadKey?.url == url && retryID == 0)
                 content(Image(uiImage: uiImage))
-            } else if didFail {
+                    .opacity(isRevealed ? 1 : 0)
+                    .background {
+                        if showsRevealBacking {
+                            if keepsPlaceholderDuringReveal {
+                                placeholder()
+                            } else if let revealSurfaceColor {
+                                RoundedRectangle(cornerRadius: revealCornerRadius, style: .continuous)
+                                    .fill(revealSurfaceColor)
+                            }
+                        }
+                    }
+                    .animation((resolution.isSynchronousMemoryHit || reduceMotion) ? nil : .easeOut(duration: 0.16), value: isRevealed)
+            } else if isFailedForCurrentLoad {
                 failure()
             } else if showDelayedPlaceholder {
                 placeholder()
@@ -1186,32 +1292,44 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                 Color.clear
             }
         }
-        .task(id: LoadTaskID(url: url, refererURL: refererURL, retryID: retryID)) {
+        .task(id: taskID) {
             let isManualRetry = retryID > 0
-            // Do not re-emit telemetry on unchanged memory-cache hits during scroll/re-appearance.
-            if !isManualRetry && loadedURL == url && loadedImage != nil {
-                didFail = false
+            // Do not reset or re-emit telemetry on unchanged memory-cache hits during scroll/re-appearance.
+            if CachedRemoteImagePolicy.shouldPreserveLoadedImage(
+                for: taskID,
+                loadedURL: loadedURL,
+                hasLoadedImage: loadedImage != nil
+            ) {
+                failedLoadKey = nil
+                revealedLoadKey = taskID
+                completedRevealLoadKey = taskID
                 return
             }
             if !isManualRetry,
                let cached = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: maxPixelSize) {
                 loadedImage = cached
                 loadedURL = url
-                didFail = false
+                failedLoadKey = nil
+                revealedLoadKey = taskID
+                completedRevealLoadKey = taskID
                 return
             }
 
             let timer = ReliabilityOperationTimer()
-            loadedImage = nil
-            loadedURL = nil
-            didFail = false
+            if isManualRetry || loadedURL != url {
+                loadedImage = nil
+                loadedURL = nil
+            }
+            failedLoadKey = nil
+            revealedLoadKey = nil
+            completedRevealLoadKey = nil
             showDelayedPlaceholder = (placeholderDelay == nil)
 
             var delayTask: Task<Void, Never>?
             if let delay = placeholderDelay {
                 delayTask = Task { @MainActor in
                     try? await Task.sleep(for: delay)
-                    if !Task.isCancelled, resolvedImage == nil, !didFail {
+                    if !Task.isCancelled, frameResolution.image == nil, !isFailedForCurrentLoad {
                         showDelayedPlaceholder = true
                     }
                 }
@@ -1236,7 +1354,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                 )
                 loadedImage = fetched
                 loadedURL = url
-                didFail = false
+                failedLoadKey = nil
                 if let surface = telemetrySurface {
                     LiveServicesManager.reliabilityTelemetry.recordArticleImageLoad(
                         operationID: timer.operationID,
@@ -1251,8 +1369,19 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                         isRetry: isManualRetry
                     )
                 }
+                if reduceMotion {
+                    revealedLoadKey = taskID
+                    completedRevealLoadKey = taskID
+                } else {
+                    await Task.yield()
+                    guard !Task.isCancelled else { return }
+                    revealedLoadKey = taskID
+                    try? await Task.sleep(for: .milliseconds(180))
+                    guard !Task.isCancelled, revealedLoadKey == taskID else { return }
+                    completedRevealLoadKey = taskID
+                }
             } else {
-                didFail = true
+                failedLoadKey = taskID
                 onFailure?()
                 if let surface = telemetrySurface {
                     let errorCat = outcome.errorCategory ?? .unknown
@@ -1399,6 +1528,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
                         refererURL: refererURL,
                         maxPixelSize: targetMaxPixelSize,
                         telemetrySurface: telemetrySurface,
+                        keepsPlaceholderDuringReveal: true,
                         onFailure: onFailure,
                         content: { image in
                             image
