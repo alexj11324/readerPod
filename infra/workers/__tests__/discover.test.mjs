@@ -40,8 +40,9 @@ import {
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
   stableArticleId,
+  upgradeFirstPartyHttpLink,
 } from "../discover.ts";
-import { buildCompleteDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
+import { buildCompleteDiscoverSourceAccessRegistry, buildDiscoverSourceAccessRegistry } from "../discover-source-registry.ts";
 import {
   extractXPostOrArticleViaFxTwitter,
   handleWebExtract,
@@ -50,7 +51,10 @@ import {
   resolveFirecrawlLocalScrapeUrl,
 } from "../extract.ts";
 import { callJevSystemOne, readJevBudgetLedger } from "../jev.ts";
-import { handleDiscoverUserSignalQueue } from "../discover-catalog-sync.ts";
+import { handleDiscoverUserSignalQueue, resolveDiscoverSourceCategory } from "../discover-catalog-sync.ts";
+import { buildDiscoverRecommendations, ordinaryRecommendationPublishers } from "../discover-exposure.ts";
+import { publicArticleUrl } from "../public-reading.ts";
+import { PUBLISHER_FEED_AUDIT } from "../publisher-feeds.ts";
 
 // Keep synthetic owner admission separate from the selection response under test.
 const setContainerFetchForTests = backend => setRawContainerFetchForTests(backend===null ? null :
@@ -289,9 +293,26 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.equal(bySlug.get(slug)?.status, "active_validated_free_public");
       assert.equal(bySlug.get(slug)?.last_verified_at, "2026-12-10");
     }
-    for (const slug of ["fortune", "index-reuters", "index-ap"]) {
+    for (const slug of ["ft-technology", "wsj-technology", "washington-post-business"]) {
       assert.equal(bySlug.get(slug)?.status, "active_legacy_unrevalidated");
     }
+    const [syntheticAudit] = buildDiscoverSourceAccessRegistry([
+      {
+        slug: "synthetic-unvalidated-publisher",
+        name: "Synthetic Unvalidated Publisher",
+        domain: "unvalidated.example.org",
+        feedUrl: "https://unvalidated.example.org/rss.xml",
+        topics: ["news"],
+        kind: "publisher",
+        isActive: true,
+        adapter: "rss",
+        sourceCategory: "traditional_media",
+        qualityWeight: 0.88,
+        typicalReadMinutes: 5,
+        validationProvenance: PUBLISHER_FEED_AUDIT,
+      },
+    ]);
+    assert.equal(syntheticAudit?.status, "active_legacy_unrevalidated");
     for (const slug of [
       "bbc-news-top",
       "medium-topic-technology",
@@ -5758,5 +5779,580 @@ describe("Discover Feed Hot-Path R2 Cache & Conditional ETag Guard", () => {
     const l3 = await readJevBudgetLedger(env, now);
     assert.equal(l3.calls, 2, "recordJevUsageBatch must invalidate conditional ETag cache");
     resetDiscoverCacheForTests();
+  });
+});
+
+describe("Discover Jev backlog drain, sourceCategory accuracy, neutral weights & mediaBonus rebalance", () => {
+  const makeJevBinding = (assessedLog) => ({
+    async run(_model, inputs) {
+      const articles = inputs?.state?.articles || {};
+      const answers = {};
+      for (const [key, art] of Object.entries(articles)) {
+        assessedLog.push({ title: art.title, domain: art.source_domain, name: art.source_name });
+        answers[`${key}_content_format`] = {
+          type: "choice",
+          choice: "standalone_essay_or_report",
+          confidence: 0.95,
+          probabilities: { standalone_essay_or_report: 0.95 },
+        };
+        answers[`${key}_is_standalone_reading`] = { type: "noul", noul: 0.92 };
+        answers[`${key}_is_promotional_dominant`] = { type: "noul", noul: 0.03 };
+        answers[`${key}_is_seo_filler_or_repetitive`] = { type: "noul", noul: 0.04 };
+        answers[`${key}_has_substantive_information`] = { type: "noul", noul: 0.9 };
+        answers[`${key}_fits_canonical_topic`] = { type: "noul", noul: 0.91 };
+        answers[`${key}_primary_topic`] = {
+          type: "choice",
+          choice: "news",
+          confidence: 0.88,
+          probabilities: { news: 0.88, world: 0.2 },
+        };
+        answers[`${key}_timeliness_type`] = {
+          type: "choice",
+          choice: "timely_discussion",
+          confidence: 0.86,
+          probabilities: { timely_discussion: 0.86, evergreen_deep: 0.1 },
+        };
+        answers[`${key}_substantive_depth_score`] = {
+          type: "score",
+          score: 2.5,
+          confidence: 0.88,
+          legend: { "0": "non-standalone", "1": "brief", "2": "solid", "3": "deep" },
+          probabilities: { "0": 0.02, "1": 0.08, "2": 0.35, "3": 0.55 },
+        };
+      }
+      return { model: "jev-1.14.0", answers, usage: { input_tokens: 1500, output_tokens: 0 } };
+    },
+  });
+
+  it("pre-filters rss-only, non-articles, paywall-held, blocklisted, and non-publicArticleUrl rows before Jev and feed_review_pending", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    const nowIso = new Date().toISOString();
+    const day = nowIso.slice(0, 10);
+    const sources = [
+      {
+        slug: "clean-newsroom",
+        name: "Clean Newsroom",
+        domain: "cleannews.example.org",
+        feedUrl: "https://cleannews.example.org/rss.xml",
+        topics: ["news"],
+        kind: "publisher",
+        sourceCategory: "traditional_media",
+        qualityWeight: 0.88,
+        typicalReadMinutes: 5,
+        adapter: "rss",
+        isActive: true,
+        dailyCandidateBudget: 10,
+      },
+      {
+        slug: "rss-only-sub",
+        name: "Substack Writer",
+        domain: "writer.substack.com",
+        feedUrl: "https://writer.substack.com/feed",
+        topics: ["tech"],
+        kind: "newsletter",
+        sourceCategory: "substack",
+        qualityWeight: 0.86,
+        typicalReadMinutes: 8,
+        adapter: "rss",
+        isActive: true,
+        dailyCandidateBudget: 10,
+      },
+      {
+        slug: "apple-podcasts-top-episodes",
+        name: "Apple Podcasts Top Episodes",
+        domain: "podcasts.apple.com",
+        feedUrl: "https://rss.marketingtools.apple.com/api/v2/us/podcasts/top/25/podcast-episodes.json",
+        topics: ["culture"],
+        kind: "podcast",
+        sourceCategory: "podcast_episodes",
+        qualityWeight: 0.9,
+        typicalReadMinutes: 30,
+        adapter: "apple_podcasts_episodes",
+        isActive: true,
+      },
+      {
+        slug: "xworkmind-overseas",
+        name: "XWorkMind Overseas Bookmarks",
+        domain: "xworkmind.com",
+        feedUrl: "https://xworkmind.com/en/rankings/articles?sort=bookmarks&zone=overseas",
+        topics: ["ai"],
+        kind: "curator",
+        sourceCategory: "x_articles",
+        qualityWeight: 0.88,
+        typicalReadMinutes: 8,
+        adapter: "xworkmind_ranking",
+        isActive: true,
+        dailyCandidateBudget: 10,
+      },
+    ];
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === "https://cleannews.example.org/rss.xml") {
+        return new Response(
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>Clean Newsroom</title>
+            <item><title>Valid publishable newsroom report</title><link>https://cleannews.example.org/story/valid-report</link><description>Detailed field reporting on clean energy.</description><pubDate>${new Date().toUTCString()}</pubDate></item>
+            <item><title>Invalid query article</title><link>https://cleannews.example.org/story/query-report?custom_param=1</link><description>Query param fails publicArticleUrl.</description><pubDate>${new Date().toUTCString()}</pubDate></item>
+            <item><title>Owner paywall held link</title><link>https://www.wsj.com/articles/paywalled-story</link><description>Held by owner paywall list.</description><pubDate>${new Date().toUTCString()}</pubDate></item>
+            <item><title>Blocklisted link</title><link>https://blocked.example.org/story/denied</link><description>Denied by blocklist.</description><pubDate>${new Date().toUTCString()}</pubDate></item>
+          </channel></rss>`,
+          { status: 200, headers: { "content-type": "application/rss+xml" } },
+        );
+      }
+      if (target === "https://writer.substack.com/feed") {
+        return new Response(
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>Substack Writer</title><generator>Substack</generator>
+            <item><title>Substack RSS only essay</title><link>https://writer.substack.com/p/rss-only-essay</link><description>Metadata only essay.</description><pubDate>${new Date().toUTCString()}</pubDate></item>
+          </channel></rss>`,
+          { status: 200, headers: { "content-type": "application/rss+xml" } },
+        );
+      }
+      if (target.includes("marketingtools.apple.com")) {
+        return Response.json({
+          feed: {
+            results: [
+              {
+                id: "ep-1",
+                kind: "podcast-episodes",
+                name: "Deep Podcast Episode One",
+                artistName: "Host One",
+                url: "https://podcasts.apple.com/us/podcast/show/id12345?i=10001",
+                releaseDate: day,
+              },
+            ],
+          },
+        });
+      }
+      if (target.includes("xworkmind.com")) {
+        return new Response(
+          `<html><body>${" ".repeat(220)}<a title="Deep X Thread Essay" href="/en/rankings/articles/author/1234567890123456"></a>https://x.com/author/status/1234567890123456 Bookmarks 1,200</body></html>`,
+          { status: 200, headers: { "content-type": "text/html" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const assessedLog = [];
+    try {
+      // 1. With AI disabled in durable capture, feed_review_pending counts ONLY the 1 valid publishable article.
+      const pendingSnap = await refreshDiscoverCatalog(
+        {
+          CONTENT_BUCKET: bucket,
+          EXTRACTION_DOMAIN_BLOCKLIST: "blocked.example.org",
+        },
+        undefined,
+        sources,
+        { dailyRunDate: day, enrichCovers: false },
+      );
+      assert.equal(pendingSnap.feed_review_pending, 1, "feed_review_pending must exclude rss-only, non-articles, paywall-held, blocklisted, and non-publicArticleUrl rows");
+      assert.ok(
+        pendingSnap.items.some((i) => i.source_slug === "rss-only-sub"),
+        "RSS metadata capture for rss-only sources must remain intact",
+      );
+
+      // 2. With AI enabled, Jev assesses ONLY the 1 publishable article (0 wasted Jev slots).
+      const freshBucket = makeMemoryR2Bucket();
+      const assessedSnap = await refreshDiscoverCatalog(
+        {
+          CONTENT_BUCKET: freshBucket,
+          AI: makeJevBinding(assessedLog),
+          EXTRACTION_DOMAIN_BLOCKLIST: "blocked.example.org",
+        },
+        undefined,
+        sources,
+        { dailyRunDate: day, enrichCovers: false },
+      );
+      assert.deepEqual(
+        assessedLog.map((x) => x.title),
+        ["Valid publishable newsroom report"],
+        "Jev must skip rss-only, x_article, podcast_episode, paywall-held, blocklisted, and non-publicArticleUrl rows",
+      );
+      assert.equal(assessedSnap.jev_enriched_count, 1);
+      assert.equal(assessedSnap.feed_review_pending, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("upgrades first-party http:// RSS links to https:// at intake while keeping publicArticleUrl strictly HTTPS-only", () => {
+    const pgSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "paul-graham");
+    const dnSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "democracy-now");
+    const bbcSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "bbc-news-top");
+    const mediagazerSource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "mediagazer");
+    assert.ok(pgSource && dnSource && bbcSource && mediagazerSource);
+
+    // Direct HTTPS feed first-party links upgrade cleanly to https://
+    assert.equal(
+      upgradeFirstPartyHttpLink("http://www.paulgraham.com/superlinear.html", pgSource),
+      "https://www.paulgraham.com/superlinear.html",
+    );
+    assert.equal(
+      upgradeFirstPartyHttpLink("http://www.democracynow.org/2026/12/23/headlines", dnSource),
+      "https://www.democracynow.org/2026/12/23/headlines",
+    );
+    assert.equal(
+      upgradeFirstPartyHttpLink("http://www.bbc.co.uk/news/articles/c12345", bbcSource),
+      "https://www.bbc.co.uk/news/articles/c12345",
+    );
+    // Known first-party HTTPS publishers via link aggregators also upgrade cleanly
+    assert.equal(
+      upgradeFirstPartyHttpLink("http://www.cnn.com/2026/12/23/world/example/index.html", mediagazerSource),
+      "https://www.cnn.com/2026/12/23/world/example/index.html",
+    );
+    // Unknown third-party http:// host stays un-upgraded and fails publicArticleUrl()
+    const unknownHttp = upgradeFirstPartyHttpLink("http://unknown-cleartext.example/post/1", mediagazerSource);
+    assert.equal(unknownHttp, "http://unknown-cleartext.example/post/1");
+    assert.equal(publicArticleUrl(unknownHttp), false, "publicArticleUrl must remain strictly HTTPS-only");
+
+    // End-to-end parseRssOrAtomFeed verification on Paul Graham RSS with http:// links
+    const pgRss = `<?xml version="1.0"?><rss version="2.0"><channel><title>Paul Graham</title>
+      <item><title>Superlinear Returns</title><link>http://www.paulgraham.com/superlinear.html</link><description>An essay on compounding performance.</description><pubDate>Mon, 21 Dec 2026 10:00:00 GMT</pubDate></item>
+    </channel></rss>`;
+    const parsed = parseRssOrAtomFeed(pgRss, pgSource, "2026-12-23T12:00:00Z");
+    assert.equal(parsed.length, 1);
+    assert.equal(parsed[0].canonical_url, "https://www.paulgraham.com/superlinear.html");
+    assert.equal(publicArticleUrl(parsed[0].canonical_url), true);
+  });
+
+  it("prioritizes >= 75% fresh publishable items, preserves backfill priority tiers, blocks aggregator spoofing, removes coverDiff hard-sort, and excludes rss-only from article budgets", async () => {
+    resetDiscoverCacheForTests();
+    const nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const day1 = "2026-12-22";
+    const day2 = "2026-12-23";
+    const realNow = Date.now;
+    Date.now = () => nowMs;
+
+    // 1. allocateDiscoverSourceCandidateBudgets excludes rss-only when excludeRssOnly is true.
+    const mixedSources = [
+      ...Array.from({ length: 10 }, (_, i) => ({
+        slug: `rss-sub-${i}`,
+        name: `Sub ${i}`,
+        domain: `sub-${i}.substack.com`,
+        feedUrl: `https://sub-${i}.substack.com/feed`,
+        topics: ["tech"],
+        kind: "newsletter",
+        sourceCategory: "substack",
+        qualityWeight: 0.88,
+        typicalReadMinutes: 8,
+        dailyCandidateBudget: 35,
+      })),
+      ...Array.from({ length: 30 }, (_, i) => ({
+        slug: `news-${i}`,
+        name: `News ${i}`,
+        domain: `news-${i}.example.org`,
+        feedUrl: `https://news-${i}.example.org/rss`,
+        topics: ["news"],
+        kind: "publisher",
+        sourceCategory: "traditional_media",
+        qualityWeight: 0.88,
+        typicalReadMinutes: 5,
+        dailyCandidateBudget: 35,
+      })),
+    ];
+    const withoutRssOnly = allocateDiscoverSourceCandidateBudgets(mixedSources, 700, 0, { excludeRssOnly: true });
+    for (let i = 0; i < 10; i += 1) {
+      assert.equal(withoutRssOnly.get(`rss-sub-${i}`), 0, "rss-only source must receive 0 article budget when excludeRssOnly=true");
+    }
+    const articleBudgetSum = Array.from({ length: 30 }, (_, i) => withoutRssOnly.get(`news-${i}`)).reduce((a, b) => a + b, 0);
+    assert.equal(articleBudgetSum, 700, "100% of 700 article slots must go to non-rss-only sources");
+
+    // 2. Live durable refresh test: Day 1 builds backlog (600 old 2020 archive + 200 unreviewed aggregator),
+    //    Day 2 brings 600 fresh (<=7d) coverless major-media articles alongside that backlog.
+    const majorSource = {
+      slug: "major-coverless",
+      name: "Major Coverless News",
+      domain: "major-news.example.org",
+      feedUrl: "https://major-news.example.org/rss.xml",
+      topics: ["world"],
+      kind: "publisher",
+      sourceCategory: "traditional_media",
+      qualityWeight: 0.88,
+      typicalReadMinutes: 5,
+      adapter: "rss",
+      isActive: true,
+      dailyCandidateBudget: 35,
+    };
+    const archiveSource = {
+      slug: "old-archive",
+      name: "Old Archive Journal",
+      domain: "old-archive.example.org",
+      feedUrl: "https://old-archive.example.org/rss.xml",
+      topics: ["history"],
+      kind: "publisher",
+      sourceCategory: "traditional_media",
+      qualityWeight: 0.9,
+      typicalReadMinutes: 14,
+      adapter: "rss",
+      isActive: true,
+      dailyCandidateBudget: 35,
+    };
+    const aggregatorSource = {
+      slug: "agg-kagi-like",
+      name: "Small Web Aggregator",
+      domain: "agg.example.org",
+      feedUrl: "https://agg.example.org/rss.xml",
+      topics: ["tech"],
+      kind: "curator",
+      sourceCategory: "independent_blog",
+      qualityWeight: 0.9,
+      typicalReadMinutes: 6,
+      adapter: "rss",
+      isActive: true,
+      isLinkAggregator: true,
+      dailyCandidateBudget: 35,
+    };
+
+    const makeFeed = (title, itemsXml) =>
+      `<?xml version="1.0"?><rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/"><channel><title>${title}</title>${itemsXml}</channel></rss>`;
+
+    let isDay2 = false;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target === archiveSource.feedUrl) {
+        const itemsXml = Array.from({ length: 600 }, (_, i) =>
+          `<item><title>Archive Essay 2020 Number ${i}</title><link>https://old-archive.example.org/essays/2020-${i}</link><description>Historical essay ${i} from 2020.</description><pubDate>${new Date(Date.parse("2020-06-01T12:00:00Z") + i * 60_000).toUTCString()}</pubDate><media:content url="https://old-archive.example.org/img/a-${i}_1200x675.jpg" width="1200" height="675" /></item>`,
+        ).join("");
+        return new Response(makeFeed("Old Archive", itemsXml), { status: 200, headers: { etag: '"arch-v1"' } });
+      }
+      if (target === aggregatorSource.feedUrl) {
+        // Illustrated unreviewed third-party blogs trying to spoof firstPartyArticle via overwritten source_domain
+        const itemsXml = Array.from({ length: 120 }, (_, i) =>
+          `<item><title>Unreviewed Illustrated Aggregator Post ${i}</title><link>https://obscure-indie-${i}.example.net/posts/${i}</link><description>Unreviewed link ${i}.</description><pubDate>${new Date(nowMs - (i + 1) * 60_000).toUTCString()}</pubDate><media:content url="https://obscure-indie-${i}.example.net/cover_1200x675.jpg" width="1200" height="675" /></item>`,
+        ).join("");
+        return new Response(makeFeed("Small Web Aggregator", itemsXml), { status: 200, headers: { etag: '"agg-v1"' } });
+      }
+      if (target === majorSource.feedUrl) {
+        if (!isDay2) {
+          return new Response(makeFeed("Major Coverless News", ""), { status: 200, headers: { etag: '"maj-v1"' } });
+        }
+        // 600 fresh (<= 7d) coverless major-media articles arriving on Day 2
+        const itemsXml = Array.from({ length: 600 }, (_, i) =>
+          `<item><title>Fresh Coverless Breaking Report ${i}</title><link>https://major-news.example.org/world/fresh-${i}</link><description>Fresh reporting ${i} without RSS thumbnail.</description><pubDate>${new Date(nowMs - (i + 1) * 60_000).toUTCString()}</pubDate></item>`,
+        ).join("");
+        return new Response(makeFeed("Major Coverless News", itemsXml), { status: 200, headers: { etag: '"maj-v2"' } });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const bucket = makeMemoryR2Bucket();
+      // Day 1 with AI disabled stages all 600 archive + 120 unreviewed aggregator items as unassessed backlog.
+      const snap1 = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket },
+        undefined,
+        [majorSource, archiveSource, aggregatorSource],
+        { dailyRunDate: day1, enrichCovers: false },
+      );
+      assert.equal(snap1.feed_review_pending, 720);
+
+      // Day 2 brings 600 fresh coverless major-media articles + AI enabled (700-slot cap).
+      isDay2 = true;
+      const assessedDay2 = [];
+      const snap2 = await refreshDiscoverCatalog(
+        { CONTENT_BUCKET: bucket, AI: makeJevBinding(assessedDay2) },
+        undefined,
+        [majorSource, archiveSource, aggregatorSource],
+        { dailyRunDate: day2, enrichCovers: false },
+      );
+      assert.equal(snap2.jev_enriched_count, 700);
+      const freshMajorAssessed = assessedDay2.filter((x) => x.title.startsWith("Fresh Coverless Breaking Report")).length;
+      const archiveAssessed = assessedDay2.filter((x) => x.title.startsWith("Archive Essay 2020")).length;
+      const unreviewedAggAssessed = assessedDay2.filter((x) => x.title.startsWith("Unreviewed Illustrated Aggregator")).length;
+      assert.ok(
+        freshMajorAssessed >= 525,
+        `Fresh (<=7d) coverless major media must receive >= 75% (>=525/700) of Jev slots, got ${freshMajorAssessed}`,
+      );
+      assert.ok(
+        archiveAssessed >= 100,
+        `Publishable Tier-2 archive backfill must still drain forward inside the 25% backfill lane, got ${archiveAssessed}`,
+      );
+      assert.equal(
+        unreviewedAggAssessed,
+        0,
+        `Unreviewed illustrated aggregator links must not spoof firstPartyArticle or jump ahead of publishable Tier-2 backfill, got ${unreviewedAggAssessed}`,
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+      Date.now = realNow;
+    }
+  });
+
+  it("classifies 10 flagship publishers as traditional_media, 10 niche FeedsBar blogs as independent_blog, flattens FeedsBar qualityWeight <= 0.90, and propagates through sync & merge", () => {
+    const bySlug = new Map(CURATED_DISCOVER_SOURCES.map((s) => [s.slug, s]));
+    const byDomain = new Map(CURATED_DISCOVER_SOURCES.map((s) => [s.domain, s]));
+
+    const flagships = [
+      "mit-tech-review",
+      "guardian-long-read",
+      "aeon",
+      "psyche",
+      "quanta-magazine",
+      "works-in-progress",
+      "noema",
+      "asimov-press",
+      "nautilus",
+      "asterisk",
+    ];
+    for (const slug of flagships) {
+      const src = bySlug.get(slug);
+      assert.ok(src, `Missing flagship source ${slug}`);
+      assert.equal(src.sourceCategory, "traditional_media", `${slug} must explicitly be traditional_media`);
+      if (slug !== "asimov-press") {
+        assert.equal(resolveDiscoverSourceCategory(src), "traditional_media", `${slug} catalog sync must emit traditional_media`);
+      }
+    }
+
+    const nicheIndependentDomains = [
+      "smittenkitchen.com",
+      "101cookbooks.com",
+      "twocoatsofpaint.com",
+      "angrymetalguy.com",
+      "aquariumdrunkard.com",
+      "thisiscolossal.com",
+      "centauri-dreams.org",
+      "latent.space",
+      "pudding.cool",
+      "volts.wtf",
+    ];
+    for (const domain of nicheIndependentDomains) {
+      const src = byDomain.get(domain);
+      assert.ok(src, `Missing niche FeedsBar source for ${domain}`);
+      assert.equal(src.sourceCategory, "independent_blog", `${domain} must be reclassified to independent_blog`);
+    }
+
+    // Every bulk-imported FeedsBar Signal 500 entry must have flattened neutral qualityWeight <= 0.90.
+    const feedsBar = CURATED_DISCOVER_SOURCES.filter(
+      (s) => s.validationProvenance === "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+    );
+    assert.ok(feedsBar.length >= 60);
+    for (const src of feedsBar) {
+      assert.ok(
+        src.qualityWeight <= 0.9,
+        `FeedsBar Signal 500 source ${src.slug} qualityWeight ${src.qualityWeight} must be <= 0.90`,
+      );
+    }
+
+    // mergeDiscoverSourceDirectories preserves explicit curated traditional_media over stale PG independent_blog,
+    // preserves explicit curated independent_blog over stale PG traditional_media, and keeps substack tightening.
+    const aeon = bySlug.get("aeon");
+    const smitten = byDomain.get("smittenkitchen.com");
+    const merged = mergeDiscoverSourceDirectories([aeon, smitten], [
+      {
+        slug: "aeon",
+        name: "Aeon",
+        domain: "aeon.co",
+        feed_url: aeon.feedUrl,
+        adapter: "rss",
+        source_category: "independent_blog",
+        is_active: true,
+        is_withdrawn: false,
+      },
+      {
+        slug: "smitten-kitchen",
+        name: "Smitten Kitchen",
+        domain: "smittenkitchen.com",
+        feed_url: smitten.feedUrl,
+        adapter: "rss",
+        source_category: "traditional_media",
+        is_active: true,
+        is_withdrawn: false,
+      },
+    ]);
+    assert.equal(merged.find((s) => s.slug === "aeon")?.sourceCategory, "traditional_media");
+    assert.equal(merged.find((s) => s.slug === "smitten-kitchen")?.sourceCategory, "independent_blog");
+
+    // ordinaryRecommendationPublishers admits the 10 flagships (5% cap) and excludes the 10 niche blogs (2/day cap).
+    const ordinary = ordinaryRecommendationPublishers(CURATED_DISCOVER_SOURCES);
+    for (const host of ["technologyreview.com", "theguardian.com", "aeon.co", "psyche.co", "quantamagazine.org", "worksinprogress.co", "noemamag.com", "nautil.us", "asteriskmag.com"]) {
+      assert.equal(ordinary.has(host), true, `${host} must be in ordinaryRecommendationPublishers`);
+    }
+    for (const host of nicheIndependentDomains) {
+      assert.equal(ordinary.has(host), false, `${host} must be excluded from ordinaryRecommendationPublishers (2/day cap)`);
+    }
+
+    // Verify ADR-0299 2/day independent cap applies to reclassified niche FeedsBar blogs while flagship gets 5% ordinary cap.
+    const day = "2026-12-23";
+    const slate = [
+      ...Array.from({ length: 5 }, (_, i) => ({ canonical_url: `https://worksinprogress.co/issue/essay-${i}` })),
+      ...Array.from({ length: 5 }, (_, i) => ({ canonical_url: `https://smittenkitchen.com/2026/12/recipe-${i}` })),
+      ...Array.from({ length: 100 }, (_, i) => ({ canonical_url: `https://ordinary-${i}.example.org/article/story` })),
+    ];
+    const recs = buildDiscoverRecommendations(slate, day, ordinary);
+    const wipCount = recs.keys.filter((k) => k.includes("worksinprogress.co")).length;
+    const smittenCount = recs.keys.filter((k) => k.includes("smittenkitchen.com")).length;
+    assert.equal(wipCount, 5, "flagship traditional_media publisher worksinprogress.co must get 5% ordinary cap (not 2/day)");
+    assert.equal(smittenCount, 2, "reclassified independent_blog smittenkitchen.com must be capped to 2/day");
+  });
+
+  it("rebalances mediaBonus to 0.025 so missing covers no longer outweigh +0.15 Jev quality while keeping a gentle cover tiebreaker", () => {
+    const nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const pubIso = new Date(nowMs - 2 * 3_600_000).toISOString();
+    const base = {
+      summary: "Substantive reporting.",
+      author_name: "Reporter",
+      author_slug: "reporter",
+      detected_language: "en",
+      topics: ["world"],
+      reading_time_minutes: 6,
+      word_count: 1350,
+      published_at: pubIso,
+      discovered_at: pubIso,
+      quality_weight: 0.88,
+      jev_assessed: true,
+      jev_assessed_at: pubIso,
+      jev_intel_version: "article_intel_v3",
+      jev_content_format: "standalone_essay_or_report",
+      jev_standalone_prob: 0.94,
+      jev_triage_action: "pass",
+      jev_timeliness_type: "timely_discussion",
+    };
+    const coverlessHighQuality = {
+      ...base,
+      id: "coverless-high",
+      canonical_url: "https://aljazeera.com/news/2026/12/23/high-quality",
+      title: "High Quality Coverless Dispatch",
+      source_slug: "al-jazeera",
+      source_name: "Al Jazeera",
+      source_domain: "aljazeera.com",
+      cover_image_url: null,
+      jev_composite_score: 0.85,
+    };
+    const illustratedLowerQuality = {
+      ...base,
+      id: "illustrated-low",
+      canonical_url: "https://illustrated.example.org/2026/12/23/lower-quality",
+      title: "Lower Quality Illustrated Post",
+      source_slug: "illustrated",
+      source_name: "Illustrated Blog",
+      source_domain: "illustrated.example.org",
+      cover_image_url: "https://illustrated.example.org/img/hero_1200x675.jpg",
+      cover_image_width: 1200,
+      cover_image_height: 675,
+      cover_image_probed: true,
+      jev_composite_score: 0.7,
+    };
+    const illustratedSameQuality = {
+      ...illustratedLowerQuality,
+      id: "illustrated-same",
+      canonical_url: "https://illustrated-same.example.org/2026/12/23/same-quality",
+      source_slug: "illustrated-same",
+      source_domain: "illustrated-same.example.org",
+      jev_composite_score: 0.85,
+    };
+    const ranked = buildSectionItems("top_picks", [illustratedLowerQuality, coverlessHighQuality, illustratedSameQuality], {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+    assert.deepEqual(
+      ranked.map((r) => r.item.id),
+      ["illustrated-same", "coverless-high", "illustrated-low"],
+      "coverless +0.15 Jev quality must outrank illustrated lower-quality item, while equal quality keeps soft +0.025 cover tiebreaker",
+    );
+    const bonusDelta = Number((ranked[0].score - ranked[1].score).toFixed(4));
+    assert.ok(bonusDelta >= 0.024 && bonusDelta <= 0.026, `Expected mediaBonus ~0.025, got ${bonusDelta}`);
   });
 });

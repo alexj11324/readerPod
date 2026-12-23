@@ -1037,4 +1037,242 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
       ["https://ok.example.org/d"],
     );
   });
+
+  it("sources per-section top slices for deep_reads, five_min_reads, and rising inside the 96-item Home projection & 200-URL proof budget while upholding ADR-0299 ceilings", async () => {
+    resetDiscoverCacheForTests();
+    const nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const realNow = Date.now;
+    Date.now = () => nowMs;
+    try {
+      const nowIso = new Date(nowMs).toISOString();
+      const day = nowIso.slice(0, 10);
+      const staleNonRisingIso = new Date(nowMs - 10 * 86400_000).toISOString();
+      const freshIso = new Date(nowMs - 4 * 3_600_000).toISOString();
+
+      // Build 180 items across 60 distinct publishers:
+      // - Top 100 global top_picks are medium-length (8 min), 10-day-old evergreen_deep essays
+      //   so NONE of them qualify for deep_reads (>=10m), five_min_reads (1..5m), or rising (<7d).
+      // - Ranks #101..#180 hold dedicated deep_reads (15m), five_min_reads (4m), and rising (fresh <7d, 8m)
+      //   articles from major media publishers that previously starved out of the single top96 cohort!
+      const items = [];
+      for (let i = 0; i < 100; i += 1) {
+        const pub = `global-top-${i % 40}.example.org`;
+        items.push({
+          id: `top-med-${i}`,
+          canonical_url: `https://${pub}/essays/medium-${i}`,
+          title: `Medium Top Essay ${i}`,
+          summary: `Substantive medium essay ${i}.`,
+          author_name: `Writer ${i}`,
+          author_slug: `writer-${i}`,
+          source_slug: `global-top-${i % 40}`,
+          source_name: `Global Top ${i % 40}`,
+          source_domain: pub,
+          cover_image_url: `https://cdn.example.org/med-${i}.jpg`,
+          cover_image_width: 1200,
+          cover_image_height: 675,
+          cover_image_probed: true,
+          detected_language: "en",
+          topics: ["science", "culture"],
+          reading_time_minutes: 8,
+          word_count: 1800,
+          published_at: staleNonRisingIso,
+          discovered_at: nowIso,
+          quality_weight: 0.96,
+          content_kind: "article",
+          rights_state: "public_full",
+          daily_feed_key: `feed-top-${i % 40}`,
+          jev_assessed: true,
+          jev_assessed_at: nowIso,
+          jev_intel_version: "article_intel_v3",
+          jev_content_format: "standalone_essay_or_report",
+          jev_standalone_prob: 0.96,
+          jev_composite_score: Number((0.95 - i * 0.0005).toFixed(4)),
+          jev_triage_action: "pass",
+          jev_timeliness_type: "evergreen_deep",
+          approval_proof_cutoff_at: nowIso,
+        });
+      }
+      for (let i = 0; i < 25; i += 1) {
+        const pub = `deep-media-${i}.example.org`;
+        items.push({
+          id: `deep-slice-${i}`,
+          canonical_url: `https://${pub}/features/longform-${i}`,
+          title: `Major Deep Investigation ${i}`,
+          summary: `Long-form investigation ${i}.`,
+          author_name: `Investigator ${i}`,
+          author_slug: `investigator-${i}`,
+          source_slug: `deep-media-${i}`,
+          source_name: `Deep Media ${i}`,
+          source_domain: pub,
+          cover_image_url: null,
+          detected_language: "en",
+          topics: ["world", "science"],
+          reading_time_minutes: 15,
+          word_count: 3400,
+          published_at: staleNonRisingIso,
+          discovered_at: nowIso,
+          quality_weight: 0.88,
+          content_kind: "article",
+          rights_state: "public_full",
+          daily_feed_key: `feed-deep-${i}`,
+          jev_assessed: true,
+          jev_assessed_at: nowIso,
+          jev_intel_version: "article_intel_v3",
+          jev_content_format: "standalone_essay_or_report",
+          jev_standalone_prob: 0.92,
+          jev_composite_score: 0.74,
+          jev_triage_action: "pass",
+          jev_timeliness_type: "timely_discussion",
+          approval_proof_cutoff_at: nowIso,
+        });
+      }
+      for (let i = 0; i < 25; i += 1) {
+        const pub = `five-min-news-${i}.example.org`;
+        items.push({
+          id: `five-min-slice-${i}`,
+          canonical_url: `https://${pub}/news/brief-${i}`,
+          title: `Major 5-Min News Dispatch ${i}`,
+          summary: `Crisp reporting ${i}.`,
+          author_name: `Correspondent ${i}`,
+          author_slug: `correspondent-${i}`,
+          source_slug: `five-min-news-${i}`,
+          source_name: `Five Min News ${i}`,
+          source_domain: pub,
+          cover_image_url: null,
+          detected_language: "en",
+          topics: ["news", "world"],
+          reading_time_minutes: 4,
+          word_count: 900,
+          published_at: staleNonRisingIso,
+          discovered_at: nowIso,
+          quality_weight: 0.88,
+          content_kind: "article",
+          rights_state: "public_full",
+          daily_feed_key: `feed-five-${i}`,
+          jev_assessed: true,
+          jev_assessed_at: nowIso,
+          jev_intel_version: "article_intel_v3",
+          jev_content_format: "standalone_essay_or_report",
+          jev_standalone_prob: 0.92,
+          jev_composite_score: 0.74,
+          jev_triage_action: "pass",
+          jev_timeliness_type: "timely_discussion",
+          approval_proof_cutoff_at: nowIso,
+        });
+      }
+      for (let i = 0; i < 30; i += 1) {
+        const pub = `rising-news-${i}.example.org`;
+        items.push({
+          id: `rising-slice-${i}`,
+          canonical_url: `https://${pub}/today/breaking-${i}`,
+          title: `Fresh Rising Report ${i}`,
+          summary: `Today's dispatch ${i}.`,
+          author_name: `Desk ${i}`,
+          author_slug: `desk-${i}`,
+          source_slug: `rising-news-${i}`,
+          source_name: `Rising News ${i}`,
+          source_domain: pub,
+          cover_image_url: null,
+          detected_language: "en",
+          topics: ["news", "tech"],
+          reading_time_minutes: 7,
+          word_count: 1550,
+          published_at: freshIso,
+          discovered_at: nowIso,
+          quality_weight: 0.85,
+          content_kind: "article",
+          rights_state: "public_full",
+          daily_feed_key: `feed-rising-${i}`,
+          jev_assessed: true,
+          jev_assessed_at: nowIso,
+          jev_intel_version: "article_intel_v3",
+          jev_content_format: "standalone_essay_or_report",
+          jev_standalone_prob: 0.9,
+          jev_composite_score: 0.62,
+          jev_triage_action: "pass",
+          jev_timeliness_type: "breaking_news",
+          approval_proof_cutoff_at: nowIso,
+        });
+      }
+
+      const ordinaryHosts = new Set(items.map((it) => it.source_domain));
+      const recommendations = buildDiscoverRecommendations(items, day, ordinaryHosts);
+      const snapshot = {
+        version: 1,
+        automated: true,
+        podcast_sources_checked: true,
+        generated_at: nowIso,
+        run_completed_at: nowIso,
+        daily_run_date: day,
+        cadence_hours: 24,
+        source_count: ordinaryHosts.size,
+        synced_sources: ordinaryHosts.size,
+        failed_sources: [],
+        item_count: items.length,
+        items,
+        recommendations,
+      };
+      const bucket = makeCasMemoryR2Bucket({
+        [PUBLISHED_READING_KEY]: JSON.stringify(snapshot),
+      });
+      const env = {
+        CONTENT_BUCKET: bucket,
+        DISCOVER_PUBLIC_READING: "true",
+        DISCOVER_READ_ONLY_PUBLICATION: "true",
+      };
+
+      let projectionCalls = 0;
+      let maxProjectionWindow = 0;
+      const resp = await handleDiscoverFeed(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=section-balance-user&limit_per_section=8", {
+          headers: { Authorization: "Bearer synthetic-token" },
+        }),
+        env,
+        undefined,
+        async (window) => {
+          projectionCalls += 1;
+          const count = window ? window.split(",").filter(Boolean).length : 0;
+          maxProjectionWindow = Math.max(maxProjectionWindow, count);
+          return Response.json(
+            { personalization_state: "personalized", sections: [] },
+            {
+              headers: {
+                "X-ReaderPod-Discover-Policy": "completed-v3",
+                "X-ReaderPod-Discover-Completed-V3": "-",
+              },
+            },
+          );
+        },
+      );
+      assert.equal(resp.status, 200);
+      assert.equal(projectionCalls, 1, "must keep a single bounded private projection request");
+      assert.ok(maxProjectionWindow <= 96, `private projection window must stay <= 96, got ${maxProjectionWindow}`);
+      const body = await resp.json();
+      const bySlug = new Map(body.sections.map((s) => [s.slug, s.cards]));
+
+      // Every specialized section must draw from its own top-ranked slice instead of starving out of top96!
+      assert.equal(bySlug.get("top_picks")?.length, 8);
+      assert.equal(bySlug.get("deep_reads")?.length, 8, "deep_reads must be populated from its own top-ranked slice");
+      assert.equal(bySlug.get("five_min_reads")?.length, 8, "five_min_reads must be populated from its own top-ranked slice");
+      assert.equal(bySlug.get("rising")?.length, 8, "rising must be populated from its own top-ranked slice");
+      assert.ok(bySlug.get("deep_reads").every((c) => c.source_domain.startsWith("deep-media-")));
+      assert.ok(bySlug.get("five_min_reads").every((c) => c.source_domain.startsWith("five-min-news-")));
+      assert.ok(bySlug.get("rising").every((c) => c.source_domain.startsWith("rising-news-")));
+
+      // Strict ADR-0299 5% ordinary publisher ceiling across all served cards.
+      const allCards = body.sections.flatMap((s) => s.cards);
+      const pubCounts = new Map();
+      for (const card of allCards) {
+        const pub = discoverExposurePublisher(card)?.publisher;
+        assert.ok(pub);
+        pubCounts.set(pub, (pubCounts.get(pub) ?? 0) + 1);
+      }
+      for (const [pub, count] of pubCounts.entries()) {
+        assert.ok(count * 100 <= allCards.length * 5, `publisher ${pub} exceeded 5% ceiling (${count}/${allCards.length})`);
+      }
+    } finally {
+      Date.now = realNow;
+      resetDiscoverCacheForTests();
+    }
+  });
 });

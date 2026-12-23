@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  buildDiscoverRecommendations, discoverExposureKey, finalDiscoverRecommendations,
+  buildDiscoverRecommendations, canonicalDiscoverPublisherHost, discoverExposureKey,
+  discoverExposurePublisher, finalDiscoverRecommendations,
   ordinaryRecommendationPublishers, liveRecommendationKeys, readDiscoverRecommendationGate,
 } from "../discover-exposure.ts";
 
@@ -141,4 +142,36 @@ test("midnight does not issue yesterday's independent work alongside today's two
   const current=finalDiscoverRecommendations([a,b,c,d,...inventory],liveRecommendationKeys(gate,nextDay));
   assert.deepEqual(current.filter(x=>new URL(x.canonical_url).hostname==="blog.example"),[a,c]);
   assert.deepEqual(yesterday.independent["blog.example"],[a,b].map(eligibleKey));
+});
+
+test("canonical publisher grouping folds verified BBC, CNN (edition/amp), and *.reuters.com aliases consistently with operating-policy", () => {
+  for (const host of ["bbc.co.uk", "www.bbc.co.uk", "news.bbc.co.uk", "feeds.bbci.co.uk", "bbc.com", "www.bbc.com"]) {
+    assert.equal(canonicalDiscoverPublisherHost(host), "bbc.com", `${host} must fold to bbc.com`);
+  }
+  for (const host of ["edition.cnn.com", "amp.cnn.com", "www.cnn.com", "m.edition.cnn.com", "cnn.com"]) {
+    assert.equal(canonicalDiscoverPublisherHost(host), "cnn.com", `${host} must fold to cnn.com`);
+  }
+  for (const host of ["reuters.com", "www.reuters.com", "uk.reuters.com", "ca.reuters.com", "jp.reuters.com"]) {
+    assert.equal(canonicalDiscoverPublisherHost(host), "reuters.com", `${host} must fold to reuters.com`);
+  }
+
+  // CNN aliases share a single 5% ordinary ceiling (2/40), and BBC aliases share a single 5% ceiling (2/40).
+  const cnnCards = [
+    card("edition.cnn.com", "a1"),
+    card("amp.cnn.com", "a2"),
+    card("www.cnn.com", "a3"),
+    card("cnn.com", "a4"),
+  ];
+  const bbcCards = [
+    card("www.bbc.co.uk", "b1"),
+    card("news.bbc.co.uk", "b2"),
+    card("www.bbc.com", "b3"),
+  ];
+  for (const c of cnnCards) assert.equal(discoverExposurePublisher(c)?.publisher, "cnn.com");
+  for (const c of bbcCards) assert.equal(discoverExposurePublisher(c)?.publisher, "bbc.com");
+
+  const picked = finalDiscoverRecommendations([...cnnCards, ...bbcCards, ...rows(36)]);
+  assert.equal(picked.length, 40);
+  assert.equal(picked.filter((c) => discoverExposurePublisher(c)?.publisher === "cnn.com").length, 2);
+  assert.equal(picked.filter((c) => discoverExposurePublisher(c)?.publisher === "bbc.com").length, 2);
 });

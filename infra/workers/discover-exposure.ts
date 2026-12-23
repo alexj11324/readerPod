@@ -22,6 +22,7 @@ const ALIASES: Readonly<Record<string, string>> = {
   "news.bbc.co.uk": "bbc.com",
   "bbci.co.uk": "bbc.com",
   "edition.cnn.com": "cnn.com",
+  "amp.cnn.com": "cnn.com",
   "m.medium.com": "medium.com",
   "twitter.com": "x.com",
 };
@@ -41,7 +42,7 @@ const isBarePublicSuffix = (host: string) => {
 function hostKey(rawHost: string): string {
   let host = rawHost.trim().toLowerCase().replace(/\.$/, "");
   while (true) {
-    if (ALIASES[host]) {
+    if (Object.hasOwn(ALIASES, host)) {
       host = ALIASES[host];
       continue;
     }
@@ -52,12 +53,16 @@ function hostKey(rawHost: string): string {
     if (prefix !== "www" && SHARED_HOSTING_ROOTS.has(rest)) break;
     host = rest;
   }
-  return ALIASES[host] ?? host;
+  return Object.hasOwn(ALIASES, host) ? ALIASES[host] : host;
 }
 const publisherHost = (host: string) => {
   const normalized = hostKey(host);
   return normalized.endsWith(".reuters.com") ? "reuters.com" : normalized;
 };
+
+export function canonicalDiscoverPublisherHost(rawHost: string): string {
+  return publisherHost(rawHost);
+}
 
 const policyTopPublishersCache = new WeakMap<DiscoverOperatingPolicy, ReadonlySet<string>>();
 
