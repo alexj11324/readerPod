@@ -527,6 +527,32 @@ struct AuthorIdentityAndIATests {
         )
         #expect(!nytColumnist.usesSiteIconFallback, "NYT columnist must strictly use monogram fallback")
 
+        let knownMajorPublications = [
+            "ft.com",
+            "washingtonpost.com",
+            "economist.com",
+            "bloomberg.com",
+            "barrons.com",
+            "theathletic.com",
+            "theinformation.com",
+            "hbr.org",
+            "stratechery.com",
+            "scmp.com",
+            "nikkei.com",
+            "caixin.com"
+        ]
+        for host in knownMajorPublications {
+            let publicationWriter = AuthorPortraitAvatarView(
+                authorName: "Staff Columnist",
+                domain: host,
+                allowPersonalSiteIconFallback: true
+            )
+            #expect(
+                !publicationWriter.usesSiteIconFallback,
+                "Known publication host \(host) must strictly stay monogram without relying on a hardcoded paywall list"
+            )
+        }
+
         // 3. Shared multi-tenant hosting platforms strictly render monograms even with allowPersonalSiteIconFallback == true
         let sharedPlatformDomains = [
             "substack.com",

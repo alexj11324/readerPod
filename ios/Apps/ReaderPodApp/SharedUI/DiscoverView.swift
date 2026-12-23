@@ -14,6 +14,7 @@ public struct DiscoverView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
 
@@ -444,7 +445,8 @@ public struct DiscoverView: View {
         let rows = DiscoverAdaptiveLayoutPlanner.planRows(
             cards: cards,
             sectionSlug: sectionSlug,
-            isRegularWidth: isRegularWidth
+            isRegularWidth: isRegularWidth,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
         )
         return VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
             Text(title)

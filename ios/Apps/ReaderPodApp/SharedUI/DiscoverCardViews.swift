@@ -35,7 +35,8 @@ public enum DiscoverAdaptiveLayoutPlanner {
     public static func planRows(
         cards: [DiscoverCardItem],
         sectionSlug: String,
-        isRegularWidth: Bool
+        isRegularWidth: Bool,
+        isAccessibilitySize: Bool = false
     ) -> [DiscoverAdaptiveRow] {
         guard !cards.isEmpty else { return [] }
 
@@ -52,7 +53,22 @@ public enum DiscoverAdaptiveLayoutPlanner {
             rows.append(.wideFeature(card: leadCard, aspectRatio: leadRatio, isLeadHero: true))
         }
 
-        let groupSize = isRegularWidth ? 3 : 2
+        // Collapse compact multi-column grids to single-column under Accessibility Dynamic Type (AX1–AX5)
+        // so headlines, publisher names, and badges never crush to 1–2 characters; cap regular-width iPad grids at 2-up.
+        if isAccessibilitySize && !isRegularWidth {
+            for card in visualRemaining {
+                let ratio = card.isWideBannerArtwork
+                    ? clampedWideAspectRatio(for: card, minRatio: 1.75, maxRatio: 2.5)
+                    : clampedWideAspectRatio(for: card, minRatio: 1.45, maxRatio: 1.85)
+                rows.append(.wideFeature(card: card, aspectRatio: ratio, isLeadHero: false))
+            }
+            for textCard in textOnlyCards {
+                rows.append(.editorialText(card: textCard))
+            }
+            return rows
+        }
+
+        let groupSize = isRegularWidth ? (isAccessibilitySize ? 2 : 3) : 2
         var standardBuffer: [DiscoverCardItem] = []
 
         func flushBufferIfFull() {
@@ -148,6 +164,7 @@ public struct DiscoverEditorialCardView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public init(
         card: DiscoverCardItem,
@@ -463,18 +480,50 @@ public struct DiscoverEditorialCardView: View {
 
             // Publication identity, reading time, and >= 44x44pt actions (no negative padding overlap)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    metadataIdentityItems
+                if dynamicTypeSize.isAccessibilitySize {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        metadataIdentityItems
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Spacer(minLength: 2)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            if let badge = badgeDescriptor {
+                                badgePill(badge)
+                            }
 
-                    bookmarkActionButton
-                    moreOptionsMenuButton
-                }
+                            Spacer(minLength: DesignTokens.Spacing.xs)
 
-                // Tinted category badge below the article metadata
-                if let badge = badgeDescriptor {
-                    badgePill(badge)
+                            bookmarkActionButton
+                            moreOptionsMenuButton
+                        }
+
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                            if let badge = badgeDescriptor {
+                                badgePill(badge)
+                            }
+
+                            HStack(spacing: DesignTokens.Spacing.xs) {
+                                bookmarkActionButton
+                                moreOptionsMenuButton
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        metadataIdentityItems
+
+                        Spacer(minLength: 2)
+
+                        bookmarkActionButton
+                        moreOptionsMenuButton
+                    }
+
+                    // Tinted category badge below the article metadata
+                    if let badge = badgeDescriptor {
+                        badgePill(badge)
+                    }
                 }
             }
         }
@@ -526,7 +575,7 @@ public struct DiscoverEditorialCardView: View {
             Text(displayedTitle)
                 .font(isWideFeature ? .title3.weight(.bold) : .subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
-                .lineLimit(3)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 4 : 3)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)

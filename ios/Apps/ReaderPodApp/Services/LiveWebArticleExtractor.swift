@@ -101,7 +101,7 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
         case .httpStatus(let code):
             if code == 404 {
                 return String(localized: "Page not found (HTTP 404).")
-            } else if code == 401 || code == 403 {
+            } else if code == 401 || code == 402 || code == 403 {
                 return String(localized: "This page requires sign-in or blocked access (HTTP \(code)).")
             }
             return String(localized: "Server returned HTTP \(code).")
@@ -121,36 +121,27 @@ public enum LiveWebArticleExtractor {
     private static let browserUserAgent =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-    /// Publishers that enforce hard subscriber paywalls and are NOT on the full-extraction allowlist
-    /// (note: `nytimes.com` IS allowlisted and intentionally excluded here).
-    public static let nonAllowlistedPaywallHosts: Set<String> = [
-        "wsj.com",
-        "washingtonpost.com",
-        "ft.com",
-        "economist.com",
-        "bloomberg.com",
-        "barrons.com",
-        "theathletic.com",
-        "theinformation.com",
-        "hbr.org",
-        "stratechery.com",
-        "scmp.com",
-        "nikkei.com",
-        "caixin.com"
+    /// Factual paywall teaser strings mirrored from Edge `PAYWALL_TEASER_MARKERS`
+    /// (signal-driven, zero publisher domain hardcoding).
+    private static let paywallTeaserMarkers: [String] = [
+        "subscribe to continue reading",
+        "subscribe to read the full",
+        "already a subscriber",
+        "create a free account to continue",
+        "become a member to read",
+        "this article is for subscribers only",
+        "continue reading your article with a",
+        "continue reading with a"
     ]
 
-    /// Returns `true` when the URL belongs to a non-allowlisted paywalled publisher that should
-    /// hand off cleanly to in-app Safari View instead of bypassing the paywall.
-    public static func isNonAllowlistedPaywallURL(_ url: URL) -> Bool {
-        guard let host = url.host?.lowercased(), !host.isEmpty else { return false }
-        return isNonAllowlistedPaywallHost(host)
-    }
-
-    public static func isNonAllowlistedPaywallHost(_ rawHost: String) -> Bool {
-        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    /// Returns `true` when `rawHost` belongs to a known branded publication in
+    /// `knownPublisherDisplayNames` (used for display-name normalization and writer-avatar fallback
+    /// guards — never as a paywall gate).
+    public static func isKnownPublisherDisplayHost(_ rawHost: String) -> Bool {
+        let host = cleanPublisherHost(for: rawHost)
         guard !host.isEmpty else { return false }
-        return nonAllowlistedPaywallHosts.contains { domain in
-            host == domain || host.hasSuffix(".\(domain)")
+        return knownPublisherDisplayNames.contains { entry in
+            host == entry.domain || host.hasSuffix(".\(entry.domain)")
         }
     }
 
@@ -165,7 +156,7 @@ public enum LiveWebArticleExtractor {
         return lower
     }
 
-    /// Single source of truth for sanctioned paywall-compliance publisher display names
+    /// Single source of truth for known publication display names
     /// (paired 1:1 with Edge `PUBLISHER_DISPLAY_NAMES`).
     private static let knownPublisherDisplayNames: [(domain: String, name: String)] = [
         ("wsj.com", "The Wall Street Journal"),
@@ -333,35 +324,10 @@ public enum LiveWebArticleExtractor {
         }
 
         // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
-        // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
+        // Falls back to local on-device fetch + factual per-article HTML/HTTP paywall checks if offline,
+        // non-HTML (RSS/audio), or unavailable.
         if let edgeExtracted = try await extractViaEdgeWorker(url: url, lease: lease) {
             return .success(edgeExtracted)
-        }
-
-        // 1g. Client-side paywall allowlist fallback: for non-allowlisted paywalled hosts when Edge is
-        // unavailable, return a clean paywall handoff record rather than attempting paywall bypass or
-        // surfacing a raw HTTP 401/403 error.
-        if isNonAllowlistedPaywallURL(url) {
-            let cleanHost = cleanPublisherHost(for: url.host ?? "")
-            let publisher = publisherDisplayName(for: cleanHost)
-            let fallbackTitle = cleanFallbackTitle(for: url)
-            return .success(
-                ExtractedWebArticle(
-                    title: fallbackTitle,
-                    authors: [publisher],
-                    summary: "",
-                    heroImageURL: nil,
-                    blocks: [],
-                    estimatedReadingMinutes: 0,
-                    audioStreamURL: nil,
-                    isPodcast: false,
-                    discoveredFeedURL: nil,
-                    authorAvatarURL: nil,
-                    publishedAt: nil,
-                    accessState: .paywallPreview,
-                    paywallPolicy: "allowlist_handoff"
-                )
-            )
         }
 
         // 2. Fetch live remote resource with browser-like User-Agent and 15s timeout (offline/fallback path).
@@ -385,15 +351,57 @@ public enum LiveWebArticleExtractor {
         }
 
         let effectiveURL = response.url ?? url
-        let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? 200
+        let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? ""
+        return classifyDirectHTTPResponse(
+            statusCode: httpStatus,
+            data: data,
+            contentType: contentType,
+            effectiveURL: effectiveURL
+        )
+    }
 
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            logger.warning("HTTP \(http.statusCode) fetching \(effectiveURL.absoluteString, privacy: .public)")
-            return .failure(.httpStatus(http.statusCode))
+    /// Classifies a direct/offline HTTP response using factual per-article HTTP status (401/402/403 ->
+    /// clean Safari paywall handoff) and per-article HTML/RSS extraction without any hardcoded domain list.
+    internal static func classifyDirectHTTPResponse(
+        statusCode: Int,
+        data: Data,
+        contentType: String,
+        effectiveURL: URL
+    ) -> Result<ExtractedWebArticle, ExtractionError> {
+        let lowerContentType = contentType.lowercased()
+
+        if statusCode == 401 || statusCode == 402 || statusCode == 403 {
+            logger.warning("HTTP \(statusCode) access wall fetching \(effectiveURL.absoluteString, privacy: .public)")
+            let htmlPayload: String? = (
+                !data.isEmpty
+                    && (lowerContentType.isEmpty || lowerContentType.contains("html") || lowerContentType.contains("xhtml"))
+            ) ? decodeText(from: data) : nil
+            if statusCode == 403, let htmlPayload, isWAFOrBotChallengeHTML(htmlPayload) {
+                return .success(
+                    makeFetchFailedArticle(
+                        url: effectiveURL,
+                        html: htmlPayload,
+                        fallbackReason: "http_403_waf_challenge"
+                    )
+                )
+            }
+            return .success(
+                makePaywallHandoffArticle(
+                    url: effectiveURL,
+                    html: htmlPayload,
+                    fallbackReason: "http_\(statusCode)_paywall"
+                )
+            )
+        }
+
+        if !(200...299).contains(statusCode) {
+            logger.warning("HTTP \(statusCode) fetching \(effectiveURL.absoluteString, privacy: .public)")
+            return .failure(.httpStatus(statusCode))
         }
 
         // 3. Server responded directly with an audio MIME type (e.g. redirect to MP3/M4A).
-        if contentType.hasPrefix("audio/") || isDirectAudioURL(effectiveURL) {
+        if lowerContentType.hasPrefix("audio/") || isDirectAudioURL(effectiveURL) {
             return .success(makeDirectAudioArticle(url: effectiveURL))
         }
 
@@ -405,7 +413,7 @@ public enum LiveWebArticleExtractor {
         }
 
         // 4. RSS / Atom XML feed (including podcast feeds with <enclosure>).
-        if isRSSOrAtomXML(text: text, contentType: contentType) {
+        if isRSSOrAtomXML(text: text, contentType: lowerContentType) {
             if let extractedFeed = extractRSSOrAtom(data: data, baseURL: effectiveURL) {
                 return .success(extractedFeed)
             }
@@ -416,6 +424,213 @@ public enum LiveWebArticleExtractor {
             return .success(extracted)
         }
         return .failure(.unreadableContent)
+    }
+
+    private static func isGenericAccessWallTitle(_ rawTitle: String) -> Bool {
+        let lower = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return true }
+        if lower == "401 unauthorized"
+            || lower == "402 payment required"
+            || lower == "403 forbidden"
+            || lower == "forbidden"
+            || lower == "unauthorized"
+            || lower == "access denied"
+            || lower == "sign in"
+            || lower == "log in"
+            || lower == "subscribe" {
+            return true
+        }
+        if lower.hasPrefix("attention required")
+            || lower.hasPrefix("just a moment")
+            || lower.hasPrefix("access denied")
+            || lower.hasPrefix("403 forbidden")
+            || lower.hasPrefix("401 unauthorized")
+            || lower.hasPrefix("402 payment required")
+            || lower.contains("verify you are human")
+            || lower.contains("checking your browser")
+            || lower.contains("pardon our interruption")
+            || lower.contains("robot or human")
+            || lower.contains("ddos-guard") {
+            return true
+        }
+        return lower.contains("cloudflare")
+            && (lower.contains("blocked") || lower.contains("challenge") || lower.contains("verify"))
+    }
+
+    private static func isWAFOrBotChallengeHTML(_ html: String) -> Bool {
+        let lower = html.lowercased()
+        if let rawTitle = extractFirstTagText(in: html, tag: "title")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawTitle.isEmpty {
+            if rawTitle.hasPrefix("attention required")
+                || rawTitle.hasPrefix("just a moment")
+                || rawTitle.contains("verify you are human")
+                || rawTitle.contains("checking your browser")
+                || rawTitle.contains("pardon our interruption")
+                || rawTitle.contains("robot or human")
+                || rawTitle.contains("ddos-guard") {
+                return true
+            }
+        }
+        let wafMarkers = [
+            "/cdn-cgi/challenge-platform",
+            "cf-browser-verification",
+            "cf-error-details",
+            "cf-chl-",
+            "checking your browser before accessing",
+            "verify you are human",
+            "please enable js and disable any ad blocker",
+            "px-captcha",
+            "perimeterx",
+            "pardon our interruption"
+        ]
+        if wafMarkers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        if lower.contains("cloudflare") && lower.contains("ray id") {
+            return true
+        }
+        return lower.contains("datadome") && lower.contains("captcha")
+    }
+
+    private static func makeFetchFailedArticle(
+        url: URL,
+        html: String?,
+        fallbackReason: String
+    ) -> ExtractedWebArticle {
+        let cleanHost = cleanPublisherHost(for: url.host ?? "")
+        let publisher = publisherDisplayName(for: cleanHost)
+        var resolvedTitle = cleanFallbackTitle(for: url)
+        if let html, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let ogTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"])
+            let tagTitle = extractFirstTagText(in: html, tag: "title")
+            for candidate in [ogTitle, tagTitle].compactMap({ $0 }) {
+                let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty,
+                   !hasOpaqueTrailingSlugHash(trimmed),
+                   !isGenericAccessWallTitle(trimmed),
+                   !isInterstitialOrPaywallBoilerplate(trimmed) {
+                    resolvedTitle = trimmed
+                    break
+                }
+            }
+        }
+        return ExtractedWebArticle(
+            title: resolvedTitle,
+            authors: [publisher],
+            summary: "",
+            heroImageURL: nil,
+            blocks: [],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            discoveredFeedURL: nil,
+            authorAvatarURL: nil,
+            publishedAt: nil,
+            accessState: .fetchFailed,
+            paywallPolicy: nil,
+            fallbackReason: fallbackReason
+        )
+    }
+
+    private static func makePaywallHandoffArticle(
+        url: URL,
+        html: String?,
+        fallbackReason: String
+    ) -> ExtractedWebArticle {
+        let cleanHost = cleanPublisherHost(for: url.host ?? "")
+        let publisher = publisherDisplayName(for: cleanHost)
+
+        var resolvedTitle = cleanFallbackTitle(for: url)
+        var authors: [String] = [publisher]
+        var heroImageURL: URL?
+        var cleanedPreview: String?
+
+        if let html, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let ogTitle = extractMetaContent(in: html, keys: ["og:title", "twitter:title"])
+            let tagTitle = extractFirstTagText(in: html, tag: "title")
+            for candidate in [ogTitle, tagTitle].compactMap({ $0 }) {
+                let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty,
+                   !hasOpaqueTrailingSlugHash(trimmed),
+                   !isGenericAccessWallTitle(trimmed),
+                   !isInterstitialOrPaywallBoilerplate(trimmed) {
+                    resolvedTitle = trimmed
+                    break
+                }
+            }
+
+            let jsonLD = extractJSONLDMetadata(in: html, baseURL: url)
+            if !jsonLD.authorNames.isEmpty {
+                authors = jsonLD.authorNames
+            } else if let siteName = extractMetaContent(in: html, keys: ["og:site_name", "application-name"]),
+                      !siteName.isEmpty {
+                authors = [siteName]
+            } else if let pubName = jsonLD.publisherName, !pubName.isEmpty {
+                authors = [pubName]
+            }
+
+            if let rawImage = extractMetaContent(in: html, keys: ["og:image", "og:image:secure_url", "twitter:image"]),
+               let resolved = resolveHTTPURL(rawImage, relativeTo: url),
+               !isWrapperAppIconURL(resolved) {
+                heroImageURL = resolved
+            }
+
+            if let metaDesc = extractMetaContent(in: html, keys: ["og:description", "description", "twitter:description"]),
+               !metaDesc.isEmpty,
+               !isInterstitialOrPaywallBoilerplate(metaDesc),
+               !containsPaywallTeaserMarker(metaDesc) {
+                cleanedPreview = metaDesc
+            }
+        }
+
+        var blocks: [ContentBlock] = []
+        if let heroImageURL {
+            blocks.append(
+                ContentBlock(
+                    locatorID: "blk_paywall_cover",
+                    position: 0,
+                    blockType: "cover",
+                    plainText: "",
+                    mediaRef: heroImageURL.absoluteString
+                )
+            )
+        }
+        if let cleanedPreview {
+            blocks.append(
+                ContentBlock(
+                    locatorID: "blk_paywall_preview_0",
+                    position: blocks.count,
+                    blockType: "paragraph",
+                    plainText: cleanedPreview
+                )
+            )
+        }
+
+        return ExtractedWebArticle(
+            title: resolvedTitle,
+            authors: authors,
+            summary: cleanedPreview ?? "",
+            heroImageURL: heroImageURL,
+            blocks: blocks,
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            discoveredFeedURL: nil,
+            authorAvatarURL: nil,
+            publishedAt: nil,
+            accessState: .paywallPreview,
+            paywallPolicy: "http_status_handoff",
+            fallbackReason: fallbackReason
+        )
+    }
+
+    private static func containsPaywallTeaserMarker(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        if paywallTeaserMarkers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let signInToReadRegex = #/\bsign[ \t]+in[ \t]+to[ \t]+read(?:[ \t]+(?:the[ \t]+)?(?:full|rest|entire|this|more)\b|[ \t]*[.!?:]?(?=$|\n))/#.ignoresCase()
+        return lower.firstMatch(of: signInToReadRegex) != nil
     }
 
     /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).
@@ -429,6 +644,40 @@ public enum LiveWebArticleExtractor {
             let url: String
         }
 
+        do {
+            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.httpBody = try JSONEncoder().encode(
+                EdgeExtractRequest(url: url.absoluteString)
+            )
+
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .extract, expectedLease: lease
+            )
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                return nil
+            }
+
+            return try decodeEdgeExtractResponse(data: data, requestedURL: url)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .userAuthenticationRequired || error.code == .cancelled {
+            throw error
+        } catch {
+            logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// Decodes a `/v1/extract` JSON payload into an `ExtractedWebArticle`, trusting the server's
+    /// factual per-article `access_state` (`public_full` renders full blocks; `paywall_preview` /
+    /// `paywall_direct` renders the Safari handoff card) with zero domain-level paywall overrides.
+    internal static func decodeEdgeExtractResponse(
+        data: Data,
+        requestedURL url: URL
+    ) throws -> ExtractedWebArticle? {
         struct EdgeExtractBlock: Decodable {
             let locator_id: String?
             let position: Int?
@@ -478,322 +727,304 @@ public enum LiveWebArticleExtractor {
             let suggested_tags: [String]?
         }
 
-        do {
-            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
-            request.httpMethod = "POST"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.setValue("application/json", forHTTPHeaderField: "Accept")
-            request.httpBody = try JSONEncoder().encode(
-                EdgeExtractRequest(url: url.absoluteString)
-            )
+        let decoded = try JSONDecoder().decode(EdgeExtractResponse.self, from: data)
+        let resolvedCanonicalURL = trimmedNonEmpty(decoded.canonical_url).flatMap { URL(string: $0) }
+        let resolvedOriginalURL = trimmedNonEmpty(decoded.original_url).flatMap { URL(string: $0) }
+            ?? (resolvedCanonicalURL != nil && resolvedCanonicalURL != url ? url : nil)
+        let effectiveTargetURL = resolvedCanonicalURL ?? url
+        let rawAccessState = decoded.access_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let paywallPolicy = decoded.paywall_policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let fallbackReason = trimmedNonEmpty(decoded.fallback_reason)
+        let isPaywallHandoff = rawAccessState == "paywall_preview"
+            || rawAccessState == "paywall_direct"
+            || (rawAccessState != "public_full"
+                && rawAccessState != "authorized_full"
+                && rawAccessState != "fetch_failed"
+                && rawAccessState != "partial_extraction"
+                && paywallPolicy == "allowlist_handoff")
+        let isAuthorizedFull = rawAccessState == "authorized_full"
+        let isFetchFailed = rawAccessState == "fetch_failed"
+        let isPartialExtraction = rawAccessState == "partial_extraction"
 
-            let (data, response) = try await LiveServicesManager.dataForProductRead(
-                request, purpose: .extract, expectedLease: lease
-            )
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        let heroImageString = trimmedNonEmpty(decoded.hero_image_url)
+        let heroVideoPosterString = trimmedNonEmpty(decoded.hero_video_poster_url) ?? heroImageString
+        let heroVideoDirectURL = trimmedNonEmpty(decoded.hero_video_url)
+        let heroVideoEmbedURL = trimmedNonEmpty(decoded.hero_video_embed_url)
+        let heroVideoPrimaryURL = heroVideoDirectURL ?? heroVideoEmbedURL
+        let heroVideoDuration = decoded.hero_video_duration_seconds.map { max(0, Int($0.rounded())) }
+        let heroVideoProvider = trimmedNonEmpty(decoded.hero_video_provider)
+
+        let markdownBody = trimmedNonEmpty(decoded.markdown_body)
+        let projectedFromMarkdown: ProjectedArticleDocument? = {
+            guard decoded.content_format == MarkdownBlockProjector.canonicalContentFormat,
+                  let markdownBody else {
                 return nil
             }
+            return MarkdownBlockProjector.project(markdown: markdownBody, sidecar: decoded.sidecar)
+        }()
+        let projectedSpansByLocator: [String: [RichSpan]] = Dictionary(
+            (projectedFromMarkdown?.blocks ?? []).compactMap { block -> (String, [RichSpan])? in
+                guard let spans = block.richSpans, !spans.isEmpty else { return nil }
+                return (block.locatorID, spans)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
 
-            let decoded = try JSONDecoder().decode(EdgeExtractResponse.self, from: data)
-            let resolvedCanonicalURL = trimmedNonEmpty(decoded.canonical_url).flatMap { URL(string: $0) }
-            let resolvedOriginalURL = trimmedNonEmpty(decoded.original_url).flatMap { URL(string: $0) }
-                ?? (resolvedCanonicalURL != nil && resolvedCanonicalURL != url ? url : nil)
-            let effectiveTargetURL = resolvedCanonicalURL ?? url
-            let rawAccessState = decoded.access_state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let paywallPolicy = decoded.paywall_policy?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let fallbackReason = trimmedNonEmpty(decoded.fallback_reason)
-            let isPaywallHandoff = rawAccessState == "paywall_preview"
-                || rawAccessState == "paywall_direct"
-                || paywallPolicy == "allowlist_handoff"
-                || isNonAllowlistedPaywallURL(effectiveTargetURL)
-            let isFetchFailed = rawAccessState == "fetch_failed"
-            let isPartialExtraction = rawAccessState == "partial_extraction"
-
-            let heroImageString = trimmedNonEmpty(decoded.hero_image_url)
-            let heroVideoPosterString = trimmedNonEmpty(decoded.hero_video_poster_url) ?? heroImageString
-            let heroVideoDirectURL = trimmedNonEmpty(decoded.hero_video_url)
-            let heroVideoEmbedURL = trimmedNonEmpty(decoded.hero_video_embed_url)
-            let heroVideoPrimaryURL = heroVideoDirectURL ?? heroVideoEmbedURL
-            let heroVideoDuration = decoded.hero_video_duration_seconds.map { max(0, Int($0.rounded())) }
-            let heroVideoProvider = trimmedNonEmpty(decoded.hero_video_provider)
-
-            let markdownBody = trimmedNonEmpty(decoded.markdown_body)
-            let projectedFromMarkdown: ProjectedArticleDocument? = {
-                guard decoded.content_format == MarkdownBlockProjector.canonicalContentFormat,
-                      let markdownBody else {
-                    return nil
-                }
-                return MarkdownBlockProjector.project(markdown: markdownBody, sidecar: decoded.sidecar)
-            }()
-            let projectedSpansByLocator: [String: [RichSpan]] = Dictionary(
-                (projectedFromMarkdown?.blocks ?? []).compactMap { block -> (String, [RichSpan])? in
-                    guard let spans = block.richSpans, !spans.isEmpty else { return nil }
-                    return (block.locatorID, spans)
-                },
-                uniquingKeysWith: { first, _ in first }
-            )
-
-            var rawBlocks: [ContentBlock] = (decoded.blocks ?? []).enumerated().map { idx, block in
-                let resolvedType = trimmedNonEmpty(block.block_type) ?? trimmedNonEmpty(block.type) ?? "paragraph"
-                let pos = block.position ?? idx
-                if resolvedType == "video" {
-                    let directURL = trimmedNonEmpty(block.video_url)
-                    let embedURL = trimmedNonEmpty(block.embed_url)
-                    let fallbackRef = trimmedNonEmpty(block.media_ref)
-                    let primaryRef = directURL ?? embedURL ?? fallbackRef
-                    let rawPlain = trimmedNonEmpty(block.plain_text)
-                    let posterFromPlain = (rawPlain?.hasPrefix("http://") == true || rawPlain?.hasPrefix("https://") == true) ? rawPlain : nil
-                    let poster = trimmedNonEmpty(block.poster_url)
-                        ?? trimmedNonEmpty(block.poster)
-                        ?? trimmedNonEmpty(block.image_url)
-                        ?? posterFromPlain
-                        ?? heroVideoPosterString
-                    let duration = block.duration_seconds.map { max(0, Int($0.rounded())) } ?? block.level
-                    let provider = trimmedNonEmpty(block.provider)
-                    let plainText = encodeVideoBlockPlainText(
-                        posterURL: poster,
-                        embedURL: embedURL,
-                        provider: provider,
-                        durationSeconds: duration
-                    )
-                    let locator = trimmedNonEmpty(block.locator_id)
-                        ?? LocatorBuilder.blockLocator(position: pos, plainText: primaryRef ?? plainText)
-                    return ContentBlock(
-                        locatorID: locator,
-                        position: pos,
-                        blockType: "video",
-                        level: duration,
-                        plainText: plainText,
-                        mediaRef: primaryRef
-                    )
-                }
-                let plainText = block.plain_text ?? ""
+        var rawBlocks: [ContentBlock] = (decoded.blocks ?? []).enumerated().map { idx, block in
+            let resolvedType = trimmedNonEmpty(block.block_type) ?? trimmedNonEmpty(block.type) ?? "paragraph"
+            let pos = block.position ?? idx
+            if resolvedType == "video" {
+                let directURL = trimmedNonEmpty(block.video_url)
+                let embedURL = trimmedNonEmpty(block.embed_url)
+                let fallbackRef = trimmedNonEmpty(block.media_ref)
+                let primaryRef = directURL ?? embedURL ?? fallbackRef
+                let rawPlain = trimmedNonEmpty(block.plain_text)
+                let posterFromPlain = (rawPlain?.hasPrefix("http://") == true || rawPlain?.hasPrefix("https://") == true) ? rawPlain : nil
+                let poster = trimmedNonEmpty(block.poster_url)
+                    ?? trimmedNonEmpty(block.poster)
+                    ?? trimmedNonEmpty(block.image_url)
+                    ?? posterFromPlain
+                    ?? heroVideoPosterString
+                let duration = block.duration_seconds.map { max(0, Int($0.rounded())) } ?? block.level
+                let provider = trimmedNonEmpty(block.provider)
+                let plainText = encodeVideoBlockPlainText(
+                    posterURL: poster,
+                    embedURL: embedURL,
+                    provider: provider,
+                    durationSeconds: duration
+                )
                 let locator = trimmedNonEmpty(block.locator_id)
-                    ?? LocatorBuilder.blockLocator(position: pos, plainText: plainText)
-                let resolvedSpans = (block.rich_spans?.isEmpty == false)
-                    ? block.rich_spans
-                    : projectedSpansByLocator[locator]
+                    ?? LocatorBuilder.blockLocator(position: pos, plainText: primaryRef ?? plainText)
                 return ContentBlock(
                     locatorID: locator,
                     position: pos,
-                    blockType: resolvedType,
-                    level: block.level,
+                    blockType: "video",
+                    level: duration,
                     plainText: plainText,
-                    mediaRef: block.media_ref,
-                    richSpans: resolvedSpans
+                    mediaRef: primaryRef
                 )
             }
-
-            if rawBlocks.isEmpty, !isFetchFailed, let projectedBlocks = projectedFromMarkdown?.blocks, !projectedBlocks.isEmpty {
-                rawBlocks = projectedBlocks
-            }
-
-            if !isPaywallHandoff && !isFetchFailed {
-                if let heroVideoPrimaryURL {
-                    rawBlocks.removeAll { $0.blockType == "video" && $0.mediaRef == heroVideoPrimaryURL }
-                    let heroPlainText = encodeVideoBlockPlainText(
-                        posterURL: heroVideoPosterString,
-                        embedURL: heroVideoEmbedURL,
-                        provider: heroVideoProvider,
-                        durationSeconds: heroVideoDuration
-                    )
-                    let heroVideoBlock = ContentBlock(
-                        locatorID: "hero-video",
-                        position: 0,
-                        blockType: "video",
-                        level: heroVideoDuration,
-                        plainText: heroPlainText,
-                        mediaRef: heroVideoPrimaryURL
-                    )
-                    rawBlocks.insert(heroVideoBlock, at: 0)
-                } else if ArticleHeroVideoDescriptor.isKnownVideoArticleURL(effectiveTargetURL.absoluteString),
-                          let firstVideoIndex = rawBlocks.firstIndex(where: { $0.blockType == "video" && trimmedNonEmpty($0.mediaRef) != nil }) {
-                    let existing = rawBlocks.remove(at: firstVideoIndex)
-                    let promoted = ContentBlock(
-                        locatorID: "hero-video",
-                        position: 0,
-                        blockType: "video",
-                        level: existing.level ?? heroVideoDuration,
-                        plainText: existing.plainText.isEmpty ? (heroVideoPosterString ?? "") : existing.plainText,
-                        mediaRef: existing.mediaRef
-                    )
-                    rawBlocks.insert(promoted, at: 0)
-                }
-            }
-
-            let heroImageURL: URL? = {
-                guard let raw = heroImageString ?? heroVideoPosterString,
-                      let parsed = URL(string: raw),
-                      !isWrapperAppIconURL(parsed) else {
-                    return nil
-                }
-                return parsed
-            }()
-
-            let cleanedLeadExcerpt: String? = {
-                for candidate in [decoded.lead_excerpt, decoded.summary] {
-                    guard let trimmed = trimmedNonEmpty(candidate),
-                          !isInterstitialOrPaywallBoilerplate(trimmed) else {
-                        continue
-                    }
-                    return trimmed
-                }
-                return nil
-            }()
-
-            let blocks: [ContentBlock]
-            if isPaywallHandoff {
-                var paywallBlocks: [ContentBlock] = []
-                if let heroImageURL {
-                    paywallBlocks.append(
-                        ContentBlock(
-                            locatorID: "blk_paywall_cover",
-                            position: 0,
-                            blockType: "cover",
-                            plainText: "",
-                            mediaRef: heroImageURL.absoluteString
-                        )
-                    )
-                }
-                let cleanPreviewTextBlocks = rawBlocks.filter { block in
-                    block.blockType != "image"
-                        && block.blockType != "video"
-                        && block.blockType != "cover"
-                        && !isInterstitialOrPaywallBoilerplate(block.plainText)
-                }.prefix(2)
-
-                if !cleanPreviewTextBlocks.isEmpty {
-                    for preview in cleanPreviewTextBlocks {
-                        paywallBlocks.append(
-                            ContentBlock(
-                                locatorID: preview.locatorID,
-                                position: paywallBlocks.count,
-                                blockType: preview.blockType,
-                                level: preview.level,
-                                plainText: preview.plainText,
-                                mediaRef: preview.mediaRef,
-                                richSpans: preview.richSpans
-                            )
-                        )
-                    }
-                } else if let lead = cleanedLeadExcerpt {
-                    paywallBlocks.append(
-                        ContentBlock(
-                            locatorID: "blk_paywall_preview_0",
-                            position: paywallBlocks.count,
-                            blockType: "paragraph",
-                            plainText: lead
-                        )
-                    )
-                }
-                blocks = paywallBlocks
-            } else if isFetchFailed {
-                blocks = []
-            } else if isPartialExtraction {
-                blocks = rawBlocks
-            } else {
-                guard !rawBlocks.isEmpty else {
-                    return nil
-                }
-                blocks = rawBlocks
-            }
-
-            let rawDecodedTitle = decoded.title?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedTitle: String? = {
-                guard let raw = rawDecodedTitle, !raw.isEmpty else { return nil }
-                if hasOpaqueTrailingSlugHash(raw) {
-                    return cleanFallbackTitle(for: effectiveTargetURL)
-                }
-                return raw
-            }()
-            let finalTitle = resolvedTitle ?? cleanFallbackTitle(for: effectiveTargetURL)
-            var authors = (decoded.authors ?? [])
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-            if authors.isEmpty && isPaywallHandoff, let host = effectiveTargetURL.host {
-                authors = [publisherDisplayName(for: host)]
-            }
-            let summary = decoded.summary?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let finalSummary: String
-            if isPaywallHandoff {
-                finalSummary = cleanedLeadExcerpt ?? ""
-            } else {
-                finalSummary = (summary?.isEmpty == false && !isInterstitialOrPaywallBoilerplate(summary ?? "") ? summary : nil)
-                    ?? firstParagraphSummary(in: blocks)
-                    ?? finalTitle
-            }
-            if let host = effectiveTargetURL.host {
-                EditorialBrandMetadataCache.record(
-                    domain: host,
-                    siteName: trimmedNonEmpty(decoded.site_name),
-                    themeColorHex: trimmedNonEmpty(decoded.theme_color)
-                )
-            }
-            let authorID = trimmedNonEmpty(decoded.author_id)
-            let authorAvatarURL = decoded.author_avatar_url
-                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
-            let authorProfileURL = decoded.author_profile_url
-                .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .flatMap { $0.isEmpty ? nil : URL(string: $0) }
-            let publishedAt = parseEdgeISO8601Date(decoded.published_at)
-            let fullBody = !isPaywallHandoff && !isFetchFailed && !isPartialExtraction
-            let bodyMinutes = fullBody ? Int(ceil(Double(totalWordCount(in: blocks)) / 225)) : 0
-            let reportedMinutes = decoded.estimated_reading_minutes ?? 0
-            let readingMinutes = reportedMinutes > 0 ? reportedMinutes : bodyMinutes
-
-            var seenSuggestedTags = Set<String>()
-            let suggestedTags = (decoded.suggested_tags ?? [])
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty && seenSuggestedTags.insert($0).inserted }
-
-            let finalAccessState: AccessState
-            if isPaywallHandoff {
-                finalAccessState = .paywallPreview
-            } else if isFetchFailed {
-                finalAccessState = .fetchFailed
-            } else if isPartialExtraction {
-                finalAccessState = .partialExtraction
-            } else {
-                finalAccessState = .publicFull
-            }
-
-            return ExtractedWebArticle(
-                title: finalTitle,
-                authors: authors,
-                summary: finalSummary,
-                heroImageURL: heroImageURL,
-                blocks: blocks,
-                estimatedReadingMinutes: readingMinutes,
-                audioStreamURL: nil,
-                isPodcast: false,
-                discoveredFeedURL: nil,
-                authorID: authorID,
-                authorAvatarURL: authorAvatarURL,
-                authorProfileURL: authorProfileURL,
-                publishedAt: publishedAt,
-                accessState: finalAccessState,
-                paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "allowlist_handoff") : paywallPolicy,
-                fallbackReason: fallbackReason,
-                canonicalURL: resolvedCanonicalURL,
-                originalURL: resolvedOriginalURL,
-                suggestedTags: suggestedTags,
-                markdownBody: markdownBody,
-                contentSha256: trimmedNonEmpty(decoded.content_sha256),
-                sidecar: decoded.sidecar,
-                projectedTables: projectedFromMarkdown?.tablesByLocator ?? [:],
-                projectedCodeLanguages: projectedFromMarkdown?.codeLanguageByLocator ?? [:]
+            let plainText = block.plain_text ?? ""
+            let locator = trimmedNonEmpty(block.locator_id)
+                ?? LocatorBuilder.blockLocator(position: pos, plainText: plainText)
+            let resolvedSpans = (block.rich_spans?.isEmpty == false)
+                ? block.rich_spans
+                : projectedSpansByLocator[locator]
+            return ContentBlock(
+                locatorID: locator,
+                position: pos,
+                blockType: resolvedType,
+                level: block.level,
+                plainText: plainText,
+                mediaRef: block.media_ref,
+                richSpans: resolvedSpans
             )
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError where error.code == .userAuthenticationRequired || error.code == .cancelled {
-            throw error
-        } catch {
-            logger.debug("Edge /v1/extract unavailable for \(url.absoluteString, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            return nil
         }
+
+        if rawBlocks.isEmpty, !isFetchFailed, let projectedBlocks = projectedFromMarkdown?.blocks, !projectedBlocks.isEmpty {
+            rawBlocks = projectedBlocks
+        }
+
+        if !isPaywallHandoff && !isFetchFailed {
+            if let heroVideoPrimaryURL {
+                rawBlocks.removeAll { $0.blockType == "video" && $0.mediaRef == heroVideoPrimaryURL }
+                let heroPlainText = encodeVideoBlockPlainText(
+                    posterURL: heroVideoPosterString,
+                    embedURL: heroVideoEmbedURL,
+                    provider: heroVideoProvider,
+                    durationSeconds: heroVideoDuration
+                )
+                let heroVideoBlock = ContentBlock(
+                    locatorID: "hero-video",
+                    position: 0,
+                    blockType: "video",
+                    level: heroVideoDuration,
+                    plainText: heroPlainText,
+                    mediaRef: heroVideoPrimaryURL
+                )
+                rawBlocks.insert(heroVideoBlock, at: 0)
+            } else if ArticleHeroVideoDescriptor.isKnownVideoArticleURL(effectiveTargetURL.absoluteString),
+                      let firstVideoIndex = rawBlocks.firstIndex(where: { $0.blockType == "video" && trimmedNonEmpty($0.mediaRef) != nil }) {
+                let existing = rawBlocks.remove(at: firstVideoIndex)
+                let promoted = ContentBlock(
+                    locatorID: "hero-video",
+                    position: 0,
+                    blockType: "video",
+                    level: existing.level ?? heroVideoDuration,
+                    plainText: existing.plainText.isEmpty ? (heroVideoPosterString ?? "") : existing.plainText,
+                    mediaRef: existing.mediaRef
+                )
+                rawBlocks.insert(promoted, at: 0)
+            }
+        }
+
+        let heroImageURL: URL? = {
+            guard let raw = heroImageString ?? heroVideoPosterString,
+                  let parsed = URL(string: raw),
+                  !isWrapperAppIconURL(parsed) else {
+                return nil
+            }
+            return parsed
+        }()
+
+        let cleanedLeadExcerpt: String? = {
+            for candidate in [decoded.lead_excerpt, decoded.summary] {
+                guard let trimmed = trimmedNonEmpty(candidate),
+                      !isInterstitialOrPaywallBoilerplate(trimmed) else {
+                    continue
+                }
+                return trimmed
+            }
+            return nil
+        }()
+
+        let blocks: [ContentBlock]
+        if isPaywallHandoff {
+            var paywallBlocks: [ContentBlock] = []
+            if let heroImageURL {
+                paywallBlocks.append(
+                    ContentBlock(
+                        locatorID: "blk_paywall_cover",
+                        position: 0,
+                        blockType: "cover",
+                        plainText: "",
+                        mediaRef: heroImageURL.absoluteString
+                    )
+                )
+            }
+            let cleanPreviewTextBlocks = rawBlocks.filter { block in
+                block.blockType != "image"
+                    && block.blockType != "video"
+                    && block.blockType != "cover"
+                    && !isInterstitialOrPaywallBoilerplate(block.plainText)
+            }.prefix(2)
+
+            if !cleanPreviewTextBlocks.isEmpty {
+                for preview in cleanPreviewTextBlocks {
+                    paywallBlocks.append(
+                        ContentBlock(
+                            locatorID: preview.locatorID,
+                            position: paywallBlocks.count,
+                            blockType: preview.blockType,
+                            level: preview.level,
+                            plainText: preview.plainText,
+                            mediaRef: preview.mediaRef,
+                            richSpans: preview.richSpans
+                        )
+                    )
+                }
+            } else if let lead = cleanedLeadExcerpt {
+                paywallBlocks.append(
+                    ContentBlock(
+                        locatorID: "blk_paywall_preview_0",
+                        position: paywallBlocks.count,
+                        blockType: "paragraph",
+                        plainText: lead
+                    )
+                )
+            }
+            blocks = paywallBlocks
+        } else if isFetchFailed {
+            blocks = []
+        } else if isPartialExtraction {
+            blocks = rawBlocks
+        } else {
+            guard !rawBlocks.isEmpty else {
+                return nil
+            }
+            blocks = rawBlocks
+        }
+
+        let rawDecodedTitle = decoded.title?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle: String? = {
+            guard let raw = rawDecodedTitle, !raw.isEmpty else { return nil }
+            if hasOpaqueTrailingSlugHash(raw) {
+                return cleanFallbackTitle(for: effectiveTargetURL)
+            }
+            return raw
+        }()
+        let finalTitle = resolvedTitle ?? cleanFallbackTitle(for: effectiveTargetURL)
+        var authors = (decoded.authors ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if authors.isEmpty && isPaywallHandoff, let host = effectiveTargetURL.host {
+            authors = [publisherDisplayName(for: host)]
+        }
+        let summary = decoded.summary?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalSummary: String
+        if isPaywallHandoff {
+            finalSummary = cleanedLeadExcerpt ?? ""
+        } else {
+            finalSummary = (summary?.isEmpty == false && !isInterstitialOrPaywallBoilerplate(summary ?? "") ? summary : nil)
+                ?? firstParagraphSummary(in: blocks)
+                ?? finalTitle
+        }
+        if let host = effectiveTargetURL.host {
+            EditorialBrandMetadataCache.record(
+                domain: host,
+                siteName: trimmedNonEmpty(decoded.site_name),
+                themeColorHex: trimmedNonEmpty(decoded.theme_color)
+            )
+        }
+        let authorID = trimmedNonEmpty(decoded.author_id)
+        let authorAvatarURL = decoded.author_avatar_url
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+        let authorProfileURL = decoded.author_profile_url
+            .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : URL(string: $0) }
+        let publishedAt = parseEdgeISO8601Date(decoded.published_at)
+        let fullBody = !isPaywallHandoff && !isFetchFailed && !isPartialExtraction
+        let bodyMinutes = fullBody ? Int(ceil(Double(totalWordCount(in: blocks)) / 225)) : 0
+        let reportedMinutes = decoded.estimated_reading_minutes ?? 0
+        let readingMinutes = reportedMinutes > 0 ? reportedMinutes : bodyMinutes
+
+        var seenSuggestedTags = Set<String>()
+        let suggestedTags = (decoded.suggested_tags ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && seenSuggestedTags.insert($0).inserted }
+
+        let finalAccessState: AccessState
+        if isPaywallHandoff {
+            finalAccessState = .paywallPreview
+        } else if isFetchFailed {
+            finalAccessState = .fetchFailed
+        } else if isPartialExtraction {
+            finalAccessState = .partialExtraction
+        } else if isAuthorizedFull {
+            finalAccessState = .authorizedFull
+        } else {
+            finalAccessState = .publicFull
+        }
+
+        return ExtractedWebArticle(
+            title: finalTitle,
+            authors: authors,
+            summary: finalSummary,
+            heroImageURL: heroImageURL,
+            blocks: blocks,
+            estimatedReadingMinutes: readingMinutes,
+            audioStreamURL: nil,
+            isPodcast: false,
+            discoveredFeedURL: nil,
+            authorID: authorID,
+            authorAvatarURL: authorAvatarURL,
+            authorProfileURL: authorProfileURL,
+            publishedAt: publishedAt,
+            accessState: finalAccessState,
+            paywallPolicy: isPaywallHandoff ? (paywallPolicy ?? "paywall_handoff") : paywallPolicy,
+            fallbackReason: fallbackReason,
+            canonicalURL: resolvedCanonicalURL,
+            originalURL: resolvedOriginalURL,
+            suggestedTags: suggestedTags,
+            markdownBody: markdownBody,
+            contentSha256: trimmedNonEmpty(decoded.content_sha256),
+            sidecar: decoded.sidecar,
+            projectedTables: projectedFromMarkdown?.tablesByLocator ?? [:],
+            projectedCodeLanguages: projectedFromMarkdown?.codeLanguageByLocator ?? [:]
+        )
     }
 
     private static func trimmedNonEmpty(_ raw: String?) -> String? {
@@ -2635,11 +2866,21 @@ public enum LiveWebArticleExtractor {
     // MARK: - HTML Extraction
 
     /// Public HTML extractor for captured Safari DOM or offline HTML payloads.
-    public static func extractFromCapturedHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {
-        extractHTML(html: html, baseURL: baseURL)
+    /// Pass `isAuthorizedCapture: true` only when the caller holds an explicitly user-authorized
+    /// Safari DOM capture; anonymous offline fetches (`false`, the default) fail closed on paid metadata.
+    public static func extractFromCapturedHTML(
+        html: String,
+        baseURL: URL,
+        isAuthorizedCapture: Bool = false
+    ) -> ExtractedWebArticle? {
+        extractHTML(html: html, baseURL: baseURL, isAuthorizedCapture: isAuthorizedCapture)
     }
 
-    private static func extractHTML(html: String, baseURL: URL) -> ExtractedWebArticle? {
+    private static func extractHTML(
+        html: String,
+        baseURL: URL,
+        isAuthorizedCapture: Bool = false
+    ) -> ExtractedWebArticle? {
         let cleanHost = AuthorDirectory.normalizedDomain(from: baseURL.host ?? "")
 
         // Metadata
@@ -2747,7 +2988,15 @@ public enum LiveWebArticleExtractor {
             return resolved
         }()
 
-        // Strip scripts, styles, nav, footer, header, comments, aside, forms
+        let visibleHTML = stripInertNonVisibleHTML(from: html)
+        let paywallScanHTML = stripSiteChromeAndCodeForPaywallScan(from: visibleHTML)
+        let hasVisiblePaywallDOM = hasVisiblePaywallBanner(in: paywallScanHTML)
+        let primaryPaywallScanScope = selectPrimaryContentContainer(from: paywallScanHTML)
+        let primaryVisibleTextLower = extractVisibleBodyText(from: primaryPaywallScanScope).lowercased()
+        let fullPaywallScanTextLower = extractVisibleBodyText(from: paywallScanHTML).lowercased()
+        let microdataAccessibleForFree = extractMicrodataAccessibleForFree(in: visibleHTML)
+
+        // Strip scripts, styles, templates, nav, footer, header, comments, aside, forms
         let cleanedHTML = stripNoiseElements(from: html)
 
         // Prefer <article> or <main> container when it has substantial content
@@ -2811,17 +3060,160 @@ public enum LiveWebArticleExtractor {
             rawBlocks.append(item)
         }
 
+        let articleAccess = extractMetaContent(
+            in: visibleHTML,
+            keys: ["lp.article:access", "article:access", "article.access"]
+        )?.lowercased()
+        let contentTier = extractMetaContent(
+            in: visibleHTML,
+            keys: ["article:content_tier", "article.content_tier", "content_tier"]
+        )?.lowercased()
+        let articleTemplate = extractMetaContent(
+            in: visibleHTML,
+            keys: ["article.template", "article:template"]
+        )?.lowercased()
+        let hasExplicitPaidAccessMeta = isPaidAccessMetaValue(articleAccess)
+            || isPaidAccessMetaValue(contentTier)
+            || isPaidAccessMetaValue(articleTemplate)
+        let declaredNotFree = jsonLD.isAccessibleForFree == false || microdataAccessibleForFree == false
+        let isPaidMeta = declaredNotFree
+            || hasExplicitPaidAccessMeta
+            || articleTemplate == "preview"
+
+        let hasPrimaryPaywallTeaser = containsPaywallTeaserMarker(primaryVisibleTextLower)
+            || containsExplicitPaywallActionPhrase(primaryVisibleTextLower)
+            || containsStandaloneSubscribersOnlyLine(primaryVisibleTextLower)
+        let hasOverlayExplicitPaywallCTA = containsExplicitPaywallActionPhrase(fullPaywallScanTextLower)
+        let hasVisiblePaywallTeaser = hasPrimaryPaywallTeaser || hasOverlayExplicitPaywallCTA
         let hasExtractedText = rawBlocks.contains { $0.type != "image" && $0.type != "cover" && !$0.text.isEmpty }
         if !hasExtractedText {
             if let metaDescription, !metaDescription.isEmpty {
                 rawBlocks.append(("paragraph", nil, metaDescription, nil))
-            } else {
+            } else if !isPaidMeta && !hasVisiblePaywallDOM && !hasVisiblePaywallTeaser {
                 return nil
             }
         }
 
         let blocks = buildContentBlocks(from: rawBlocks)
         let wordCount = totalWordCount(in: blocks)
+        let combinedProseLower = blocks
+            .filter { $0.blockType != "image" && $0.blockType != "cover" && $0.blockType != "video" }
+            .map(\.plainText)
+            .joined(separator: "\n")
+            .lowercased()
+        let hasProsePaywallTeaser = containsPaywallTeaserMarker(combinedProseLower)
+            || containsExplicitPaywallActionPhrase(combinedProseLower)
+            || containsStandaloneSubscribersOnlyLine(combinedProseLower)
+        let hasShortBodyOverlayTeaser = wordCount < 220
+            && jsonLD.isAccessibleForFree != true
+            && (containsPaywallTeaserMarker(fullPaywallScanTextLower)
+                || containsStandaloneSubscribersOnlyLine(fullPaywallScanTextLower))
+        let hasExplicitPaywallWall = hasVisiblePaywallDOM
+            || hasVisiblePaywallTeaser
+            || hasProsePaywallTeaser
+            || hasShortBodyOverlayTeaser
+        let paywallFallbackReason: String? = {
+            if isAuthorizedCapture {
+                return nil
+            }
+            if jsonLD.isAccessibleForFree == false {
+                return "jsonld_not_accessible_for_free"
+            }
+            if microdataAccessibleForFree == false {
+                return "microdata_not_accessible_for_free"
+            }
+            if isPaidMeta,
+               let declaredWords = jsonLD.declaredWordCount,
+               declaredWords >= 300,
+               wordCount < Int(Double(declaredWords) * 0.35) {
+                return "metadata_preview_truncated"
+            }
+            if articleTemplate == "preview" && wordCount < 250 {
+                return "publisher_preview_template"
+            }
+            if hasExplicitPaywallWall {
+                return "paywall_teaser_detected"
+            }
+            if isPaidMeta {
+                return "publisher_paid_metadata"
+            }
+            return nil
+        }()
+
+        if let paywallFallbackReason {
+            let safeHeroURL = heroImageURL.flatMap { isWrapperAppIconURL($0) ? nil : $0 }
+            let cleanMetaPreview: String? = {
+                guard let metaDescription,
+                      !metaDescription.isEmpty,
+                      !isInterstitialOrPaywallBoilerplate(metaDescription),
+                      !containsPaywallTeaserMarker(metaDescription) else {
+                    return nil
+                }
+                return metaDescription
+            }()
+            var paywallBlocks: [ContentBlock] = []
+            if let safeHeroURL {
+                paywallBlocks.append(
+                    ContentBlock(
+                        locatorID: "blk_paywall_cover",
+                        position: 0,
+                        blockType: "cover",
+                        plainText: "",
+                        mediaRef: safeHeroURL.absoluteString
+                    )
+                )
+            }
+            let cleanPreviewBlocks = blocks.filter { block in
+                block.blockType != "image"
+                    && block.blockType != "video"
+                    && block.blockType != "cover"
+                    && !isInterstitialOrPaywallBoilerplate(block.plainText)
+                    && !containsPaywallTeaserMarker(block.plainText)
+            }.prefix(2)
+            if !cleanPreviewBlocks.isEmpty {
+                for preview in cleanPreviewBlocks {
+                    paywallBlocks.append(
+                        ContentBlock(
+                            locatorID: preview.locatorID,
+                            position: paywallBlocks.count,
+                            blockType: preview.blockType,
+                            level: preview.level,
+                            plainText: preview.plainText,
+                            mediaRef: preview.mediaRef,
+                            richSpans: preview.richSpans
+                        )
+                    )
+                }
+            } else if let cleanMetaPreview {
+                paywallBlocks.append(
+                    ContentBlock(
+                        locatorID: "blk_paywall_preview_0",
+                        position: paywallBlocks.count,
+                        blockType: "paragraph",
+                        plainText: cleanMetaPreview
+                    )
+                )
+            }
+            let paywallSummary = cleanMetaPreview
+                ?? cleanPreviewBlocks.first?.plainText
+                ?? ""
+            return ExtractedWebArticle(
+                title: resolvedTitle,
+                authors: authors,
+                summary: paywallSummary,
+                heroImageURL: safeHeroURL,
+                blocks: paywallBlocks,
+                estimatedReadingMinutes: 0,
+                audioStreamURL: nil,
+                isPodcast: false,
+                discoveredFeedURL: discoveredFeedURL,
+                authorAvatarURL: authorAvatarURL,
+                accessState: .paywallPreview,
+                paywallPolicy: "html_paywall_handoff",
+                fallbackReason: paywallFallbackReason
+            )
+        }
+
         let estimatedMinutes = hasExtractedText ? Int(ceil(Double(wordCount) / 225)) : 0
         let summary = firstParagraphSummary(in: blocks) ?? metaDescription ?? resolvedTitle
 
@@ -2835,8 +3227,137 @@ public enum LiveWebArticleExtractor {
             audioStreamURL: articleAudioURL,
             isPodcast: false,
             discoveredFeedURL: discoveredFeedURL,
-            authorAvatarURL: authorAvatarURL
+            authorAvatarURL: authorAvatarURL,
+            accessState: (isAuthorizedCapture && (isPaidMeta || hasExplicitPaywallWall)) ? .authorizedFull : .publicFull
         )
+    }
+
+    private static func stripInertNonVisibleHTML(from html: String) -> String {
+        var result = html
+        result = regexReplace(#"<!--[\s\S]*?-->"#, in: result, with: " ")
+        for tag in ["script", "style", "template", "noscript", "svg"] {
+            result = regexReplace(#"<\s*"# + tag + #"\b[^>]*>[\s\S]*?</\s*"# + tag + #"\s*>"#, in: result, with: " ")
+        }
+        return result
+    }
+
+    private static func stripSiteChromeAndCodeForPaywallScan(from visibleHTML: String) -> String {
+        var result = visibleHTML
+        for tag in ["header", "nav", "footer", "aside", "pre", "code"] {
+            result = regexReplace(#"<\s*"# + tag + #"\b[^>]*>[\s\S]*?</\s*"# + tag + #"\s*>"#, in: result, with: "\n")
+        }
+        return result
+    }
+
+    private static let paywallBannerDOMTokens: Set<String> = [
+        "paywall",
+        "paywall-banner",
+        "paywall-modal",
+        "paywall-gate",
+        "paywall-overlay",
+        "subscriber-wall",
+        "meter-paywall"
+    ]
+
+    private static func hasVisiblePaywallBanner(in paywallScanHTML: String) -> Bool {
+        let openingTagRegex = #/<[a-z][a-z0-9:-]*\b[^>]*>/#.ignoresCase()
+        let hiddenAttrRegex = #/\s+hidden(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+))?(?=$|[\s/>])/#.ignoresCase()
+        let ariaHiddenTrueRegex = #/\s+aria-hidden\s*=\s*(?:"\s*true\s*"|'\s*true\s*'|true(?=$|[\s/>]))/#.ignoresCase()
+        let dataPaywallTrueRegex = #/\s+data-paywall\s*=\s*(?:"\s*true\s*"|'\s*true\s*'|true(?=$|[\s/>]))/#.ignoresCase()
+        let classOrIDAttrRegex = #/\s+(?:class|id)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/#.ignoresCase()
+
+        for match in paywallScanHTML.matches(of: openingTagRegex) {
+            let tag = String(match.output)
+            if tag.firstMatch(of: hiddenAttrRegex) != nil || tag.firstMatch(of: ariaHiddenTrueRegex) != nil {
+                continue
+            }
+            if tag.firstMatch(of: dataPaywallTrueRegex) != nil {
+                return true
+            }
+            for attrMatch in tag.matches(of: classOrIDAttrRegex) {
+                let rawValue: String? = attrMatch.output.1.map(String.init)
+                    ?? attrMatch.output.2.map(String.init)
+                    ?? attrMatch.output.3.map(String.init)
+                guard let rawValue else { continue }
+                let tokens = rawValue
+                    .lowercased()
+                    .split(whereSeparator: \.isWhitespace)
+                    .map(String.init)
+                if tokens.contains(where: { paywallBannerDOMTokens.contains($0) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func extractVisibleBodyText(from html: String) -> String {
+        let bodyScope: String
+        if let bodyMatch = html.firstMatch(of: #/<body\b[^>]*>([\s\S]*?)</body>/#.ignoresCase()) {
+            bodyScope = String(bodyMatch.output.1)
+        } else {
+            bodyScope = regexReplace(#"<head\b[^>]*>[\s\S]*?</head>"#, in: html, with: "\n")
+        }
+        let withBoundaryNewlines = regexReplace(
+            #"</?(?:p|div|section|article|main|aside|header|footer|nav|h[1-6]|li|ul|ol|tr|td|th|dt|dd|figcaption|blockquote|form|label|button|a|br|hr)\b[^>]*>"#,
+            in: bodyScope,
+            with: "\n"
+        )
+        let withoutInline = regexReplace(
+            #"</?(?:span|strong|b|em|i|font|u|small|sub|sup|mark|abbr|cite|time|ins|del|s|strike)\b[^>]*>"#,
+            in: withBoundaryNewlines,
+            with: ""
+        )
+        let tagsStripped = regexReplace(#"<[^>]+>"#, in: withoutInline, with: "\n")
+        let decoded = decodeHTMLEntities(tagsStripped)
+        return decoded
+            .components(separatedBy: .newlines)
+            .map { line in
+                line.replacingOccurrences(of: #"[ \t\r]+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private static func containsExplicitPaywallActionPhrase(_ lowerText: String) -> Bool {
+        let phraseRegex = #/\b(?:subscribe|sign[ \t]+in|register|log[ \t]+in)(?:[ \t]+[^\s.,;!?]+){0,7}[ \t]+to[ \t]+(?:(?:continue|keep|finish)[ \t]+reading|read[ \t]+(?:the[ \t]+)?(?:full|rest|entire|this)(?:[ \t]+(?:of[ \t]+this[ \t]+)?(?:article|story|piece))?\b)|\bunlock[ \t]+(?:the|this)[ \t]+(?:full[ \t]+)?(?:article|story|piece)\b/#.ignoresCase()
+        return lowerText.firstMatch(of: phraseRegex) != nil
+    }
+
+    private static func containsStandaloneSubscribersOnlyLine(_ lowerText: String) -> Bool {
+        let badgeRegex = #/(?m)^[ \t]*(?:for[ \t]+)?subscribers?[ \t]+only[.!?:]?[ \t]*$/#.ignoresCase()
+        return lowerText.firstMatch(of: badgeRegex) != nil
+    }
+
+    private static func isPaidAccessMetaValue(_ rawValue: String?) -> Bool {
+        guard let rawValue else { return false }
+        let paidValueRegex = #/(?:^|[^a-z])(?:paid|subscriber|subscribers|premium|metered|locked)(?:$|[^a-z])/#.ignoresCase()
+        return rawValue.firstMatch(of: paidValueRegex) != nil
+    }
+
+    private static func extractMicrodataAccessibleForFree(in visibleHTML: String) -> Bool? {
+        let metaRegex = /<meta\b[^>]*>/.ignoresCase()
+        var resolved: Bool?
+        for match in visibleHTML.matches(of: metaRegex) {
+            let tag = String(match.output)
+            guard let itemprop = extractHTMLAttribute("itemprop", from: tag)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+                  itemprop == "isaccessibleforfree",
+                  let content = extractHTMLAttribute("content", from: tag)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() else {
+                continue
+            }
+            if content == "false" {
+                return false
+            }
+            if content == "true", resolved == nil {
+                resolved = true
+            }
+        }
+        return resolved
     }
 
     // MARK: - JSON-LD & RSS/Atom Discovery
@@ -2845,6 +3366,8 @@ public enum LiveWebArticleExtractor {
         var authorNames: [String] = []
         var authorAvatarURL: URL?
         var publisherName: String?
+        var isAccessibleForFree: Bool?
+        var declaredWordCount: Int?
     }
 
     private static func extractJSONLDMetadata(in html: String, baseURL: URL) -> JSONLDMetadata {
@@ -2864,10 +3387,16 @@ public enum LiveWebArticleExtractor {
         return result
     }
 
-    private static func collectJSONLDMetadata(from node: Any, baseURL: URL, into result: inout JSONLDMetadata) {
+    private static func collectJSONLDMetadata(
+        from node: Any,
+        baseURL: URL,
+        into result: inout JSONLDMetadata,
+        depth: Int = 0
+    ) {
+        guard depth < 8 else { return }
         if let array = node as? [Any] {
             for element in array {
-                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result)
+                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result, depth: depth + 1)
             }
             return
         }
@@ -2876,12 +3405,53 @@ public enum LiveWebArticleExtractor {
 
         if let graph = dict["@graph"] as? [Any] {
             for element in graph {
-                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result)
+                collectJSONLDMetadata(from: element, baseURL: baseURL, into: &result, depth: depth + 1)
             }
+        }
+        if let mainEntity = dict["mainEntity"] {
+            collectJSONLDMetadata(from: mainEntity, baseURL: baseURL, into: &result, depth: depth + 1)
+        }
+        if let mainEntityOfPage = dict["mainEntityOfPage"], !(mainEntityOfPage is String) {
+            collectJSONLDMetadata(from: mainEntityOfPage, baseURL: baseURL, into: &result, depth: depth + 1)
         }
 
         if let authorField = dict["author"] {
             extractAuthors(from: authorField, baseURL: baseURL, into: &result)
+        }
+
+        let nodeType: String = {
+            if let s = dict["@type"] as? String { return s.lowercased() }
+            if let arr = dict["@type"] as? [String] { return arr.map { $0.lowercased() }.joined(separator: ",") }
+            return ""
+        }()
+        if !nodeType.contains("webpageelement"), let rawFree = dict["isAccessibleForFree"] {
+            if let str = rawFree as? String {
+                let lower = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if lower == "false" {
+                    result.isAccessibleForFree = false
+                } else if lower == "true", result.isAccessibleForFree == nil {
+                    result.isAccessibleForFree = true
+                }
+            } else if let boolVal = rawFree as? Bool {
+                if !boolVal {
+                    result.isAccessibleForFree = false
+                } else if result.isAccessibleForFree == nil {
+                    result.isAccessibleForFree = true
+                }
+            }
+        }
+
+        if result.declaredWordCount == nil, let rawWordCount = dict["wordCount"] {
+            if let intVal = rawWordCount as? Int, intVal > 0 {
+                result.declaredWordCount = intVal
+            } else if let strVal = rawWordCount as? String {
+                let normalized = strVal
+                    .replacingOccurrences(of: ",", with: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if let intVal = Int(normalized), intVal > 0 {
+                    result.declaredWordCount = intVal
+                }
+            }
         }
 
         if result.publisherName == nil, let publisherField = dict["publisher"] {
@@ -3049,6 +3619,7 @@ public enum LiveWebArticleExtractor {
             #"<!--[\s\S]*?-->"#,
             #"<script\b[^>]*>[\s\S]*?</script>"#,
             #"<style\b[^>]*>[\s\S]*?</style>"#,
+            #"<template\b[^>]*>[\s\S]*?</template>"#,
             #"<noscript\b[^>]*>[\s\S]*?</noscript>"#,
             #"<svg\b[^>]*>[\s\S]*?</svg>"#,
             #"<nav\b[^>]*>[\s\S]*?</nav>"#,

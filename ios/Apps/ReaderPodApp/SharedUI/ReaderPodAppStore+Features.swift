@@ -589,127 +589,8 @@ public extension ReaderPodAppStore {
 
         var updated = item
         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: url) {
-        case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview:
-            let incomingProseBlocks = extracted.blocks.filter {
-                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-            }
-            let incomingChars = incomingProseBlocks.reduce(0) { $0 + $1.plainText.count }
-            let isPaywall = extracted.accessState == .paywallPreview
-                || extracted.paywallPolicy == "allowlist_handoff"
-                || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
-            let incomingCompleteness: BodyCompleteness = {
-                if isPaywall { return .partial }
-                if extracted.accessState == .fetchFailed { return .empty }
-                if extracted.accessState == .partialExtraction { return .partial }
-                if extracted.isPodcast || incomingProseBlocks.count >= 2 || incomingChars >= 240 {
-                    return .full
-                }
-                return incomingProseBlocks.isEmpty ? .empty : .partial
-            }()
-            let currentChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
-            let decision = BodyCompletenessPolicy.evaluateUpdate(
-                currentCompleteness: updated.bodyCompleteness,
-                currentBlockCount: updated.blocks.count,
-                currentCharCount: currentChars,
-                currentContentVersion: updated.contentVersion,
-                hasRenderedNonPlaceholderBody: false,
-                incomingCompleteness: incomingCompleteness,
-                incomingBlockCount: extracted.blocks.count,
-                incomingCharCount: incomingChars,
-                incomingIsPaywall: isPaywall
-            )
-            if decision.blockedShorterOverwrite {
-                return updated
-            }
-            let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let candidateTitle = extracted.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let candidateURLForSlugCheck = extracted.canonicalURL ?? URL(string: updated.canonicalURL)
-            let candidateIsSlugFallback = LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(candidateTitle)
-                || (candidateURLForSlugCheck.map {
-                    candidateTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
-                } ?? false)
-            let existingTitleIsReal = !existingTitle.isEmpty
-                && !LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(existingTitle)
-                && !(candidateURLForSlugCheck.map {
-                    existingTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
-                } ?? false)
-            if !candidateTitle.isEmpty && !(candidateIsSlugFallback && existingTitleIsReal) {
-                updated.title = candidateTitle
-            }
-            if !extracted.authors.isEmpty {
-                updated.authors = extracted.authors
-            }
-            if let extractedAuthorID = extracted.authorID, !extractedAuthorID.isEmpty {
-                updated.authorID = extractedAuthorID
-            }
-            if let extractedAvatar = extracted.authorAvatarURL?.absoluteString, !extractedAvatar.isEmpty {
-                updated.authorAvatarURL = extractedAvatar
-            }
-            let cleanedSummary = extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !cleanedSummary.isEmpty && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(cleanedSummary) {
-                updated.summary = cleanedSummary
-            } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
-                updated.summary = ""
-            }
-            if extracted.accessState == .paywallPreview {
-                let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
-                let existingCleanPreview = updated.blocks.filter {
-                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-                }
-                var mergedBlocks = extracted.blocks
-                if !mergedBlocks.contains(where: { $0.blockType == "cover" }), let existingCover {
-                    mergedBlocks.insert(existingCover, at: 0)
-                }
-                let extractedCleanPreview = mergedBlocks.filter {
-                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                        && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-                }
-                if extractedCleanPreview.isEmpty && !existingCleanPreview.isEmpty {
-                    mergedBlocks.append(contentsOf: existingCleanPreview)
-                }
-                updated.blocks = mergedBlocks
-            } else {
-                updated.blocks = extracted.blocks
-            }
-            ArticleDocumentProjectionCache.shared.cacheExtracted(
-                articleID: updated.articleID,
-                blocks: updated.blocks,
-                markdownBody: extracted.markdownBody,
-                contentSha256: extracted.contentSha256,
-                tables: extracted.projectedTables,
-                codeLanguages: extracted.projectedCodeLanguages,
-                locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
-            )
-            persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
-            updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
-            updated.fallbackReason = extracted.fallbackReason ?? extracted.paywallPolicy
-            updated.bodyCompleteness = decision.nextCompleteness
-            updated.contentVersion = decision.nextContentVersion
-            updated.importStatus = updated.accessState == .fetchFailed
-                ? "failed"
-                : (isPaywall || updated.accessState == .partialExtraction ? "fallback" : "ready")
-            updated.estimatedMinutes = max(0, extracted.estimatedReadingMinutes)
-            if let publishedAt = extracted.publishedAt {
-                updated.publishedAt = publishedAt
-            }
-            if let heroURL = extracted.heroImageURL {
-                PodcastArtworkCache.store(
-                    url: heroURL,
-                    itemID: updated.id,
-                    canonicalURL: updated.canonicalURL,
-                    title: updated.title
-                )
-            }
-            if updated.authorID != nil || extracted.authorAvatarURL != nil {
-                AuthorDirectory.hydrateFrameZeroAuthor(
-                    authorID: updated.authorID,
-                    authorName: updated.authors.first ?? updated.effectiveBylineDisplay,
-                    domain: updated.effectivePublisherDomain,
-                    avatarURL: extracted.authorAvatarURL?.absoluteString ?? updated.authorAvatarURL,
-                    itemID: updated.id
-                )
-            }
+        case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview || extracted.accessState == .fetchFailed:
+            updated = applyPreviewExtractionResult(extracted, to: updated)
         case .success:
             updated.accessState = .fetchFailed
             updated.fallbackReason = "unreadable_content"
@@ -720,6 +601,157 @@ public extension ReaderPodAppStore {
             updated.fallbackReason = error.localizedDescription
             updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
             updated.importStatus = "failed"
+        }
+        return updated
+    }
+
+    internal func applyPreviewExtractionResult(
+        _ extracted: ExtractedWebArticle,
+        to item: LibraryItemViewModel
+    ) -> LibraryItemViewModel {
+        var updated = item
+        let existingHasSubstantialProse = updated.blocks.contains {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.plainText.hasPrefix("Queued for extraction")
+        }
+        // Constitution IV/V (Zone C): never allow an anonymous extraction to strip or downgrade an existing .authorizedFull item.
+        if updated.accessState == .authorizedFull && existingHasSubstantialProse && extracted.accessState != .authorizedFull {
+            return updated
+        }
+        let incomingProseBlocks = extracted.blocks.filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+        }
+        let incomingChars = incomingProseBlocks.reduce(0) { $0 + $1.plainText.count }
+        let isPaywall = extracted.accessState == .paywallPreview
+            || (extracted.accessState != .publicFull
+                && extracted.accessState != .authorizedFull
+                && extracted.accessState != .fetchFailed
+                && extracted.accessState != .partialExtraction
+                && extracted.paywallPolicy == "allowlist_handoff")
+        let incomingCompleteness: BodyCompleteness = {
+            if isPaywall { return .partial }
+            if extracted.accessState == .fetchFailed { return .empty }
+            if extracted.accessState == .partialExtraction { return .partial }
+            if extracted.isPodcast || incomingProseBlocks.count >= 2 || incomingChars >= 240 {
+                return .full
+            }
+            return incomingProseBlocks.isEmpty ? .empty : .partial
+        }()
+        let currentChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
+        let decision = BodyCompletenessPolicy.evaluateUpdate(
+            currentCompleteness: updated.bodyCompleteness,
+            currentBlockCount: updated.blocks.count,
+            currentCharCount: currentChars,
+            currentContentVersion: updated.contentVersion,
+            hasRenderedNonPlaceholderBody: updated.bodyCompleteness == .full && existingHasSubstantialProse,
+            incomingCompleteness: incomingCompleteness,
+            incomingBlockCount: extracted.blocks.count,
+            incomingCharCount: incomingChars,
+            incomingIsPaywall: isPaywall
+        )
+        if decision.blockedShorterOverwrite {
+            return updated
+        }
+        if extracted.accessState == .fetchFailed {
+            updated.blocks = []
+            updated.accessState = .fetchFailed
+            updated.fallbackReason = extracted.fallbackReason ?? "fetch_failed"
+            updated.bodyCompleteness = .empty
+            updated.importStatus = "failed"
+            updated.estimatedMinutes = 0
+            return updated
+        }
+        let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateTitle = extracted.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidateURLForSlugCheck = extracted.canonicalURL ?? URL(string: updated.canonicalURL)
+        let candidateIsSlugFallback = LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(candidateTitle)
+            || (candidateURLForSlugCheck.map {
+                candidateTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
+            } ?? false)
+        let existingTitleIsReal = !existingTitle.isEmpty
+            && !LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(existingTitle)
+            && !(candidateURLForSlugCheck.map {
+                existingTitle.caseInsensitiveCompare(LiveWebArticleExtractor.cleanFallbackTitle(for: $0)) == .orderedSame
+            } ?? false)
+        if !candidateTitle.isEmpty && !(candidateIsSlugFallback && existingTitleIsReal) {
+            updated.title = candidateTitle
+        }
+        if !extracted.authors.isEmpty {
+            updated.authors = extracted.authors
+        }
+        if let extractedAuthorID = extracted.authorID, !extractedAuthorID.isEmpty {
+            updated.authorID = extractedAuthorID
+        }
+        if let extractedAvatar = extracted.authorAvatarURL?.absoluteString, !extractedAvatar.isEmpty {
+            updated.authorAvatarURL = extractedAvatar
+        }
+        let cleanedSummary = extracted.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedSummary.isEmpty && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(cleanedSummary) {
+            updated.summary = cleanedSummary
+        } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
+            updated.summary = ""
+        }
+        if isPaywall {
+            let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
+            let existingCleanPreview = updated.blocks.filter {
+                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+            }
+            var mergedBlocks = extracted.blocks
+            if !mergedBlocks.contains(where: { $0.blockType == "cover" }), let existingCover {
+                mergedBlocks.insert(existingCover, at: 0)
+            }
+            let extractedCleanPreview = mergedBlocks.filter {
+                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+            }
+            if extractedCleanPreview.isEmpty && !existingCleanPreview.isEmpty {
+                mergedBlocks.append(contentsOf: existingCleanPreview)
+            }
+            updated.blocks = mergedBlocks
+        } else {
+            updated.blocks = extracted.blocks
+        }
+        ArticleDocumentProjectionCache.shared.cacheExtracted(
+            articleID: updated.articleID,
+            blocks: updated.blocks,
+            markdownBody: extracted.markdownBody,
+            contentSha256: extracted.contentSha256,
+            tables: extracted.projectedTables,
+            codeLanguages: extracted.projectedCodeLanguages,
+            locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
+        )
+        persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
+        updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
+        updated.fallbackReason = (updated.accessState == .publicFull || updated.accessState == .authorizedFull)
+            ? nil
+            : (extracted.fallbackReason ?? extracted.paywallPolicy)
+        updated.bodyCompleteness = decision.nextCompleteness
+        updated.contentVersion = decision.nextContentVersion
+        updated.importStatus = updated.accessState == .fetchFailed
+            ? "failed"
+            : (isPaywall || updated.accessState == .partialExtraction ? "fallback" : "ready")
+        updated.estimatedMinutes = max(0, extracted.estimatedReadingMinutes)
+        if let publishedAt = extracted.publishedAt {
+            updated.publishedAt = publishedAt
+        }
+        if let heroURL = extracted.heroImageURL {
+            PodcastArtworkCache.store(
+                url: heroURL,
+                itemID: updated.id,
+                canonicalURL: updated.canonicalURL,
+                title: updated.title
+            )
+        }
+        if updated.authorID != nil || extracted.authorAvatarURL != nil {
+            AuthorDirectory.hydrateFrameZeroAuthor(
+                authorID: updated.authorID,
+                authorName: updated.authors.first ?? updated.effectiveBylineDisplay,
+                domain: updated.effectivePublisherDomain,
+                avatarURL: extracted.authorAvatarURL?.absoluteString ?? updated.authorAvatarURL,
+                itemID: updated.id
+            )
         }
         return updated
     }
