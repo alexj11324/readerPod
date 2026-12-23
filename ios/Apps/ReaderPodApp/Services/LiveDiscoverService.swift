@@ -1066,6 +1066,7 @@ public actor LiveDiscoverService {
     private let apiBaseURLProvider: @Sendable () -> URL
     private let userIDProvider: @Sendable () async -> String?
     private let authTokenProvider: @Sendable () async throws -> String?
+    private let requireAuthToken: Bool
     private let nowProvider: @Sendable () -> Date
     private let telemetry: ReliabilityTelemetryEmitter
 
@@ -1076,6 +1077,7 @@ public actor LiveDiscoverService {
         apiBaseURLProvider: @escaping @Sendable () -> URL = { LiveServicesManager.apiBaseURL },
         userIDProvider: @escaping @Sendable () async -> String? = { await MainActor.run { LiveServicesManager.currentUserID } },
         authTokenProvider: @escaping @Sendable () async throws -> String? = { try await ClerkAuthTokenProvider().bearerToken() },
+        requireAuthToken: Bool = true,
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         telemetry: ReliabilityTelemetryEmitter = LiveServicesManager.reliabilityTelemetry
     ) {
@@ -1085,6 +1087,7 @@ public actor LiveDiscoverService {
         self.apiBaseURLProvider = apiBaseURLProvider
         self.userIDProvider = userIDProvider
         self.authTokenProvider = authTokenProvider
+        self.requireAuthToken = requireAuthToken
         self.nowProvider = nowProvider
         self.telemetry = telemetry
         self.cacheStore = DiscoverFeedCacheStore(
@@ -1300,7 +1303,7 @@ public actor LiveDiscoverService {
         request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
-            if let token = try await authTokenProvider(), !token.isEmpty {
+            if let token = try await resolveAuthorizedBearerToken() {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
         } catch {
@@ -1547,7 +1550,7 @@ public actor LiveDiscoverService {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
-            if let token = try await authTokenProvider(), !token.isEmpty {
+            if let token = try await resolveAuthorizedBearerToken() {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
         } catch {
@@ -1580,13 +1583,12 @@ public actor LiveDiscoverService {
 
         let token: String
         do {
-            guard let resolved = try await authTokenProvider(), !resolved.isEmpty else {
+            guard let resolved = try await resolveAuthorizedBearerToken() else {
                 Self.logger.debug("Skipping server Discover topic sync: no active bearer token")
                 return false
             }
             token = resolved
         } catch {
-            Self.logger.warning("Skipping server Discover topic sync: auth token error \(error.localizedDescription, privacy: .public)")
             return false
         }
 
@@ -1628,13 +1630,12 @@ public actor LiveDiscoverService {
     public func resetHiddenPreferences(scope: String = "dismissals") async -> Bool {
         let token: String
         do {
-            guard let resolved = try await authTokenProvider(), !resolved.isEmpty else {
+            guard let resolved = try await resolveAuthorizedBearerToken() else {
                 Self.logger.debug("Skipping server Discover preference reset: no active bearer token")
                 return false
             }
             token = resolved
         } catch {
-            Self.logger.warning("Skipping server Discover preference reset: auth token error \(error.localizedDescription, privacy: .public)")
             return false
         }
 
@@ -1694,7 +1695,7 @@ public actor LiveDiscoverService {
         request.timeoutInterval = 12
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         do {
-            if let token = try await authTokenProvider(), !token.isEmpty {
+            if let token = try await resolveAuthorizedBearerToken() {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
         } catch {
@@ -1769,6 +1770,21 @@ public actor LiveDiscoverService {
     }
 
     // MARK: - Private Helpers
+
+    /// Resolves a non-empty Bearer token for signed Discover product routes, failing closed
+    /// with `URLError(.userAuthenticationRequired)` when `requireAuthToken` is enabled and no
+    /// active session token is present.
+    private func resolveAuthorizedBearerToken() async throws -> String? {
+        let rawToken = try await authTokenProvider()
+        let trimmed = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmed, !trimmed.isEmpty {
+            return trimmed
+        }
+        if requireAuthToken {
+            throw URLError(.userAuthenticationRequired)
+        }
+        return nil
+    }
 
     private nonisolated static func normalizeTopics(_ topics: [String]) -> [String] {
         var seen: Set<String> = []

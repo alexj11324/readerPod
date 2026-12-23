@@ -1876,7 +1876,8 @@ private struct DiscoverAcceptanceTransport: HTTPTransport {
             cacheFileURL: nil,
             apiBaseURLProvider: { baseURL },
             userIDProvider: { nil },
-            authTokenProvider: { nil }
+            authTokenProvider: { nil },
+            requireAuthToken: false
         )
         return ReaderPodAppStore(
             database: database, apiBaseURL: nil, overrideOnboardingCompleted: true, discoverService: service
