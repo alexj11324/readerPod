@@ -282,11 +282,103 @@ struct DatabaseMigrationAndStressTests {
         #expect(fetchedDoc.markdownBody?.contains("**Curiosity**") == true)
         #expect(fetchedDoc.decodedSidecar()?.locatorAliases?["blk_v1_0000_old"] == "blk_v1_0000_legacy01")
 
-        // 8. Verify wipeAllTables() clears local_article_documents alongside all legacy tables.
+        // 8. Verify wipeAllTables() clears local_article_documents and local_feed_subscriptions alongside all legacy tables.
+        try upgraded.upsertFeedSubscription(
+            FeedSubscriptionRecord(
+                id: "sub-legacy-1",
+                feedURL: "https://sspai.com/feed",
+                title: "少数派",
+                siteDomain: "sspai.com",
+                feedSourceID: "src-sspai-1",
+                routeKind: "direct",
+                pollCadenceTier: "pro",
+                pollIntervalMinutes: 60,
+                lastPolledAt: Date(timeIntervalSince1970: 1_766_100_000),
+                nextPollAt: Date(timeIntervalSince1970: 1_766_103_600)
+            )
+        )
+        #expect(try upgraded.fetchFeedSubscriptions().count == 1)
+
         try upgraded.wipeAllTables()
         #expect(try upgraded.fetchItem(id: "legacy-item-1") == nil)
         #expect(try upgraded.fetchContentBlocks(articleID: "legacy-art-1").isEmpty)
         #expect(try upgraded.fetchArticleDocument(articleID: "legacy-art-1") == nil)
+        #expect(try upgraded.fetchFeedSubscriptions().isEmpty)
+    }
+
+    @Test("Upgrades populated pre-v11 local_feed_subscriptions table cleanly with Spec 011 cloud-sync columns and zero data loss")
+    func upgradesPreV11FeedSubscriptionsWithZeroDataLoss() throws {
+        let dbURL = try Self.makeTempDatabaseURL(prefix: "feed-sub-migration")
+        let tempDir = dbURL.deletingLastPathComponent()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Seed a real on-disk database stopped right at v10_feed_subscriptions (pre-Spec 011 columns).
+        do {
+            let legacyPool = try DatabasePool(path: dbURL.path)
+            try ReaderPodDatabase.migrator.migrate(legacyPool, upTo: "v10_feed_subscriptions")
+            try legacyPool.write { db in
+                try db.execute(
+                    sql: """
+                    INSERT INTO local_feed_subscriptions
+                        (id, feedURL, title, siteDomain, status, lastErrorCode, consecutiveFailures, unreadInboxCount, sourceKind, authorID, feedID, authorAvatarURL)
+                    VALUES
+                        (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?),
+                        (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    arguments: [
+                        "sub-1", "https://sspai.com/feed", "少数派", "sspai.com", "active", nil, 0, 5, "feed", nil, "feed:sspai", nil,
+                        "sub-2", "rsshub://sspai/index", "少数派 RSSHub", "sspai.com", "error", "upstream_502", 3, 2, "feed", nil, "feed:sspai-rsshub", nil
+                    ]
+                )
+            }
+        }
+
+        // 2. Open with production ReaderPodDatabase.atPath (runs v11_feed_subscription_cloud_sync_metadata).
+        let upgraded = try ReaderPodDatabase.atPath(dbURL.path)
+        let rows = try upgraded.fetchFeedSubscriptions()
+        #expect(rows.count == 2)
+        #expect(rows[0].id == "sub-1")
+        #expect(rows[0].title == "少数派")
+        #expect(rows[0].unreadInboxCount == 5)
+        #expect(rows[0].feedSourceID == nil)
+        #expect(rows[0].routeKind == nil)
+        #expect(rows[0].pollCadenceTier == nil)
+        #expect(rows[0].pollIntervalMinutes == nil)
+        #expect(rows[0].lastPolledAt == nil)
+        #expect(rows[0].nextPollAt == nil)
+
+        #expect(rows[1].id == "sub-2")
+        #expect(rows[1].status == "error")
+        #expect(rows[1].lastErrorCode == "upstream_502")
+        #expect(rows[1].consecutiveFailures == 3)
+
+        // 3. Verify newly added Spec 011 columns persist and round-trip cleanly.
+        let polledAt = Date(timeIntervalSince1970: 1_766_200_000)
+        let nextPollAt = Date(timeIntervalSince1970: 1_766_207_200)
+        var updatedSub = rows[1]
+        updatedSub.status = "active"
+        updatedSub.lastErrorCode = nil
+        updatedSub.consecutiveFailures = 0
+        updatedSub.feedSourceID = "550e8400-e29b-41d4-a716-446655440000"
+        updatedSub.siteURL = "https://sspai.com"
+        updatedSub.routeKind = "rsshub"
+        updatedSub.pollCadenceTier = "pro"
+        updatedSub.pollIntervalMinutes = 120
+        updatedSub.lastPolledAt = polledAt
+        updatedSub.nextPollAt = nextPollAt
+        try upgraded.upsertFeedSubscription(updatedSub)
+
+        let reloaded = try upgraded.fetchFeedSubscriptions()
+        let reloadedSub2 = try #require(reloaded.first(where: { $0.id == "sub-2" }))
+        #expect(reloadedSub2.status == "active")
+        #expect(reloadedSub2.consecutiveFailures == 0)
+        #expect(reloadedSub2.feedSourceID == "550e8400-e29b-41d4-a716-446655440000")
+        #expect(reloadedSub2.siteURL == "https://sspai.com")
+        #expect(reloadedSub2.routeKind == "rsshub")
+        #expect(reloadedSub2.pollCadenceTier == "pro")
+        #expect(reloadedSub2.pollIntervalMinutes == 120)
+        #expect(abs((reloadedSub2.lastPolledAt?.timeIntervalSince1970 ?? 0) - polledAt.timeIntervalSince1970) < 0.01)
+        #expect(abs((reloadedSub2.nextPollAt?.timeIntervalSince1970 ?? 0) - nextPollAt.timeIntervalSince1970) < 0.01)
     }
 
     // MARK: - Concurrent WAL Read/Write Stress Test

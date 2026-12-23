@@ -248,6 +248,24 @@ public final class LibraryStore: Sendable {
         }
     }
 
+    // MARK: - Feed Subscriptions
+
+    public func upsertFeedSubscription(_ record: FeedSubscriptionRecord) throws {
+        try database.upsertFeedSubscription(record)
+    }
+
+    public func replaceAllFeedSubscriptions(_ records: [FeedSubscriptionRecord]) throws {
+        try database.replaceAllFeedSubscriptions(records)
+    }
+
+    public func fetchFeedSubscriptions() throws -> [FeedSubscriptionRecord] {
+        try database.fetchFeedSubscriptions()
+    }
+
+    public func deleteFeedSubscription(id: String) throws {
+        try database.deleteFeedSubscription(id: id)
+    }
+
     // MARK: - Fractional Queue Reordering
 
     /// Moves `itemID` between `beforeID` (predecessor) and `afterID` (successor) in `state`.

@@ -499,6 +499,13 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
     public var authorID: String?
     public var feedID: String
     public var authorAvatarURL: String?
+    public var feedSourceID: String?
+    public var siteURL: String?
+    public var routeKind: FeedRouteKind?
+    public var pollCadenceTier: FeedPollCadenceTier?
+    public var pollIntervalMinutes: Int?
+    public var lastPolledAt: Date?
+    public var nextPollAt: Date?
 
     /// Single source of truth for whether UI surfaces (`SubscriptionsView`, `FeedDetailView`, iPad sidebar)
     /// should display `⚠️ Issue · Couldn't refresh`. Transient single failures (`consecutiveFailures < 3`
@@ -519,7 +526,14 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
         sourceKind: FollowedSourceKind? = nil,
         authorID: String? = nil,
         feedID: String? = nil,
-        authorAvatarURL: String? = nil
+        authorAvatarURL: String? = nil,
+        feedSourceID: String? = nil,
+        siteURL: String? = nil,
+        routeKind: FeedRouteKind? = nil,
+        pollCadenceTier: FeedPollCadenceTier? = nil,
+        pollIntervalMinutes: Int? = nil,
+        lastPolledAt: Date? = nil,
+        nextPollAt: Date? = nil
     ) {
         self.id = id
         self.feedURL = feedURL
@@ -527,7 +541,7 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
         self.siteDomain = siteDomain
         self.status = status
         self.lastErrorCode = lastErrorCode
-        self.consecutiveFailures = consecutiveFailures
+        self.consecutiveFailures = max(0, consecutiveFailures)
         self.unreadInboxCount = unreadInboxCount
         let cleanAuthorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.authorID = (cleanAuthorID?.isEmpty == false) ? cleanAuthorID : nil
@@ -542,6 +556,63 @@ public struct FeedSubscriptionItem: Identifiable, Equatable, Hashable, Sendable 
         )
         let cleanAvatar = authorAvatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.authorAvatarURL = (cleanAvatar?.isEmpty == false) ? cleanAvatar : nil
+        let cleanFeedSourceID = feedSourceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.feedSourceID = (cleanFeedSourceID?.isEmpty == false) ? cleanFeedSourceID : nil
+        let cleanSiteURL = siteURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.siteURL = (cleanSiteURL?.isEmpty == false) ? cleanSiteURL : nil
+        self.routeKind = routeKind
+        self.pollCadenceTier = pollCadenceTier
+        self.pollIntervalMinutes = pollIntervalMinutes
+        self.lastPolledAt = lastPolledAt
+        self.nextPollAt = nextPollAt
+    }
+
+    public init(record: FeedSubscriptionRecord) {
+        self.init(
+            id: record.id,
+            feedURL: record.feedURL,
+            title: record.title,
+            siteDomain: record.siteDomain,
+            status: FeedSubscriptionStatus(rawValue: record.status) ?? .active,
+            lastErrorCode: record.lastErrorCode,
+            consecutiveFailures: record.consecutiveFailures,
+            unreadInboxCount: record.unreadInboxCount,
+            sourceKind: FollowedSourceKind(rawValue: record.sourceKind),
+            authorID: record.authorID,
+            feedID: record.feedID,
+            authorAvatarURL: record.authorAvatarURL,
+            feedSourceID: record.feedSourceID,
+            siteURL: record.siteURL,
+            routeKind: record.routeKind.flatMap(FeedRouteKind.init(rawValue:)),
+            pollCadenceTier: record.pollCadenceTier.flatMap(FeedPollCadenceTier.init(rawValue:)),
+            pollIntervalMinutes: record.pollIntervalMinutes,
+            lastPolledAt: record.lastPolledAt,
+            nextPollAt: record.nextPollAt
+        )
+    }
+
+    public func toRecord() -> FeedSubscriptionRecord {
+        FeedSubscriptionRecord(
+            id: id,
+            feedURL: feedURL,
+            title: title,
+            siteDomain: siteDomain,
+            status: status.rawValue,
+            lastErrorCode: lastErrorCode,
+            consecutiveFailures: consecutiveFailures,
+            unreadInboxCount: unreadInboxCount,
+            sourceKind: sourceKind.rawValue,
+            authorID: authorID,
+            feedID: feedID,
+            authorAvatarURL: authorAvatarURL,
+            feedSourceID: feedSourceID,
+            siteURL: siteURL,
+            routeKind: routeKind?.rawValue,
+            pollCadenceTier: pollCadenceTier?.rawValue,
+            pollIntervalMinutes: pollIntervalMinutes,
+            lastPolledAt: lastPolledAt,
+            nextPollAt: nextPollAt
+        )
     }
 }
 
