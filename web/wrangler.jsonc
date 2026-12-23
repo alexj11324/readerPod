@@ -19,7 +19,7 @@
   ],
   "vars": {
     "PUBLIC_APP_ORIGIN": "https://app.getreaderpod.app",
-    "STRIPE_LIVE_MANAGED_CHECKOUT_ENABLED": "false"
+    "STRIPE_LIVE_MANAGED_CHECKOUT_ENABLED": "true"
   },
   "durable_objects": { "bindings": [{ "name": "BILLING_CHECKOUT_SLOTS", "class_name": "CheckoutSlot" }] },
   "migrations": [{ "tag": "checkout-slot-v1", "new_sqlite_classes": ["CheckoutSlot"] }],
