@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
@@ -1071,5 +1072,23 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
       code: "FEATURE_DISABLED",
       message: "Manual source refresh is currently disabled.",
     });
+  });
+
+  it("enables PRO_MANUAL_FEED_REFRESH_ENABLED in production infra/wrangler.jsonc while keeping the 900s default cooldown", () => {
+    const wrangler = JSON.parse(
+      readFileSync(new URL("../../wrangler.jsonc", import.meta.url), "utf8")
+    );
+    const vars = wrangler.vars ?? {};
+    assert.equal(vars.PRO_MANUAL_FEED_REFRESH_ENABLED, "true");
+    assert.equal(isProManualFeedRefreshEnabled(vars), true);
+    assert.equal(
+      "PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS" in vars,
+      false,
+      "Keep PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS unset so the 900s default remains authoritative"
+    );
+    assert.equal(
+      resolveProManualFeedRefreshCooldownSeconds(vars),
+      DEFAULT_PRO_MANUAL_FEED_REFRESH_COOLDOWN_SECONDS
+    );
   });
 });
