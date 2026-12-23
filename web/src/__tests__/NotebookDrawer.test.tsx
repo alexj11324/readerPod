@@ -127,12 +127,17 @@ describe('NotebookDrawer', () => {
     const desktopPanel = screen.getByTestId('notebook-drawer');
     expect(within(desktopPanel).getByTestId('notebook-article-note')).toBeInTheDocument();
 
+    // Header should not duplicate the article title and highlight entries should render flat (no nested card-in-card)
+    expect(within(desktopPanel).queryByText('The Need to Read')).not.toBeInTheDocument();
     const cards = within(desktopPanel).getAllByTestId(/^notebook-card-(?!menu)/);
     expect(cards.map((c) => c.getAttribute('data-testid'))).toEqual([
       'notebook-card-ann-start',
       'notebook-card-ann-end',
       'notebook-card-ann-open-web',
     ]);
+    for (const card of cards) {
+      expect(card.className).not.toContain('bg-[var(--bg-card)]');
+    }
 
     expect(within(desktopPanel).getByTestId('open-web-pill-ann-open-web')).toHaveTextContent(
       'Open Web',

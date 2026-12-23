@@ -99,6 +99,9 @@ describe('Discover Editorial Magazine Layout & Discover-to-Reader Preview Flow',
     });
     const gridCard = makeDiscoverCard('grid-1', {
       title: 'Visual Grid Essay',
+      source_name: 'Mongabay',
+      source_domain: 'news.mongabay.com',
+      publisher_icon_url: null,
       cover_image_url: 'https://images.example.com/grid-1.jpg',
     });
     const textCard = makeDiscoverCard('text-1', {
@@ -259,6 +262,16 @@ describe('Discover Editorial Magazine Layout & Discover-to-Reader Preview Flow',
     const heroImg = within(screen.getByTestId('discover-lead-hero')).getAllByRole('presentation')[0] as HTMLImageElement;
     expect(heroImg.getAttribute('src')).toBe('https://images.example.com/hero.jpg');
     expect(heroImg.getAttribute('referrerpolicy')).toBe('no-referrer');
+
+    // Redundant filler subtitles must not stack above Top Stories
+    expect(
+      screen.queryByText(/Editorial essays and long-form journalism curated for focused reading/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Editorial standouts')).not.toBeInTheDocument();
+
+    // Publisher monogram derives from display label ('Mongabay' -> 'M', not 'N' from news.mongabay.com)
+    const gridCardBeforeErr = screen.getByTestId('discover-card-grid-1');
+    expect(within(gridCardBeforeErr).getByText('M')).toBeInTheDocument();
 
     // Visual grid + coverless text rows both present
     expect(screen.getByTestId('discover-visual-grid-top_picks')).toHaveTextContent(

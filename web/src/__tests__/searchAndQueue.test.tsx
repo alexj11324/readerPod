@@ -134,7 +134,13 @@ describe('ReaderPod Search Directory, Queue Tip & Highlights Note-Only Items', (
   it('renders Queue Unread|Read segment, browser-neutral Save from your browser tip, and See how modal', async () => {
     const user = userEvent.setup();
     const items = [
-      makeItem('u1', 'paulgraham.com', 'Unread Essay', { progress_ratio: 0.2 }),
+      makeItem('u1', 'getreaderpod.app', 'Unread Essay', {
+        progress_ratio: 0.2,
+        article: {
+          ...makeItem('u1', 'getreaderpod.app', 'Unread Essay').article,
+          authors: ['ReaderPod'],
+        },
+      }),
       makeItem('r1', 'craigmod.com', 'Completed Essay', { progress_ratio: 1, is_completed: true }),
     ];
 
@@ -154,6 +160,11 @@ describe('ReaderPod Search Directory, Queue Tip & Highlights Note-Only Items', (
     await waitFor(() => {
       expect(screen.getByTestId('article-row-u1')).toBeInTheDocument();
     });
+
+    // Overlapping author/domain ('ReaderPod' + 'getreaderpod.app') collapses cleanly with 'R' monogram
+    const rowU1 = screen.getByTestId('article-row-u1');
+    expect(rowU1).toHaveTextContent('ReaderPod');
+    expect(rowU1).not.toHaveTextContent('getreaderpod.app');
 
     expect(screen.queryByTestId('article-row-r1')).not.toBeInTheDocument();
     expect(screen.getByTestId('browser-save-tip')).toHaveTextContent('Save from your browser');

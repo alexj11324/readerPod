@@ -1,5 +1,6 @@
-import { describe, expect, it, vi, afterEach } from 'vitest';
+import { describe, expect, it, vi, afterEach, beforeEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { STAGING_WEB_ORIGIN, validateOAuthAuthorizeParams } from '../lib/oauth';
 import { OAuthAuthorizePage } from '../pages/OAuthAuthorizePage';
@@ -7,11 +8,16 @@ import { OAuthCallbackPage } from '../pages/OAuthCallbackPage';
 
 const mockGetToken = async () => 'test-token';
 const mockSignOut = async () => {};
-const mockAuthValue = {
+let mockAuthValue = {
   mode: 'local-dev' as const,
   isLoaded: true,
   isSignedIn: true,
-  user: { id: 'u1', email: 'alex@getreaderpod.app', fullName: 'Alex Jiang', initials: 'AJ' },
+  user: {
+    id: 'u1',
+    email: 'readerpod-brave-qa-1222+clerk_test@example.com',
+    fullName: 'ReaderPod QA',
+    initials: 'RQ',
+  },
   getToken: mockGetToken,
   signOut: mockSignOut,
 };
@@ -158,6 +164,7 @@ describe('OAuthCallbackPage browser-neutral extension handoff', () => {
 
     expect(screen.getByText(/Connected to ReaderPod Browser Extension/i)).toBeInTheDocument();
     expect(screen.queryByText(/for Chrome/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId('oauth-meta-strip')).toHaveTextContent('ReaderPod · OAuth 2.0 + PKCE');
     expect(sendMessage).toHaveBeenCalledWith(
       VALID_EXT_ID,
       { type: 'READERPOD_OAUTH_CALLBACK', code: 'rp_code_xyz', state: VALID_STATE },
@@ -188,8 +195,36 @@ describe('OAuthCallbackPage browser-neutral extension handoff', () => {
   });
 });
 
-describe('OAuthAuthorizePage consent screen', () => {
-  it('renders a single official app icon, unified hairline permission list, and browser-neutral copy', () => {
+describe('OAuthAuthorizePage desktop 2-column consent screen', () => {
+  const originalFetch = globalThis.fetch;
+  const originalLocation = window.location;
+
+  beforeEach(() => {
+    mockAuthValue = {
+      mode: 'local-dev' as const,
+      isLoaded: true,
+      isSignedIn: true,
+      user: {
+        id: 'u1',
+        email: 'readerpod-brave-qa-1222+clerk_test@example.com',
+        fullName: 'ReaderPod QA',
+        initials: 'RQ',
+      },
+      getToken: mockGetToken,
+      signOut: mockSignOut,
+    };
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: originalLocation,
+    });
+    vi.restoreAllMocks();
+  });
+
+  it('renders 2-column left-aligned consent with truncated single-line email pill, un-boxed scope rows, and quiet footer', () => {
     const query = makeValidParams({
       redirect_uri: `${window.location.origin}/oauth/callback`,
     }).toString();
@@ -204,29 +239,165 @@ describe('OAuthAuthorizePage consent screen', () => {
 
     const card = screen.getByTestId('oauth-consent-card');
     expect(card).toBeInTheDocument();
+    expect(card.className).toContain('max-w-[820px]');
 
-    // Single official ReaderPod app icon (no duplicate floating BrandMark)
+    // Top context bar + 48px primary brand icon inside card (no external floating BrandMark)
+    expect(screen.getByText('Authorize with ReaderPod')).toBeInTheDocument();
     const icons = document.querySelectorAll('img[src="/app-icon.png"]');
-    expect(icons).toHaveLength(1);
+    expect(icons).toHaveLength(2);
     expect(card.contains(icons[0])).toBe(true);
+    expect(card.contains(icons[1])).toBe(true);
 
-    // Clean identity header & browser-neutral title
-    expect(screen.getByRole('heading', { name: /Authorize ReaderPod Browser Extension/i })).toBeInTheDocument();
-    expect(screen.getByText('alex@getreaderpod.app')).toBeInTheDocument();
+    // 100% left-aligned 2-column split (no text-center anywhere inside consent card)
+    expect(card.querySelector('.text-center')).toBeNull();
+    expect(card.querySelector('.md\\:grid-cols-12')).not.toBeNull();
+    expect(card.querySelector('.md\\:col-span-5')).not.toBeNull();
+    expect(card.querySelector('.md\\:col-span-7')).not.toBeNull();
+
+    // Calm authoritative browser-neutral heading + single-line truncated email pill
+    expect(
+      screen.getByRole('heading', { name: /ReaderPod Extension wants to access your account/i }),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/for Chrome/i)).not.toBeInTheDocument();
 
-    // Single unified hairline permission list (3 scopes, no nested .rp-card boxes or puzzle/sparkles icons)
-    const items = card.querySelectorAll('ul > li');
-    expect(items).toHaveLength(3);
+    const accountLabel = screen.getByTestId('oauth-account-label');
+    expect(accountLabel).toHaveTextContent('readerpod-brave-qa-1222+clerk_test@example.com');
+    expect(accountLabel).toHaveAttribute('title', 'readerpod-brave-qa-1222+clerk_test@example.com');
+    expect(accountLabel.className).toContain('truncate');
+
+    // Un-boxed hairline-divided permission rows directly on card surface (no nested gray box or stray shield icon)
+    const scopeList = screen.getByTestId('oauth-scope-list');
+    expect(scopeList.className).toContain('divide-y');
+    expect(scopeList.className).toContain('border-y');
+    expect(scopeList.className).not.toContain('bg-');
+    expect(scopeList.className).not.toContain('rounded-');
+    expect(scopeList.querySelectorAll('li')).toHaveLength(3);
     expect(card.querySelectorAll('.rp-card')).toHaveLength(0);
-    expect(card.querySelector('.lucide-puzzle')).toBeNull();
-    expect(card.querySelector('.lucide-sparkles')).toBeNull();
+    expect(card.querySelector('.lucide-shield-check')).toBeNull();
     expect(screen.getByText('Save web pages & clips')).toBeInTheDocument();
     expect(screen.getByText('Read highlights on saved pages')).toBeInTheDocument();
     expect(screen.getByText('Create & edit highlights')).toBeInTheDocument();
 
+    // Left-aligned PKCE revocation prose + quiet meta footer with Privacy & Terms links
+    expect(
+      screen.getByText(
+        /Protected with OAuth 2\.0 \+ PKCE \(S256\)\. You can review or revoke browser access anytime from your ReaderPod account\./i,
+      ),
+    ).toBeInTheDocument();
+    const metaStrip = screen.getByTestId('oauth-meta-strip');
+    expect(metaStrip).toHaveTextContent('ReaderPod · OAuth 2.0 + PKCE');
+    expect(screen.getByRole('link', { name: 'Privacy' })).toHaveAttribute(
+      'href',
+      'https://getreaderpod.app/privacy',
+    );
+    expect(screen.getByRole('link', { name: 'Terms' })).toHaveAttribute(
+      'href',
+      'https://getreaderpod.app/terms',
+    );
+
     // Cancel & Authorize actions
     expect(screen.getByTestId('oauth-cancel-button')).toBeInTheDocument();
     expect(screen.getByTestId('oauth-authorize-button')).toBeInTheDocument();
+  });
+
+  it('redirects with error=access_denied on Cancel and redirects with code on Authorize', async () => {
+    const user = userEvent.setup();
+    const assignMock = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        ...originalLocation,
+        origin: 'http://localhost:5173',
+        assign: assignMock,
+      },
+    });
+
+    globalThis.fetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          code: 'rp_code_ok_123',
+          expires_in: 120,
+          scopes: ['import:write', 'highlights:read', 'highlights:write'],
+        }),
+        { status: 201 },
+      ),
+    );
+
+    const query = makeValidParams({
+      redirect_uri: 'http://localhost:5173/oauth/callback',
+    }).toString();
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={[`/oauth/authorize?${query}`]}>
+        <Routes>
+          <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByTestId('oauth-cancel-button'));
+    expect(assignMock).toHaveBeenCalledTimes(1);
+    const cancelUrl = new URL(assignMock.mock.calls[0][0] as string);
+    expect(cancelUrl.pathname).toBe('/oauth/callback');
+    expect(cancelUrl.searchParams.get('error')).toBe('access_denied');
+    expect(cancelUrl.searchParams.get('state')).toBe(VALID_STATE);
+    expect(cancelUrl.searchParams.get('extension_id')).toBe(VALID_EXT_ID);
+
+    unmount();
+    assignMock.mockClear();
+
+    render(
+      <MemoryRouter initialEntries={[`/oauth/authorize?${query}`]}>
+        <Routes>
+          <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByTestId('oauth-authorize-button'));
+    await waitFor(() => {
+      expect(assignMock).toHaveBeenCalledTimes(1);
+    });
+    const okUrl = new URL(assignMock.mock.calls[0][0] as string);
+    expect(okUrl.pathname).toBe('/oauth/callback');
+    expect(okUrl.searchParams.get('code')).toBe('rp_code_ok_123');
+    expect(okUrl.searchParams.get('state')).toBe(VALID_STATE);
+    expect(okUrl.searchParams.get('extension_id')).toBe(VALID_EXT_ID);
+  });
+
+  it('renders left-aligned invalid request state and signed-out sign-in split cleanly', () => {
+    const { unmount } = render(
+      <MemoryRouter initialEntries={['/oauth/authorize?client_id=wrong']}>
+        <Routes>
+          <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    const invalidAlert = screen.getByTestId('oauth-invalid-request');
+    expect(invalidAlert).toBeInTheDocument();
+    expect(invalidAlert.className).toContain('text-left');
+    expect(invalidAlert).toHaveTextContent('invalid_client');
+    unmount();
+
+    mockAuthValue = {
+      ...mockAuthValue,
+      isSignedIn: false,
+    };
+
+    const query = makeValidParams({
+      redirect_uri: `${window.location.origin}/oauth/callback`,
+    }).toString();
+
+    render(
+      <MemoryRouter initialEntries={[`/oauth/authorize?${query}`]}>
+        <Routes>
+          <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole('heading', { name: /Sign in to ReaderPod/i })).toBeInTheDocument();
+    expect(screen.getByTestId('mock-sign-in-box')).toBeInTheDocument();
   });
 });

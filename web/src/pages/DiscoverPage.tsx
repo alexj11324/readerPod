@@ -121,13 +121,10 @@ export function DiscoverPage() {
 
   return (
     <AppShell maxWidthClass="max-w-[1080px]">
-      <header className="pb-6">
+      <header className="pb-4">
         <h1 className="text-[28px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
           Discover
         </h1>
-        <p className="mt-1 text-[13.5px] text-[var(--text-muted)]">
-          Editorial essays and long-form journalism curated for focused reading.
-        </p>
       </header>
 
       {loading ? (
@@ -186,15 +183,10 @@ export function DiscoverPage() {
                   sectionIndex > 0 ? 'border-t border-[var(--border-hairline)] pt-10' : ''
                 }
               >
-                <div className="mb-6">
+                <div className="mb-4">
                   <h2 className="text-[19px] font-bold tracking-[-0.02em] text-[var(--text-primary)]">
                     {section.title}
                   </h2>
-                  {section.subtitle && (
-                    <p className="mt-0.5 text-[13px] text-[var(--text-muted)]">
-                      {section.subtitle}
-                    </p>
-                  )}
                 </div>
 
                 {/* 1. Lead Wide Hero Feature (2-Column Editorial Magazine Split) */}
@@ -215,7 +207,7 @@ export function DiscoverPage() {
                       data-testid="discover-lead-hero"
                       className={
                         planned.visualGrid.length > 0 || planned.editorialText.length > 0
-                          ? 'mb-10 border-b border-[var(--border-hairline)] pb-10'
+                          ? 'mb-8 border-b border-[var(--border-hairline)] pb-8'
                           : ''
                       }
                     >

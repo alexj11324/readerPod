@@ -236,7 +236,7 @@ export function HighlightsPage() {
           <div className="space-y-4">
             {groups.map((group) => {
               const isCollapsed = Boolean(collapsed[group.libraryItemId]);
-              const monogram = getDomainMonogram(group.domain, group.articleTitle);
+              const monogram = getDomainMonogram(group.domain);
               const monogramStyle = getDomainMonogramStyle(group.domain);
               const isEditingNote = editingNoteItemId === group.libraryItemId;
 

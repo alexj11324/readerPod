@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
+  ChevronDown,
   LayoutList,
   RefreshCw,
   Rows3,
@@ -425,33 +426,50 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           )}
         </div>
 
-        {/* Right Controls: Understated Filter, Sort, Density */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <select
-            aria-label="Content type filter"
-            value={sourceType}
-            onChange={(e) => setSourceType(e.target.value as '' | SourceType)}
-            className="h-8 rounded-lg border border-transparent bg-transparent px-2 text-xs font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:border-[var(--border-hairline)] focus:outline-none"
-          >
-            {SOURCE_TYPE_OPTIONS.map((opt) => (
-              <option key={opt.value || 'all'} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+        {/* Right Controls: Understated Custom-Styled Filter, Sort, Density */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative inline-flex items-center">
+            <select
+              aria-label="Content type filter"
+              value={sourceType}
+              onChange={(e) => setSourceType(e.target.value as '' | SourceType)}
+              className={[
+                'h-8 cursor-pointer appearance-none rounded-lg border border-[var(--border-hairline)] pl-2.5 pr-7 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-link)]/30',
+                sourceType
+                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                  : 'bg-[var(--bg-card)] text-[var(--text-secondary)]',
+              ].join(' ')}
+            >
+              {SOURCE_TYPE_OPTIONS.map((opt) => (
+                <option key={opt.value || 'all'} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              aria-hidden="true"
+              className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[var(--text-faint)]"
+            />
+          </div>
 
-          <select
-            aria-label="Sort order"
-            value={sort}
-            onChange={(e) => setSort(e.target.value as LibrarySort)}
-            className="h-8 rounded-lg border border-transparent bg-transparent px-2 text-xs font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:border-[var(--border-hairline)] focus:outline-none"
-          >
-            {SORT_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          <div className="relative inline-flex items-center">
+            <select
+              aria-label="Sort order"
+              value={sort}
+              onChange={(e) => setSort(e.target.value as LibrarySort)}
+              className="h-8 cursor-pointer appearance-none rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] pl-2.5 pr-7 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-link)]/30"
+            >
+              {SORT_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown
+              aria-hidden="true"
+              className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[var(--text-faint)]"
+            />
+          </div>
 
           <div
             role="group"

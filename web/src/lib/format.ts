@@ -37,10 +37,16 @@ export function formatReadStatus(item: Pick<LibraryItem, 'is_completed' | 'progr
   return 'Unread';
 }
 
-export function getDomainMonogram(domain: string, title?: string): string {
-  const clean = domain.replace(/^www\./, '').trim();
-  const ch = (clean[0] || title?.[0] || 'R').toUpperCase();
-  return ch;
+function extractMonogramInitial(raw?: string | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^www\./i, '').replace(/^[^\p{L}\p{N}]+/u, '');
+  if (!cleaned) return null;
+  const firstChar = Array.from(cleaned)[0];
+  return firstChar ? firstChar.toUpperCase() : null;
+}
+
+export function getDomainMonogram(domain: string, label?: string): string {
+  return extractMonogramInitial(label) || extractMonogramInitial(domain) || 'R';
 }
 
 const MONOGRAM_PALETTES = [
