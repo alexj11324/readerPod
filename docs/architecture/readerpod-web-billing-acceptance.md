@@ -29,3 +29,9 @@ Issue: [#1015](https://github.com/alexj11324/readerPod/issues/1015). Apple in-ap
 ### Managed Payments decision and test-only rehearsal
 
 The account’s readiness and product eligibility do not enable individual transactions. A staging-only opt-in using the isolated test key, sandbox catalog, signed-in allowlist and exact staging origin may exercise Managed Payments: request `managed_payments[enabled]=true`, do not send `automatic_tax`, and reject a session without a positive Managed Payments response. Never retry as ordinary checkout. Confirm the Stripe-hosted page identifies Link as seller, verify address-based tax and the resulting invoice using test mode, then verify paid same-account entitlement, cancellation/refund, and no Apple or production entitlement from test data. Provider-facing testing and normal review are still required; this opt-in creates no production route.
+
+### Provider tax acceptance (sandbox only)
+
+On December 23, 2026, an isolated Stripe-hosted Managed Payments session for the same tax classification as the live catalog (`txcd_10103100`) showed Link as seller and quoted USD 19.99 plus USD 4.00 tax for a UK test billing address. The test card completed the subscription. Stripe reported the session as test mode, paid and Managed Payments enabled; the paid invoice showed USD 23.99 total with USD 4.00 standard-rated tax and a PDF. The fixture subscription was canceled immediately and its isolated product was archived.
+
+An earlier NYC test using the generic sandbox classification returned USD 0.00 with `product_exempt`; it is not a prediction of tax on the live catalog. These direct provider tests do not exercise the ReaderPod account, webhook, revenue entitlements, renewal or customer portal. Do not use them as launch approval or as a tax-rate table in application code.
