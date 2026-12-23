@@ -102,12 +102,33 @@ const MAX_PROOF_COVER_URL_LENGTH = 512;
 const MAX_PROOF_PUBLISHED_AT_LENGTH = 40;
 const ISO_DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
+function hasSafePhotonOriginIfWrapped(parsed: URL): boolean {
+  if (!/^i[0-2]\.wp\.com$/i.test(parsed.hostname)) return true;
+  const firstRawSegment = parsed.pathname.split("/").filter(Boolean)[0];
+  if (!firstRawSegment) return false;
+  let originHost: string;
+  try {
+    originHost = decodeURIComponent(firstRawSegment).trim();
+  } catch {
+    return false;
+  }
+  if (!originHost || /[@\s\\]/.test(originHost)) return false;
+  const wrappedCheck = validateSafePublicHttpUrl(`https://${originHost}/`);
+  return wrappedCheck.ok && wrappedCheck.url.protocol === "https:" && !wrappedCheck.url.username && !wrappedCheck.url.password;
+}
+
 export function validProofCoverUrl(rawUrl: string | null | undefined): string | null {
   if (typeof rawUrl !== "string") return null;
   const trimmed = rawUrl.trim();
   if (!trimmed || !trimmed.toLowerCase().startsWith("https://")) return null;
   const rawSafe = validateSafePublicHttpUrl(trimmed);
-  if (!rawSafe.ok || rawSafe.url.protocol !== "https:" || rawSafe.url.username || rawSafe.url.password) {
+  if (
+    !rawSafe.ok ||
+    rawSafe.url.protocol !== "https:" ||
+    rawSafe.url.username ||
+    rawSafe.url.password ||
+    !hasSafePhotonOriginIfWrapped(rawSafe.url)
+  ) {
     return null;
   }
   const normalized = normalizeCoverImageUrl(trimmed);
@@ -116,7 +137,14 @@ export function validProofCoverUrl(rawUrl: string | null | undefined): string | 
   const safe = validateSafePublicHttpUrl(normalized);
   if (!safe.ok) return null;
   const parsed = safe.url;
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    !hasSafePhotonOriginIfWrapped(parsed)
+  ) {
+    return null;
+  }
   return parsed.href;
 }
 

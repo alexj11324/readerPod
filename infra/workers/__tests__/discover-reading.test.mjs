@@ -474,13 +474,17 @@ test("blind-review regression guards: metered paywall banner (>220w), WebPage/ma
     true,
   );
 
-  // Finding 4 (#41): validProofCoverUrl enforces SSRF validation (blocks loopback/metadata/private hosts, non-HTTPS, and Photon-unwrapped internal hosts).
+  // Finding 4 (#41) & Finding 3 (#51): validProofCoverUrl enforces SSRF validation (blocks loopback/metadata/private hosts, non-HTTPS, and Photon-wrapped private/IP/localhost/internal hosts).
   for (const unsafeCover of [
     "https://127.0.0.1/secret.jpg",
     "https://169.254.169.254/latest/meta-data",
     "https://localhost/cover.png",
     "https://10.0.0.1/internal.jpg",
     "https://[::1]/cover.jpg",
+    "https://i0.wp.com/169.254.169.254/latest/meta-data/img.jpg",
+    "https://i0.wp.com/127.0.0.1/secret.jpg",
+    "https://i0.wp.com/localhost/secret.jpg",
+    "https://i0.wp.com/[::1]/secret.jpg",
     "https://i0.wp.com/secret.internal/cover.jpg",
     "https://i0.wp.com/host.local/cover.jpg",
     "https://user:pass@cdn.example.org/cover.jpg",
@@ -489,4 +493,5 @@ test("blind-review regression guards: metered paywall banner (>220w), WebPage/ma
     assert.equal(validProofCoverUrl(unsafeCover), null, unsafeCover);
   }
   assert.equal(validProofCoverUrl("https://cdn.example.org/images/editorial-hero.jpg"), "https://cdn.example.org/images/editorial-hero.jpg");
+  assert.equal(validProofCoverUrl("https://i0.wp.com/cdn.example.org/images/editorial-hero.jpg"), "https://cdn.example.org/images/editorial-hero.jpg");
 });

@@ -91,6 +91,17 @@ PAYWALL_TEXT_MARKERS = (
     "subscribe now to keep reading",
 )
 
+# Mirrors Edge Worker `PUBLIC_PAYWALL_PHRASE_RE` in infra/workers/extract.ts
+PUBLIC_PAYWALL_PHRASE_RE = re.compile(
+    r"\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+"
+    r"(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)"
+    r"|\bsubscribers?\s+only\b"
+    r"|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b"
+    r"|\b(?:sign in|log in|register)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:continue|keep|finish|read)\b",
+    re.IGNORECASE,
+)
+_PAYWALL_DOM_BANNER_SELECTOR = '.paywall, .paywall-banner, [data-paywall="true"]'
+
 COOKIE_OR_JS_WALL_MARKERS = (
     "please enable javascript",
     "enable javascript and cookies",
@@ -980,6 +991,8 @@ class ParsedDocument:
     raw_text_lower: str
     jsonld_accessible_for_free: bool | None = None
     duration_seconds: int | None = None
+    has_paywall_dom_banner: bool = False
+    visible_text_lower: str = ""
 
 
 def clean_wechat_html(raw_html: str) -> str:
@@ -1675,6 +1688,28 @@ class SemanticHTMLParser:
         if not raw_text_lower and markdown:
             raw_text_lower = re.sub(r"\s+", " ", markdown).lower()
 
+        # Visible DOM paywall banner + visible body text (excluding noscript/template/hidden)
+        # mirroring Edge Worker `extractArticleFromHtml` / `inspectPublicHtml`.
+        soup_for_paywall = BeautifulSoup(html or "", "html.parser")
+        has_microdata_paid = bool(
+            soup_for_paywall.find(
+                attrs={
+                    "itemprop": lambda v: isinstance(v, str) and v.lower() == "isaccessibleforfree",
+                    "content": lambda v: isinstance(v, str) and v.strip().lower() == "false",
+                }
+            )
+        )
+        for hidden_node in soup_for_paywall.select(
+            'script, style, noscript, template, [hidden], [aria-hidden="true"]'
+        ):
+            hidden_node.decompose()
+        has_paywall_dom_banner = has_microdata_paid or bool(
+            soup_for_paywall.select_one(_PAYWALL_DOM_BANNER_SELECTOR)
+        )
+        visible_text_lower = re.sub(r"\s+", " ", soup_for_paywall.get_text(" ", strip=True)).lower()
+        if not visible_text_lower and markdown:
+            visible_text_lower = re.sub(r"\s+", " ", markdown).lower()
+
         for tag_name in self.REMOVE_TAGS:
             for node in soup.find_all(tag_name):
                 node.decompose()
@@ -1867,6 +1902,8 @@ class SemanticHTMLParser:
             raw_text_lower=raw_text_lower,
             jsonld_accessible_for_free=jsonld_free,
             duration_seconds=duration_seconds,
+            has_paywall_dom_banner=has_paywall_dom_banner,
+            visible_text_lower=visible_text_lower,
         )
 
 
@@ -1926,10 +1963,23 @@ def classify_access_state(
     ):
         return "fetch_failed", "apple_news_interstitial"
 
-    # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full)
+    # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full;
+    # mirrors Edge Worker `classifyExtractedAccessState` while preserving Zone C authorized captures).
+    paywall_scan_text = parsed.visible_text_lower if parsed.visible_text_lower else combined_text
     has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)
-    if has_paywall_marker and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False):
+    has_explicit_paywall_phrase = bool(PUBLIC_PAYWALL_PHRASE_RE.search(paywall_scan_text))
+    has_explicit_paywall_wall = (
+        (parsed.has_paywall_dom_banner and (has_paywall_marker or has_explicit_paywall_phrase))
+        or has_explicit_paywall_phrase
+    )
+    if (
+        not fetched.authorized
+        and (has_paywall_marker or parsed.has_paywall_dom_banner or has_explicit_paywall_phrase)
+        and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False)
+    ):
         return "paywall_preview", "http200_incomplete"
+    if not fetched.authorized and has_explicit_paywall_wall:
+        return "paywall_preview", "paywall_teaser_detected"
     if parsed.jsonld_accessible_for_free is False and not fetched.authorized:
         if parsed.word_count < 120:
             return "paywall_preview", "http200_incomplete"

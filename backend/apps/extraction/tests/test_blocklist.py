@@ -315,6 +315,64 @@ def test_extraction_service_enforces_unconditional_jsonld_paid_flag_and_ignores_
         assert variant_fc.calls == [], label
 
 
+def test_extraction_service_rejects_long_metered_paywall_previews_with_and_without_banner(monkeypatch):
+    monkeypatch.delenv("EXTRACTION_DOMAIN_BLOCKLIST", raising=False)
+    monkeypatch.delenv("EXTRACTION_BLOCKLIST_EXTRA", raising=False)
+    long_paragraphs = "".join(
+        f"<p>Paragraph {i} analyzes macroeconomic policy, sovereign debt markets, central bank liquidity, and global manufacturing investment across North America and Europe.</p>"
+        for i in range(16)
+    )
+    phrases = (
+        "Subscribe to The New York Times to continue reading.",
+        "Subscribe to The Globe and Mail to continue reading.",
+        "Subscribe to South China Morning Post to continue reading.",
+        "Subscribe to The Atlantic to read the full article.",
+        "Unlock this full article.",
+        "Subscribers only.",
+        "Sign in to continue.",
+        "Log in to read.",
+        "Register to read.",
+    )
+    for container_class in ("paywall-banner", "meter-gate-xyz"):
+        for phrase in phrases:
+            html = (
+                '<!doctype html><html lang="en"><head><title>Metered Preview</title></head>'
+                f'<body><article><h1>Metered Preview</h1>{long_paragraphs}</article>'
+                f'<div class="{container_class}"><p>{phrase}</p></div></body></html>'
+            )
+            fc = _FailIfCalledFirecrawl()
+            svc = ContentExtractionService(
+                primary_fetcher=_FixedResponseFetcher(status_code=200, html=html),
+                firecrawl_provider=fc,
+                allow_paid_fallback=True,
+            )
+            res = svc.extract("https://www.nytimes.com/2026/12/23/business/metered-preview.html")
+            assert res.access_state == "paywall_preview", f"{container_class}: {phrase}"
+            assert res.fallback_reason == "paywall_teaser_detected", f"{container_class}: {phrase}"
+            assert fc.calls == [], f"{container_class}: {phrase}"
+
+            # Zone C authorized capture preserves authorized_full even if paywall DOM text lingers
+            auth_res = svc.extract(
+                "https://www.nytimes.com/2026/12/23/business/metered-preview.html",
+                authorized_html=html,
+            )
+            assert auth_res.access_state == "authorized_full", f"authorized {container_class}: {phrase}"
+
+    # Benign newsletter footer and hidden script JSON stay public_full
+    free_html = (
+        '<!doctype html><html lang="en"><head><title>Free Essay</title></head>'
+        f'<body><script id="__NEXT_DATA__" type="application/json">{{"auth":"Subscribe to The New York Times to continue reading."}}</script>'
+        f"<article><h1>Free Essay</h1>{long_paragraphs}</article>"
+        "<footer><p>Subscribe to our free weekly newsletter for curated reading recommendations.</p></footer>"
+        "</body></html>"
+    )
+    free_res = ContentExtractionService(
+        primary_fetcher=_FixedResponseFetcher(status_code=200, html=free_html)
+    ).extract("https://www.nytimes.com/2026/12/23/business/free-essay.html")
+    assert free_res.access_state == "public_full"
+    assert free_res.fallback_reason is None
+
+
 def test_extraction_service_allows_major_media_and_open_sites(monkeypatch):
     monkeypatch.delenv("PAYWALL_ALLOWLIST_DOMAINS", raising=False)
     monkeypatch.delenv("EXTRACTION_DOMAIN_BLOCKLIST", raising=False)

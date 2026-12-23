@@ -4471,9 +4471,6 @@ export const PUBLIC_PAYWALL_BANNER_SELECTOR = '.paywall, .paywall-banner, [data-
 export const PUBLIC_PAYWALL_PHRASE_RE =
   /\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)|\bsubscribers?\s+only\b|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b|\b(?:sign in|log in|register)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:continue|keep|finish|read)\b/i;
 
-const PAYWALL_TEASER_REGEX =
-  /\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)/i;
-
 export function classifyExtractedAccessState(params: {
   blocks: ExtractedBlock[];
   rawHtml?: string;
@@ -4542,15 +4539,14 @@ export function classifyExtractedAccessState(params: {
     PAYWALL_TEASER_MARKERS.some((m) => visibleTextLower.includes(m)) ||
     PUBLIC_PAYWALL_PHRASE_RE.test(visibleTextLower);
   const hasExplicitActionGate =
-    PAYWALL_TEASER_REGEX.test(visibleTextLower) || PAYWALL_TEASER_REGEX.test(combinedProseLower);
+    PUBLIC_PAYWALL_PHRASE_RE.test(visibleTextLower) ||
+    PUBLIC_PAYWALL_PHRASE_RE.test(combinedProseLower);
   const hasExplicitPaywallWall =
     (Boolean(params.hasPaywallDomBanner) && hasVisiblePaywallTeaser) || hasExplicitActionGate;
   const hasTeaserMarker =
     PAYWALL_TEASER_MARKERS.some((m) => combinedProseLower.includes(m)) ||
-    PUBLIC_PAYWALL_PHRASE_RE.test(combinedProseLower) ||
-    hasExplicitPaywallWall ||
     (extractedWords < 220 && (Boolean(params.hasPaywallDomBanner) || hasVisiblePaywallTeaser));
-  if ((hasExplicitPaywallWall && !params.isAuthorizedPrivate) || (hasTeaserMarker && (isPaidMeta || extractedWords < 220))) {
+  if (hasTeaserMarker && (isPaidMeta || extractedWords < 220)) {
     return {
       accessState: "paywall_preview",
       fallbackReason: "paywall_teaser_detected",
@@ -4563,6 +4559,15 @@ export function classifyExtractedAccessState(params: {
     return {
       accessState: "paywall_preview",
       fallbackReason: "paywall_jsonld_declared",
+    };
+  }
+
+  // Constitution IV: explicit metered paywall walls (>220w previews with visible paywall CTA
+  // or banner+teaser) MUST fail closed even without JSON-LD `isAccessibleForFree === false`.
+  if (hasExplicitPaywallWall && !params.isAuthorizedPrivate) {
+    return {
+      accessState: "paywall_preview",
+      fallbackReason: "paywall_teaser_detected",
     };
   }
 

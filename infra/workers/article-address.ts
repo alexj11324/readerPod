@@ -94,6 +94,7 @@ function significantSlugTokens(slug: string): string[] {
 export function isNonArticleSectionPath(pathname: string): boolean {
   const trimmed = pathname.replace(/\/+$/, "");
   if (!trimmed || trimmed === "/") return true;
+  if (DISALLOWED_ARTICLE_PATH_RE.test(trimmed)) return true;
   if (ALWAYS_SECTION_PREFIX_RE.test(trimmed)) return true;
   if (INDEX_COLLECTION_PREFIX_RE.test(trimmed)) {
     // Preserve dated or numeric-ID article URLs nested under a collection prefix
@@ -121,6 +122,12 @@ export function hasSameArticlePathContinuity(candidatePathname: string, targetPa
   const targIds = extractArticleNumericIds(targSegs);
   if (candIds.length > 0 && targIds.length > 0) {
     return candIds.some((id) => targIds.includes(id));
+  }
+
+  // Reject strict-prefix parent-section collapses (e.g. /world/middle-east from
+  // /world/middle-east/2026/05/01/middle-east-diplomacy); index.html/amp already stripped above.
+  if (candSegs.length < targSegs.length && candSegs.every((seg, i) => seg === targSegs[i])) {
+    return false;
   }
 
   const candLast = stripArticleExt(candSegs[candSegs.length - 1]);

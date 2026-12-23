@@ -9,7 +9,9 @@ import {
   articleRedirect,
   canonicalPublisherHost,
   firstPartyArticle,
+  hasSameArticlePathContinuity,
   hostMatchesPublisher,
+  isNonArticleSectionPath,
   publicArticleUrl,
 } from "../article-address.ts";
 import { reviewedArticle } from "../public-reading.ts";
@@ -192,6 +194,20 @@ test("articleRedirect allows verified host-alias and single same-host canonical 
   const nprStory = new URL("https://www.npr.org/sections/health-shots/2026/05/01/123456789/vaccine-trial-results");
   const nprUpdated = "https://www.npr.org/sections/health-shots/2026/05/01/123456789/vaccine-trial-results-updated";
   assert.equal(articleRedirect(nprStory, nprStory, 301, nprUpdated, "npr.org")?.href, nprUpdated);
+
+  // Finding 4 (#51): reject strict-prefix multi-segment parent-section collapses & direct disallowed section checks
+  const midEastStory = new URL("https://www.example.com/world/middle-east/2026/05/01/middle-east-diplomacy");
+  assert.equal(
+    hasSameArticlePathContinuity("/world/middle-east", "/world/middle-east/2026/05/01/middle-east-diplomacy"),
+    false,
+  );
+  assert.equal(
+    articleRedirect(midEastStory, midEastStory, 301, "https://www.example.com/world/middle-east", "example.com"),
+    null,
+  );
+  for (const disallowed of ["/subscription", "/register", "/paywall", "/pricing", "/checkout", "/join"]) {
+    assert.equal(isNonArticleSectionPath(disallowed), true, disallowed);
+  }
 });
 
 test("reviewedArticle covers verified open and major outlets while excluding owner-paywall and restricted paths", () => {

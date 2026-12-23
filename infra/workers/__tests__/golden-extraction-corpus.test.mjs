@@ -1421,6 +1421,11 @@ describe("Per-Article Factual Paywall Hardening & $0 Direct-Fetch False-Positive
       ["NYT CSS-module gate", '<div class="metered-gate"><p>Subscribe to The New York Times to continue reading.</p></div>'],
       ["Globe & Mail CSS-module gate", '<div class="metered-gate"><p>Subscribe to The Globe and Mail to continue reading.</p></div>'],
       ["SCMP CSS-module gate", '<div class="metered-gate"><p>Subscribe to South China Morning Post to continue reading.</p></div>'],
+      ["Unlock without banner", '<div class="meter-gate-xyz"><p>Unlock this full article.</p></div>'],
+      ["Subscribers only without banner", '<div class="meter-gate-xyz"><p>Subscribers only.</p></div>'],
+      ["Sign in to continue without banner", '<div class="meter-gate-xyz"><p>Sign in to continue.</p></div>'],
+      ["Log in to read without banner", '<div class="meter-gate-xyz"><p>Log in to read.</p></div>'],
+      ["Register to read without banner", '<div class="meter-gate-xyz"><p>Register to read.</p></div>'],
     ]) {
       const meteredPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
         <article><h1>Paid Feature</h1>${makeParagraphs(12)}</article>
