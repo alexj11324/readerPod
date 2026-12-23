@@ -1951,6 +1951,32 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         } else {
             Issue.record("Expected 2.0 ultrawide banner to promote into .wideFeature, got \(rows[1])")
         }
+
+        // Accessibility Dynamic Type (AX1–AX5) collapses compact multi-column grids to single-column
+        // and caps regular-width iPad grids at 2-up (zero .editorialTrio).
+        let axCompactRows = DiscoverAdaptiveLayoutPlanner.planRows(
+            cards: [yaleSixteenByNineRatio, yaleSixteenByNineDims, twoToOneBanner],
+            sectionSlug: "deep_reads",
+            isRegularWidth: false,
+            isAccessibilitySize: true
+        )
+        #expect(axCompactRows.count == 3)
+        #expect(axCompactRows.allSatisfy {
+            if case .wideFeature = $0 { return true }
+            return false
+        })
+
+        let thirdSixteenByNine = makeArtworkCard(id: "yale-16x9-third", aspectRatio: 16.0 / 9.0)
+        let axRegularRows = DiscoverAdaptiveLayoutPlanner.planRows(
+            cards: [yaleSixteenByNineRatio, yaleSixteenByNineDims, thirdSixteenByNine],
+            sectionSlug: "deep_reads",
+            isRegularWidth: true,
+            isAccessibilitySize: true
+        )
+        #expect(axRegularRows.allSatisfy {
+            if case .editorialTrio = $0 { return false }
+            return true
+        })
     }
 
     @Test("Non-owner-held major publishers with server access_state public_full render full blocks and are never overridden to paywall_preview")
@@ -2159,6 +2185,139 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(previewAuth.accessState == .authorizedFull)
         #expect(previewAuth.importStatus == "ready")
         #expect(previewAuth.fallbackReason == nil)
+
+        // Zone C protection: existing .authorizedFull items with real prose MUST NEVER be downgraded or
+        // stripped by anonymous .paywallPreview, .fetchFailed, or anonymous .publicFull extractions.
+        let zoneCItem = LibraryItemViewModel(
+            id: "zone-c-protected",
+            articleID: "art-zone-c-protected",
+            sourceType: .web,
+            canonicalURL: authorizedURL.absoluteString,
+            sourceDomain: "wsj.com",
+            title: "Authorized Subscriber Briefing",
+            authors: ["Markets Desk"],
+            summary: "Authorized Zone C copy.",
+            state: .queue,
+            queueOrder: 100,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .authorizedFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 5,
+            publishedAt: nil,
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(locatorID: "zc_0", position: 0, blockType: "paragraph", plainText: "Authorized paragraph one with full subscriber journalism preserved locally in Zone C."),
+                ContentBlock(locatorID: "zc_1", position: 1, blockType: "paragraph", plainText: "Authorized paragraph two detailing private institutional market structure."),
+                ContentBlock(locatorID: "zc_2", position: 2, blockType: "paragraph", plainText: "Authorized paragraph three concluding the exclusive report.")
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .full
+        )
+        store.items.append(zoneCItem)
+
+        let anonymousPaywall = ExtractedWebArticle(
+            title: "Paywall Teaser",
+            authors: ["The Wall Street Journal"],
+            summary: "Preview only",
+            heroImageURL: nil,
+            blocks: [ContentBlock(locatorID: "pw_0", position: 0, blockType: "paragraph", plainText: "Preview only")],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .paywallPreview,
+            paywallPolicy: "html_paywall_handoff",
+            fallbackReason: "paywall_teaser_detected"
+        )
+        let anonymousFetchFailed = ExtractedWebArticle(
+            title: "Authorized Subscriber Capture",
+            authors: ["The Wall Street Journal"],
+            summary: "",
+            heroImageURL: nil,
+            blocks: [],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .fetchFailed,
+            fallbackReason: "http_403_waf_challenge"
+        )
+        let anonymousPublicOverwrite = ExtractedWebArticle(
+            title: "Anonymous Public Scrape",
+            authors: ["The Wall Street Journal"],
+            summary: "Short scrape",
+            heroImageURL: nil,
+            blocks: [ContentBlock(locatorID: "pub_0", position: 0, blockType: "paragraph", plainText: "Anonymous scrape paragraph.")],
+            estimatedReadingMinutes: 1,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .publicFull
+        )
+
+        for incoming in [anonymousPaywall, anonymousFetchFailed, anonymousPublicOverwrite] {
+            store.applyExtractedWebArticle(incoming, targetID: zoneCItem.id, fallbackLocalID: zoneCItem.id)
+            let preservedInStore = try #require(store.items.first(where: { $0.id == zoneCItem.id }))
+            #expect(preservedInStore.accessState == .authorizedFull)
+            #expect(preservedInStore.blocks.count == 3)
+            #expect(preservedInStore.blocks.first?.locatorID == "zc_0")
+
+            let preservedPreview = store.applyPreviewExtractionResult(incoming, to: zoneCItem)
+            #expect(preservedPreview.accessState == .authorizedFull)
+            #expect(preservedPreview.blocks.count == 3)
+            #expect(preservedPreview.blocks.first?.locatorID == "zc_0")
+        }
+
+        // Valid short (< 2 blocks, < 240 chars) .publicFull / .authorizedFull still updates accessState
+        // and clears stale fallbackReason on a previously paywalled/queued item.
+        let stalePaywallItem = LibraryItemViewModel(
+            id: "stale-short-heal",
+            articleID: "art-stale-short-heal",
+            sourceType: .web,
+            canonicalURL: "https://www.bloomberg.com/news/articles/2026-12-23/short-brief",
+            sourceDomain: "bloomberg.com",
+            title: "Short Brief",
+            authors: [],
+            summary: "",
+            state: .queue,
+            queueOrder: 101,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .paywallPreview,
+            fallbackReason: "stale_reason",
+            importStatus: "fallback",
+            estimatedMinutes: 0,
+            publishedAt: nil,
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+        store.items.append(stalePaywallItem)
+        let shortPublic = ExtractedWebArticle(
+            title: "Short Market Brief",
+            authors: ["Bloomberg"],
+            summary: "Concise market update.",
+            heroImageURL: nil,
+            blocks: [ContentBlock(locatorID: "short_0", position: 0, blockType: "paragraph", plainText: "Central bank held rates steady at today's scheduled policy meeting.")],
+            estimatedReadingMinutes: 1,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .publicFull
+        )
+        store.applyExtractedWebArticle(shortPublic, targetID: stalePaywallItem.id, fallbackLocalID: stalePaywallItem.id)
+        let healedShort = try #require(store.items.first(where: { $0.id == stalePaywallItem.id }))
+        #expect(healedShort.accessState == .publicFull)
+        #expect(healedShort.fallbackReason == nil)
+        #expect(healedShort.importStatus == "ready")
     }
 
     @Test("Factual paywall_preview, paywall_direct, HTTP 401/402/403, and paywalled HTML cleanly render Safari paywall handoff")
@@ -2447,5 +2606,177 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(publicExtracted.accessState == .publicFull)
         #expect(publicExtracted.blocks.count >= 3)
         #expect(publicExtracted.estimatedReadingMinutes >= 1)
+
+        // 4. Offline HTML Constitution IV hardening: visible paywall banners/CTAs outside <article>,
+        //    short <20-char CTAs, boilerplate-filtered CTAs, metered >=220-word previews, paid meta/microdata,
+        //    and zero false positives from inert <script>/<template> blocks.
+        let longMeteredProse = Array(repeating: "Global manufacturing supply chains adjusted rapidly across industrial ports and energy corridors during the fourth quarter.", count: 16).joined(separator: " ")
+
+        let bannerOutsideArticleHTML = """
+        <html><head><title>Metered Feature With Paywall Div</title></head>
+        <body>
+        <article><p>\(longMeteredProse)</p></article>
+        <div class="paywall"><h2>Subscribe to continue reading</h2></div>
+        </body></html>
+        """
+        let bannerLocked = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: bannerOutsideArticleHTML, baseURL: publicBloombergURL)
+        )
+        #expect(bannerLocked.accessState == .paywallPreview)
+        #expect(bannerLocked.fallbackReason == "paywall_teaser_detected")
+
+        let boilerplateSubscriberCTAHTML = """
+        <html><head><title>Subscriber CTA Inside Article</title></head>
+        <body><article>
+        <p>\(longMeteredProse)</p>
+        <p>Already a subscriber? Log in</p>
+        </article></body></html>
+        """
+        let subscriberCTALocked = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: boilerplateSubscriberCTAHTML, baseURL: publicBloombergURL)
+        )
+        #expect(subscriberCTALocked.accessState == .paywallPreview)
+
+        let shortSignInCTAHTML = """
+        <html><head><title>Short Sign In Gate</title></head>
+        <body><article>
+        <p>\(longMeteredProse)</p>
+        <p>Sign in to read</p>
+        </article></body></html>
+        """
+        let shortSignInLocked = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: shortSignInCTAHTML, baseURL: publicBloombergURL)
+        )
+        #expect(shortSignInLocked.accessState == .paywallPreview)
+
+        let premiumMetaHTML = """
+        <html><head>
+        <title>Premium Meta Article</title>
+        <meta name="article.access" content="premium" />
+        </head><body><article><p>\(longMeteredProse)</p></article></body></html>
+        """
+        let premiumMetaLocked = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: premiumMetaHTML, baseURL: publicBloombergURL)
+        )
+        #expect(premiumMetaLocked.accessState == .paywallPreview)
+        #expect(premiumMetaLocked.fallbackReason == "publisher_paid_metadata")
+
+        let compoundTierMetaHTML = """
+        <html><head>
+        <title>Compound Paid Tier</title>
+        <meta property="article.content_tier" content="paid_subscriber" />
+        </head><body><article><p>\(longMeteredProse)</p></article></body></html>
+        """
+        let compoundTierLocked = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: compoundTierMetaHTML, baseURL: publicBloombergURL)
+        )
+        #expect(compoundTierLocked.accessState == .paywallPreview)
+
+        let microdataLockedHTML = """
+        <html><head><title>Microdata Locked Story</title></head>
+        <body><article>
+        <meta itemprop="isAccessibleForFree" content=" false " />
+        <p>\(longMeteredProse)</p>
+        </article></body></html>
+        """
+        let microdataLocked = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: microdataLockedHTML, baseURL: publicBloombergURL)
+        )
+        #expect(microdataLocked.accessState == .paywallPreview)
+        #expect(microdataLocked.fallbackReason == "microdata_not_accessible_for_free")
+
+        let authorizedFromPaywallBanner = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(
+                html: bannerOutsideArticleHTML,
+                baseURL: publicBloombergURL,
+                isAuthorizedCapture: true
+            )
+        )
+        #expect(authorizedFromPaywallBanner.accessState == .authorizedFull)
+
+        let inertTemplatePublicHTML = """
+        <html><head><title>Public Article With Inert Template</title></head>
+        <body>
+        <template><div class="paywall"><h2>Subscribe to continue reading</h2></div></template>
+        <script>const wall = '<div data-paywall="true">Sign in to read</div>';</script>
+        <article>
+        <p>First full paragraph of an open public engineering post describing distributed consensus benchmarks.</p>
+        <p>Second full paragraph showing real throughput metrics across multi-region clusters without any paywall.</p>
+        <p>Third full paragraph concluding the open-access study with reproducible latency charts.</p>
+        </article></body></html>
+        """
+        let inertTemplatePublic = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: inertTemplatePublicHTML, baseURL: publicBloombergURL)
+        )
+        #expect(inertTemplatePublic.accessState == .publicFull)
+
+        // 5. WAF 403 .fetchFailed state & cache integrity in applyPreviewExtractionResult,
+        //    legacy allowlist_handoff + fetch_failed isolation, and showSavedBanner suppression.
+        let fetchFailedLegacyPayload: [String: Any] = [
+            "title": "Blocked Public Essay",
+            "access_state": "fetch_failed",
+            "paywall_policy": "allowlist_handoff",
+            "fallback_reason": "http_403_waf_challenge",
+            "blocks": []
+        ]
+        let fetchFailedLegacyData = try JSONSerialization.data(withJSONObject: fetchFailedLegacyPayload)
+        let decodedFetchFailed = try LiveWebArticleExtractor.decodeEdgeExtractResponse(
+            data: fetchFailedLegacyData,
+            requestedURL: wafURL
+        )
+        let unwrappedFetchFailed = try #require(decodedFetchFailed)
+        #expect(unwrappedFetchFailed.accessState == .fetchFailed, "fetch_failed must never be misclassified as paywallPreview")
+
+        let summaryPreviewItem = LibraryItemViewModel(
+            id: "discover-waf-preview",
+            articleID: "art-discover-waf-preview",
+            sourceType: .web,
+            canonicalURL: wafURL.absoluteString,
+            sourceDomain: "public-magazine.example.com",
+            title: "Original Discover Headline",
+            authors: ["Editorial Staff"],
+            summary: "Original summary from Discover feed.",
+            state: .queue,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 8,
+            publishedAt: nil,
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .summaryOnly
+        )
+        let sentinelBlock = ContentBlock(locatorID: "sentinel_0", position: 0, blockType: "paragraph", plainText: "Existing cached projection.")
+        ArticleDocumentProjectionCache.shared.cacheExtracted(
+            articleID: summaryPreviewItem.articleID,
+            blocks: [sentinelBlock],
+            markdownBody: nil,
+            contentSha256: nil,
+            tables: [:],
+            codeLanguages: [:],
+            locatorAliases: [:]
+        )
+        let failedPreview = store.applyPreviewExtractionResult(wafArticle, to: summaryPreviewItem)
+        #expect(failedPreview.accessState == .fetchFailed)
+        #expect(failedPreview.bodyCompleteness == .empty)
+        #expect(failedPreview.importStatus == "failed")
+        #expect(failedPreview.fallbackReason == "http_403_waf_challenge")
+        #expect(failedPreview.blocks.isEmpty)
+        #expect(failedPreview.title == "Original Discover Headline")
+        #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: summaryPreviewItem.articleID)?.blocks.count == 1)
+
+        store.bannerMessage = nil
+        store.items.append(summaryPreviewItem)
+        store.applyExtractedWebArticle(wafArticle, targetID: summaryPreviewItem.id, fallbackLocalID: summaryPreviewItem.id, showSavedBanner: true)
+        #expect(store.bannerMessage == nil, "showSavedBanner must not display 'Saved:' when accessState is .fetchFailed")
     }
 }

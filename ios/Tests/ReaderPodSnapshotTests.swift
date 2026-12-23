@@ -1290,9 +1290,11 @@ final class ReaderPodSnapshotTests: XCTestCase {
         store.dismissedDiscoverTargets = []
 
         let yaleCoverURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/yale-e360-16x9.png"))
+        let yaleIconURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/yale-e360-icon.png"))
         let bloombergCoverURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/bloomberg-16x9.png"))
         let economistBannerURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/economist-2to1.png"))
         RemoteImageCache.shared.seedMemoryCache(makeDeterministicHeroImage(size: CGSize(width: 640, height: 360)), for: yaleCoverURL)
+        RemoteImageCache.shared.seedMemoryCache(makeDeterministicHeroImage(size: CGSize(width: 64, height: 64)), for: yaleIconURL)
         RemoteImageCache.shared.seedMemoryCache(makeDeterministicHeroImage(size: CGSize(width: 640, height: 360)), for: bloombergCoverURL)
         RemoteImageCache.shared.seedMemoryCache(makeDeterministicHeroImage(size: CGSize(width: 800, height: 400)), for: economistBannerURL)
 
@@ -1318,7 +1320,8 @@ final class ReaderPodSnapshotTests: XCTestCase {
             reasonKind: .editorialPick,
             reasonLabel: "Deep Reads",
             publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
-            blocks: []
+            blocks: [],
+            publisherIconURL: yaleIconURL.absoluteString
         )
         let bloombergCard = DiscoverCardItem(
             id: "grid-bloomberg-16x9",

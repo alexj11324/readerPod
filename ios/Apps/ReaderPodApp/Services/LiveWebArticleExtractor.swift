@@ -736,6 +736,8 @@ public enum LiveWebArticleExtractor {
             || rawAccessState == "paywall_direct"
             || (rawAccessState != "public_full"
                 && rawAccessState != "authorized_full"
+                && rawAccessState != "fetch_failed"
+                && rawAccessState != "partial_extraction"
                 && paywallPolicy == "allowlist_handoff")
         let isAuthorizedFull = rawAccessState == "authorized_full"
         let isFetchFailed = rawAccessState == "fetch_failed"
@@ -2983,6 +2985,11 @@ public enum LiveWebArticleExtractor {
             return resolved
         }()
 
+        let visibleHTML = stripInertNonVisibleHTML(from: html)
+        let hasVisiblePaywallDOM = hasVisiblePaywallBanner(in: visibleHTML)
+        let visibleTextLower = extractVisibleBodyText(from: visibleHTML).lowercased()
+        let microdataAccessibleForFree = extractMicrodataAccessibleForFree(in: visibleHTML)
+
         // Strip scripts, styles, nav, footer, header, comments, aside, forms
         let cleanedHTML = stripNoiseElements(from: html)
 
@@ -3047,22 +3054,32 @@ public enum LiveWebArticleExtractor {
             rawBlocks.append(item)
         }
 
-        let articleAccess = extractMetaContent(in: html, keys: ["lp.article:access", "article:access"])?.lowercased()
-        let contentTier = extractMetaContent(in: html, keys: ["article:content_tier", "content_tier"])?.lowercased()
-        let articleTemplate = extractMetaContent(in: html, keys: ["article.template"])?.lowercased()
-        let isPaidMeta = jsonLD.isAccessibleForFree == false
-            || articleAccess == "paid"
-            || articleAccess == "subscriber"
-            || contentTier == "locked"
-            || contentTier == "paid"
-            || contentTier == "subscriber"
+        let articleAccess = extractMetaContent(
+            in: html,
+            keys: ["lp.article:access", "article:access", "article.access"]
+        )?.lowercased()
+        let contentTier = extractMetaContent(
+            in: html,
+            keys: ["article:content_tier", "article.content_tier", "content_tier"]
+        )?.lowercased()
+        let articleTemplate = extractMetaContent(
+            in: html,
+            keys: ["article.template", "article:template"]
+        )?.lowercased()
+        let hasExplicitPaidAccessMeta = isPaidAccessMetaValue(articleAccess)
+            || isPaidAccessMetaValue(contentTier)
+        let declaredNotFree = jsonLD.isAccessibleForFree == false || microdataAccessibleForFree == false
+        let isPaidMeta = declaredNotFree
+            || hasExplicitPaidAccessMeta
             || articleTemplate == "preview"
 
+        let hasVisiblePaywallTeaser = containsPaywallTeaserMarker(visibleTextLower)
+            || containsExplicitPaywallActionPhrase(visibleTextLower)
         let hasExtractedText = rawBlocks.contains { $0.type != "image" && $0.type != "cover" && !$0.text.isEmpty }
         if !hasExtractedText {
             if let metaDescription, !metaDescription.isEmpty {
                 rawBlocks.append(("paragraph", nil, metaDescription, nil))
-            } else if !isPaidMeta {
+            } else if !isPaidMeta && !hasVisiblePaywallDOM && !hasVisiblePaywallTeaser {
                 return nil
             }
         }
@@ -3074,13 +3091,18 @@ public enum LiveWebArticleExtractor {
             .map(\.plainText)
             .joined(separator: " ")
             .lowercased()
-        let hasPaywallTeaserMarker = containsPaywallTeaserMarker(combinedProseLower)
+        let hasProsePaywallTeaser = containsPaywallTeaserMarker(combinedProseLower)
+            || containsExplicitPaywallActionPhrase(combinedProseLower)
+        let hasExplicitPaywallWall = hasVisiblePaywallDOM || hasVisiblePaywallTeaser || hasProsePaywallTeaser
         let paywallFallbackReason: String? = {
             if isAuthorizedCapture {
                 return nil
             }
             if jsonLD.isAccessibleForFree == false {
                 return "jsonld_not_accessible_for_free"
+            }
+            if microdataAccessibleForFree == false {
+                return "microdata_not_accessible_for_free"
             }
             if isPaidMeta,
                let declaredWords = jsonLD.declaredWordCount,
@@ -3091,7 +3113,7 @@ public enum LiveWebArticleExtractor {
             if articleTemplate == "preview" && wordCount < 250 {
                 return "publisher_preview_template"
             }
-            if hasPaywallTeaserMarker && (isPaidMeta || wordCount < 220) {
+            if hasExplicitPaywallWall {
                 return "paywall_teaser_detected"
             }
             if isPaidMeta {
@@ -3188,8 +3210,76 @@ public enum LiveWebArticleExtractor {
             isPodcast: false,
             discoveredFeedURL: discoveredFeedURL,
             authorAvatarURL: authorAvatarURL,
-            accessState: (isAuthorizedCapture && isPaidMeta) ? .authorizedFull : .publicFull
+            accessState: (isAuthorizedCapture && (isPaidMeta || hasExplicitPaywallWall)) ? .authorizedFull : .publicFull
         )
+    }
+
+    private static func stripInertNonVisibleHTML(from html: String) -> String {
+        var result = html
+        result = regexReplace(#"<!--[\s\S]*?-->"#, in: result, with: " ")
+        for tag in ["script", "style", "template", "noscript", "svg"] {
+            result = regexReplace(#"<\s*"# + tag + #"\b[^>]*>[\s\S]*?</\s*"# + tag + #"\s*>"#, in: result, with: " ")
+        }
+        return result
+    }
+
+    private static func hasVisiblePaywallBanner(in visibleHTML: String) -> Bool {
+        let dataPaywallRegex = #/\bdata-paywall\s*=\s*(?:"\s*true\s*"|'\s*true\s*'|true\b)/#.ignoresCase()
+        if visibleHTML.firstMatch(of: dataPaywallRegex) != nil {
+            return true
+        }
+        let paywallClassOrIDRegex = #/\b(?:class|id)\s*=\s*(?:"(?:[^"]*\s)?(?:paywall|paywall-banner|paywall-modal|paywall-gate|paywall-overlay|subscriber-wall|meter-paywall)(?:\s[^"]*)?"|'(?:[^']*\s)?(?:paywall|paywall-banner|paywall-modal|paywall-gate|paywall-overlay|subscriber-wall|meter-paywall)(?:\s[^']*)?')/#.ignoresCase()
+        return visibleHTML.firstMatch(of: paywallClassOrIDRegex) != nil
+    }
+
+    private static func extractVisibleBodyText(from visibleHTML: String) -> String {
+        let bodyScope: String
+        if let bodyMatch = visibleHTML.firstMatch(of: #/<body\b[^>]*>([\s\S]*?)</body>/#.ignoresCase()) {
+            bodyScope = String(bodyMatch.output.1)
+        } else {
+            bodyScope = regexReplace(#"<head\b[^>]*>[\s\S]*?</head>"#, in: visibleHTML, with: " ")
+        }
+        let withBreaks = regexReplace(
+            #"</?(?:p|div|section|article|aside|header|footer|h[1-6]|li|button|a|span|br)\b[^>]*>"#,
+            in: bodyScope,
+            with: " "
+        )
+        return normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(withBreaks)))
+    }
+
+    private static func containsExplicitPaywallActionPhrase(_ lowerText: String) -> Bool {
+        let phraseRegex = #/\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)|\bsubscribers?\s+only\b|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b|\b(?:sign in|log in|register)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:continue|keep|finish|read)\b/#.ignoresCase()
+        return lowerText.firstMatch(of: phraseRegex) != nil
+    }
+
+    private static func isPaidAccessMetaValue(_ rawValue: String?) -> Bool {
+        guard let rawValue else { return false }
+        let paidValueRegex = #/(?:^|[^a-z])(?:paid|subscriber|subscribers|premium|metered|locked)(?:$|[^a-z])/#.ignoresCase()
+        return rawValue.firstMatch(of: paidValueRegex) != nil
+    }
+
+    private static func extractMicrodataAccessibleForFree(in visibleHTML: String) -> Bool? {
+        let metaRegex = /<meta\b[^>]*>/.ignoresCase()
+        var resolved: Bool?
+        for match in visibleHTML.matches(of: metaRegex) {
+            let tag = String(match.output)
+            guard let itemprop = extractHTMLAttribute("itemprop", from: tag)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+                  itemprop == "isaccessibleforfree",
+                  let content = extractHTMLAttribute("content", from: tag)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() else {
+                continue
+            }
+            if content == "false" {
+                return false
+            }
+            if content == "true", resolved == nil {
+                resolved = true
+            }
+        }
+        return resolved
     }
 
     // MARK: - JSON-LD & RSS/Atom Discovery

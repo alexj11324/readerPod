@@ -2146,7 +2146,7 @@ public final class ReaderPodAppStore {
                 )
             }
             let existingTextBlocks = updated.blocks.filter { $0.blockType != "image" }.count
-            let needsReExtract = updated.accessState != .publicFull
+            let needsReExtract = (updated.accessState != .publicFull && updated.accessState != .authorizedFull)
                 || existingTextBlocks < 2
                 || updated.importStatus != "ready"
             if needsReExtract {
@@ -2310,8 +2310,9 @@ public final class ReaderPodAppStore {
 
                     let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                     let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                    let syncedNeedsAccessUpgrade = synced.accessState != .publicFull && synced.accessState != .authorizedFull
                     if backendTextCount < 2
-                        || synced.accessState != .publicFull
+                        || syncedNeedsAccessUpgrade
                         || (synced.sourceType == .web && !backendHasCover) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                         case .success(let extracted):
@@ -2320,7 +2321,7 @@ public final class ReaderPodAppStore {
                             let extractedTextCount = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "cover" && $0.blockType != "video" }.count
                             let improvesMedia = (extractedHasCover && !backendHasCover)
                                 || (extractedImageCount > backendImageCount && extractedTextCount >= max(2, backendTextCount / 2))
-                            if backendTextCount < 2 || synced.accessState != .publicFull || improvesMedia {
+                            if backendTextCount < 2 || syncedNeedsAccessUpgrade || improvesMedia {
                                 self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
                             }
                         case .failure(let error):
@@ -3125,9 +3126,21 @@ public final class ReaderPodAppStore {
         } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
             updated.summary = ""
         }
+        // Constitution IV/V (Zone C): never allow an anonymous extraction (.paywallPreview, .fetchFailed,
+        // .partialExtraction, or anonymous .publicFull) to strip or downgrade an existing .authorizedFull item.
+        let existingHasSubstantialProse = updated.blocks.contains {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.plainText.hasPrefix("Queued for extraction")
+        }
+        if updated.accessState == .authorizedFull && existingHasSubstantialProse && extracted.accessState != .authorizedFull {
+            return
+        }
         let isPaywallHandoff = extracted.accessState == .paywallPreview
             || (extracted.accessState != .publicFull
                 && extracted.accessState != .authorizedFull
+                && extracted.accessState != .fetchFailed
+                && extracted.accessState != .partialExtraction
                 && extracted.paywallPolicy == "allowlist_handoff")
         let previousTextCount = updated.blocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         let previousChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
@@ -3221,7 +3234,7 @@ public final class ReaderPodAppStore {
                     updated.progressLocatorID = nil
                 }
             }
-            if extracted.isPodcast || extractedTextBlocks.count >= 2 || extractedChars >= 240 {
+            if !extracted.blocks.isEmpty {
                 updated.accessState = extracted.accessState == .authorizedFull ? .authorizedFull : .publicFull
                 updated.fallbackReason = nil
             }
@@ -3291,7 +3304,7 @@ public final class ReaderPodAppStore {
         items[idx] = updated
         persist(updated, includeContent: true)
         deduplicateLibraryItems(trigger: "article_save")
-        if showSavedBanner {
+        if showSavedBanner && updated.accessState != .fetchFailed {
             bannerMessage = String(localized: "Saved: \(updated.title)")
         }
     }

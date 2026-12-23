@@ -610,6 +610,15 @@ public extension ReaderPodAppStore {
         to item: LibraryItemViewModel
     ) -> LibraryItemViewModel {
         var updated = item
+        let existingHasSubstantialProse = updated.blocks.contains {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.plainText.hasPrefix("Queued for extraction")
+        }
+        // Constitution IV/V (Zone C): never allow an anonymous extraction to strip or downgrade an existing .authorizedFull item.
+        if updated.accessState == .authorizedFull && existingHasSubstantialProse && extracted.accessState != .authorizedFull {
+            return updated
+        }
         let incomingProseBlocks = extracted.blocks.filter {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
         }
@@ -617,6 +626,8 @@ public extension ReaderPodAppStore {
         let isPaywall = extracted.accessState == .paywallPreview
             || (extracted.accessState != .publicFull
                 && extracted.accessState != .authorizedFull
+                && extracted.accessState != .fetchFailed
+                && extracted.accessState != .partialExtraction
                 && extracted.paywallPolicy == "allowlist_handoff")
         let incomingCompleteness: BodyCompleteness = {
             if isPaywall { return .partial }
@@ -633,13 +644,22 @@ public extension ReaderPodAppStore {
             currentBlockCount: updated.blocks.count,
             currentCharCount: currentChars,
             currentContentVersion: updated.contentVersion,
-            hasRenderedNonPlaceholderBody: false,
+            hasRenderedNonPlaceholderBody: updated.bodyCompleteness == .full && existingHasSubstantialProse,
             incomingCompleteness: incomingCompleteness,
             incomingBlockCount: extracted.blocks.count,
             incomingCharCount: incomingChars,
             incomingIsPaywall: isPaywall
         )
         if decision.blockedShorterOverwrite {
+            return updated
+        }
+        if extracted.accessState == .fetchFailed {
+            updated.blocks = []
+            updated.accessState = .fetchFailed
+            updated.fallbackReason = extracted.fallbackReason ?? "fetch_failed"
+            updated.bodyCompleteness = .empty
+            updated.importStatus = "failed"
+            updated.estimatedMinutes = 0
             return updated
         }
         let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
