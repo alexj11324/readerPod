@@ -101,6 +101,17 @@ PUBLIC_PAYWALL_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 _PAYWALL_DOM_BANNER_SELECTOR = '.paywall, .paywall-banner, [data-paywall="true"]'
+_PAID_ACCESS_META_NAMES = (
+    "article.access",
+    "article:access",
+    "lp.article:access",
+    "article:content_tier",
+    "article.content_tier",
+)
+_PAID_ACCESS_META_VALUE_RE = re.compile(
+    r"(?:^|[^a-z])(?:paid|subscriber|subscribers|premium|metered|locked)(?:$|[^a-z])",
+    re.IGNORECASE,
+)
 
 COOKIE_OR_JS_WALL_MARKERS = (
     "please enable javascript",
@@ -993,6 +1004,7 @@ class ParsedDocument:
     duration_seconds: int | None = None
     has_paywall_dom_banner: bool = False
     visible_text_lower: str = ""
+    has_paid_access_meta: bool = False
 
 
 def clean_wechat_html(raw_html: str) -> str:
@@ -1688,24 +1700,46 @@ class SemanticHTMLParser:
         if not raw_text_lower and markdown:
             raw_text_lower = re.sub(r"\s+", " ", markdown).lower()
 
-        # Visible DOM paywall banner + visible body text (excluding noscript/template/hidden)
+        # Visible DOM paywall banner, Schema.org Microdata paid declaration, explicit paid
+        # access/tier meta tags, and visible body text (excluding noscript/template/hidden)
         # mirroring Edge Worker `extractArticleFromHtml` / `inspectPublicHtml`.
         soup_for_paywall = BeautifulSoup(html or "", "html.parser")
-        has_microdata_paid = bool(
-            soup_for_paywall.find(
-                attrs={
-                    "itemprop": lambda v: isinstance(v, str) and v.lower() == "isaccessibleforfree",
-                    "content": lambda v: isinstance(v, str) and v.strip().lower() == "false",
-                }
-            )
-        )
+        has_microdata_paid = False
+        for md_node in soup_for_paywall.find_all(
+            attrs={
+                "itemprop": lambda v: isinstance(v, str) and v.lower() == "isaccessibleforfree",
+                "content": lambda v: isinstance(v, str) and v.strip().lower() == "false",
+            }
+        ):
+            in_excluded_widget = False
+            for parent in md_node.parents:
+                p_itemprop = parent.get("itemprop") if hasattr(parent, "get") else None
+                p_classes = parent.get("class") if hasattr(parent, "get") else None
+                if (isinstance(p_itemprop, str) and p_itemprop.lower() == "haspart") or (
+                    isinstance(p_classes, list) and "emailwall" in p_classes
+                ):
+                    in_excluded_widget = True
+                    break
+            if not in_excluded_widget:
+                has_microdata_paid = True
+                break
+        if has_microdata_paid:
+            jsonld_free = False
+
+        has_paid_access_meta = False
+        for meta_tag in soup_for_paywall.find_all("meta"):
+            meta_key = (meta_tag.get("name") or meta_tag.get("property") or "").strip().lower()
+            if meta_key in _PAID_ACCESS_META_NAMES:
+                meta_val = str(meta_tag.get("content") or "").strip()
+                if meta_val and _PAID_ACCESS_META_VALUE_RE.search(meta_val):
+                    has_paid_access_meta = True
+                    break
+
         for hidden_node in soup_for_paywall.select(
             'script, style, noscript, template, [hidden], [aria-hidden="true"]'
         ):
             hidden_node.decompose()
-        has_paywall_dom_banner = has_microdata_paid or bool(
-            soup_for_paywall.select_one(_PAYWALL_DOM_BANNER_SELECTOR)
-        )
+        has_paywall_dom_banner = bool(soup_for_paywall.select_one(_PAYWALL_DOM_BANNER_SELECTOR))
         visible_text_lower = re.sub(r"\s+", " ", soup_for_paywall.get_text(" ", strip=True)).lower()
         if not visible_text_lower and markdown:
             visible_text_lower = re.sub(r"\s+", " ", markdown).lower()
@@ -1904,6 +1938,7 @@ class SemanticHTMLParser:
             duration_seconds=duration_seconds,
             has_paywall_dom_banner=has_paywall_dom_banner,
             visible_text_lower=visible_text_lower,
+            has_paid_access_meta=has_paid_access_meta,
         )
 
 
@@ -1966,24 +2001,23 @@ def classify_access_state(
     # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full;
     # mirrors Edge Worker `classifyExtractedAccessState` while preserving Zone C authorized captures).
     paywall_scan_text = parsed.visible_text_lower if parsed.visible_text_lower else combined_text
-    has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)
+    has_paywall_marker = any(marker in paywall_scan_text for marker in PAYWALL_TEXT_MARKERS)
     has_explicit_paywall_phrase = bool(PUBLIC_PAYWALL_PHRASE_RE.search(paywall_scan_text))
-    has_explicit_paywall_wall = (
-        (parsed.has_paywall_dom_banner and (has_paywall_marker or has_explicit_paywall_phrase))
-        or has_explicit_paywall_phrase
-    )
+    has_explicit_paywall_wall = parsed.has_paywall_dom_banner or has_explicit_paywall_phrase
     if (
         not fetched.authorized
         and (has_paywall_marker or parsed.has_paywall_dom_banner or has_explicit_paywall_phrase)
         and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False)
     ):
         return "paywall_preview", "http200_incomplete"
-    if not fetched.authorized and has_explicit_paywall_wall:
-        return "paywall_preview", "paywall_teaser_detected"
     if parsed.jsonld_accessible_for_free is False and not fetched.authorized:
         if parsed.word_count < 120:
             return "paywall_preview", "http200_incomplete"
         return "paywall_preview", "paywall_jsonld_declared"
+    if parsed.has_paid_access_meta and not fetched.authorized:
+        return "paywall_preview", "publisher_paid_metadata"
+    if not fetched.authorized and has_explicit_paywall_wall:
+        return "paywall_preview", "paywall_teaser_detected"
 
     # Detect HTTP 200 cookie-wall / JS-placeholder / bot-challenge pages
     has_cookie_or_js_wall = any(marker in combined_text for marker in COOKIE_OR_JS_WALL_MARKERS)

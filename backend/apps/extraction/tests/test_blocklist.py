@@ -372,6 +372,62 @@ def test_extraction_service_rejects_long_metered_paywall_previews_with_and_witho
     assert free_res.access_state == "public_full"
     assert free_res.fallback_reason is None
 
+    # Finding 2 & parity (#55): Microdata itemprop="isAccessibleForFree" content="false", paid meta tags,
+    # and visible .paywall-banner without "reading" fail closed on >220w; hidden template/noscript stays public_full.
+    microdata_html = (
+        '<!doctype html><html lang="en"><head><title>Microdata Paid</title>'
+        '<meta itemprop="isAccessibleForFree" content="false">'
+        f"</head><body><article><h1>Microdata Paid</h1>{long_paragraphs}</article></body></html>"
+    )
+    md_fc = _FailIfCalledFirecrawl()
+    md_svc = ContentExtractionService(
+        primary_fetcher=_FixedResponseFetcher(status_code=200, html=microdata_html),
+        firecrawl_provider=md_fc,
+        allow_paid_fallback=True,
+    )
+    md_res = md_svc.extract("https://www.nytimes.com/2026/12/23/business/microdata-paid.html")
+    assert md_res.access_state == "paywall_preview"
+    assert md_res.fallback_reason == "paywall_jsonld_declared"
+    assert md_fc.calls == []
+    assert md_svc.extract("https://www.nytimes.com/2026/12/23/business/microdata-paid.html", authorized_html=microdata_html).access_state == "authorized_full"
+
+    for label, meta_tag in (
+        ("article:access=subscriber", '<meta name="article:access" content="subscriber">'),
+        ("article:access=paid", '<meta name="article:access" content="paid">'),
+        ("article:content_tier=locked", '<meta property="article:content_tier" content="locked">'),
+    ):
+        meta_html = (
+            f'<!doctype html><html lang="en"><head><title>Meta Paid</title>{meta_tag}</head>'
+            f"<body><article><h1>Meta Paid</h1>{long_paragraphs}</article></body></html>"
+        )
+        meta_svc = ContentExtractionService(primary_fetcher=_FixedResponseFetcher(status_code=200, html=meta_html))
+        meta_res = meta_svc.extract("https://www.nytimes.com/2026/12/23/business/meta-paid.html")
+        assert meta_res.access_state == "paywall_preview", label
+        assert meta_res.fallback_reason == "publisher_paid_metadata", label
+        assert meta_svc.extract("https://www.nytimes.com/2026/12/23/business/meta-paid.html", authorized_html=meta_html).access_state == "authorized_full", label
+
+    banner_only_html = (
+        '<!doctype html><html lang="en"><head><title>Banner Only</title></head>'
+        f"<body><article><h1>Banner Only</h1>{long_paragraphs}</article>"
+        '<div class="paywall-banner"><p>Subscribe to continue.</p></div></body></html>'
+    )
+    banner_res = ContentExtractionService(
+        primary_fetcher=_FixedResponseFetcher(status_code=200, html=banner_only_html)
+    ).extract("https://www.nytimes.com/2026/12/23/business/banner-only.html")
+    assert banner_res.access_state == "paywall_preview"
+    assert banner_res.fallback_reason == "paywall_teaser_detected"
+
+    hidden_template_html = (
+        '<!doctype html><html lang="en"><head><title>Hidden Template</title></head>'
+        f"<body><article><h1>Hidden Template</h1>{long_paragraphs}</article>"
+        '<template><div class="paywall-banner"><p>Subscribe to continue reading.</p></div></template>'
+        '<div hidden><p>Already a subscriber</p></div></body></html>'
+    )
+    hidden_res = ContentExtractionService(
+        primary_fetcher=_FixedResponseFetcher(status_code=200, html=hidden_template_html)
+    ).extract("https://www.nytimes.com/2026/12/23/business/hidden-template.html")
+    assert hidden_res.access_state == "public_full"
+
 
 def test_extraction_service_allows_major_media_and_open_sites(monkeypatch):
     monkeypatch.delenv("PAYWALL_ALLOWLIST_DOMAINS", raising=False)

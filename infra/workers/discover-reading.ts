@@ -546,14 +546,21 @@ export async function inspectPublicHtml(url: string, html: string, requireFreeDe
 
   const jsonLd = inspectPrimaryArticleJsonLd(doc, url, resolvedCanonical);
   if (jsonLd.declaredPaid) return { reason: "declared_paid" };
-  if (doc.querySelector('[itemprop="isAccessibleForFree" i][content="false" i]')) {
+  const hasMicrodataPaid = Array.from(
+    doc.querySelectorAll('[itemprop="isAccessibleForFree" i][content="false" i]')
+  ).some((el) => !el.closest('[itemprop="hasPart" i], .emailwall'));
+  if (hasMicrodataPaid) {
     return { reason: "declared_paid" };
   }
 
-  const articleAccess = getMetaValue(doc, ["article.access", "article:access"])?.toLowerCase() ?? null;
+  const articleAccess = getMetaValue(doc, ["article.access", "article:access", "lp.article:access"])?.toLowerCase() ?? null;
+  const articleContentTier = getMetaValue(doc, ["article:content_tier", "article.content_tier"])?.toLowerCase() ?? null;
   const articleTemplate = getMetaValue(doc, ["article.template", "article:template"])?.toLowerCase() ?? null;
   if (articleAccess && !["free", "public", "open"].includes(articleAccess)) {
     return { reason: PAID_ACCESS_RE.test(articleAccess) ? "declared_paid" : "paywall_preview" };
+  }
+  if (articleContentTier && /(?:^|[^a-z])(?:locked|premium|subscribers?|metered|paid)(?:$|[^a-z])/i.test(articleContentTier)) {
+    return { reason: "declared_paid" };
   }
   if (articleTemplate) {
     if (PAID_ACCESS_RE.test(articleTemplate)) return { reason: "declared_paid" };

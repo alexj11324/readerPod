@@ -1454,4 +1454,63 @@ describe("Per-Article Factual Paywall Hardening & $0 Direct-Fetch False-Positive
       "blocked",
     );
   });
+
+  it("preserves Zone C authorized captures and fails closed on microdata/meta paid declarations & visible paywall banners (#55)", async () => {
+    const url = "https://www.nytimes.com/2026/12/23/business/subscriber-feature.html";
+
+    // Zone C (>220w) carrying JSON-LD isAccessibleForFree:false + "Already a subscriber? Manage your account." MUST NOT demote
+    const zoneCLongHtml = `<!doctype html><html><head><title>Subscriber Feature</title>
+      <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>
+    </head><body><article><h1>Subscriber Feature</h1>${makeParagraphs(14)}<p>Already a subscriber? Manage your account.</p></article></body></html>`;
+    const zoneCLong = await extractArticleFromHtml(zoneCLongHtml, url, false, true);
+    assert.equal(zoneCLong.access_state, "public_full");
+
+    // Zone C (<220w) subscriber brief with residual .paywall-banner MUST NOT demote to paywall_preview
+    const zoneCBriefHtml = `<!doctype html><html><head><title>Subscriber Brief</title></head><body>
+      <article><h1>Subscriber Brief</h1>${makeParagraphs(4)}</article>
+      <div class="paywall-banner"><p>Subscribe to continue.</p></div>
+    </body></html>`;
+    const zoneCBrief = await extractArticleFromHtml(zoneCBriefHtml, url, false, true);
+    assert.notEqual(zoneCBrief.access_state, "paywall_preview");
+
+    // Schema.org Microdata itemprop="isAccessibleForFree" content="false" on >220w unauthenticated page fails closed
+    const microdataPaidHtml = `<!doctype html><html><head><title>Microdata Paid</title>
+      <meta itemprop="isAccessibleForFree" content="false">
+    </head><body><article><h1>Microdata Paid</h1>${makeParagraphs(14)}</article></body></html>`;
+    await assert.rejects(extractArticleFromHtml(microdataPaidHtml, url, true, false), /restricted_article/);
+    const microdataUnauth = await extractArticleFromHtml(microdataPaidHtml, url, false, false);
+    assert.equal(microdataUnauth.access_state, "paywall_preview");
+    assert.equal(microdataUnauth.fallback_reason, "paywall_jsonld_declared");
+    assert.equal((await extractArticleFromHtml(microdataPaidHtml, url, false, true)).access_state, "public_full");
+
+    // Explicit paid access/tier meta tags on >220w unauthenticated page fail closed without teaser copy
+    for (const [label, metaTag] of [
+      ["article:access=subscriber", '<meta name="article:access" content="subscriber">'],
+      ["article:access=paid", '<meta name="article:access" content="paid">'],
+      ["article:content_tier=locked", '<meta property="article:content_tier" content="locked">'],
+    ]) {
+      const metaPaidHtml = `<!doctype html><html><head><title>Meta Paid</title>${metaTag}</head>
+        <body><article><h1>Meta Paid</h1>${makeParagraphs(14)}</article></body></html>`;
+      await assert.rejects(extractArticleFromHtml(metaPaidHtml, url, true, false), /restricted_article/, label);
+      const res = await extractArticleFromHtml(metaPaidHtml, url, false, false);
+      assert.equal(res.access_state, "paywall_preview", label);
+      assert.equal(res.fallback_reason, "publisher_paid_metadata", label);
+      assert.equal((await extractArticleFromHtml(metaPaidHtml, url, false, true)).access_state, "public_full", label);
+    }
+
+    // Visible .paywall-banner with "Subscribe to continue." (no "reading") fails closed on >220w; hidden template stays public_full
+    const bannerOnlyHtml = `<!doctype html><html><head><title>Banner Only</title></head><body>
+      <article><h1>Banner Only</h1>${makeParagraphs(14)}</article>
+      <div class="paywall-banner"><p>Subscribe to continue.</p></div>
+    </body></html>`;
+    const bannerRes = await extractArticleFromHtml(bannerOnlyHtml, url, false, false);
+    assert.equal(bannerRes.access_state, "paywall_preview");
+    assert.equal(bannerRes.fallback_reason, "paywall_teaser_detected");
+
+    const hiddenBannerHtml = `<!doctype html><html><head><title>Hidden Template</title></head><body>
+      <article><h1>Hidden Template</h1>${makeParagraphs(14)}</article>
+      <template><div class="paywall-banner"><p>Subscribe to continue reading.</p></div></template>
+    </body></html>`;
+    assert.equal((await extractArticleFromHtml(hiddenBannerHtml, url, false, false)).access_state, "public_full");
+  });
 });

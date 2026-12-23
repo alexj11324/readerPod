@@ -3862,15 +3862,23 @@ export async function extractArticleFromHtml(
   const siteName = getMetaContent(origDoc, ["og:site_name", "application-name"]);
   const resolvedSiteName = siteName || jsonLd.publisherName || null;
   const resolvedThemeColor = extractChromaticThemeColor(origDoc);
-  const articleAccessMeta = getMetaContent(origDoc, ["article.access", "article:access"])?.toLowerCase() ?? null;
+  const articleAccessMeta =
+    getMetaContent(origDoc, ["article.access", "article:access", "lp.article:access"])?.toLowerCase() ?? null;
+  const articleContentTierMeta =
+    getMetaContent(origDoc, ["article:content_tier", "article.content_tier"])?.toLowerCase() ?? null;
   const articleTemplateMeta = getMetaContent(origDoc, ["article.template", "article:template"])?.toLowerCase() ?? null;
   const visibleOrigBodyText = extractVisibleElementText(origDoc.body);
-  const hasVisiblePaywallDomBanner = Array.from(origDoc.querySelectorAll(PUBLIC_PAYWALL_BANNER_SELECTOR)).some(
+  const hasPaywallDomBanner = Array.from(origDoc.querySelectorAll(PUBLIC_PAYWALL_BANNER_SELECTOR)).some(
     (el) => !el.closest('script, style, noscript, template, [hidden], [aria-hidden="true"]')
   );
-  const hasPaywallDomBanner =
-    hasVisiblePaywallDomBanner ||
-    Boolean(origDoc.querySelector('[itemprop="isAccessibleForFree" i][content="false" i]'));
+  const hasMicrodataPaid = Array.from(
+    origDoc.querySelectorAll('[itemprop="isAccessibleForFree" i][content="false" i]')
+  ).some((el) => !el.closest('[itemprop="hasPart" i], .emailwall'));
+  const effectiveIsAccessibleForFree = hasMicrodataPaid ? false : jsonLd.isAccessibleForFree;
+  const hasPaidContentTierMeta = Boolean(
+    articleContentTierMeta &&
+      /(?:^|[^a-z])(?:locked|paid|subscriber|subscribers|premium|metered)(?:$|[^a-z])/i.test(articleContentTierMeta)
+  );
   const publicOnlyDomPaywallSignal = publicOnly
     ? Boolean(hasPaywallDomBanner || PUBLIC_PAYWALL_PHRASE_RE.test(visibleOrigBodyText))
     : false;
@@ -4250,8 +4258,9 @@ export async function extractArticleFromHtml(
 
   const effectiveHeroImage = effectiveHeroImageUrl || promotedLeadCoverUrl || heroVideo?.posterUrl || null;
   if (publicOnly && (
-    jsonLd.isAccessibleForFree === false ||
+    effectiveIsAccessibleForFree === false ||
     (articleAccessMeta && !["free", "public", "open"].includes(articleAccessMeta)) ||
+    hasPaidContentTierMeta ||
     /preview|premium|subscriber|metered|paid/.test(articleTemplateMeta || "") ||
     publicOnlyDomPaywallSignal
   )) throw new Error("restricted_article");
@@ -4262,8 +4271,9 @@ export async function extractArticleFromHtml(
     effectiveUrl,
     qualitySignals: initialQualitySignals,
     declaredWordCount: jsonLd.declaredWordCount,
-    isAccessibleForFree: jsonLd.isAccessibleForFree,
+    isAccessibleForFree: effectiveIsAccessibleForFree,
     articleAccess: articleAccessMeta,
+    articleContentTier: articleContentTierMeta,
     articleTemplate: articleTemplateMeta,
     isAuthorizedPrivate,
     hasPaywallDomBanner,
@@ -4275,7 +4285,7 @@ export async function extractArticleFromHtml(
     const ratio = words >= 500 ? 0.75 : 0.85;
     const minimum = jsonLd.declaredWordCount * ratio;
     if (words < minimum && words + retainedCaptionWords(blocks, origFigureCaptions) < minimum) {
-      if (jsonLd.isAccessibleForFree !== false && accessAssessment.accessState === "public_full" &&
+      if (effectiveIsAccessibleForFree !== false && accessAssessment.accessState === "public_full" &&
           words >= 200 && matchesCanonicalUrl(canonicalUrl, effectiveUrl)) {
         throw new PublicArticleShortfall(jsonLd.declaredWordCount);
       }
@@ -4471,6 +4481,9 @@ export const PUBLIC_PAYWALL_BANNER_SELECTOR = '.paywall, .paywall-banner, [data-
 export const PUBLIC_PAYWALL_PHRASE_RE =
   /\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)|\bsubscribers?\s+only\b|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b|\b(?:sign in|log in|register)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:continue|keep|finish|read)\b/i;
 
+const PAID_ACCESS_META_VALUE_RE =
+  /(?:^|[^a-z])(?:paid|subscriber|subscribers|premium|metered|locked)(?:$|[^a-z])/i;
+
 export function classifyExtractedAccessState(params: {
   blocks: ExtractedBlock[];
   rawHtml?: string;
@@ -4479,6 +4492,7 @@ export function classifyExtractedAccessState(params: {
   declaredWordCount?: number | null;
   isAccessibleForFree?: boolean | null;
   articleAccess?: string | null;
+  articleContentTier?: string | null;
   articleTemplate?: string | null;
   isAuthorizedPrivate?: boolean;
   hasPaywallDomBanner?: boolean;
@@ -4501,14 +4515,18 @@ export function classifyExtractedAccessState(params: {
 
   const extractedWords = params.qualitySignals.word_count;
   const declaredWords = params.declaredWordCount ?? null;
+  const hasExplicitPaidAccessMeta = Boolean(
+    (params.articleAccess && PAID_ACCESS_META_VALUE_RE.test(params.articleAccess)) ||
+      (params.articleContentTier && PAID_ACCESS_META_VALUE_RE.test(params.articleContentTier))
+  );
   const isPaidMeta =
     params.isAccessibleForFree === false ||
-    params.articleAccess === "paid" ||
-    params.articleAccess === "subscriber" ||
+    hasExplicitPaidAccessMeta ||
     params.articleTemplate === "preview";
 
   // Publisher metadata declares a full word count, is marked paid/preview, and extracted prose is severely truncated
   if (
+    !params.isAuthorizedPrivate &&
     isPaidMeta &&
     declaredWords !== null &&
     declaredWords >= 300 &&
@@ -4521,7 +4539,7 @@ export function classifyExtractedAccessState(params: {
   }
 
   // Publisher explicitly marks template=preview with short body
-  if (params.articleTemplate === "preview" && extractedWords < 250) {
+  if (!params.isAuthorizedPrivate && params.articleTemplate === "preview" && extractedWords < 250) {
     return {
       accessState: "paywall_preview",
       fallbackReason: "publisher_preview_template",
@@ -4541,19 +4559,18 @@ export function classifyExtractedAccessState(params: {
   const hasExplicitActionGate =
     PUBLIC_PAYWALL_PHRASE_RE.test(visibleTextLower) ||
     PUBLIC_PAYWALL_PHRASE_RE.test(combinedProseLower);
-  const hasExplicitPaywallWall =
-    (Boolean(params.hasPaywallDomBanner) && hasVisiblePaywallTeaser) || hasExplicitActionGate;
+  const hasExplicitPaywallWall = Boolean(params.hasPaywallDomBanner) || hasExplicitActionGate;
   const hasTeaserMarker =
     PAYWALL_TEASER_MARKERS.some((m) => combinedProseLower.includes(m)) ||
     (extractedWords < 220 && (Boolean(params.hasPaywallDomBanner) || hasVisiblePaywallTeaser));
-  if (hasTeaserMarker && (isPaidMeta || extractedWords < 220)) {
+  if (!params.isAuthorizedPrivate && hasTeaserMarker && (isPaidMeta || extractedWords < 220)) {
     return {
       accessState: "paywall_preview",
       fallbackReason: "paywall_teaser_detected",
     };
   }
 
-  // Constitution IV: primary-article JSON-LD `isAccessibleForFree === false` MUST always fail closed
+  // Constitution IV: primary-article JSON-LD or Microdata `isAccessibleForFree === false` MUST always fail closed
   // on unauthenticated captures even when declaredWordCount / teaser heuristics do not fire.
   if (params.isAccessibleForFree === false && !params.isAuthorizedPrivate) {
     return {
@@ -4562,8 +4579,16 @@ export function classifyExtractedAccessState(params: {
     };
   }
 
+  // Constitution IV: explicit non-free publisher access/tier meta tags fail closed on unauthenticated captures.
+  if (hasExplicitPaidAccessMeta && !params.isAuthorizedPrivate) {
+    return {
+      accessState: "paywall_preview",
+      fallbackReason: "publisher_paid_metadata",
+    };
+  }
+
   // Constitution IV: explicit metered paywall walls (>220w previews with visible paywall CTA
-  // or banner+teaser) MUST fail closed even without JSON-LD `isAccessibleForFree === false`.
+  // or visible paywall banner) MUST fail closed even without JSON-LD `isAccessibleForFree === false`.
   if (hasExplicitPaywallWall && !params.isAuthorizedPrivate) {
     return {
       accessState: "paywall_preview",
