@@ -65,6 +65,7 @@ export async function sandboxCheckout(request: Request, env: WorkerEnv): Promise
     const url = await createStripeSandboxCheckout({
       subject, plan, attempt, stagingOrigin: STAGING_ORIGIN,
       catalog: env.STRIPE_SANDBOX_PRICE_CATALOG, restrictedKey: env.STRIPE_SANDBOX_RESTRICTED_KEY,
+      taxMode: env.STRIPE_SANDBOX_CHECKOUT_TAX_MODE,
     });
     return url ? json({ url }, 200) : json({ code: 'checkout_unavailable' }, 503);
   } catch {

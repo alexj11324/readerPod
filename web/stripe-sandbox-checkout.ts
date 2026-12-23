@@ -29,20 +29,28 @@ export async function createStripeSandboxCheckout(args: {
   stagingOrigin: string;
   catalog?: string;
   restrictedKey?: string;
+  taxMode?: "stripe_tax" | "managed_payments";
 }): Promise<string | null> {
   const price = configuredPrice(args.catalog, args.plan);
+  const taxMode = args.taxMode ?? 'stripe_tax';
+  if (taxMode !== 'stripe_tax' && taxMode !== 'managed_payments') return null;
   if (!price || !args.restrictedKey?.startsWith('rk_test_')) return null;
   const form = new URLSearchParams({
     mode: 'subscription',
     'line_items[0][price]': price,
     'line_items[0][quantity]': '1',
-    'automatic_tax[enabled]': 'true',
-    billing_address_collection: 'required',
     'metadata[readerpod_app_user_id]': args.subject,
     'subscription_data[metadata][readerpod_app_user_id]': args.subject,
     success_url: args.stagingOrigin + '/membership?result=submitted',
     cancel_url: args.stagingOrigin + '/membership?result=canceled',
   });
+  if (taxMode === 'managed_payments') {
+    // Managed Payments supplies its own tax liability and cannot be combined with automatic_tax.
+    form.set('managed_payments[enabled]', 'true');
+  } else {
+    form.set('automatic_tax[enabled]', 'true');
+    form.set('billing_address_collection', 'required');
+  }
   const response = await fetch('https://api.stripe.com/v1/checkout/sessions', {
     method: 'POST',
     redirect: 'error',
@@ -50,18 +58,20 @@ export async function createStripeSandboxCheckout(args: {
       Authorization: 'Bearer ' + args.restrictedKey,
       'Content-Type': 'application/x-www-form-urlencoded',
       'Stripe-Version': '2026-12-16.endive',
-      'Idempotency-Key': ['readerpod', args.subject, args.plan, args.attempt].join(':'),
+      'Idempotency-Key': ['readerpod', taxMode, args.subject, args.plan, args.attempt].join(':'),
     },
     body: form,
     signal: AbortSignal.timeout(8000),
   });
   if (!response.ok) return null;
   const checkout = await response.json() as {
-    id?: string; url?: string; livemode?: boolean; automatic_tax?: { enabled?: boolean };
+    id?: string; url?: string; livemode?: boolean;
+    automatic_tax?: { enabled?: boolean }; managed_payments?: { enabled?: boolean };
   };
-  if (checkout.livemode !== false || !checkout.id?.startsWith('cs_test_') ||
-      checkout.automatic_tax?.enabled !== true || !checkout.url) return null;
+  if (checkout.livemode !== false || !checkout.id?.startsWith('cs_test_') || !checkout.url) return null;
+  if (taxMode === 'managed_payments' ? checkout.managed_payments?.enabled !== true
+    : checkout.automatic_tax?.enabled !== true || checkout.managed_payments?.enabled === true) return null;
   const result = new URL(checkout.url);
   return result.origin === 'https://checkout.stripe.com' && !result.username && !result.password &&
-    result.pathname.startsWith('/c/pay/cs_test_') ? result.href : null;
+    result.pathname === '/c/pay/' + checkout.id ? result.href : null;
 }

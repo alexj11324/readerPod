@@ -22,6 +22,7 @@ export interface WorkerEnv {
   RC_SANDBOX_CHECKOUT_CLERK_SUBJECTS?: string;
   STRIPE_SANDBOX_RESTRICTED_KEY?: string;
   STRIPE_SANDBOX_PRICE_CATALOG?: string;
+  STRIPE_SANDBOX_CHECKOUT_TAX_MODE?: "stripe_tax" | "managed_payments";
 }
 
 const SPA_SECURITY_HEADERS: Record<string, string> = {

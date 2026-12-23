@@ -68,6 +68,30 @@ describe('Stripe-hosted membership tax sandbox', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it('only accepts a confirmed Managed Payments sandbox Checkout, without falling back', async () => {
+    const managedEnv = { ...configured(), STRIPE_SANDBOX_CHECKOUT_TAX_MODE: 'managed_payments' as const };
+    const managed = stripe({ automatic_tax: { enabled: false }, managed_payments: { enabled: true } });
+    vi.stubGlobal('fetch', managed);
+    try {
+      expect((await worker.fetch(request(), managedEnv)).status).toBe(200);
+      const [, options] = (managed.mock.calls as unknown as [string, RequestInit][])[0];
+      const form = options.body as URLSearchParams;
+      expect(form.get('managed_payments[enabled]')).toBe('true');
+      expect(form.has('automatic_tax[enabled]')).toBe(false);
+      expect(form.get('metadata[readerpod_app_user_id]')).toBe(subject);
+      expect(form.get('subscription_data[metadata][readerpod_app_user_id]')).toBe(subject);
+      expect(new Headers(options.headers).get('Idempotency-Key')).toContain('managed_payments');
+    } finally { vi.unstubAllGlobals(); }
+    const ordinary = stripe({ managed_payments: { enabled: false } });
+    vi.stubGlobal('fetch', ordinary);
+    try {
+      expect((await worker.fetch(request(), managedEnv)).status).toBe(503);
+      expect(ordinary).toHaveBeenCalledTimes(1);
+      expect((await worker.fetch(request('pro-monthly', undefined, prod), managedEnv)).status).toBe(404);
+      expect(ordinary).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('fails closed on a live key, unlisted price, untrusted identity and production origin', async () => {
     const api = stripe();
     vi.stubGlobal('fetch', api);
@@ -107,8 +131,9 @@ describe('Stripe-hosted membership tax sandbox', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
-  it('does not redirect when Stripe returns missing tax, a live session or a foreign URL', async () => {
+  it('does not redirect when Stripe returns missing tax, a live session, a mismatched session or a foreign URL', async () => {
     for (const change of [{ automatic_tax: { enabled: false } }, { livemode: true },
+      { id: 'cs_test_different' }, { managed_payments: { enabled: true } },
       { url: 'https://checkout.stripe.com.bad.test/c/pay/cs_test_fixture' }]) {
       vi.stubGlobal('fetch', stripe(change));
       try { expect((await worker.fetch(request(), configured())).status).toBe(503); }
