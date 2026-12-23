@@ -11,12 +11,12 @@ import {
 import type { Annotation, ContentBlock, HighlightColor, LibraryItem } from '../types/api';
 import { computeAnnotationProgressPercent } from '../lib/utf16';
 
-const ACCENT_BAR_BY_COLOR: Record<HighlightColor, string> = {
-  yellow: 'border-l-[var(--hl-yellow-dot)]',
-  blue: 'border-l-[var(--hl-blue-dot)]',
-  green: 'border-l-[var(--hl-green-dot)]',
-  pink: 'border-l-[var(--hl-pink-dot)]',
-  purple: 'border-l-[var(--hl-purple-dot)]',
+const SWATCH_BY_COLOR: Record<HighlightColor, string> = {
+  yellow: 'bg-[var(--hl-yellow-dot)]',
+  blue: 'bg-[var(--hl-blue-dot)]',
+  green: 'bg-[var(--hl-green-dot)]',
+  pink: 'bg-[var(--hl-pink-dot)]',
+  purple: 'bg-[var(--hl-purple-dot)]',
 };
 
 interface NotebookDrawerProps {
@@ -34,7 +34,7 @@ interface NotebookDrawerProps {
   onJumpToAnnotation: (annotation: Annotation) => void;
 }
 
-interface HighlightNoteCardProps {
+interface HighlightNoteEntryProps {
   annotation: Annotation;
   progressPercent: number | null;
   isFocused: boolean;
@@ -44,7 +44,7 @@ interface HighlightNoteCardProps {
   onJump: (annotation: Annotation) => void;
 }
 
-function HighlightNoteCard({
+function HighlightNoteEntry({
   annotation,
   progressPercent,
   isFocused,
@@ -52,7 +52,7 @@ function HighlightNoteCard({
   onDelete,
   onCopyText,
   onJump,
-}: HighlightNoteCardProps) {
+}: HighlightNoteEntryProps) {
   const [draft, setDraft] = useState(annotation.note_body || '');
   const [saving, setSaving] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -103,27 +103,34 @@ function HighlightNoteCard({
     <div
       data-testid={`notebook-card-${annotation.id}`}
       className={[
-        'rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3.5 transition-colors',
-        isFocused ? 'ring-2 ring-[var(--accent-link)]/50' : '',
+        'px-5 py-4 transition-colors',
+        isFocused ? 'bg-[var(--bg-hover)]' : '',
       ].join(' ')}
     >
-      {/* Top Meta Row: Progress % + Open Web pill + 6-item overflow menu (NotebookView.swift) */}
+      {/* Top Meta Row: Color Swatch + Progress % + Open Web pill + Overflow Menu */}
       <div className="mb-2 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
+          <span
+            aria-hidden="true"
+            className={[
+              'h-2 w-2 shrink-0 rounded-full',
+              SWATCH_BY_COLOR[annotation.color] || SWATCH_BY_COLOR.yellow,
+            ].join(' ')}
+          />
           {progressPercent !== null && (
-            <span className="text-[11px] font-semibold tabular-nums text-[var(--text-faint)]">
+            <span className="text-[11px] font-medium tabular-nums text-[var(--text-faint)]">
               {progressPercent}%
             </span>
           )}
           {annotation.presentation_style === 'underline' && (
-            <span className="rounded-full bg-[var(--bg-card)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-muted)] ring-1 ring-[var(--border-hairline)]">
+            <span className="text-[10.5px] font-medium text-[var(--text-muted)]">
               Underline
             </span>
           )}
           {isFromOpenWeb && (
             <span
               data-testid={`open-web-pill-${annotation.id}`}
-              className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-card)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)] ring-1 ring-[var(--border-hairline)]"
+              className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-control)]/70 px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
             >
               <Globe className="h-2.5 w-2.5" />
               Open Web
@@ -228,23 +235,22 @@ function HighlightNoteCard({
         </div>
       </div>
 
-      {/* Vertical Color Bar Quote (NotebookView.swift) */}
+      {/* Flat Editorial Quote directly on sidebar surface */}
       <button
         type="button"
         onClick={() => onJump(annotation)}
         disabled={isUnresolvedOpenWeb}
         title={isUnresolvedOpenWeb ? 'Saved from open web' : 'Go to highlight'}
         className={[
-          'block w-full border-l-[3px] pl-3 text-left font-editorial text-[14px] leading-[1.55] text-[var(--text-primary)]',
-          ACCENT_BAR_BY_COLOR[annotation.color] || ACCENT_BAR_BY_COLOR.yellow,
-          isUnresolvedOpenWeb ? 'cursor-default' : 'cursor-pointer hover:opacity-80',
+          'block w-full text-left font-editorial text-[14.5px] leading-[1.6] text-[var(--text-primary)]',
+          isUnresolvedOpenWeb ? 'cursor-default' : 'cursor-pointer hover:opacity-75',
         ].join(' ')}
       >
         “{annotation.quoted_text}”
       </button>
 
-      {/* Inline Note Editor directly below */}
-      <div className="mt-2.5 flex items-end gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-2.5 py-1.5 focus-within:border-[var(--accent-link)]">
+      {/* Flat Inline Note Input (zero nested card-inside-card borders) */}
+      <div className="mt-2.5 flex items-end gap-2 rounded-lg bg-black/[0.035] px-2.5 py-2 transition-colors focus-within:bg-[var(--bg-card)] focus-within:ring-1 focus-within:ring-[var(--border-strong)] dark:bg-white/[0.045]">
         <textarea
           ref={textareaRef}
           rows={noteRows}
@@ -259,7 +265,7 @@ function HighlightNoteCard({
           placeholder="Add a note…"
           aria-label="Highlight note"
           data-testid={`notebook-note-input-${annotation.id}`}
-          className="w-full resize-none bg-transparent text-[12.5px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
+          className="w-full resize-none bg-transparent text-[12.5px] leading-[1.55] text-[var(--text-secondary)] placeholder:text-[var(--text-faint)] focus:text-[var(--text-primary)] focus:outline-none"
         />
         <button
           type="button"
@@ -271,7 +277,7 @@ function HighlightNoteCard({
           className={[
             'flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all',
             dirty
-              ? 'bg-[var(--accent-link)] text-white hover:opacity-90 active:scale-95'
+              ? 'bg-[var(--text-primary)] text-[var(--bg-canvas)] hover:opacity-90 active:scale-95'
               : 'bg-[var(--bg-control)] text-[var(--text-faint)]',
           ].join(' ')}
         >
@@ -284,7 +290,7 @@ function HighlightNoteCard({
 
 /**
  * ReaderPod Notebook Panel (aligned with `NotebookView.swift`):
- * - Docked rounded `.rp-card` on `#F3F3F5`/`#0B0B0D` canvas on desktop (`>= 1280px`)
+ * - Flat, hairline-separated editorial margin column directly on the docked sidebar surface
  * - Responsive slide-over sheet on narrow viewports
  * - Article Note FIRST at the very top (always visible even when 0 highlights exist)
  * - Highlights in document order + 6-item overflow menu + purposeful empty state
@@ -347,22 +353,17 @@ export function NotebookDrawer({
 
   const panelBody = (
     <div className="flex h-full flex-col">
-      {/* Header */}
-      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-4 py-3.5">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <h2 className="text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
-              Notebook
-            </h2>
-            {annotations.length > 0 && (
-              <span className="rounded-full bg-[var(--badge-hl-bg)] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[var(--badge-hl-fg)]">
-                {annotations.length}
-              </span>
-            )}
-          </div>
-          <p className="truncate text-[11.5px] text-[var(--text-muted)]">
-            {item.article.title}
-          </p>
+      {/* Calm Minimal Header (zero duplicate truncated article title) */}
+      <div className="flex items-center justify-between border-b border-[var(--border-hairline)] px-5 py-3.5">
+        <div className="flex min-w-0 items-center gap-2">
+          <h2 className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+            Notebook
+          </h2>
+          {annotations.length > 0 && (
+            <span className="rounded-full bg-[var(--bg-control)] px-2 py-0.5 text-[11px] font-semibold tabular-nums text-[var(--text-secondary)]">
+              {annotations.length}
+            </span>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -389,69 +390,62 @@ export function NotebookDrawer({
         </div>
       </div>
 
-      {/* Scrollable Body */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
-        {/* Article Note FIRST (always visible even with 0 highlights) */}
-        <section aria-label="Article note">
-          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3 focus-within:border-[var(--accent-link)]">
-            <div className="flex items-start gap-2.5">
-              <div
-                aria-hidden="true"
-                className="mt-1 h-8 w-[3px] shrink-0 rounded-full bg-[var(--accent-link)]"
-              />
-              <textarea
-                rows={3}
-                value={articleNote}
-                onChange={(e) => setArticleNote(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    void submitArticleNote();
-                  }
-                }}
-                placeholder="Add a note about this article…"
-                aria-label="Article note"
-                data-testid="notebook-article-note"
-                className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
-              />
-            </div>
-            <div className="mt-2 flex items-center justify-between pl-3">
-              <span className="text-[11px] font-medium text-[var(--text-faint)]">
-                Article Note
-              </span>
-              <div className="flex items-center gap-1.5">
-                {articleNote.trim() && onCopyText && (
-                  <button
-                    type="button"
-                    onClick={() => onCopyText(articleNote.trim(), 'Article note copied')}
-                    aria-label="Copy article note"
-                    className="rounded-md p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                  </button>
-                )}
+      {/* Flat Hairline-Separated Scrollable Body */}
+      <div className="flex-1 divide-y divide-[var(--border-hairline)] overflow-y-auto">
+        {/* Article Note FIRST (flat editorial section, zero outer card box) */}
+        <section aria-label="Article note" className="px-5 py-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--text-faint)]">
+              Article Note
+            </span>
+            <div className="flex items-center gap-1.5">
+              {articleNote.trim() && onCopyText && (
                 <button
                   type="button"
-                  onClick={() => void submitArticleNote()}
-                  disabled={savingArticleNote || !articleNoteDirty}
-                  aria-label="Save article note"
-                  className={[
-                    'rounded-full px-2.5 py-1 text-[11px] font-semibold transition-all',
-                    articleNoteDirty
-                      ? 'bg-[var(--accent-link)] text-white hover:opacity-90 active:scale-95'
-                      : 'bg-[var(--bg-control)] text-[var(--text-faint)]',
-                  ].join(' ')}
+                  onClick={() => onCopyText(articleNote.trim(), 'Article note copied')}
+                  aria-label="Copy article note"
+                  className="rounded-md p-1 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                 >
-                  Save
+                  <Copy className="h-3.5 w-3.5" />
                 </button>
-              </div>
+              )}
+              <button
+                type="button"
+                onClick={() => void submitArticleNote()}
+                disabled={savingArticleNote || !articleNoteDirty}
+                aria-label="Save article note"
+                className={[
+                  'rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition-all',
+                  articleNoteDirty
+                    ? 'bg-[var(--text-primary)] text-[var(--bg-canvas)] hover:opacity-90 active:scale-95'
+                    : 'bg-[var(--bg-control)] text-[var(--text-faint)]',
+                ].join(' ')}
+              >
+                Save
+              </button>
             </div>
           </div>
+
+          <textarea
+            rows={3}
+            value={articleNote}
+            onChange={(e) => setArticleNote(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                void submitArticleNote();
+              }
+            }}
+            placeholder="Add a note about this article…"
+            aria-label="Article note"
+            data-testid="notebook-article-note"
+            className="mt-2.5 w-full resize-none rounded-lg bg-transparent py-0.5 text-[13px] leading-[1.6] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
+          />
         </section>
 
         {/* Highlights in Document Order */}
         {orderedEntries.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[var(--border-hairline)] px-4 py-8 text-center">
+          <div className="px-5 py-10 text-center">
             <Highlighter className="mx-auto h-5 w-5 text-[var(--text-faint)]" />
             <p className="mt-2.5 text-[13.5px] font-semibold text-[var(--text-primary)]">
               No Highlights Yet
@@ -461,9 +455,9 @@ export function NotebookDrawer({
             </p>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="divide-y divide-[var(--border-hairline)]">
             {orderedEntries.map(({ annotation, progressPercent }) => (
-              <HighlightNoteCard
+              <HighlightNoteEntry
                 key={annotation.id}
                 annotation={annotation}
                 progressPercent={progressPercent}

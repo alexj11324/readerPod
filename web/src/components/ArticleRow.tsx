@@ -11,7 +11,6 @@ import {
 import type { LibraryItem } from '../types/api';
 import {
   estimateReadingMinutes,
-  formatPublishDate,
   getDomainMonogram,
   getDomainMonogramStyle,
 } from '../lib/format';
@@ -83,9 +82,27 @@ function ProgressGlyph({ ratio, completed }: { ratio: number; completed: boolean
   );
 }
 
+function normalizeIdentityToken(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+}
+
+function authorOverlapsDomain(author: string, domain: string): boolean {
+  const normAuthor = normalizeIdentityToken(author);
+  if (!normAuthor) return false;
+  const cleanedDomain = domain.replace(/^www\./i, '');
+  const domainStem = cleanedDomain.split('.')[0] || cleanedDomain;
+  const normStem = normalizeIdentityToken(domainStem);
+  if (!normStem) return false;
+  if (normAuthor === normStem) return true;
+  if (normAuthor.length >= 3 && normStem.length >= 3) {
+    return normStem.includes(normAuthor) || normAuthor.includes(normStem);
+  }
+  return false;
+}
+
 /**
  * Un-boxed editorial article row rendered directly on `#FFFFFF` / `#0B0B0D` canvas
- * with crisp 18px publisher mark, metadata line above headline, and quiet hover actions.
+ * with crisp 18px publisher mark, decluttered metadata line, and quiet hover actions.
  */
 export function ArticleRow({
   item,
@@ -103,13 +120,17 @@ export function ArticleRow({
   const remainingMinutes = isRead
     ? 0
     : Math.max(1, Math.round(totalMinutes * (1 - Math.max(0, Math.min(0.95, item.progress_ratio)))));
-  const publishDate = formatPublishDate(article.published_at);
   const effectiveHighlights = highlightCount || item.highlight_count || 0;
-  const monogram = getDomainMonogram(article.source_domain, article.title);
+  const publisher = article.source_domain.replace(/^www\./, '').trim();
+  const primaryAuthor = (article.authors[0] || '').trim();
+  const overlapsDomain = Boolean(primaryAuthor && authorOverlapsDomain(primaryAuthor, publisher));
+  const primaryLabel = overlapsDomain ? primaryAuthor : publisher || primaryAuthor;
+  const secondaryAuthor = primaryAuthor && !overlapsDomain && publisher ? primaryAuthor : '';
+  const monogram = getDomainMonogram(
+    article.source_domain,
+    overlapsDomain ? primaryAuthor : undefined,
+  );
   const monogramStyle = getDomainMonogramStyle(article.source_domain);
-  const publisher = article.source_domain.replace(/^www\./, '');
-  const primaryAuthor = article.authors.length > 0 ? article.authors[0] : '';
-  const showAuthor = primaryAuthor && primaryAuthor.toLowerCase() !== publisher.toLowerCase();
 
   return (
     <div
@@ -117,7 +138,7 @@ export function ArticleRow({
       className="group relative -mx-2.5 flex items-start justify-between gap-4 rounded-xl px-2.5 py-4 transition-colors hover:bg-[var(--bg-hover)]"
     >
       <div className="min-w-0 flex-1">
-        {/* Top Metadata Line: 18px Publisher Monogram · Source · Author · Date · Time Left */}
+        {/* Crisp Decluttered Metadata Line: Publisher Monogram + Status + Source/Author + Reading Time */}
         <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12px] text-[var(--text-muted)]">
           <span
             aria-hidden="true"
@@ -130,30 +151,18 @@ export function ArticleRow({
           </span>
           <ProgressGlyph ratio={item.progress_ratio} completed={item.is_completed} />
           <span className="truncate font-medium text-[var(--text-secondary)]">
-            {showAuthor ? primaryAuthor : publisher}
+            {primaryLabel}
           </span>
-          {showAuthor && (
+          {secondaryAuthor && (
             <>
               <span aria-hidden="true">·</span>
-              <span className="truncate">{publisher}</span>
-            </>
-          )}
-          {publishDate && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums">{publishDate}</span>
+              <span className="truncate">{secondaryAuthor}</span>
             </>
           )}
           <span aria-hidden="true">·</span>
           <span className="tabular-nums">
             {isRead ? `${totalMinutes} min read` : `${remainingMinutes} min left`}
           </span>
-          {item.is_favorite && (
-            <Star
-              className="ml-0.5 h-3 w-3 shrink-0 fill-amber-400 text-amber-400"
-              aria-label="Favorite"
-            />
-          )}
         </div>
 
         {/* Headline */}
@@ -191,8 +200,14 @@ export function ArticleRow({
         )}
       </div>
 
-      {/* Right Cluster: Highlight Badge + Quiet Hover Actions */}
+      {/* Right Cluster: Quiet Favorite Indicator + Highlight Badge + Hover Actions */}
       <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+        {item.is_favorite && (
+          <Star
+            className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400 group-hover:hidden group-focus-within:hidden"
+            aria-label="Favorite"
+          />
+        )}
         {effectiveHighlights > 0 && (
           <Link
             to={`/item/${item.id}?notebook=1`}

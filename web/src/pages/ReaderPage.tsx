@@ -1248,8 +1248,8 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
                 className={[
                   'ml-1 inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition-colors',
                   notebookOpen
-                    ? 'bg-[var(--accent-link)] text-white'
-                    : 'border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+                    ? 'bg-[var(--bg-control)] text-[var(--text-primary)] ring-1 ring-[var(--border-hairline)]'
+                    : 'border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
                 ].join(' ')}
               >
                 <NotebookPen className="h-3.5 w-3.5" />
@@ -1257,10 +1257,10 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
                 {annotations.length > 0 && (
                   <span
                     className={[
-                      'rounded-full px-1.5 py-0.5 text-[10.5px] font-bold tabular-nums leading-none',
+                      'rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums leading-none',
                       notebookOpen
-                        ? 'bg-white/20 text-white'
-                        : 'bg-[var(--badge-hl-bg)] text-[var(--badge-hl-fg)]',
+                        ? 'bg-[var(--bg-card)] text-[var(--text-secondary)]'
+                        : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]',
                     ].join(' ')}
                   >
                     {annotations.length}

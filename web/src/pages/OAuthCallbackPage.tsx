@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
-import { BrandMark } from '../components/BrandMark';
+import { OAuthCardShell } from '../components/OAuthCardShell';
 
 interface ExtensionRuntimeLike {
   sendMessage?: (
@@ -147,19 +147,17 @@ export function OAuthCallbackPage() {
   }, [searchParams]);
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-sidebar)] px-4 py-12">
-      <div className="mb-6">
-        <BrandMark />
-      </div>
-
-      <div className="rp-card w-full max-w-[430px] p-7 text-center shadow-sm">
+    <OAuthCardShell maxWidthClass="max-w-[520px]">
+      <div className="p-7 text-left sm:p-9">
         {status.kind === 'connecting' && (
           <div data-testid="oauth-callback-connecting">
-            <Loader2 className="mx-auto h-8 w-8 animate-spin text-[var(--text-muted)]" />
-            <h1 className="mt-4 text-lg font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+              <Loader2 className="h-5 w-5 animate-spin" />
+            </div>
+            <h1 className="mt-5 text-[22px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
               Connecting ReaderPod Browser Extension…
             </h1>
-            <p className="mt-2 text-xs text-[var(--text-muted)]">
+            <p className="mt-2.5 text-[13.5px] leading-[1.6] text-[var(--text-muted)]">
               Completing secure OAuth 2.0 PKCE handoff with your browser extension.
             </p>
           </div>
@@ -167,19 +165,19 @@ export function OAuthCallbackPage() {
 
         {status.kind === 'connected' && (
           <div data-testid="oauth-callback-connected">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400">
-              <CheckCircle2 className="h-6 w-6" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400">
+              <CheckCircle2 className="h-5 w-5" />
             </div>
-            <h1 className="mt-4 text-lg font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+            <h1 className="mt-5 text-[22px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
               Connected to ReaderPod Browser Extension
             </h1>
-            <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+            <p className="mt-2.5 text-[13.5px] leading-[1.6] text-[var(--text-secondary)]">
               You can close this tab and start saving articles or highlighting from your browser.
             </p>
-            <div className="mt-6 flex justify-center gap-2.5">
+            <div className="mt-7 flex justify-end">
               <Link
                 to="/queue"
-                className="rounded-full bg-[var(--text-primary)] px-5 py-2 text-xs font-semibold text-[var(--bg-card)] transition-opacity hover:opacity-90"
+                className="inline-flex h-10 items-center justify-center rounded-full bg-[var(--text-primary)] px-6 text-[13.5px] font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
               >
                 Open ReaderPod Queue
               </Link>
@@ -189,13 +187,13 @@ export function OAuthCallbackPage() {
 
         {status.kind === 'cancelled' && (
           <div data-testid="oauth-callback-cancelled">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)]">
-              <AlertCircle className="h-6 w-6" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)]">
+              <AlertCircle className="h-5 w-5" />
             </div>
-            <h1 className="mt-4 text-lg font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+            <h1 className="mt-5 text-[22px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
               Authorization Cancelled
             </h1>
-            <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+            <p className="mt-2.5 text-[13.5px] leading-[1.6] text-[var(--text-secondary)]">
               No access was granted to the ReaderPod Browser Extension. You can close this tab or start again from the extension icon anytime.
             </p>
           </div>
@@ -203,19 +201,19 @@ export function OAuthCallbackPage() {
 
         {status.kind === 'error' && (
           <div role="alert" data-testid="oauth-callback-error">
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-red-50 text-red-600 dark:bg-red-950/50 dark:text-red-400">
-              <AlertCircle className="h-6 w-6" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-red-50 text-red-600 dark:bg-red-950/50 dark:text-red-400">
+              <AlertCircle className="h-5 w-5" />
             </div>
-            <h1 className="mt-4 text-lg font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+            <h1 className="mt-5 text-[22px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
               Could Not Connect Extension
             </h1>
-            <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+            <p className="mt-2.5 text-[13.5px] leading-[1.6] text-[var(--text-secondary)]">
               {status.message}
             </p>
-            <div className="mt-6">
+            <div className="mt-7 flex justify-end">
               <Link
                 to="/queue"
-                className="rounded-full border border-[var(--border-hairline)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="inline-flex h-10 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)] px-6 text-[13.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 Return to ReaderPod
               </Link>
@@ -223,6 +221,6 @@ export function OAuthCallbackPage() {
           </div>
         )}
       </div>
-    </div>
+    </OAuthCardShell>
   );
 }
