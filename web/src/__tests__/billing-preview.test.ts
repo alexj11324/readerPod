@@ -70,10 +70,13 @@ describe('Stripe-hosted membership tax sandbox', () => {
 
   it('only accepts a confirmed Managed Payments sandbox Checkout, without falling back', async () => {
     const managedEnv = { ...configured(), STRIPE_SANDBOX_CHECKOUT_TAX_MODE: 'managed_payments' as const };
-    const managed = stripe({ automatic_tax: { enabled: false }, managed_payments: { enabled: true } });
+    const managedUrl = 'https://checkout.stripe.com/g/pay/cs_test_fixture#StripeHostedData';
+    const managed = stripe({ url: managedUrl, automatic_tax: { enabled: false }, managed_payments: { enabled: true } });
     vi.stubGlobal('fetch', managed);
     try {
-      expect((await worker.fetch(request(), managedEnv)).status).toBe(200);
+      const result = await worker.fetch(request(), managedEnv);
+      expect(result.status).toBe(200);
+      expect((await result.json()).url).toBe(managedUrl);
       const [, options] = (managed.mock.calls as unknown as [string, RequestInit][])[0];
       const form = options.body as URLSearchParams;
       expect(form.get('managed_payments[enabled]')).toBe('true');
@@ -82,7 +85,7 @@ describe('Stripe-hosted membership tax sandbox', () => {
       expect(form.get('subscription_data[metadata][readerpod_app_user_id]')).toBe(subject);
       expect(new Headers(options.headers).get('Idempotency-Key')).toContain('managed_payments');
     } finally { vi.unstubAllGlobals(); }
-    const ordinary = stripe({ managed_payments: { enabled: false } });
+    const ordinary = stripe({ url: managedUrl, managed_payments: { enabled: false } });
     vi.stubGlobal('fetch', ordinary);
     try {
       expect((await worker.fetch(request(), managedEnv)).status).toBe(503);
@@ -134,7 +137,9 @@ describe('Stripe-hosted membership tax sandbox', () => {
   it('does not redirect when Stripe returns missing tax, a live session, a mismatched session or a foreign URL', async () => {
     for (const change of [{ automatic_tax: { enabled: false } }, { livemode: true },
       { id: 'cs_test_different' }, { managed_payments: { enabled: true } },
-      { url: 'https://checkout.stripe.com.bad.test/c/pay/cs_test_fixture' }]) {
+      { url: 'https://checkout.stripe.com.bad.test/c/pay/cs_test_fixture' },
+      { url: 'https://checkout.stripe.com/g/pay/cs_test_other' },
+      { url: 'https://checkout.stripe.com/other/pay/cs_test_fixture' }]) {
       vi.stubGlobal('fetch', stripe(change));
       try { expect((await worker.fetch(request(), configured())).status).toBe(503); }
       finally { vi.unstubAllGlobals(); }

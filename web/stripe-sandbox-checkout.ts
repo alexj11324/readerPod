@@ -72,6 +72,9 @@ export async function createStripeSandboxCheckout(args: {
   if (taxMode === 'managed_payments' ? checkout.managed_payments?.enabled !== true
     : checkout.automatic_tax?.enabled !== true || checkout.managed_payments?.enabled === true) return null;
   const result = new URL(checkout.url);
+  // Managed Payments sandbox sessions can use Stripe's /g/pay/ route.
+  const expectedPath = result.pathname === '/c/pay/' + checkout.id ||
+    (taxMode === 'managed_payments' && result.pathname === '/g/pay/' + checkout.id);
   return result.origin === 'https://checkout.stripe.com' && !result.username && !result.password &&
-    result.pathname === '/c/pay/' + checkout.id ? result.href : null;
+    expectedPath ? result.href : null;
 }
