@@ -1282,7 +1282,15 @@ private struct AdaptiveRootView: View {
 
     @ViewBuilder
     private func debugAcceptanceView(for screen: String) -> some View {
-        let firstItem = store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem }) ?? store.items.first ?? ReaderPodAppStore.sampleItems.first
+        let firstItem = store.items.first(where: {
+            $0.id != ReaderNativeAcceptanceSeed.itemID
+                && $0.state == .queue
+                && !$0.isTranscriptItem
+                && $0.importStatus == "ready"
+                && LibraryItemViewModel.hasReadableWebBody($0.blocks)
+        }) ?? ReaderPodAppStore.sampleItems.first
+            ?? store.items.first(where: { $0.state == .queue && !$0.isTranscriptItem })
+            ?? store.items.first
         switch screen {
         case "onboarding":
             OnboardingView(
@@ -1413,6 +1421,41 @@ private struct AdaptiveRootView: View {
             if let firstItem {
                 NavigationStack {
                     ArticleReaderView(item: firstItem, store: store, initialLanguageMode: .original)
+                }
+                .id(screen)
+            }
+        case "reader_fetch_failed":
+            if let sample = ReaderPodAppStore.sampleItems.first {
+                let failedFixture = LibraryItemViewModel(
+                    id: "item-debug-fetch-failed",
+                    articleID: "art-debug-fetch-failed",
+                    sourceType: sample.sourceType,
+                    canonicalURL: sample.canonicalURL,
+                    sourceDomain: sample.sourceDomain,
+                    title: sample.title,
+                    authors: sample.authors,
+                    summary: ExtractionError.signInRequired.localizedDescription,
+                    state: .queue,
+                    queueOrder: sample.queueOrder,
+                    isPinned: false,
+                    isFavorite: false,
+                    tags: sample.tags,
+                    note: "",
+                    accessState: .fetchFailed,
+                    fallbackReason: ExtractionError.signInRequired.localizedDescription,
+                    importStatus: "failed",
+                    estimatedMinutes: 0,
+                    publishedAt: sample.publishedAt,
+                    savedAt: sample.savedAt,
+                    progressLocatorID: nil,
+                    progressRatio: 0,
+                    blocks: [],
+                    transcriptMetadata: nil,
+                    transcriptSegments: [],
+                    bodyCompleteness: .empty
+                )
+                NavigationStack {
+                    ArticleReaderView(item: failedFixture, store: store, initialLanguageMode: .original)
                 }
                 .id(screen)
             }

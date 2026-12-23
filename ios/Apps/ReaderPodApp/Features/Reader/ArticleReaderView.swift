@@ -429,6 +429,12 @@ public struct ArticleReaderView: View {
 
                 if !findController.isNavigatorVisible {
                     if store.audioPlayer.hasActiveSession {
+                        if !isAwaitingExtraction && isArticleMode {
+                            relatedNotesBottomOverlay(
+                                isAwaitingExtraction: isAwaitingExtraction,
+                                bottomPillState: bottomPillState
+                            )
+                        }
                         ReaderJumpToPlayingOverlay(
                             state: audioFollowOverlayState,
                             activeAudioLocatorID: activeAudioLocatorID
@@ -442,7 +448,13 @@ public struct ArticleReaderView: View {
                         .padding(.horizontal, 14)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else if !isAwaitingExtraction && isArticleMode {
-                        bottomFloatingPills
+                        ZStack(alignment: .bottom) {
+                            bottomFloatingPills
+                            relatedNotesBottomOverlay(
+                                isAwaitingExtraction: isAwaitingExtraction,
+                                bottomPillState: bottomPillState
+                            )
+                        }
                     }
                 }
             }
@@ -459,13 +471,7 @@ public struct ArticleReaderView: View {
             }
         }
         .overlay(alignment: .top) {
-            ZStack(alignment: .top) {
-                relatedNotesFloatingOverlay(
-                    showBrandMasthead: showBrandMasthead,
-                    isAwaitingExtraction: isAwaitingExtraction
-                )
-                hnDualCoreHeaderSwitcher
-            }
+            hnDualCoreHeaderSwitcher
         }
     }
 
@@ -920,7 +926,16 @@ public struct ArticleReaderView: View {
 
     var canRunFullArticleFeatures: Bool { Self.canRunFullArticleFeatures(for: liveItem, blocks: displayBlocks) }
     var canRunProseFeature: Bool {
-        liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText) }
+        let blocks = displayBlocks
+        guard liveItem.accessState != .fetchFailed,
+              liveItem.accessState != .unsupportedFormat,
+              !Self.isPlaceholderOnlyBlocks(for: liveItem, blocks: blocks) else {
+            return false
+        }
+        return blocks.contains {
+            !["image", "cover", "video", "divider"].contains($0.blockType)
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        }
     }
 
     func requestLiveTranslationsIfNeeded(blocks precomputedBlocks: [ContentBlock]? = nil) async {
@@ -966,9 +981,9 @@ public struct ArticleReaderView: View {
         openTracker.beginOpen(item: initialItem, startedWithPlaceholder: startedWithPlaceholder, isOffline: store.isOfflineMode)
         if startedWithPlaceholder { isExtractingContent = true }
         if store.items.contains(where: { $0.id == initialItem.id }) {
-            await store.ensureExtractedIfPlaceholder(for: initialItem.id)
+            await store.ensureExtractedIfPlaceholder(for: initialItem.id, forceRetry: forceResetAnchors)
         } else {
-            previewItem = await store.extractPreviewItem(initialItem)
+            previewItem = await store.extractPreviewItem(initialItem, forceRetry: forceResetAnchors)
         }
         guard !Task.isCancelled else {
             openTracker.cancelIfPending(isOffline: store.isOfflineMode)

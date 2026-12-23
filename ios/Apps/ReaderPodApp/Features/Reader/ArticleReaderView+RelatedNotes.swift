@@ -1,6 +1,82 @@
 import ReaderPodCore
 import SwiftUI
 
+// MARK: - Related Notes Bottom Chrome Visibility Policy (Zero Top-Header Overlap)
+
+/// Pure visibility policy for docking `RelatedNotesPillView` in the bottom floating chrome stack
+/// so it NEVER overlaps the Masthead, Author row, Title, Subtitle, HN Dual-Core switcher,
+/// Audio mini-player, or bottom `More like this` / `Release for next` pills across all Dynamic Type sizes.
+enum RelatedNotesOverlayPolicy {
+    static func shouldShowBottomPill(
+        matchCount: Int,
+        isDismissed: Bool,
+        isAwaitingExtraction: Bool,
+        isScrolledPastMasthead: Bool,
+        isArticleMode: Bool,
+        isFindVisible: Bool,
+        isNearArticleEnd: Bool,
+        bottomOverscroll: CGFloat,
+        isArmedForNextArticle: Bool
+    ) -> Bool {
+        matchCount > 0
+            && !isDismissed
+            && !isAwaitingExtraction
+            && !isScrolledPastMasthead
+            && isArticleMode
+            && !isFindVisible
+            && !isNearArticleEnd
+            && bottomOverscroll <= 0
+            && !isArmedForNextArticle
+    }
+}
+
+/// Leaf-only observer for `ReaderBottomPillState` so 120Hz bottom-pull overscroll never invalidates
+/// `ArticleReaderView.body` while keeping `RelatedNotesPillView` strictly mutually exclusive with
+/// `ReaderBottomFloatingPills` and cleanly docked above the safe area / audio mini-player.
+struct ReaderRelatedNotesBottomOverlay: View {
+    let matchCount: Int
+    let isDismissed: Bool
+    let isAwaitingExtraction: Bool
+    let isScrolledPastMasthead: Bool
+    let isArticleMode: Bool
+    let isFindVisible: Bool
+    let bottomPillState: ReaderBottomPillState
+    let reduceMotion: Bool
+    let onOpen: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        let shouldShow = RelatedNotesOverlayPolicy.shouldShowBottomPill(
+            matchCount: matchCount,
+            isDismissed: isDismissed,
+            isAwaitingExtraction: isAwaitingExtraction,
+            isScrolledPastMasthead: isScrolledPastMasthead,
+            isArticleMode: isArticleMode,
+            isFindVisible: isFindVisible,
+            isNearArticleEnd: bottomPillState.isNearArticleEnd,
+            bottomOverscroll: bottomPillState.bottomOverscroll,
+            isArmedForNextArticle: bottomPillState.isArmedForNextArticle
+        )
+
+        Group {
+            if shouldShow {
+                RelatedNotesPillView(
+                    matchCount: matchCount,
+                    onOpen: onOpen,
+                    onDismiss: onDismiss
+                )
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .bottom).combined(with: .opacity)
+                )
+            }
+        }
+        .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: shouldShow)
+    }
+}
+
 // MARK: - ArticleReaderView Related Notebook Recall Integration
 
 extension ArticleReaderView {
@@ -36,36 +112,26 @@ extension ArticleReaderView {
         isRelatedNotesDismissed = false
     }
 
-    @ViewBuilder
-    func relatedNotesFloatingOverlay(showBrandMasthead: Bool, isAwaitingExtraction: Bool) -> some View {
-        if !relatedNoteMatches.isEmpty,
-           !isRelatedNotesDismissed,
-           !isAwaitingExtraction,
-           !isScrolledPastMasthead,
-           hnStore.readerMode == .article,
-           !findController.isNavigatorVisible {
-            // HN switcher is now a floating overlay (not a safeAreaInset), so avoid double +48pt offsets
-            // and never hover over reading prose once the user has scrolled past the masthead.
-            let topPadding: CGFloat = max(showBrandMasthead ? 74 : 8, hnStore.hasDiscussion ? 52 : 8)
-            RelatedNotesPillView(
-                matchCount: relatedNoteMatches.count,
-                onOpen: { activeSheet = .relatedNotes },
-                onDismiss: {
-                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
-                        isRelatedNotesDismissed = true
-                    }
+    func relatedNotesBottomOverlay(
+        isAwaitingExtraction: Bool,
+        bottomPillState: ReaderBottomPillState
+    ) -> some View {
+        ReaderRelatedNotesBottomOverlay(
+            matchCount: relatedNoteMatches.count,
+            isDismissed: isRelatedNotesDismissed,
+            isAwaitingExtraction: isAwaitingExtraction,
+            isScrolledPastMasthead: isScrolledPastMasthead,
+            isArticleMode: hnStore.readerMode == .article,
+            isFindVisible: findController.isNavigatorVisible,
+            bottomPillState: bottomPillState,
+            reduceMotion: reduceMotion,
+            onOpen: { activeSheet = .relatedNotes },
+            onDismiss: {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.24)) {
+                    isRelatedNotesDismissed = true
                 }
-            )
-            .padding(.top, topPadding)
-            .padding(.horizontal, DesignTokens.Spacing.lg)
-            .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: isScrolledPastMasthead)
-            .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: hnStore.hasDiscussion)
-            .transition(
-                reduceMotion
-                    ? .opacity
-                    : .move(edge: .top).combined(with: .opacity)
-            )
-        }
+            }
+        )
     }
 
     @MainActor

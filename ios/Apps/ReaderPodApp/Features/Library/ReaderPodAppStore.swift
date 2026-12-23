@@ -2756,7 +2756,52 @@ public final class ReaderPodAppStore {
         // Intentionally empty: server classification endpoint was permanently retired (HTTP 410).
     }
 
-    public func ensureExtractedIfPlaceholder(for itemID: String) async {
+    /// Returns non-media, non-placeholder, non-boilerplate prose blocks (excluding headings so a title
+    /// heading + single short teaser cannot masquerade as a full multi-paragraph article).
+    static func readableProseBlocks(in blocks: [ContentBlock]) -> [ContentBlock] {
+        blocks.filter { block in
+            let text = block.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty,
+                  ["paragraph", "blockquote", "list_item", "code", "table"].contains(block.blockType),
+                  !text.hasPrefix("Queued for extraction"),
+                  !text.hasPrefix("Extraction failed"),
+                  !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(text) else {
+                return false
+            }
+            return true
+        }
+    }
+
+    /// True ONLY when `item` already holds a genuinely complete, non-truncated readable article body
+    /// (rejecting `.empty`/`.summaryOnly`/`.partial`, non-full access states, heading-only inflation,
+    /// truncation markers, and placeholder/summary stubs) that must NEVER be clobbered on refresh failure.
+    static func hasReadableArticleBody(_ item: LibraryItemViewModel) -> Bool {
+        guard item.accessState == .publicFull || item.accessState == .authorizedFull else {
+            return false
+        }
+        let proseBlocks = readableProseBlocks(in: item.blocks).filter { $0.locatorID != "blk_0001_summary" }
+        guard !proseBlocks.isEmpty else { return false }
+        let combinedText = proseBlocks.map(\.plainText).joined(separator: "\n")
+        guard !BodyCompletenessPolicy.hasTruncationSignal(rawHTML: nil, plainText: combinedText) else {
+            return false
+        }
+        switch item.bodyCompleteness {
+        case .empty, .summaryOnly, .partial:
+            return false
+        case .full:
+            return true
+        case .unknown:
+            let inferred = BodyCompletenessPolicy.inferLegacyCompleteness(
+                accessState: item.accessState,
+                importStatus: item.importStatus,
+                blocks: item.blocks,
+                savedVia: item.savedVia.rawValue
+            )
+            return inferred == .full && (proseBlocks.count >= 2 || combinedText.count >= 240)
+        }
+    }
+
+    public func ensureExtractedIfPlaceholder(for itemID: String, forceRetry: Bool = false) async {
         guard let item = items.first(where: { $0.id == itemID }) else { return }
         if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
             return
@@ -2835,6 +2880,7 @@ public final class ReaderPodAppStore {
         let proseBlockCount = refreshedItemForCheck.blocks.filter {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
                 && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.hasPrefix("Extraction failed")
         }.count
         let effectiveBodyCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
             stored: refreshedItemForCheck.bodyCompleteness,
@@ -2865,9 +2911,17 @@ public final class ReaderPodAppStore {
             openAction: openAction,
             hasSubstantialContent: hasSubstantialContent
         )
+        // Explicit Retry is always honored when an access/incomplete banner is active (non-full accessState
+        // or non-full completeness); existing readable bodies remain protected if retry fails.
+        let canAttemptExplicitRetry = forceRetry && (
+            (refreshedItemForCheck.accessState != .publicFull && refreshedItemForCheck.accessState != .authorizedFull)
+                || effectiveBodyCompleteness != .full
+                || !Self.hasReadableArticleBody(refreshedItemForCheck)
+        )
         // Issue #7 & #49: NEVER refetch origin for completed transcripts or solely for missing inline images.
         let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
             openAction == .showSkeletonAndFetchFull
+                || canAttemptExplicitRetry
                 || isLegacyPaywallNeedingHeal
                 || isLegacyXScrape
                 || isXArticleMissingEmbeddedTweets
@@ -2977,7 +3031,7 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private func markExtractionFailed(
+    internal func markExtractionFailed(
         targetID: String,
         fallbackLocalID: String,
         error: ExtractionError,
@@ -2988,27 +3042,26 @@ public final class ReaderPodAppStore {
         }
         var updated = items[idx]
         let reason = error.localizedDescription
-        let hasOnlyPlaceholder = updated.blocks.isEmpty
-            || (updated.blocks.count <= 1 && (updated.blocks.first?.plainText.hasPrefix("Queued for extraction") == true || updated.blocks.first?.plainText.hasPrefix("Extraction failed") == true))
-        guard hasOnlyPlaceholder || updated.importStatus != "ready" else {
+        // Never clobber an article that already has a genuinely complete readable body when refresh fails.
+        guard !Self.hasReadableArticleBody(updated) else {
             if showBanner {
                 bannerMessage = String(localized: "Couldn't extract article: \(reason)")
             }
             return
         }
+        let hasReadableExcerpt = !Self.readableProseBlocks(in: updated.blocks).isEmpty
         updated.importStatus = "failed"
         updated.fallbackReason = reason
-        if hasOnlyPlaceholder {
-            let message = "Extraction failed: \(reason) Open the original link in Safari or retry later."
-            updated.summary = message
-            updated.blocks = [
-                ContentBlock(
-                    locatorID: LocatorBuilder.blockLocator(position: 0, plainText: message),
-                    position: 0,
-                    blockType: "paragraph",
-                    plainText: message
-                )
-            ]
+        if !hasReadableExcerpt {
+            // Empty or media/placeholder-only (e.g. [cover, "Queued for extraction..."]): honest fetchFailed.
+            updated.accessState = .fetchFailed
+            updated.bodyCompleteness = .empty
+            updated.summary = reason
+            updated.blocks = []
+        } else {
+            // Summary-only / truncated RSS stub: keep excerpt readable while recording honest failure state.
+            updated.accessState = .partialExtraction
+            updated.bodyCompleteness = (updated.bodyCompleteness == .partial) ? .partial : .summaryOnly
         }
         items[idx] = updated
         persist(updated, includeContent: true)
@@ -3126,12 +3179,19 @@ public final class ReaderPodAppStore {
             }
             return extractedTextBlocks.isEmpty ? .empty : .partial
         }()
+        let effectiveCurrentCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: updated.bodyCompleteness,
+            accessState: updated.accessState,
+            importStatus: updated.importStatus,
+            blocks: updated.blocks,
+            savedVia: updated.savedVia.rawValue
+        )
         let updateDecision = BodyCompletenessPolicy.evaluateUpdate(
-            currentCompleteness: updated.bodyCompleteness,
+            currentCompleteness: effectiveCurrentCompleteness,
             currentBlockCount: updated.blocks.count,
             currentCharCount: previousChars,
             currentContentVersion: updated.contentVersion,
-            hasRenderedNonPlaceholderBody: updated.bodyCompleteness == .full && previousTextCount > 0,
+            hasRenderedNonPlaceholderBody: effectiveCurrentCompleteness == .full && previousTextCount > 0,
             incomingCompleteness: incomingCompleteness,
             incomingBlockCount: extracted.blocks.count,
             incomingCharCount: extractedChars,
@@ -3175,6 +3235,9 @@ public final class ReaderPodAppStore {
             updated.bodyCompleteness = .partial
             updated.contentVersion = updateDecision.nextContentVersion
         } else if extracted.accessState == .fetchFailed {
+            guard !Self.hasReadableArticleBody(updated) else {
+                return
+            }
             updated.blocks = []
             updated.accessState = .fetchFailed
             updated.fallbackReason = extracted.fallbackReason ?? "fetch_failed"
@@ -4922,6 +4985,8 @@ public final class ReaderPodAppStore {
         if includeContent {
             if !item.blocks.isEmpty {
                 try? store.saveContentBlocks(articleID: item.articleID, blocks: item.blocks)
+            } else if item.accessState == .fetchFailed || item.importStatus == "failed" {
+                try? store.saveContentBlocks(articleID: item.articleID, blocks: [])
             }
             if !item.transcriptSegments.isEmpty {
                 try? store.saveTranscriptSegments(articleID: item.articleID, segments: item.transcriptSegments)

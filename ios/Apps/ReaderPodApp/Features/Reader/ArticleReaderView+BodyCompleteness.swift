@@ -404,17 +404,19 @@ extension ArticleReaderView {
         mastheadTitle: String,
         isLoading: Bool = false
     ) -> some View {
-        ArticleReaderHeaderView(
+        let canRunHeaderActions = !isPaywallHandoff
+            && (isLoading || Self.canRunFullArticleFeatures(for: currentItem, blocks: Self.computeDisplayBlocks(for: currentItem)))
+        return ArticleReaderHeaderView(
             item: currentItem, languageMode: languageMode, targetLanguage: targetLanguage,
             detectedArticleLanguage: detectedArticleLanguage, appearance: store.appearance,
             authorProfile: resolvedAuthorProfile, authorID: resolvedAuthorID,
             preResolvedAvatarURL: resolvedAuthorAvatarURL, formattedPublishDate: formattedPublishDate,
-            showReadingTime: !isPaywallHandoff && currentItem.shouldDisplayReadingTime,
+            showReadingTime: canRunHeaderActions && currentItem.shouldDisplayReadingTime,
             showsPublicationMasthead: showsPublicationMasthead, mastheadPublicationTitle: mastheadTitle,
             isSummaryExpanded: isSummaryExpanded, isTranslating: isActivelyTranslatingThisArticle,
             isLoading: isLoading, onTapAuthor: { dismissFindAndKeyboardForNavigation(); isShowingAuthorDetail = true },
-            onTapSummary: isPaywallHandoff ? nil : { withAnimation(.snappy(duration: 0.25)) { isSummaryExpanded.toggle() } },
-            onToggleTranslate: isPaywallHandoff ? nil : { toggleOrStopTranslation() }
+            onTapSummary: canRunHeaderActions ? { withAnimation(.snappy(duration: 0.25)) { isSummaryExpanded.toggle() } } : nil,
+            onToggleTranslate: canRunHeaderActions ? { toggleOrStopTranslation() } : nil
         )
     }
 

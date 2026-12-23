@@ -8,7 +8,10 @@ import UIKit
 // MARK: - Explicit Access State Lock / Warning Banner
 
 public struct AccessStateBannerView: View {
+    public typealias BannerKind = AccessStateBannerKind
+
     public let accessState: AccessState
+    public let importStatus: String
     public let fallbackReason: String?
     public let surfaceColor: Color?
     public let onOpenOriginal: () -> Void
@@ -16,16 +19,35 @@ public struct AccessStateBannerView: View {
 
     public init(
         accessState: AccessState,
+        importStatus: String = "",
         fallbackReason: String? = nil,
         surfaceColor: Color? = nil,
         onOpenOriginal: @escaping () -> Void,
         onRetry: (() -> Void)? = nil
     ) {
         self.accessState = accessState
+        self.importStatus = importStatus
         self.fallbackReason = fallbackReason
         self.surfaceColor = surfaceColor
         self.onOpenOriginal = onOpenOriginal
         self.onRetry = onRetry
+    }
+
+    public static func resolvedBannerKind(accessState: AccessState, importStatus: String) -> BannerKind {
+        AccessStateBannerPolicy.resolvedKind(accessState: accessState, importStatus: importStatus)
+    }
+
+    public static func displayableFallbackReason(_ rawReason: String?) -> String? {
+        AccessStateBannerPolicy.displayableFallbackReason(rawReason)
+    }
+
+    private var effectiveKind: BannerKind {
+        Self.resolvedBannerKind(accessState: accessState, importStatus: importStatus)
+    }
+
+    private var resolvedDetailReason: String? {
+        guard effectiveKind == .fetchFailed || effectiveKind == .partialExtraction else { return nil }
+        return Self.displayableFallbackReason(fallbackReason)
     }
 
     public var body: some View {
@@ -34,94 +56,87 @@ public struct AccessStateBannerView: View {
                 Image(systemName: iconName)
                     .foregroundStyle(tintColor)
                     .accessibilityHidden(true)
-
                 Text(titleText)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            if let detailText {
-                Text(detailText)
+            Text(detailText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let resolvedDetailReason {
+                Text(resolvedDetailReason)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("reader.accessBanner.reason")
             }
-
-            HStack(spacing: 10) {
-                Button {
-                    onOpenOriginal()
-                } label: {
-                    Label("Open in Safari", systemImage: "safari")
-                        .font(.footnote.weight(.semibold))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.bordered)
-
-                if let onRetry {
-                    Button {
-                        onRetry()
-                    } label: {
-                        Label("Retry", systemImage: "arrow.clockwise")
-                            .font(.footnote.weight(.semibold))
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.bordered)
-                }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { actionButtons }
+                VStack(alignment: .leading, spacing: 10) { actionButtons }
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            surfaceColor ?? Color(.secondarySystemBackground),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
+        .background(surfaceColor ?? Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("reader.accessBanner")
     }
 
-    private var iconName: String {
-        switch accessState {
+    @ViewBuilder
+    private var actionButtons: some View {
+        Button(action: onOpenOriginal) {
+            Label("Open in Safari", systemImage: "safari")
+                .font(.footnote.weight(.semibold))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        if let onRetry {
+            Button(action: onRetry) {
+                Label("Retry", systemImage: "arrow.clockwise")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+
+    var iconName: String {
+        switch effectiveKind {
         case .paywallPreview: return "lock.fill"
         case .partialExtraction: return "exclamationmark.triangle.fill"
         case .fetchFailed: return "wifi.exclamationmark"
         case .unsupportedFormat: return "doc.questionmark"
-        case .publicFull, .authorizedFull: return "checkmark.shield"
         }
     }
 
-    private var tintColor: Color {
-        switch accessState {
+    var tintColor: Color {
+        switch effectiveKind {
         case .paywallPreview: return .secondary
         case .partialExtraction: return .orange
         case .fetchFailed: return .red
         case .unsupportedFormat: return .secondary
-        case .publicFull, .authorizedFull: return .green
         }
     }
 
-    private var titleText: LocalizedStringKey {
-        switch accessState {
+    var titleText: LocalizedStringKey {
+        switch effectiveKind {
         case .paywallPreview: return "Subscriber-Only Article"
         case .partialExtraction: return "Preview Only"
         case .fetchFailed: return "Open Original Page"
         case .unsupportedFormat: return "Open in Safari"
-        case .publicFull, .authorizedFull: return "Full Text Available"
         }
     }
 
-    private var detailText: LocalizedStringKey? {
-        switch accessState {
-        case .paywallPreview:
-            return "Sign in on the publisher's site to read the full article with your subscription."
-        case .partialExtraction:
-            return "Only a preview was available from the publisher. Open the original page in Safari to read the full text."
-        case .fetchFailed:
-            return "We couldn't load a clean reader view for this page. You can read the original directly in Safari."
-        case .unsupportedFormat:
-            return "View this file directly in Safari."
-        case .publicFull, .authorizedFull:
-            return nil
+    var detailText: LocalizedStringKey {
+        switch effectiveKind {
+        case .paywallPreview: return "Sign in on the publisher's site to read the full article with your subscription."
+        case .partialExtraction: return "Only a preview was available from the publisher. Open the original page in Safari to read the full text."
+        case .fetchFailed: return "We couldn't load a clean reader view for this page. You can read the original directly in Safari."
+        case .unsupportedFormat: return "View this file directly in Safari."
         }
     }
 }

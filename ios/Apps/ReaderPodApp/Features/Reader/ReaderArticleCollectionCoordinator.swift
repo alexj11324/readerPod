@@ -150,7 +150,10 @@ final class ReaderArticleCollectionCoordinator: NSObject,
                 || previousSnapshot.mastheadTitle != nextSnapshot.mastheadTitle
                 || previousSnapshot.isSummaryExpanded != nextSnapshot.isSummaryExpanded
 
-            if visualStyleChanged || annotationsChanged || findChanged || audioChanged || flashChanged || headerMetadataChanged {
+            let accessOrHeaderChanged = handleAccessOrHeaderMetadataTransition(
+                previous: previousSnapshot, next: nextSnapshot, in: collectionView
+            )
+            if visualStyleChanged || annotationsChanged || findChanged || audioChanged || flashChanged || headerMetadataChanged || accessOrHeaderChanged {
                 reconfigureVisibleCells(forceHostedRefresh: visualStyleChanged || headerMetadataChanged)
             }
         }
