@@ -11,7 +11,9 @@ import {
   isRecentAssessment, refreshDiscoverCatalog,
   type DiscoverCatalogArticle, type DiscoverCatalogSnapshot,
 } from "./discover";
-import { inspectRecoveryOrigin } from "./discover-reading";
+import {
+  inspectRecoveryOrigin, isRecoverableOriginReason, readingProofMetadata, validProofCoverUrl, validProofPublishedAt,
+} from "./discover-reading";
 import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import { readAllowance } from "./firecrawl-allowance";
 import { recoverScheduledArticle, type RecoveryEnv } from "./firecrawl-recovery";
@@ -455,16 +457,13 @@ async function freeReading(
     if (existing && !existing.etag) throw new Error("missing_proof_etag");
     const saved = await bucket.put(key, JSON.stringify(origin.article), {
       ...objectOptions, onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
-      customMetadata: {
-        words: String(origin.article.quality_signals?.word_count ?? 0),
-        verified_at: stamp(),
-      },
+      customMetadata: readingProofMetadata(origin.article, stamp()),
     });
     if (!saved) throw new Error("proof_changed");
     return "saved";
   }
   const detail = origin.reason === "stop" ? origin.detail || "stop" : origin.reason;
-  if (attempt < 3 && /^(?:transient|http_5\d\d)$/.test(detail)) throw new Error("transient_origin");
+  if (attempt < 3 && /^(?:transient|http_5(?!20)\d\d)$/.test(detail)) throw new Error("transient_origin");
   return detail;
 }
 
@@ -520,10 +519,10 @@ async function chooseRecovery(env: DailyEnv, day: string, items: Item[], receipt
   const recent = await objects(env.CONTENT_BUCKET, "ops/firecrawl-recovery/v1/recent/").catch(() => null);
   const plan: RecoveryPlan = { selected: [], deferred: [], eligible: 0, cooling: 0 };
   let history = 0;
-  for (const item of items) {
+  for (const item of [...items].sort(compareValue)) {
     const digest = digestOf(item);
     const status = outcome(receipts.get(digest));
-    if ((status !== "shortfall" && status !== "marked") || !await qualifiesForRecovery(item)) continue;
+    if (!isRecoverableOriginReason(status) || !await qualifiesForRecovery(item)) continue;
     plan.eligible++;
     if (!allowance || !recent) {
       plan.deferred.push(digest);
@@ -596,7 +595,13 @@ async function publish(
         const proof = await env.CONTENT_BUCKET.head(key);
         if (!proof || proof.key !== key || !isFreshProof(proof.uploaded)) continue;
         const words = Number(proof.customMetadata?.words || 0);
-        const enriched = words >= 200 ? { word_count: words, reading_time_minutes: Math.ceil(words / 225) } : {};
+        const proofCover = !item.cover_image_url ? validProofCoverUrl(proof.customMetadata?.hero_image_url) : null;
+        const proofPublishedAt = !item.published_at ? validProofPublishedAt(proof.customMetadata?.published_at) : null;
+        const enriched = {
+          ...(words >= 200 ? { word_count: words, reading_time_minutes: Math.ceil(words / 225) } : {}),
+          ...(proofCover ? { cover_image_url: proofCover } : {}),
+          ...(proofPublishedAt ? { published_at: proofPublishedAt } : {}),
+        };
         checkedCandidates[idx] = { ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined };
       }
     }),
