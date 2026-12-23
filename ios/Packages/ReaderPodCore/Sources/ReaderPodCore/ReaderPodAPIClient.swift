@@ -413,6 +413,128 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         )
     }
 
+    /// Fetches authoritative articles attributed to a followed `FeedSubscription` via server-side
+    /// `FeedSourceArticle` foreign-key links (`GET /v1/feeds/subscriptions/{subscription_id}/articles`).
+    public func fetchFeedSubscriptionArticles(
+        subscriptionID: String,
+        limit: Int = 50
+    ) async throws -> FeedSubscriptionArticlesResponseDTO {
+        let escaped = Self.escapePathComponent(subscriptionID)
+        let clampedLimit = min(max(limit, 1), 100)
+        return try await sendJSON(
+            method: "GET",
+            path: "/feeds/subscriptions/\(escaped)/articles",
+            queryItems: [URLQueryItem(name: "limit", value: String(clampedLimit))],
+            expectedStatuses: [200]
+        )
+    }
+
+    /// Triggers an optional Pro single-source manual feed refresh (`POST /v1/feeds/subscriptions/{subscription_id}/refresh`),
+    /// decoding `202 Accepted`, `429 RATE_LIMITED` (with `Retry-After` / `next_allowed_at`),
+    /// `402 TIER_REQUIRED`, `404 FEATURE_DISABLED` / `NOT_FOUND`, and `503 SERVICE_UNAVAILABLE`.
+    public func triggerManualFeedRefresh(
+        subscriptionID: String
+    ) async throws -> ManualFeedRefreshOutcome {
+        struct ManualRefreshErrorPayload: Decodable {
+            let code: String?
+            let message: String?
+            let retryAfterSeconds: Int?
+            let nextAllowedAt: Date?
+
+            enum CodingKeys: String, CodingKey {
+                case code
+                case message
+                case retryAfterSeconds = "retry_after_seconds"
+                case nextAllowedAt = "next_allowed_at"
+            }
+        }
+
+        let escaped = Self.escapePathComponent(subscriptionID)
+        let request = try await buildRequest(
+            method: "POST",
+            path: "/feeds/subscriptions/\(escaped)/refresh"
+        )
+        let (data, response) = try await transport.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw ReaderPodAPIError.invalidHTTPResponse
+        }
+
+        let decoder = Self.makeDecoder()
+        switch http.statusCode {
+        case 202:
+            do {
+                let accepted = try decoder.decode(ManualFeedRefreshAcceptedDTO.self, from: data)
+                return .queued(accepted)
+            } catch {
+                throw ReaderPodAPIError.decodingFailed(String(describing: error))
+            }
+        case 429:
+            let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
+            let now = Date()
+            let parsedHeader = Self.parseRetryAfterHeader(
+                http.value(forHTTPHeaderField: "Retry-After"),
+                now: now
+            )
+            let retryAfter = max(1, payload?.retryAfterSeconds ?? parsedHeader?.seconds ?? 900)
+            let nextAllowedAt = payload?.nextAllowedAt
+                ?? parsedHeader?.targetDate
+                ?? now.addingTimeInterval(TimeInterval(retryAfter))
+            let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "This source was refreshed recently. Please try again later."
+            return .rateLimited(
+                retryAfterSeconds: retryAfter,
+                nextAllowedAt: nextAllowedAt,
+                message: message
+            )
+        case 402:
+            let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
+            let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "Manual source refresh requires an active Pro plan."
+            return .tierRequired(message: message)
+        case 404:
+            let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
+            let code = payload?.code?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "Feed subscription not found."
+            if code == "FEATURE_DISABLED" {
+                return .featureDisabled(message: message)
+            }
+            return .notFound(message: message)
+        case 503:
+            let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
+            let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "Manual refresh is temporarily unavailable."
+            return .serviceUnavailable(message: message)
+        default:
+            _ = try validateStatus(data: data, response: response, expectedStatuses: [202])
+            throw ReaderPodAPIError.unexpectedStatusCode(
+                statusCode: http.statusCode,
+                body: String(data: data, encoding: .utf8) ?? ""
+            )
+        }
+    }
+
+    // MARK: - Delta Sync
+
+    /// Pulls incremental cloud sync deltas (`GET /v1/sync/pull`).
+    public func pullSyncChanges(
+        cursor: Int64,
+        deviceID: String,
+        limit: Int = 100
+    ) async throws -> SyncPullResponseDTO {
+        let clampedLimit = min(max(limit, 1), 200)
+        return try await sendJSON(
+            method: "GET",
+            path: "/sync/pull",
+            queryItems: [
+                URLQueryItem(name: "cursor", value: String(max(0, cursor))),
+                URLQueryItem(name: "device_id", value: deviceID),
+                URLQueryItem(name: "limit", value: String(clampedLimit))
+            ],
+            expectedStatuses: [200]
+        )
+    }
+
     // MARK: - Folio Reading Memory (`MEMORY.md`)
 
     public func getFolioMemory() async throws -> FolioMemoryDocumentDTO {
@@ -629,6 +751,67 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
 
     private static func escapePathComponent(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
+    }
+
+    /// Parses an RFC 9110 `Retry-After` HTTP header supporting both integer delay-seconds
+    /// and HTTP-date values (IMF-fixdate, RFC 850, and ANSI C `asctime`).
+    /// Clamps non-positive deltas safely to `1` second.
+    public static func parseRetryAfterHeader(
+        _ rawHeader: String?,
+        now: Date = Date()
+    ) -> (seconds: Int, targetDate: Date?)? {
+        guard let trimmed = rawHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if let delaySeconds = Int(trimmed) {
+            let clamped = max(1, delaySeconds)
+            return (clamped, now.addingTimeInterval(TimeInterval(clamped)))
+        }
+        let posixLocale = Locale(identifier: "en_US_POSIX")
+        let utc = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let normalizedSpaces = trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let strategies: [Date.ParseStrategy] = [
+            // IMF-fixdate (RFC 9110): "Tue, 22 Dec 2026 12:15:00 GMT"
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .specificName(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .defaultDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .specificName(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .iso8601(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            // Obsolete RFC 850: "Tuesday, 22-Dec-26 12:15:00 GMT"
+            Date.ParseStrategy(
+                format: "\(weekday: .wide), \(day: .twoDigits)-\(month: .abbreviated)-\(year: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .specificName(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            // ANSI C asctime(): "Tue Dec 22 12:15:00 2026" (also handles double-space single-digit days via normalizedSpaces)
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated) \(month: .abbreviated) \(day: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(year: .defaultDigits)",
+                locale: posixLocale,
+                timeZone: utc
+            )
+        ]
+        for candidate in [trimmed, normalizedSpaces] {
+            for strategy in strategies {
+                if let date = try? strategy.parse(candidate) {
+                    let delta = date.timeIntervalSince(now)
+                    let clampedSeconds = delta > 0 ? max(1, Int(ceil(delta))) : 1
+                    let resolvedDate = delta > 0 ? date : now.addingTimeInterval(TimeInterval(clampedSeconds))
+                    return (clampedSeconds, resolvedDate)
+                }
+            }
+        }
+        return nil
     }
 
     public static func makeEncoder() -> JSONEncoder {

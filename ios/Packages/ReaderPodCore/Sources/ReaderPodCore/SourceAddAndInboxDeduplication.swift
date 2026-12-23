@@ -295,3 +295,272 @@ public enum InboxNewsletterDeduplicator {
         }
     }
 }
+
+// MARK: - Deterministic Cloud-vs-Local Inbox Reconciliation & Deduplication (Spec 011 / T015)
+
+/// Snapshot of a local library item used by `CloudLocalInboxDeduplicator` to reconcile
+/// cold-subscribe local feed items against authoritative cloud `LibraryItemDTO` rows with
+/// zero duplicates while preserving reading progress, curated state, tags, and notes.
+public struct CloudLocalInboxItemSnapshot: Equatable, Sendable {
+    public let id: String
+    public let articleID: String
+    public let canonicalURL: String
+    public let state: LibraryState
+    public let progressRatio: Double
+    public let progressLocatorID: String?
+    public let isFavorite: Bool
+    public let isPinned: Bool
+    public let tags: [String]
+    public let note: String
+    public let queueOrder: Double
+    public let savedAt: Date
+    public let isProtectedPrivateOrAuthorized: Bool
+
+    public init(
+        id: String,
+        articleID: String,
+        canonicalURL: String,
+        state: LibraryState = .inbox,
+        progressRatio: Double = 0,
+        progressLocatorID: String? = nil,
+        isFavorite: Bool = false,
+        isPinned: Bool = false,
+        tags: [String] = [],
+        note: String = "",
+        queueOrder: Double = 0,
+        savedAt: Date = .distantPast,
+        isProtectedPrivateOrAuthorized: Bool = false
+    ) {
+        self.id = id
+        self.articleID = articleID
+        self.canonicalURL = canonicalURL
+        self.state = state
+        self.progressRatio = min(max(progressRatio, 0), 1)
+        self.progressLocatorID = progressLocatorID
+        self.isFavorite = isFavorite
+        self.isPinned = isPinned
+        self.tags = tags
+        self.note = note
+        self.queueOrder = queueOrder
+        self.savedAt = savedAt
+        self.isProtectedPrivateOrAuthorized = isProtectedPrivateOrAuthorized
+    }
+}
+
+public enum CloudInboxMatchKey: String, Equatable, Sendable {
+    case serverID = "server_id"
+    case articleID = "article_id"
+    case canonicalURL = "canonical_url"
+}
+
+public struct CloudInboxReconciledUserState: Equatable, Sendable {
+    public let state: LibraryState
+    public let progressRatio: Double
+    public let progressLocatorID: String?
+    public let isFavorite: Bool
+    public let isPinned: Bool
+    public let tags: [String]
+    public let note: String
+    public let queueOrder: Double
+    public let savedAt: Date
+
+    public init(
+        state: LibraryState,
+        progressRatio: Double,
+        progressLocatorID: String?,
+        isFavorite: Bool,
+        isPinned: Bool,
+        tags: [String],
+        note: String,
+        queueOrder: Double,
+        savedAt: Date
+    ) {
+        self.state = state
+        self.progressRatio = progressRatio
+        self.progressLocatorID = progressLocatorID
+        self.isFavorite = isFavorite
+        self.isPinned = isPinned
+        self.tags = tags
+        self.note = note
+        self.queueOrder = queueOrder
+        self.savedAt = savedAt
+    }
+}
+
+public struct CloudInboxMatchedUpdate: Equatable, Sendable {
+    public let localIndex: Int
+    public let cloudIndex: Int
+    public let matchedBy: CloudInboxMatchKey
+    public let preservedUserState: CloudInboxReconciledUserState
+
+    public init(
+        localIndex: Int,
+        cloudIndex: Int,
+        matchedBy: CloudInboxMatchKey,
+        preservedUserState: CloudInboxReconciledUserState
+    ) {
+        self.localIndex = localIndex
+        self.cloudIndex = cloudIndex
+        self.matchedBy = matchedBy
+        self.preservedUserState = preservedUserState
+    }
+}
+
+public struct CloudLocalInboxReconciliationPlan: Equatable, Sendable {
+    public let matchedUpdates: [CloudInboxMatchedUpdate]
+    public let freshCloudIndices: [Int]
+    public let duplicateCloudIndicesSkipped: [Int]
+
+    public init(
+        matchedUpdates: [CloudInboxMatchedUpdate],
+        freshCloudIndices: [Int],
+        duplicateCloudIndicesSkipped: [Int]
+    ) {
+        self.matchedUpdates = matchedUpdates
+        self.freshCloudIndices = freshCloudIndices
+        self.duplicateCloudIndicesSkipped = duplicateCloudIndicesSkipped
+    }
+}
+
+/// Pure, deterministic reconciler matching cloud `LibraryItemDTO` rows against existing local
+/// library items by `(serverID, articleID, CanonicalURLNormalizer.normalizedKey(canonicalURL))`.
+/// Guarantees zero duplicates across cold-subscribe + cloud-sync merges while preserving
+/// user reading progress, curated Queue/Archive state, tags, favorites, pins, and notes.
+public enum CloudLocalInboxDeduplicator: Sendable {
+    public static func mergeUserState(
+        local: CloudLocalInboxItemSnapshot,
+        cloud: LibraryItemDTO
+    ) -> CloudInboxReconciledUserState {
+        // Preserve curated Queue/Archive state so an inbox cloud poll never drags a triaged item back to Inbox.
+        let resolvedState: LibraryState = {
+            if cloud.state == .inbox && (local.state == .queue || local.state == .archive) {
+                return local.state
+            }
+            return cloud.state
+        }()
+
+        let localProgress = min(max(local.progressRatio, 0), 1)
+        let cloudProgress = min(max(cloud.progressRatio, 0), 1)
+        let useLocalProgress = localProgress > cloudProgress
+        let resolvedProgress = useLocalProgress ? localProgress : cloudProgress
+        let resolvedLocator = useLocalProgress
+            ? (local.progressLocatorID ?? cloud.progressLocatorID)
+            : (cloud.progressLocatorID ?? local.progressLocatorID)
+
+        var seenTags = Set<String>()
+        let mergedTags = (local.tags + cloud.tags)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty && seenTags.insert($0).inserted }
+
+        let trimmedCloudNote = cloud.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLocalNote = local.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedNote = !trimmedCloudNote.isEmpty ? cloud.note : (!trimmedLocalNote.isEmpty ? local.note : "")
+
+        let resolvedQueueOrder = local.queueOrder != 0 ? local.queueOrder : cloud.queueOrder
+
+        return CloudInboxReconciledUserState(
+            state: resolvedState,
+            progressRatio: resolvedProgress,
+            progressLocatorID: resolvedLocator,
+            isFavorite: local.isFavorite || cloud.isFavorite,
+            isPinned: local.isPinned || cloud.isPinned,
+            tags: mergedTags,
+            note: resolvedNote,
+            queueOrder: resolvedQueueOrder,
+            savedAt: max(local.savedAt, cloud.savedAt)
+        )
+    }
+
+    public static func reconcile(
+        localItems: [CloudLocalInboxItemSnapshot],
+        cloudItems: [LibraryItemDTO]
+    ) -> CloudLocalInboxReconciliationPlan {
+        var localIndexByID: [String: Int] = [:]
+        var localIndexByArticleID: [String: Int] = [:]
+        var localIndexByURLKey: [String: Int] = [:]
+        localIndexByID.reserveCapacity(localItems.count)
+        localIndexByArticleID.reserveCapacity(localItems.count)
+        localIndexByURLKey.reserveCapacity(localItems.count)
+
+        for (index, item) in localItems.enumerated() {
+            let cleanID = item.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !cleanID.isEmpty, localIndexByID[cleanID] == nil {
+                localIndexByID[cleanID] = index
+            }
+            let cleanArticleID = item.articleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !cleanArticleID.isEmpty, localIndexByArticleID[cleanArticleID] == nil {
+                localIndexByArticleID[cleanArticleID] = index
+            }
+            if !item.isProtectedPrivateOrAuthorized {
+                let urlKey = CanonicalURLNormalizer.normalizedKey(item.canonicalURL)
+                if !urlKey.isEmpty, localIndexByURLKey[urlKey] == nil {
+                    localIndexByURLKey[urlKey] = index
+                }
+            }
+        }
+
+        var matchedUpdates: [CloudInboxMatchedUpdate] = []
+        var freshCloudIndices: [Int] = []
+        var duplicateCloudIndicesSkipped: [Int] = []
+
+        var claimedLocalIndices = Set<Int>()
+        var seenCloudIDs = Set<String>()
+        var seenCloudArticleIDs = Set<String>()
+        var seenCloudURLKeys = Set<String>()
+
+        for (cloudIndex, cloud) in cloudItems.enumerated() {
+            let cleanCloudID = cloud.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanArticleID = cloud.articleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cloudURLKey = CanonicalURLNormalizer.normalizedKey(cloud.article.canonicalURL)
+
+            let alreadySeenCloud = (!cleanCloudID.isEmpty && seenCloudIDs.contains(cleanCloudID))
+                || (!cleanArticleID.isEmpty && seenCloudArticleIDs.contains(cleanArticleID))
+                || (!cloudURLKey.isEmpty && seenCloudURLKeys.contains(cloudURLKey))
+            if alreadySeenCloud {
+                duplicateCloudIndicesSkipped.append(cloudIndex)
+                continue
+            }
+
+            let matched: (Int, CloudInboxMatchKey)? = {
+                if !cleanCloudID.isEmpty, let idx = localIndexByID[cleanCloudID] {
+                    return (idx, .serverID)
+                }
+                if !cleanArticleID.isEmpty, let idx = localIndexByArticleID[cleanArticleID] {
+                    return (idx, .articleID)
+                }
+                if !cloudURLKey.isEmpty, let idx = localIndexByURLKey[cloudURLKey] {
+                    return (idx, .canonicalURL)
+                }
+                return nil
+            }()
+
+            if !cleanCloudID.isEmpty { seenCloudIDs.insert(cleanCloudID) }
+            if !cleanArticleID.isEmpty { seenCloudArticleIDs.insert(cleanArticleID) }
+            if !cloudURLKey.isEmpty { seenCloudURLKeys.insert(cloudURLKey) }
+
+            if let (localIndex, matchKey) = matched {
+                if claimedLocalIndices.insert(localIndex).inserted {
+                    let preserved = mergeUserState(local: localItems[localIndex], cloud: cloud)
+                    matchedUpdates.append(
+                        CloudInboxMatchedUpdate(
+                            localIndex: localIndex,
+                            cloudIndex: cloudIndex,
+                            matchedBy: matchKey,
+                            preservedUserState: preserved
+                        )
+                    )
+                } else {
+                    duplicateCloudIndicesSkipped.append(cloudIndex)
+                }
+            } else {
+                freshCloudIndices.append(cloudIndex)
+            }
+        }
+
+        return CloudLocalInboxReconciliationPlan(
+            matchedUpdates: matchedUpdates,
+            freshCloudIndices: freshCloudIndices,
+            duplicateCloudIndicesSkipped: duplicateCloudIndicesSkipped
+        )
+    }
+}

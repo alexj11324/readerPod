@@ -239,6 +239,7 @@
         "source_type",
         "trigger",
         "parser_path",
+        "sync_mode",
         "result",
         "error_category",
         "http_status_bucket",

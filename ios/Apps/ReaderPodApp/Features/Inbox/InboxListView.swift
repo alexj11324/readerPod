@@ -898,7 +898,10 @@ public struct InboxListView: View {
             : ""
         let hasForwarding = !forwardingAddress.isEmpty
 
-        guard hasRSS || hasGmail || hasForwarding else {
+        let useCloudSyncOnly = LiveServicesManager.isFeatureEnabled(.feedsCloudSyncOnly)
+        let canAttemptCloudSync = useCloudSyncOnly && store.isAuthenticated && LiveServicesManager.isSignedIn
+
+        guard hasRSS || hasGmail || hasForwarding || canAttemptCloudSync else {
             await feedDirectory.loadDirectoryIfNeeded(
                 languages: languagePreferences.activeFeedDiscoveryFilterCodes,
                 forceRefresh: true,
@@ -913,10 +916,15 @@ public struct InboxListView: View {
             return
         }
 
+        if useCloudSyncOnly && store.isOfflineMode && !hasGmail && !hasForwarding {
+            showStatusToast(String(localized: "You're offline · Showing saved articles"))
+            return
+        }
+
         let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
         let gmailAccessToken = hasGmail ? (IntegrationCredentialStore.load(.gmailAccessToken) ?? "") : ""
         let gmailRefreshToken = hasGmail ? IntegrationCredentialStore.load(.gmailRefreshToken) : nil
-        let shouldHydrateCloudSubs = store.isAuthenticated && LiveServicesManager.isSignedIn
+        let shouldHydrateCloudSubs = !useCloudSyncOnly && store.isAuthenticated && LiveServicesManager.isSignedIn
 
         async let hydrateTask: Void = hydrateCloudSubscriptionsIfAllowed(shouldHydrateCloudSubs)
 
@@ -947,17 +955,37 @@ public struct InboxListView: View {
             }
         }()
 
-        let rssAdded = hasRSS ? await store.refreshAllRSSFeeds() : 0
+        var cloudSyncOutcome: CloudFeedSyncResult? = nil
+        let rssAdded: Int
+        if useCloudSyncOnly {
+            let outcome = await store.syncFeedsFromCloudDetailed(trigger: "inbox_pull_to_refresh")
+            cloudSyncOutcome = outcome
+            rssAdded = outcome.newItemsCount
+            // If the user still has no subscriptions after cloud hydration, also refresh discovery directory.
+            if store.subscriptions.isEmpty && !hasGmail && !hasForwarding {
+                await feedDirectory.loadDirectoryIfNeeded(
+                    languages: languagePreferences.activeFeedDiscoveryFilterCodes,
+                    forceRefresh: true,
+                    isDeviceOffline: store.isOfflineMode
+                )
+            }
+        } else if hasRSS {
+            rssAdded = await store.refreshAllRSSFeeds()
+        } else {
+            rssAdded = 0
+        }
         await hydrateTask
         let gmailOutcome = await gmailResult
         let forwardingOutcome = await forwardingResult
 
         guard !Task.isCancelled else { return }
 
-        let newlyFailedRSS = store.subscriptions.filter { sub in
-            sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
-                && (store.isOfflineMode || sub.hasVisibleRefreshIssue)
-        }
+        let newlyFailedRSS: [FeedSubscriptionItem] = useCloudSyncOnly
+            ? []
+            : store.subscriptions.filter { sub in
+                sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
+                    && (store.isOfflineMode || sub.hasVisibleRefreshIssue)
+            }
 
         var gmailAdded = 0
         var gmailFailed = false
@@ -1005,6 +1033,9 @@ public struct InboxListView: View {
 
         let totalAdded = rssAdded + gmailAdded + forwardingAdded
         var failureNotes: [String] = []
+        if let cloudSyncOutcome, cloudSyncOutcome.failed {
+            failureNotes.append(String(localized: "couldn't sync feeds"))
+        }
         if !newlyFailedRSS.isEmpty {
             if newlyFailedRSS.count == 1, let firstFailed = newlyFailedRSS.first {
                 failureNotes.append(String(localized: "couldn't refresh \(firstFailed.title)"))
@@ -1037,7 +1068,9 @@ public struct InboxListView: View {
         } else if !failureNotes.isEmpty {
             let summary = failureNotes.joined(separator: " · ")
             showStatusToast(summary.prefix(1).uppercased() + summary.dropFirst())
-        } else if hasGmail && followedSenders.isEmpty && !hasRSS {
+        } else if let cloudSyncOutcome, cloudSyncOutcome.isOffline {
+            showStatusToast(String(localized: "You're offline · Showing saved articles"))
+        } else if hasGmail && followedSenders.isEmpty && !hasRSS && store.subscriptions.isEmpty {
             showStatusToast(String(localized: "Up to date · Follow senders in Gmail Sync"))
         } else {
             showStatusToast(String(localized: "Up to date"))
