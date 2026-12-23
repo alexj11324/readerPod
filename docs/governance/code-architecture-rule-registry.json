@@ -2228,6 +2228,20 @@
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": "gate-c:toast-must-support-swipe-dismiss"
+    },
+    {
+      "id": "NO_CONDITIONAL_TOOLBAR_ITEM_GROUP",
+      "source": "scripts/ios-architecture-guard.sh#R74",
+      "category": "static_guard",
+      "title": "Forbid conditional if/switch siblings and Menu(..., primaryAction:) inside ToolbarItemGroup so iOS 26/27 Liquid Glass toolbars never recycle or misroute adjacent button taps",
+      "official_reference": "Apple iOS 26+ Liquid Glass Toolbar Identity & Hit-Testing Contract (AGENTS.md D2/D8)",
+      "scope": "ios/Apps/ReaderPodApp",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": "gate-c:no-conditional-toolbar-item-group"
     }
   ]
 }
