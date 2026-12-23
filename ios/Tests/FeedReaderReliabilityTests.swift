@@ -745,6 +745,9 @@ final class FeedReaderReliabilityTests: XCTestCase {
     }
 
     func testSubscriptionTransientFailureStaysQuietWhilePersistentOrPermanentErrorSurfacesIssueBadge() throws {
+        LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: false)
+        defer { LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: nil) }
+
         let singleTransientSub = FeedSubscriptionItem(
             feedURL: "rsshub://sspai/index",
             title: "少数派",
