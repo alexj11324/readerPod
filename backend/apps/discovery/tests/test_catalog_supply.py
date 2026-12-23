@@ -252,11 +252,12 @@ def test_curated_paywall_tiers_match_extraction_policy():
             f"{src.slug} ({src.domain}) has paywall_tier={src.paywall_tier}, expected={expected}"
         )
 
-    assert CURATED_SOURCES_BY_DOMAIN["nytimes.com"].paywall_tier == "allowlisted_paywall"
-    assert CURATED_SOURCES_BY_DOMAIN["stratechery.com"].paywall_tier == "handoff_paywall"
-    assert CURATED_SOURCES_BY_DOMAIN["newyorker.com"].paywall_tier == "handoff_paywall"
-    assert CURATED_SOURCES_BY_DOMAIN["theatlantic.com"].paywall_tier == "handoff_paywall"
+    assert CURATED_SOURCES_BY_DOMAIN["nytimes.com"].paywall_tier == "open"
+    assert CURATED_SOURCES_BY_DOMAIN["stratechery.com"].paywall_tier == "open"
+    assert CURATED_SOURCES_BY_DOMAIN["newyorker.com"].paywall_tier == "open"
+    assert CURATED_SOURCES_BY_DOMAIN["theatlantic.com"].paywall_tier == "open"
     assert CURATED_SOURCES_BY_DOMAIN["aeon.co"].paywall_tier == "open"
+    assert CURATED_SOURCES_BY_SLUG["harvard-business-review"].is_active is False
 
 
 def test_seed_only_command_is_idempotent():
@@ -760,16 +761,74 @@ def test_catalog_byline_cleanup_strips_roles_affiliations_and_narration():
 
 
 def test_seed_inherits_exact_feed_lifecycle_not_personal_extraction_policy():
-    restricted = [s for s in CURATED_SOURCES if s.paywall_tier != "open"]
-    assert {"nytimes.com", "newyorker.com"} <= {s.domain for s in restricted}
-    seed_curated_sources(sources=restricted)
-    rows = DiscoverySource.objects.filter(feed_url__in=[s.feed_url for s in restricted])
-    assert rows.count() == len(restricted)
-    assert rows.filter(is_active=True).count() == len(restricted)
+    major_media = [
+        CURATED_SOURCES_BY_DOMAIN[d]
+        for d in ("nytimes.com", "newyorker.com", "theatlantic.com", "economist.com", "bloomberg.com", "wired.com")
+    ]
+    assert all(s.paywall_tier == "open" and s.is_active is True for s in major_media)
+    seed_curated_sources(sources=major_media)
+    rows = DiscoverySource.objects.filter(feed_url__in=[s.feed_url for s in major_media])
+    assert rows.count() == len(major_media)
+    assert rows.filter(is_active=True).count() == len(major_media)
     paused = rows.order_by("pk").first()
     rows.filter(pk=paused.pk).update(is_active=False)
-    seed_curated_sources(sources=restricted)
+    seed_curated_sources(sources=major_media)
     assert list(rows.filter(is_active=False).values_list("pk", flat=True)) == [paused.pk]
+
+    # Dead feed hbr.org/rss/regular seeds as inactive pending verified feed URL.
+    hbr = CURATED_SOURCES_BY_SLUG["harvard-business-review"]
+    seed_curated_sources(sources=[hbr])
+    assert DiscoverySource.objects.get(feed_url=hbr.feed_url).is_active is False
+
+
+def test_v2_supply_upsert_records_metadata_only_for_major_media_and_blocks_owner_paywall():
+    from apps.discovery.supply import RawCandidateItem, _upsert_v2_candidate
+
+    nyt_source = DiscoverySource.objects.create(
+        name="The New York Times",
+        feed_url="https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
+        site_domain="nytimes.com",
+        discovery_method="edge_discover_v2",
+        display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
+        is_active=True,
+    )
+    nyt_item, created = _upsert_v2_candidate(
+        RawCandidateItem(
+            url="https://www.nytimes.com/2026/12/23/world/climate-report.html",
+            title="Global Climate Grid Report",
+            summary="A detailed empirical report on grid decarbonization.",
+            authors=["Staff Reporter"],
+            word_count=0,
+        ),
+        source=nyt_source,
+        run_date="2026-12-23",
+    )
+    assert created is True
+    assert nyt_item is not None
+    assert nyt_item.rights_state == CatalogItem.RightsState.METADATA_ONLY
+    assert nyt_item.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+
+    ft_source = DiscoverySource.objects.create(
+        name="Financial Times",
+        feed_url="https://www.ft.com/rss/home",
+        site_domain="ft.com",
+        discovery_method="edge_discover_v2",
+        display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
+        is_active=True,
+    )
+    ft_item, ft_created = _upsert_v2_candidate(
+        RawCandidateItem(
+            url="https://www.ft.com/content/owner-held-story",
+            title="FT Markets Report",
+            summary="Owner-held editorial paywall exclusion.",
+            authors=["FT Staff"],
+            word_count=0,
+        ),
+        source=ft_source,
+        run_date="2026-12-23",
+    )
+    assert ft_item is None
+    assert ft_created is False
 
 
 def test_source_pause_migration_is_idempotent_and_keeps_operator_state():

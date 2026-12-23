@@ -4,10 +4,11 @@ All entries are Zone A public discovery sources spanning ReaderPod's core editor
 categories (AI, Tech, Software Engineering, Business, Startups, Economics, Science,
 Philosophy, Psychology, Culture, and Classic Longform).
 
-Paywall tiers align with ADR 0004 (`apps/extraction/policy.py`):
-- ``open``: Open web / free RSS & full-text extraction eligible.
-- ``allowlisted_paywall``: Known paywalled publisher explicitly in the default allowlist.
-- ``handoff_paywall``: Known paywalled publisher handled via clean paywall handoff (never scraped).
+Paywall tiers align with `apps/extraction/policy.py` (per-article factual verification;
+Discover editorial exclusions are owned solely by `discover_owner_paywall.json`):
+- ``open``: Open web / per-article factual extraction eligibility.
+- ``allowlisted_paywall``: Legacy schema value retained for compatibility.
+- ``handoff_paywall``: Legacy schema value retained for compatibility.
 """
 
 from __future__ import annotations
@@ -105,7 +106,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://www.newyorker.com/feed/everything",
         kind="publisher",
         topics=("culture", "classic-longform", "philosophy"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.97,
     ),
     CuratedSource(
@@ -115,7 +116,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://www.theatlantic.com/feed/all/",
         kind="publisher",
         topics=("culture", "classic-longform", "tech", "economics"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.95,
     ),
     CuratedSource(
@@ -145,7 +146,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
         kind="publisher",
         topics=("culture", "business", "tech", "classic-longform"),
-        paywall_tier="allowlisted_paywall",
+        paywall_tier="open",
         quality_weight=0.94,
     ),
     CuratedSource(
@@ -726,7 +727,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://www.wired.com/feed/rss",
         kind="publisher",
         topics=("tech", "ai", "culture"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.88,
     ),
     CuratedSource(
@@ -1125,7 +1126,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://stratechery.com/feed/",
         kind="newsletter",
         topics=("business", "tech", "startups"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.97,
         author_name="Ben Thompson",
     ),
@@ -1319,8 +1320,9 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://hbr.org/rss/regular",
         kind="publisher",
         topics=("business", "psychology"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.90,
+        is_active=False,  # Live feed probe returned HTTP 404; inactive pending verified feed URL.
     ),
     CuratedSource(
         slug="the-information",
@@ -1329,7 +1331,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://www.theinformation.com/feed",
         kind="publisher",
         topics=("business", "tech", "startups"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.92,
     ),
     CuratedSource(
@@ -1339,7 +1341,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://feeds.bloomberg.com/markets/news.rss",
         kind="publisher",
         topics=("business", "economics"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.92,
     ),
     CuratedSource(
@@ -1349,7 +1351,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://www.ft.com/rss/home",
         kind="publisher",
         topics=("business", "economics"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.94,
     ),
     CuratedSource(
@@ -1359,7 +1361,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://www.economist.com/finance-and-economics/rss.xml",
         kind="publisher",
         topics=("economics", "business", "culture"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.95,
     ),
     CuratedSource(
@@ -1369,7 +1371,7 @@ _BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
         feed_url="https://feeds.a.dj.com/rss/WSJcomUSBusiness.xml",
         kind="publisher",
         topics=("business", "economics"),
-        paywall_tier="handoff_paywall",
+        paywall_tier="open",
         quality_weight=0.91,
     ),
     # =========================================================================

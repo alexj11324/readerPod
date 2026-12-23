@@ -406,18 +406,49 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       }
     }
 
-    // 2. Non-allowlisted paywall (wsj.com -> allowlist_handoff) -> 422 reextract_withheld
+    // 2. Owner-held paywall (wsj.com) -> 422 reextract_withheld without touching origin
     {
-      globalThis.fetch = async () =>
-        new Response("<html><head><title>WSJ Story</title></head><body>Subscribe to read</body></html>", {
-          status: 403,
-          headers: { "Content-Type": "text/html" },
-        });
+      globalThis.fetch = async (input) => {
+        throw new Error(`Owner paywall domain must not fetch origin: ${String(input)}`);
+      };
       const calls = [];
       setContainerFetchForTests(async (req) => {
         calls.push(`${req.method} ${new URL(req.url).pathname}`);
         return makeLibraryItemResponse({
           article: { canonical_url: "https://www.wsj.com/articles/example-story" },
+        });
+      });
+      try {
+        const resp = await handleLibraryItemReextract(
+          new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract`, {
+            method: "POST",
+            headers: { Authorization: "Bearer clerk-user-jwt" },
+          }),
+          ITEM_UUID,
+          { WORKER_SHARED_SECRET: "real-edge-secret-999" },
+          { waitUntil() {} }
+        );
+        assert.equal(resp.status, 422);
+        assert.equal((await resp.json()).code, "reextract_withheld");
+        assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+      } finally {
+        setContainerFetchForTests(null);
+        globalThis.fetch = originalFetch;
+      }
+    }
+
+    // 2b. Non-owner-held publisher returning factual JSON-LD isAccessibleForFree=false -> 422 reextract_withheld
+    {
+      globalThis.fetch = async () =>
+        new Response(
+          `<!doctype html><html><head><title>Subscriber Analysis</title><script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script></head><body><article><h1>Subscriber Analysis</h1><p>Subscriber preview paragraph for factual paywall reextract verification.</p></article></body></html>`,
+          { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+        );
+      const calls = [];
+      setContainerFetchForTests(async (req) => {
+        calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        return makeLibraryItemResponse({
+          article: { canonical_url: "https://www.economist.com/leaders/2026/12/23/sample-story" },
         });
       });
       try {

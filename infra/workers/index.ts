@@ -3148,8 +3148,7 @@ export async function handleLibraryItemReextract(
     const resolvedPolicy = evaluatePaywallPolicy(parsedExtractedCanonical.hostname, env);
     if (
       discoverOwnerPaywallUrl(parsedExtractedCanonical.toString()) ||
-      resolvedPolicy.decision === "blocklisted" ||
-      resolvedPolicy.decision === "paywall_handoff"
+      resolvedPolicy.decision === "blocklisted"
     ) {
       return Response.json(
         {

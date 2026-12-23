@@ -1116,31 +1116,77 @@ class SemanticHTMLParser:
     _TINY_THUMBNAIL_URL_RE = re.compile(r"(?:^|[/?&_-])(?:thumbnail|crop)/!?(\d+)x(\d+)", re.IGNORECASE)
     _TITLE_SITE_SEPARATORS = (" - ", " | ", " — ", " – ", " · ", " :: ")
 
+    _PRIMARY_ARTICLE_JSONLD_TYPE_RE = re.compile(
+        r"^(?:https?://schema\.org/)?(?:[a-z]*Article|BlogPosting)$",
+        re.IGNORECASE,
+    )
+
     def _extract_jsonld_info(self, soup: BeautifulSoup) -> tuple[bool | None, int | None]:
-        accessible_for_free: bool | None = None
+        saw_article_node = False
+        article_accessible_for_free: bool | None = None
+        fallback_typeless_accessible: bool | None = None
         duration_seconds: int | None = None
+
+        def _parse_flag(val: Any) -> bool | None:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                lower = val.strip().lower()
+                if lower == "false":
+                    return False
+                if lower == "true":
+                    return True
+            return None
+
+        def _is_primary_article(raw_type: Any) -> bool:
+            types = raw_type if isinstance(raw_type, list) else [raw_type]
+            return any(
+                isinstance(t, str) and bool(self._PRIMARY_ARTICLE_JSONLD_TYPE_RE.match(t.strip()))
+                for t in types
+            )
+
+        def _visit(node: Any) -> None:
+            nonlocal saw_article_node, article_accessible_for_free, fallback_typeless_accessible, duration_seconds
+            if isinstance(node, list):
+                for item in node:
+                    _visit(item)
+                return
+            if not isinstance(node, dict):
+                return
+            graph = node.get("@graph")
+            if isinstance(graph, list):
+                _visit(graph)
+
+            is_article = _is_primary_article(node.get("@type"))
+            if is_article:
+                saw_article_node = True
+
+            if "isAccessibleForFree" in node:
+                flag = _parse_flag(node["isAccessibleForFree"])
+                if flag is not None:
+                    if is_article:
+                        if flag is False or article_accessible_for_free is None:
+                            article_accessible_for_free = flag
+                    elif "@type" not in node:
+                        if flag is False or fallback_typeless_accessible is None:
+                            fallback_typeless_accessible = flag
+
+            if "duration" in node and isinstance(node["duration"], str):
+                m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", node["duration"])
+                if m:
+                    hours = int(m.group(1) or 0)
+                    mins = int(m.group(2) or 0)
+                    secs = int(m.group(3) or 0)
+                    duration_seconds = hours * 3600 + mins * 60 + secs
+
         for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
             try:
                 data = json.loads(script.string or "")
             except (ValueError, TypeError):
                 continue
-            items = data if isinstance(data, list) else [data]
-            for entry in items:
-                if not isinstance(entry, dict):
-                    continue
-                if "isAccessibleForFree" in entry:
-                    val = entry["isAccessibleForFree"]
-                    if isinstance(val, bool):
-                        accessible_for_free = val
-                    elif isinstance(val, str):
-                        accessible_for_free = val.lower() == "true"
-                if "duration" in entry and isinstance(entry["duration"], str):
-                    m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", entry["duration"])
-                    if m:
-                        hours = int(m.group(1) or 0)
-                        mins = int(m.group(2) or 0)
-                        secs = int(m.group(3) or 0)
-                        duration_seconds = hours * 3600 + mins * 60 + secs
+            _visit(data)
+
+        accessible_for_free = article_accessible_for_free if saw_article_node else fallback_typeless_accessible
         return accessible_for_free, duration_seconds
 
     def _extract_meta(self, soup: BeautifulSoup, metadata: dict[str, Any]) -> tuple[str, list[str], str | None, str | None]:
@@ -1824,8 +1870,8 @@ def classify_access_state(
     transcript: ResolvedTranscript | None = None,
 ) -> tuple[str, str | None]:
     """Classify extraction outcome into explicit access_state + fallback_reason."""
-    if fetched.status_code in {401, 403}:
-        return "paywall_preview", "paywall_401_403"
+    if fetched.status_code in {401, 402, 403}:
+        return "paywall_preview", "paywall_402" if fetched.status_code == 402 else "paywall_401_403"
     if fetched.status_code >= 300:
         return "fetch_failed", f"http_{fetched.status_code}"
 
@@ -1871,8 +1917,10 @@ def classify_access_state(
     has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)
     if has_paywall_marker and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False):
         return "paywall_preview", "http200_incomplete"
-    if parsed.jsonld_accessible_for_free is False and parsed.word_count < 120:
-        return "paywall_preview", "http200_incomplete"
+    if parsed.jsonld_accessible_for_free is False and not fetched.authorized:
+        if parsed.word_count < 120:
+            return "paywall_preview", "http200_incomplete"
+        return "paywall_preview", "paywall_jsonld_declared"
 
     # Detect HTTP 200 cookie-wall / JS-placeholder / bot-challenge pages
     has_cookie_or_js_wall = any(marker in combined_text for marker in COOKIE_OR_JS_WALL_MARKERS)
@@ -2059,7 +2107,7 @@ class ContentExtractionService:
         source_type = detect_source_type(canonical_url)
         domain = (urlsplit(canonical_url).hostname or "").lower()
 
-        # ADR 0004: Extraction Domain Policy (Admin Blocklist & Paywall Allowlist) — short-circuit BEFORE any HTTP fetch
+        # Admin Extraction Blocklist — short-circuit BEFORE any HTTP fetch
         policy = evaluate_extraction_policy(domain)
         if policy.decision == "blocklisted":
             return ExtractedContent(
@@ -2075,26 +2123,6 @@ class ContentExtractionService:
                 blocks=[],
                 word_count=0,
                 provider_used="domain_blocklist",
-                latency_ms=0,
-                cost_units=0.0,
-                paywall_policy=policy.paywall_policy,
-                is_paywall_allowlisted=False,
-            )
-
-        if policy.decision == "paywall_handoff" and authorized_html is None:
-            return ExtractedContent(
-                canonical_url=canonical_url,
-                source_type=source_type,
-                source_domain=domain,
-                title=canonical_url,
-                authors=[],
-                published_at=None,
-                detected_language="und",
-                access_state="paywall_preview",
-                fallback_reason="paywall_allowlist_handoff",
-                blocks=[],
-                word_count=0,
-                provider_used="paywall_allowlist_policy",
                 latency_ms=0,
                 cost_units=0.0,
                 paywall_policy=policy.paywall_policy,
@@ -2192,7 +2220,7 @@ class ContentExtractionService:
                 if fetched.provider_used == fallback_provider.provider_name:
                     continue
                 escalated_fetched = fallback_provider.fetch(fetched.canonical_url)
-                if escalated_fetched.status_code in {401, 403}:
+                if escalated_fetched.status_code in {401, 402, 403}:
                     break
                 escalated_parsed = self._parse_response(escalated_fetched, source_type)
                 esc_state, esc_reason = classify_access_state(

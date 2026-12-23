@@ -740,22 +740,6 @@ def mark_import_job_extracted(
                     ),
                     provider="domain_blocklist",
                 )
-            if policy.decision == "paywall_handoff":
-                record_bodyless_web_verdict(
-                    article,
-                    CanonicalArticle.AccessState.PAYWALL_PREVIEW,
-                    "paywall_allowlist_handoff",
-                )
-                return finish_unreadable_web_import(
-                    item,
-                    job,
-                    (
-                        LibraryItem.ImportStatus.FALLBACK,
-                        ImportJob.Status.FALLBACK,
-                        "paywall_allowlist_handoff",
-                    ),
-                    provider="paywall_allowlist",
-                )
             if _is_unsupported_url_or_mime(article.canonical_url, ""):
                 record_bodyless_web_verdict(
                     article,

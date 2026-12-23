@@ -169,7 +169,9 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
         "Analysis | OpenAI and Anthropic Are Threatened by a Mass Shift to Cheap Chinese Models"
       );
       assert.equal(data.access_state, "paywall_preview");
-      assert.equal(data.paywall_policy, "allowlist_handoff");
+      assert.equal(data.fallback_reason, "http_401");
+      assert.equal(data.paywall_policy, "open_web");
+      assert.equal(data.is_paywall_allowlisted, false);
       assert.deepEqual(data.blocks, []);
       assert.ok(data.hero_image_url?.startsWith("https://c.apple.news/"));
       assert.ok(!data.hero_image_url?.includes("Appicon"));

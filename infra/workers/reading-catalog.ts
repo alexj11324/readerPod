@@ -8,10 +8,10 @@ import {
 import { fetchDiscoverCatalogSourceDirectoryWithPolicy, itemPayload } from "./discover-catalog-sync";
 import type { DiscoverOperatingPolicy } from "./discover-operating-policy";
 import { DISCOVER_CATALOG_R2_KEY, discoverCatalogWitnessKey } from "./discover-metadata";
-import { evaluatePaywallPolicy, isBlocklistedDomain } from "./extract";
+import { isBlocklistedDomain } from "./extract";
 import { cachedRssOnlyOrigins, firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL, type DiscoverRequestProofCache } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
-import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
+import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import { READING_VERIFY_INTERNAL_ORIGIN, READING_VERIFY_TRACE, observeReadingVerify } from "./reading-verify-observation";
 
 export type CatalogLane = "recent" | "priority" | "archive";
@@ -56,8 +56,7 @@ export function canConsiderDiscoverMetadata(
 }
 
 export function canReadLink(item: DiscoverCatalogArticle, env: DiscoverEnv) {
-  return canConsiderDiscoverMetadata(item, env) &&
-    evaluatePaywallPolicy(item.canonical_url, env).decision === "open";
+  return canConsiderDiscoverMetadata(item, env);
 }
 
 type ActiveReadingSources = ((item: DiscoverCatalogArticle, directOnly?: boolean) => boolean) & {
@@ -92,6 +91,32 @@ export async function activeReadingSources(
     }
     matched.push(s);
   }
+  const activePublisherDomains = new Set<string>();
+  for (const s of sources) {
+    if (
+      !s.isLinkAggregator &&
+      s.domain &&
+      !isBlocklistedDomain(s.domain, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) &&
+      !rssOnly(s.domain, facts)
+    ) {
+      activePublisherDomains.add(s.domain.trim().toLowerCase().replace(/^www\./, ""));
+    }
+  }
+  const matchesActivePublisher = (url: string): boolean => {
+    if (
+      discoverOwnerPaywallUrl(url, policy) ||
+      isBlocklistedDomain(url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
+      rssOnly(url, facts)
+    ) {
+      return false;
+    }
+    const host = publisherHost(url);
+    if (host && activePublisherDomains.has(host) && firstPartyArticle(url, host)) return true;
+    for (const domain of activePublisherDomains) {
+      if (firstPartyArticle(url, domain)) return true;
+    }
+    return false;
+  };
   const allows: ActiveReadingSources = (item: DiscoverCatalogArticle, directOnly = false) => {
     if (rssOnlyItem(item, facts)) return false;
     // The same label or host can designate a replacement feed. A stale
@@ -105,7 +130,8 @@ export async function activeReadingSources(
       }
       if (s.domain === item.source_domain && (firstPartyArticle(item.canonical_url, s.domain) ||
           reviewedArticle(item.canonical_url))) return true;
-      return !directOnly && s.isLinkAggregator && reviewedArticle(item.canonical_url);
+      return !directOnly && s.isLinkAggregator &&
+        (matchesActivePublisher(item.canonical_url) || reviewedArticle(item.canonical_url));
     });
   };
   allows.ordinaryRecommendationHosts = sources
@@ -243,7 +269,7 @@ function fromRow(r: PublicCatalogRow, lane: CatalogLane): DiscoverCatalogArticle
     published_at: r.published_at, discovered_at: r.discovered_at, topics: r.topics,
     reading_time_minutes: r.reading_time_minutes, word_count: 0, detected_language: r.detected_language,
     cover_image_url: r.cover_image_url, content_kind: "article", rights_state: "metadata_only",
-    quality_weight: 0.8,
+    quality_weight: 0.88,
   };
 }
 
