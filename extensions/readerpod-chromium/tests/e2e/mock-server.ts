@@ -46,6 +46,7 @@ export interface MockServerState {
   }>;
   tokenExchanges: Array<Record<string, unknown>>;
   revokeCount: number;
+  setNextPatchError: (status: number, message: string) => void;
   close: () => Promise<void>;
 }
 
@@ -234,6 +235,7 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
   const itemPatchCalls: MockServerState['itemPatchCalls'] = [];
   const tokenExchanges: Array<Record<string, unknown>> = [];
   let revokeCount = 0;
+  let nextPatchError: { status: number; message: string } | null = null;
   let seq = 1;
 
   const requireAuth = (req: http.IncomingMessage, res: http.ServerResponse): boolean => {
@@ -480,6 +482,12 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
         return;
       }
       const body = await readJsonBody(req);
+      if (nextPatchError) {
+        const err = nextPatchError;
+        nextPatchError = null;
+        sendJson(res, err.status, { error_code: 'validation_error', message: err.message });
+        return;
+      }
       itemPatchCalls.push({ itemId, body });
 
       if (Object.prototype.hasOwnProperty.call(body, 'tags') && Array.isArray(body.tags)) {
@@ -628,6 +636,9 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
     tokenExchanges,
     get revokeCount() {
       return revokeCount;
+    },
+    setNextPatchError(status: number, message: string) {
+      nextPatchError = { status, message };
     },
     close: () =>
       new Promise<void>((resolve, reject) => {

@@ -5,37 +5,38 @@
   body {
     margin: 0;
     padding: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Segoe UI", Roboto, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter", "PingFang SC", "Segoe UI", Roboto, sans-serif;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
-    caret-color: #0052AD;
+    -webkit-font-smoothing: antialiased;
+    caret-color: #111113;
   }
 
   ::selection {
-    background-color: rgba(0, 82, 173, 0.14);
+    background-color: rgba(17, 17, 19, 0.12);
     color: inherit;
   }
 
   @media (prefers-color-scheme: dark) {
     html,
     body {
-      caret-color: #6BB8FF;
+      caret-color: #F5F5F7;
     }
 
     ::selection {
-      background-color: rgba(107, 184, 255, 0.24);
+      background-color: rgba(245, 245, 247, 0.22);
     }
   }
 
   button:focus-visible,
   a:focus-visible {
-    outline: 2px solid rgba(0, 82, 173, 0.45);
-    outline-offset: 1px;
+    outline: 2px solid rgba(17, 17, 19, 0.35);
+    outline-offset: 2px;
   }
 
   @media (prefers-color-scheme: dark) {
     button:focus-visible,
     a:focus-visible {
-      outline-color: rgba(107, 184, 255, 0.5);
+      outline-color: rgba(245, 245, 247, 0.45);
     }
   }
 
@@ -57,7 +58,7 @@
 @keyframes rp-panel-in {
   from {
     opacity: 0;
-    transform: translateY(3px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -65,12 +66,26 @@
   }
 }
 
+@keyframes rp-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .rp-panel-enter {
-  animation: rp-panel-in 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  animation: rp-panel-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.rp-fade-in {
+  animation: rp-fade-in 140ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .rp-panel-enter {
+  .rp-panel-enter,
+  .rp-fade-in {
     animation: none;
   }
 }
