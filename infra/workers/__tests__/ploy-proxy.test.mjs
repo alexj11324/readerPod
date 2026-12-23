@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  DEFAULT_PLOY_SITE_ORIGIN,
   handlePloySiteProxy,
   isBackendReservedPath,
   rewritePloyOriginText,
 } from "../ploy-proxy.ts";
+
+const FIXTURE_ORIGIN = "https://marketing.example.test";
 
 test("isBackendReservedPath isolates API/admin/health/well-known from Ploy site routes", () => {
   assert.equal(isBackendReservedPath("/health"), true);
@@ -28,8 +29,8 @@ test("isBackendReservedPath isolates API/admin/health/well-known from Ploy site 
 });
 
 test("rewritePloyOriginText rewrites canonical, og:url, and sitemap hosts to getreaderpod.app", () => {
-  const html = `<link rel="canonical" href="https://my-site-267c9698.ploy.build/privacy" /><meta property="og:url" content="https://my-site-267c9698.ploy.build/" />`;
-  const rewritten = rewritePloyOriginText(html, DEFAULT_PLOY_SITE_ORIGIN, "https://getreaderpod.app");
+  const html = `<link rel="canonical" href="${FIXTURE_ORIGIN}/privacy" /><meta property="og:url" content="${FIXTURE_ORIGIN}/" />`;
+  const rewritten = rewritePloyOriginText(html, FIXTURE_ORIGIN, "https://getreaderpod.app");
   assert.equal(
     rewritten,
     `<link rel="canonical" href="https://getreaderpod.app/privacy" /><meta property="og:url" content="https://getreaderpod.app/" />`
@@ -70,7 +71,7 @@ test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & L
     capturedUrl = String(url);
     capturedInit = init;
     return new Response(
-      `<html><head><link rel="canonical" href="https://my-site-267c9698.ploy.build/" /></head><body>ReaderPod</body></html>`,
+      `<html><head><link rel="canonical" href="${FIXTURE_ORIGIN}/" /></head><body>ReaderPod</body></html>`,
       {
         status: 200,
         headers: {
@@ -89,9 +90,9 @@ test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & L
       Origin: "https://getreaderpod.app",
     },
   });
-  const res = await handlePloySiteProxy(req, DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
+  const res = await handlePloySiteProxy(req, ` ${FIXTURE_ORIGIN}/ `, mockFetch);
   assert.equal(res.status, 200);
-  assert.equal(capturedUrl, "https://my-site-267c9698.ploy.build/?utm_source=x");
+  assert.equal(capturedUrl, `${FIXTURE_ORIGIN}/?utm_source=x`);
   assert.equal(capturedInit.headers.get("X-Forwarded-For"), "203.0.113.10");
   assert.equal(capturedInit.headers.get("X-Forwarded-Host"), "getreaderpod.app");
   assert.equal(capturedInit.headers.get("origin"), null);
@@ -104,12 +105,35 @@ test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & L
 test("handlePloySiteProxy falls back to built-in home page when Ploy upstream returns 502", async () => {
   const mockFetch = async () => new Response("Bad Gateway", { status: 502 });
   const req = new Request("https://getreaderpod.app/", { method: "GET" });
-  const res = await handlePloySiteProxy(req, DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
+  const res = await handlePloySiteProxy(req, FIXTURE_ORIGIN, mockFetch);
   assert.equal(res.status, 200);
   const body = await res.text();
   assert.match(body, /ReaderPod/);
   assert.match(body, /<title>[^<]*reading library/i);
   assert.match(body, /\bDiscover\b.*\bFeeds\b.*\bQueue\b.*\bSearch\b/s);
+});
+
+test("no usable PLOY_SITE_ORIGIN never dials a project and preserves the built-in public pages", async () => {
+  let originCalls = 0;
+  const noFetch = async () => {
+    originCalls += 1;
+    return new Response("unexpected origin fetch", { status: 200 });
+  };
+  for (const configured of [undefined, "  ", "not a URL", "http://marketing.example.test", `${FIXTURE_ORIGIN}/nested`]) {
+    for (const method of ["GET", "HEAD"]) {
+      for (const path of ["/", "/privacy", "/terms", "/support"]) {
+        const page = await handlePloySiteProxy(new Request(`https://getreaderpod.app${path}`, { method }), configured, noFetch);
+        assert.equal(page.status, 200, path);
+        if (method === "HEAD") assert.equal(await page.text(), "");
+      }
+    }
+    const form = await handlePloySiteProxy(
+      new Request("https://preview.example.test/_ploy/forms/submit", { method: "POST", body: "test=fixture" }), configured, noFetch
+    );
+    assert.equal(form.status, 503);
+    assert.equal(form.headers.get("cache-control"), "no-store");
+  }
+  assert.equal(originCalls, 0);
 });
 
 test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclosures directly for GET and HEAD even when origin is healthy", async () => {
@@ -123,7 +147,7 @@ test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclo
     const path = "/privacy";
     const res = await handlePloySiteProxy(
       new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
-      DEFAULT_PLOY_SITE_ORIGIN,
+      FIXTURE_ORIGIN,
       healthyOrigin
     );
     assert.equal(res.status, 200);
@@ -143,7 +167,7 @@ test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclo
     const path = "/terms";
     const res = await handlePloySiteProxy(
       new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
-      DEFAULT_PLOY_SITE_ORIGIN,
+      FIXTURE_ORIGIN,
       healthyOrigin
     );
     assert.equal(res.status, 200);
@@ -160,7 +184,7 @@ test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclo
     const path = "/support";
     const res = await handlePloySiteProxy(
       new Request(`https://getreaderpod.app${path}`, { method: "GET" }),
-      DEFAULT_PLOY_SITE_ORIGIN,
+      FIXTURE_ORIGIN,
       healthyOrigin
     );
     assert.equal(res.status, 200);
@@ -175,7 +199,7 @@ test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclo
   for (const path of ["/privacy", "/terms", "/support"]) {
     const head = await handlePloySiteProxy(
       new Request(`https://getreaderpod.app${path}`, { method: "HEAD" }),
-      DEFAULT_PLOY_SITE_ORIGIN,
+      FIXTURE_ORIGIN,
       healthyOrigin
     );
     assert.equal(head.status, 200);
