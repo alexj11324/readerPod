@@ -393,6 +393,7 @@ public enum ReliabilityPrivacySanitizer {
         "image_surface",
         "avatar_source",
         "parser_path",
+        "sync_mode",
         "trigger",
         "stage",
         "used_article_referer",
@@ -1047,6 +1048,7 @@ public final class ReliabilityTelemetryEmitter: Sendable {
         cacheHit: ReliabilityCacheHit = .network,
         networkState: ReliabilityNetworkState,
         parserPath: String? = nil,
+        syncMode: String? = nil,
         trigger: String? = nil,
         httpStatusBucket: String? = nil,
         fullEntryCount: Int? = nil,
@@ -1066,6 +1068,7 @@ public final class ReliabilityTelemetryEmitter: Sendable {
             "network_state": .string(networkState.rawValue)
         ]
         if let parserPath { props["parser_path"] = .string(parserPath) }
+        if let syncMode { props["sync_mode"] = .string(syncMode) }
         if let trigger { props["trigger"] = .string(trigger) }
         if let httpStatusBucket { props["http_status_bucket"] = .string(httpStatusBucket) }
         if let fullEntryCount { props["full_entry_count"] = .int(max(0, fullEntryCount)) }
