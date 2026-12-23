@@ -97,6 +97,7 @@ export function App() {
   const [noteDraft, setNoteDraft] = useState('');
 
   const [savingMeta, setSavingMeta] = useState(false);
+  const [metaError, setMetaError] = useState<string | null>(null);
   const [statusWhisper, setStatusWhisper] = useState<string | null>(null);
 
   const [capturingDom, setCapturingDom] = useState(false);
@@ -105,7 +106,8 @@ export function App() {
   const [highlights, setHighlights] = useState<ExtensionHighlight[]>([]);
   const [highlighterMode, setHighlighterMode] = useState(false);
   const [autoRestore, setAutoRestore] = useState(false);
-  const [toggleError, setToggleError] = useState<string | null>(null);
+  const [highlighterError, setHighlighterError] = useState<string | null>(null);
+  const [autoRestoreError, setAutoRestoreError] = useState<string | null>(null);
 
   const [subView, setSubView] = useState<SubView>('main');
 
@@ -172,8 +174,12 @@ export function App() {
         e.preventDefault();
         if (subView === 'tags') {
           setTagInput('');
+          setMetaError(null);
         } else if (subView === 'note') {
           setNoteDraft(note);
+          setMetaError(null);
+        } else if (subView === 'settings') {
+          setAutoRestoreError(null);
         }
         setSubView('main');
       }
@@ -233,10 +239,16 @@ export function App() {
     });
   }, [loadingAuth, authenticated, tabInfo, urlCheck]);
 
-  const showStatusWhisper = (message: string) => {
+  const clearStatusWhisper = () => {
     if (whisperTimerRef.current !== null) {
       window.clearTimeout(whisperTimerRef.current);
+      whisperTimerRef.current = null;
     }
+    setStatusWhisper(null);
+  };
+
+  const showStatusWhisper = (message: string) => {
+    clearStatusWhisper();
     setStatusWhisper(message);
     whisperTimerRef.current = window.setTimeout(() => {
       setStatusWhisper(null);
@@ -278,6 +290,7 @@ export function App() {
   ): Promise<boolean> => {
     if (!tabInfo) return false;
     setSavingMeta(true);
+    setMetaError(null);
 
     const res = await sendMessage('updateSavedItem', {
       libraryItemId,
@@ -295,11 +308,11 @@ export function App() {
       return false;
     }
     if (!res.ok) {
-      setDomError(res.error ?? 'Could not update item.');
+      setMetaError(res.error ?? 'Could not update item.');
       return false;
     }
 
-    setDomError(null);
+    setMetaError(null);
     if (res.libraryItemId) {
       setLibraryItemId(res.libraryItemId);
     }
@@ -338,31 +351,46 @@ export function App() {
       .map((t) => t.trim().replace(/^#+/, '').toLowerCase())
       .filter((t) => t.length > 0 && t.length <= 40);
 
-  const addTagFromInput = (): boolean => {
-    const cleaned = parseTagTokens(tagInput);
+  const addTagFromInput = async (
+    whisperOnSuccess?: string,
+  ): Promise<'saved' | 'noop' | 'failed'> => {
+    const rawInput = tagInput;
+    const cleaned = parseTagTokens(rawInput);
     setTagInput('');
-    if (cleaned.length === 0) return false;
+    if (cleaned.length === 0) return 'noop';
 
-    const merged = Array.from(new Set([...tags, ...cleaned]));
-    if (merged.length === tags.length) return false;
+    const previousTags = tags;
+    const merged = Array.from(new Set([...previousTags, ...cleaned]));
+    if (merged.length === previousTags.length) return 'noop';
 
     setTags(merged);
-    void persistMetadata({ tags: merged, note });
-    return true;
-  };
-
-  const handleTagsDone = () => {
-    const added = addTagFromInput();
-    setSubView('main');
-    if (added) {
-      showStatusWhisper('Tags saved');
+    const ok = await persistMetadata({ tags: merged, note }, whisperOnSuccess);
+    if (!ok) {
+      setTags(previousTags);
+      setTagInput(rawInput);
+      return 'failed';
     }
+    return 'saved';
   };
 
-  const removeTag = (tagToRemove: string) => {
-    const next = tags.filter((t) => t !== tagToRemove);
+  const handleTagsDone = async () => {
+    if (savingMeta) return;
+    const result = await addTagFromInput('Tags saved');
+    if (result === 'failed') {
+      return;
+    }
+    setMetaError(null);
+    setSubView('main');
+  };
+
+  const removeTag = async (tagToRemove: string) => {
+    const previousTags = tags;
+    const next = previousTags.filter((t) => t !== tagToRemove);
     setTags(next);
-    void persistMetadata({ tags: next, note });
+    const ok = await persistMetadata({ tags: next, note });
+    if (!ok) {
+      setTags(previousTags);
+    }
   };
 
   const handleToggleArchive = () => {
@@ -373,14 +401,30 @@ export function App() {
     );
   };
 
+  const openTagsSubView = () => {
+    clearStatusWhisper();
+    setMetaError(null);
+    setTagInput('');
+    setSubView('tags');
+  };
+
   const openNoteSubView = () => {
+    clearStatusWhisper();
+    setMetaError(null);
     setNoteDraft(note);
     setSubView('note');
+  };
+
+  const openSettingsSubView = () => {
+    clearStatusWhisper();
+    setAutoRestoreError(null);
+    setSubView('settings');
   };
 
   const handleSaveNote = async () => {
     const trimmed = noteDraft.trim();
     if (trimmed === note.trim() && noteDraft === note) {
+      setMetaError(null);
       setSubView('main');
       return;
     }
@@ -429,14 +473,14 @@ export function App() {
 
   const handleToggleHighlighterMode = async () => {
     if (!tabInfo) return;
-    setToggleError(null);
+    setHighlighterError(null);
     const next = !highlighterMode;
     const res = await sendMessage('setTabHighlighterMode', {
       tabId: tabInfo.id,
       enabled: next,
     });
     if (!res.ok) {
-      setToggleError(res.error ?? 'Could not toggle Highlighter.');
+      setHighlighterError(res.error ?? 'Could not toggle Highlighter.');
       return;
     }
     setHighlighterMode(res.enabled);
@@ -444,7 +488,7 @@ export function App() {
   };
 
   const handleToggleAutoRestore = async () => {
-    setToggleError(null);
+    setAutoRestoreError(null);
     const next = !autoRestore;
 
     if (next) {
@@ -471,7 +515,7 @@ export function App() {
       }
 
       if (!granted) {
-        setToggleError(
+        setAutoRestoreError(
           'Site permission declined. Highlights still restore whenever you open ReaderPod.',
         );
         return;
@@ -483,7 +527,7 @@ export function App() {
       tabId: tabInfo?.id,
     });
     if (!res.ok) {
-      setToggleError(res.error ?? 'Could not update auto-restore.');
+      setAutoRestoreError(res.error ?? 'Could not update auto-restore.');
       return;
     }
     setAutoRestore(res.enabled);
@@ -619,6 +663,7 @@ export function App() {
             type="button"
             onClick={() => {
               setTagInput('');
+              setMetaError(null);
               setSubView('main');
             }}
             data-testid="subview-back-btn"
@@ -634,11 +679,12 @@ export function App() {
 
           <button
             type="button"
-            onClick={handleTagsDone}
+            disabled={savingMeta}
+            onClick={() => void handleTagsDone()}
             data-testid="tags-done-btn"
-            class="justify-self-end h-8 px-3.5 rounded-full bg-[#111113] hover:bg-[#27272A] dark:bg-[#F5F5F7] dark:hover:bg-white text-white dark:text-[#111113] text-[13px] font-semibold transition active:scale-95 cursor-pointer"
+            class="justify-self-end h-8 px-3.5 rounded-full bg-[#111113] hover:bg-[#27272A] dark:bg-[#F5F5F7] dark:hover:bg-white text-white dark:text-[#111113] text-[13px] font-semibold transition active:scale-95 cursor-pointer disabled:opacity-55"
           >
-            Done
+            {savingMeta ? 'Saving…' : 'Done'}
           </button>
         </header>
 
@@ -653,15 +699,25 @@ export function App() {
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ',') {
               e.preventDefault();
-              addTagFromInput();
+              void addTagFromInput();
             } else if (e.key === 'Backspace' && tagInput === '' && tags.length > 0) {
               const lastTag = tags[tags.length - 1];
-              if (lastTag !== undefined) removeTag(lastTag);
+              if (lastTag !== undefined) void removeTag(lastTag);
             }
           }}
           placeholder="Add a tag…"
           class="mt-4 h-10 w-full rounded-full bg-black/[0.05] dark:bg-white/[0.08] px-4 text-[13.5px] text-[#111113] dark:text-[#F5F5F7] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 focus:outline-none focus:ring-2 focus:ring-black/15 dark:focus:ring-white/20 transition"
         />
+
+        {metaError && (
+          <div
+            role="alert"
+            data-testid="tags-error-alert"
+            class="mt-3 w-full rounded-2xl bg-red-500/[0.08] dark:bg-red-500/[0.14] px-3 py-2 text-[12px] leading-[1.35] text-red-600 dark:text-red-300"
+          >
+            {metaError}
+          </div>
+        )}
 
         {tags.length > 0 ? (
           <div class="mt-4 flex flex-wrap gap-2 content-start flex-1">
@@ -674,7 +730,7 @@ export function App() {
                 <span>#{tag}</span>
                 <button
                   type="button"
-                  onClick={() => removeTag(tag)}
+                  onClick={() => void removeTag(tag)}
                   aria-label={`Remove tag ${tag}`}
                   class="w-4 h-4 rounded-full inline-flex items-center justify-center text-white/70 hover:text-white hover:bg-white/15 dark:text-[#111113]/65 dark:hover:text-[#111113] dark:hover:bg-black/10 transition-colors cursor-pointer"
                 >
@@ -707,6 +763,7 @@ export function App() {
             type="button"
             onClick={() => {
               setNoteDraft(note);
+              setMetaError(null);
               setSubView('main');
             }}
             data-testid="subview-back-btn"
@@ -753,6 +810,16 @@ export function App() {
           placeholder="Write a note about why you saved this…"
           class="mt-4 w-full rounded-2xl bg-black/[0.045] dark:bg-white/[0.07] p-3.5 text-[13.5px] leading-[1.5] text-[#111113] dark:text-[#F5F5F7] placeholder:text-zinc-400 dark:placeholder:text-zinc-500 min-h-[124px] resize-none focus:outline-none focus:ring-2 focus:ring-black/15 dark:focus:ring-white/20 transition"
         />
+
+        {metaError && (
+          <div
+            role="alert"
+            data-testid="note-error-alert"
+            class="mt-3 w-full rounded-2xl bg-red-500/[0.08] dark:bg-red-500/[0.14] px-3 py-2 text-[12px] leading-[1.35] text-red-600 dark:text-red-300"
+          >
+            {metaError}
+          </div>
+        )}
       </main>
     );
   }
@@ -768,7 +835,10 @@ export function App() {
         <header class="grid grid-cols-[1fr_auto_1fr] items-center">
           <button
             type="button"
-            onClick={() => setSubView('main')}
+            onClick={() => {
+              setAutoRestoreError(null);
+              setSubView('main');
+            }}
             data-testid="popup-settings-back-btn"
             aria-label="Back"
             class="justify-self-start h-8 w-8 rounded-full bg-black/[0.06] hover:bg-black/[0.10] active:scale-95 dark:bg-white/[0.10] dark:hover:bg-white/[0.16] text-[#111113] dark:text-[#F5F5F7] inline-flex items-center justify-center transition cursor-pointer"
@@ -822,9 +892,13 @@ export function App() {
             </button>
           </div>
 
-          {toggleError && (
-            <p class="mt-2.5 text-[12px] leading-[1.4] text-amber-700 dark:text-amber-300">
-              {toggleError}
+          {autoRestoreError && (
+            <p
+              role="alert"
+              data-testid="settings-error-alert"
+              class="mt-2.5 text-[12px] leading-[1.4] text-amber-700 dark:text-amber-300"
+            >
+              {autoRestoreError}
             </p>
           )}
         </section>
@@ -888,7 +962,7 @@ export function App() {
   const hasNote = note.trim().length > 0;
   const isSavingInitial = bannerKind === 'saving';
   const displayHost = formatDisplayHost(urlCheck.hostname);
-  const inlineError = bannerError ?? domError ?? toggleError;
+  const inlineError = bannerError ?? metaError ?? domError ?? highlighterError;
 
   const circleInactive =
     'bg-black/[0.055] text-[#111113] hover:bg-black/[0.10] dark:bg-white/[0.10] dark:text-[#F5F5F7] dark:hover:bg-white/[0.16]';
@@ -911,7 +985,7 @@ export function App() {
 
       <button
         type="button"
-        onClick={() => setSubView('settings')}
+        onClick={openSettingsSubView}
         data-testid="popup-settings-btn"
         aria-label="Preferences"
         title="Preferences"
@@ -982,7 +1056,7 @@ export function App() {
                     <span>#{tag}</span>
                     <button
                       type="button"
-                      onClick={() => removeTag(tag)}
+                      onClick={() => void removeTag(tag)}
                       aria-label={`Remove tag ${tag}`}
                       class="w-4 h-4 -mr-0.5 rounded-full inline-flex items-center justify-center text-zinc-400 hover:text-[#111113] hover:bg-black/[0.08] dark:text-zinc-400 dark:hover:text-white dark:hover:bg-white/[0.14] transition-colors cursor-pointer"
                     >
@@ -1046,7 +1120,7 @@ export function App() {
         <div class="flex flex-col items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setSubView('tags')}
+            onClick={openTagsSubView}
             data-testid="expand-tags-btn"
             aria-label="Tag"
             aria-pressed={tags.length > 0}

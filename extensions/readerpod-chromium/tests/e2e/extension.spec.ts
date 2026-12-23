@@ -145,6 +145,11 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
     await expect(savedPopup.getByTestId('save-status-banner')).toHaveText(/Saved to ReaderPod/);
 
+    // Sculptural single-surface height regression guard: default saved height must stay <= 360px
+    const compactBox = await savedPopup.getByTestId('popup-saved').boundingBox();
+    expect(compactBox).not.toBeNull();
+    expect(compactBox!.height).toBeLessThanOrEqual(360);
+
     // Native sculptural craft guards: zero raw shortcuts, zero byte counts, all 5 action circles visible
     const mainSavedText = await savedPopup.getByTestId('popup-saved').innerText();
     expect(mainSavedText).not.toMatch(/Alt\+Shift|KB\b/i);
@@ -255,6 +260,38 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
 
     await savedPopup.getByTestId('popup-settings-back-btn').click();
     await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
+
+    // Error-path regressions: failed PATCH inside Note & Tags sub-views must render visible role="alert"
+    // errors without closing the sub-view, mutating persisted state, or prematurely flashing "Tags saved"!
+    mockServer.setNextPatchError(422, 'Note exceeds maximum allowed length.');
+    await savedPopup.getByTestId('note-preview-btn').click();
+    await expect(savedPopup.getByTestId('popup-note-view')).toBeVisible();
+    await savedPopup.getByTestId('note-textarea').fill('Trigger validation error on note save.');
+    await savedPopup.getByTestId('save-note-btn').click();
+    await expect(savedPopup.getByTestId('popup-note-view')).toBeVisible();
+    await expect(savedPopup.getByTestId('note-error-alert')).toHaveText(
+      'Note exceeds maximum allowed length.',
+    );
+    await savedPopup.getByTestId('subview-back-btn').click();
+    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
+    await expect(savedPopup.getByTestId('note-preview-btn')).toContainText(
+      'Essential reading on zero-DOM-mutation highlighting.',
+    );
+
+    mockServer.setNextPatchError(422, 'Tag limit reached for this item.');
+    await savedPopup.getByTestId('expand-tags-btn').click();
+    await expect(savedPopup.getByTestId('popup-tags-view')).toBeVisible();
+    await savedPopup.getByTestId('tag-input').fill('overflow-tag');
+    await savedPopup.getByTestId('tags-done-btn').click();
+    await expect(savedPopup.getByTestId('popup-tags-view')).toBeVisible();
+    await expect(savedPopup.getByTestId('tags-error-alert')).toHaveText(
+      'Tag limit reached for this item.',
+    );
+    await expect(savedPopup.getByTestId('tag-chip')).toHaveCount(2);
+    await expect(savedPopup.getByTestId('status-whisper')).toHaveCount(0);
+    await savedPopup.getByTestId('subview-back-btn').click();
+    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
+    await expect(savedPopup.getByTestId('status-whisper')).toHaveCount(0);
 
     // Regression: removing tags all the way down to [] and clearing note to "" on a
     // Zone C authorized_dom item MUST use PATCH /items/:id, never re-trigger POST /imports,
