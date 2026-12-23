@@ -1701,9 +1701,13 @@ class SemanticHTMLParser:
             raw_text_lower = re.sub(r"\s+", " ", markdown).lower()
 
         # Visible DOM paywall banner, Schema.org Microdata paid declaration, explicit paid
-        # access/tier meta tags, and visible body text (excluding noscript/template/hidden)
+        # access/tier meta tags, and visible body text (excluding script/style/noscript/template
+        # before Microdata/meta scanning, then hidden elements before banner/visible-text scanning)
         # mirroring Edge Worker `extractArticleFromHtml` / `inspectPublicHtml`.
         soup_for_paywall = BeautifulSoup(html or "", "html.parser")
+        for non_live_node in soup_for_paywall.select("script, style, noscript, template"):
+            non_live_node.decompose()
+
         has_microdata_paid = False
         for md_node in soup_for_paywall.find_all(
             attrs={
@@ -1712,11 +1716,11 @@ class SemanticHTMLParser:
             }
         ):
             in_excluded_widget = False
-            for parent in md_node.parents:
-                p_itemprop = parent.get("itemprop") if hasattr(parent, "get") else None
-                p_classes = parent.get("class") if hasattr(parent, "get") else None
-                if (isinstance(p_itemprop, str) and p_itemprop.lower() == "haspart") or (
-                    isinstance(p_classes, list) and "emailwall" in p_classes
+            for ancestor in (md_node, *md_node.parents):
+                a_itemprop = ancestor.get("itemprop") if hasattr(ancestor, "get") else None
+                a_classes = ancestor.get("class") if hasattr(ancestor, "get") else None
+                if (isinstance(a_itemprop, str) and a_itemprop.lower() == "haspart") or (
+                    isinstance(a_classes, list) and "emailwall" in a_classes
                 ):
                     in_excluded_widget = True
                     break
@@ -1735,9 +1739,7 @@ class SemanticHTMLParser:
                     has_paid_access_meta = True
                     break
 
-        for hidden_node in soup_for_paywall.select(
-            'script, style, noscript, template, [hidden], [aria-hidden="true"]'
-        ):
+        for hidden_node in soup_for_paywall.select('[hidden], [aria-hidden="true"]'):
             hidden_node.decompose()
         has_paywall_dom_banner = bool(soup_for_paywall.select_one(_PAYWALL_DOM_BANNER_SELECTOR))
         visible_text_lower = re.sub(r"\s+", " ", soup_for_paywall.get_text(" ", strip=True)).lower()

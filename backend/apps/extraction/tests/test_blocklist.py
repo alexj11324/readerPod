@@ -428,6 +428,34 @@ def test_extraction_service_rejects_long_metered_paywall_previews_with_and_witho
     ).extract("https://www.nytimes.com/2026/12/23/business/hidden-template.html")
     assert hidden_res.access_state == "public_full"
 
+    # Finding 2 (#59): Inert <template>/<noscript> microdata & paid meta tags and self-element
+    # .emailwall / itemprop="hasPart" microdata widgets must NOT false-positive as paywall_preview.
+    inert_meta_html = (
+        '<!doctype html><html lang="en"><head><title>Inert Template Microdata</title></head>'
+        f"<body><article><h1>Inert Template Microdata</h1>{long_paragraphs}</article>"
+        '<template><meta itemprop="isAccessibleForFree" content="false">'
+        '<meta name="article:access" content="paid"></template>'
+        '<noscript><meta itemprop="isAccessibleForFree" content="false">'
+        '<meta property="article:content_tier" content="locked"></noscript>'
+        "</body></html>"
+    )
+    inert_res = ContentExtractionService(
+        primary_fetcher=_FixedResponseFetcher(status_code=200, html=inert_meta_html)
+    ).extract("https://www.nytimes.com/2026/12/23/business/inert-template-meta.html")
+    assert inert_res.access_state == "public_full"
+
+    self_emailwall_html = (
+        '<!doctype html><html lang="en"><head><title>Emailwall Self Element</title></head>'
+        f"<body><article><h1>Emailwall Self Element</h1>{long_paragraphs}</article>"
+        '<div class="emailwall" itemprop="isAccessibleForFree" content="false"><p>Free newsletter signup</p></div>'
+        '<div itemprop="hasPart"><meta itemprop="isAccessibleForFree" content="false"></div>'
+        "</body></html>"
+    )
+    emailwall_res = ContentExtractionService(
+        primary_fetcher=_FixedResponseFetcher(status_code=200, html=self_emailwall_html)
+    ).extract("https://www.nytimes.com/2026/12/23/business/self-emailwall.html")
+    assert emailwall_res.access_state == "public_full"
+
 
 def test_extraction_service_allows_major_media_and_open_sites(monkeypatch):
     monkeypatch.delenv("PAYWALL_ALLOWLIST_DOMAINS", raising=False)

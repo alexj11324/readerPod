@@ -244,9 +244,12 @@ const JS_WALL_PHRASE_RE =
 function getMetaValue(doc: Document, names: string[]): string | null {
   for (const name of names) {
     const escaped = name.replace(/"/g, '\\"');
-    const el = doc.querySelector(`meta[property="${escaped}"], meta[name="${escaped}"]`);
-    const content = el?.getAttribute("content")?.trim();
-    if (content) return content;
+    const els = Array.from(doc.querySelectorAll(`meta[property="${escaped}"], meta[name="${escaped}"]`));
+    for (const el of els) {
+      if (el.closest("script, style, noscript, template")) continue;
+      const content = el.getAttribute("content")?.trim();
+      if (content) return content;
+    }
   }
   return null;
 }
@@ -548,7 +551,7 @@ export async function inspectPublicHtml(url: string, html: string, requireFreeDe
   if (jsonLd.declaredPaid) return { reason: "declared_paid" };
   const hasMicrodataPaid = Array.from(
     doc.querySelectorAll('[itemprop="isAccessibleForFree" i][content="false" i]')
-  ).some((el) => !el.closest('[itemprop="hasPart" i], .emailwall'));
+  ).some((el) => !el.closest('script, style, noscript, template, [itemprop="hasPart" i], .emailwall'));
   if (hasMicrodataPaid) {
     return { reason: "declared_paid" };
   }
@@ -581,10 +584,12 @@ export async function inspectPublicHtml(url: string, html: string, requireFreeDe
   );
   const passwordInputs = Array.from(doc.querySelectorAll('form input[type="password"]'));
   const hasArticlePasswordForm = passwordInputs.some(
-    (input) => Boolean(input.closest("article, main")) && !input.closest('header, nav, footer, [hidden], [aria-hidden="true"]')
+    (input) =>
+      Boolean(input.closest("article, main")) &&
+      !input.closest('header, nav, footer, script, style, noscript, template, [hidden], [aria-hidden="true"]')
   );
   const hasVisiblePasswordForm = passwordInputs.some(
-    (input) => !input.closest('[hidden], [aria-hidden="true"]')
+    (input) => !input.closest('script, style, noscript, template, [hidden], [aria-hidden="true"]')
   );
 
   if (doc.body) {

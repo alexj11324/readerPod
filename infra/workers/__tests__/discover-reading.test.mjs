@@ -494,4 +494,17 @@ test("blind-review regression guards: metered paywall banner (>220w), WebPage/ma
   }
   assert.equal(validProofCoverUrl("https://cdn.example.org/images/editorial-hero.jpg"), "https://cdn.example.org/images/editorial-hero.jpg");
   assert.equal(validProofCoverUrl("https://i0.wp.com/cdn.example.org/images/editorial-hero.jpg"), "https://cdn.example.org/images/editorial-hero.jpg");
+
+  // Parity (#59): inert <noscript>/<template> password inputs, microdata, and paid meta tags must not trigger stop/declared_paid.
+  const inertNodesHtml = `<!doctype html><html><head><title>Open Essay</title></head><body>
+    <article><h1>Open Essay</h1>${body}
+      <noscript><form><input type="password"></form></noscript>
+      <template>
+        <form><input type="password"></form>
+        <meta itemprop="isAccessibleForFree" content="false">
+        <meta name="article:access" content="paid">
+      </template>
+    </article>
+  </body></html>`;
+  assert.equal((await inspectPublicHtml(url, inertNodesHtml, false)).reason, "public_full");
 });

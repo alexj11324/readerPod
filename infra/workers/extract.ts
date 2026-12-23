@@ -2142,7 +2142,9 @@ function cleanFallbackTitle(urlStr: string): string {
 }
 
 function getMetaContent(doc: Document, keys: string[]): string | null {
-  const metas = Array.from(doc.querySelectorAll("meta"));
+  const metas = Array.from(doc.querySelectorAll("meta")).filter(
+    (meta) => !meta.closest("script, style, noscript, template")
+  );
   for (const key of keys) {
     const lower = key.toLowerCase();
     for (const meta of metas) {
@@ -3873,7 +3875,7 @@ export async function extractArticleFromHtml(
   );
   const hasMicrodataPaid = Array.from(
     origDoc.querySelectorAll('[itemprop="isAccessibleForFree" i][content="false" i]')
-  ).some((el) => !el.closest('[itemprop="hasPart" i], .emailwall'));
+  ).some((el) => !el.closest('script, style, noscript, template, [itemprop="hasPart" i], .emailwall'));
   const effectiveIsAccessibleForFree = hasMicrodataPaid ? false : jsonLd.isAccessibleForFree;
   const hasPaidContentTierMeta = Boolean(
     articleContentTierMeta &&
@@ -4786,12 +4788,23 @@ function isThinExtraction(result: WebExtractResponse | null): boolean {
   return textBlockCount < MIN_RICH_TEXT_BLOCKS || totalChars < MIN_RICH_TOTAL_CHARS;
 }
 
+function isFactualPaywallExtraction(result: WebExtractResponse | null): boolean {
+  return result?.access_state === "paywall_preview" || result?.access_state === "paywall_direct";
+}
+
 function pickRicherExtraction(
   current: WebExtractResponse | null,
   candidate: WebExtractResponse | null
 ): WebExtractResponse | null {
   if (!candidate) return current;
   if (!current) return candidate;
+  // Constitution IV: never overwrite a factual paywall classification with a non-paywall fallback.
+  if (isFactualPaywallExtraction(current) && !isFactualPaywallExtraction(candidate)) {
+    return current;
+  }
+  if (isFactualPaywallExtraction(candidate) && !isFactualPaywallExtraction(current)) {
+    return candidate;
+  }
   const curStats = measureExtractionRichness(current);
   const candStats = measureExtractionRichness(candidate);
   if (candStats.totalChars > curStats.totalChars) return candidate;
@@ -5010,6 +5023,33 @@ async function buildExtractResponseFromMarkdown(params: {
   const authors = rawAuthors.map((a) => cleanTextWhitespace(a)).filter(Boolean);
 
   const qualitySignals = computeQualitySignals(rawImgCount, blocks, resolvedHero);
+  const markdownVisibleText = blocks
+    .filter((b) => b.block_type !== "image" && b.block_type !== "cover" && b.block_type !== "video")
+    .map((b) => b.plain_text)
+    .join(" ");
+  const markdownAccess =
+    params.provider === "direct_markdown"
+      ? null
+      : classifyExtractedAccessState({
+          blocks,
+          effectiveUrl: params.effectiveUrl,
+          qualitySignals,
+          visibleBodyText: markdownVisibleText,
+        });
+  const classifiedAccessState =
+    markdownAccess && markdownAccess.accessState !== "public_full"
+      ? markdownAccess.accessState
+      : undefined;
+  const classifiedFallbackReason =
+    classifiedAccessState && markdownAccess?.fallbackReason
+      ? markdownAccess.fallbackReason
+      : undefined;
+
+  const finalBlocks = classifiedAccessState === "fetch_failed" ? [] : blocks;
+  const finalQualitySignals =
+    finalBlocks === blocks
+      ? qualitySignals
+      : computeQualitySignals(rawImgCount, finalBlocks, resolvedHero);
 
   return {
     title: resolvedTitle,
@@ -5018,14 +5058,17 @@ async function buildExtractResponseFromMarkdown(params: {
     summary,
     hero_image_url: resolvedHero,
     published_at: parseIsoDate(params.publishedAt || frontmatter.publishedAt),
-    estimated_reading_minutes: estimateReadingMinutes(rawBlocks),
+    estimated_reading_minutes:
+      classifiedAccessState === "fetch_failed" ? 0 : estimateReadingMinutes(rawBlocks),
     content_format: MARKDOWN_V1_CONTENT_FORMAT,
     markdown_body: markdownBody,
     content_sha256: contentSha256,
     sidecar,
-    blocks,
-    quality_signals: qualitySignals,
+    blocks: finalBlocks,
+    quality_signals: finalQualitySignals,
     extractor_provider: params.provider,
+    ...(classifiedAccessState ? { access_state: classifiedAccessState } : {}),
+    ...(classifiedFallbackReason ? { fallback_reason: classifiedFallbackReason } : {}),
   };
 }
 
@@ -5588,11 +5631,12 @@ async function fetchFirecrawlLocalFallback(
       try {
         const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl);
         best = mergeFallbackMetadata(fromHtml, meta, "firecrawl_local");
+        if (isFactualPaywallExtraction(best)) return best;
       } catch {
         // Fall through to markdown formatter
       }
     }
-    if (isThinExtraction(best) && data.markdown?.trim()) {
+    if (isThinExtraction(best) && !isFactualPaywallExtraction(best) && data.markdown?.trim()) {
       const fromMd = await buildExtractResponseFromMarkdown({
         markdown: data.markdown,
         effectiveUrl,
@@ -5770,11 +5814,12 @@ async function fetchFirecrawlFallback(
       try {
         const fromHtml = await extractArticleFromHtml(data.html, effectiveUrl);
         best = mergeFallbackMetadata(fromHtml, meta, "firecrawl");
+        if (isFactualPaywallExtraction(best)) return best;
       } catch {
         // Fall through to markdown formatter
       }
     }
-    if (isThinExtraction(best) && data.markdown?.trim()) {
+    if (isThinExtraction(best) && !isFactualPaywallExtraction(best) && data.markdown?.trim()) {
       const fromMd = await buildExtractResponseFromMarkdown({
         markdown: data.markdown,
         effectiveUrl,
@@ -5816,11 +5861,12 @@ async function fetchApifyCrawlerFallback(
     try {
       const fromHtml = await extractArticleFromHtml(crawled.html, effectiveUrl);
       best = mergeFallbackMetadata(fromHtml, meta, "apify_crawler");
+      if (isFactualPaywallExtraction(best)) return best;
     } catch {
       // Fall through to markdown formatter
     }
   }
-  if (isThinExtraction(best) && crawled.markdown?.trim()) {
+  if (isThinExtraction(best) && !isFactualPaywallExtraction(best) && crawled.markdown?.trim()) {
     const fromMd = await buildExtractResponseFromMarkdown({
       markdown: crawled.markdown,
       effectiveUrl,
@@ -6544,14 +6590,12 @@ export async function handleWebExtract(
     const isHardAuthOrPaymentDenial =
       stage1Error instanceof HttpStatusError &&
       (stage1Error.status === 401 || stage1Error.status === 402);
-    const isFactualPaywallResult =
-      bestResult?.access_state === "paywall_preview" || bestResult?.access_state === "paywall_direct";
 
     if (
       isThinExtraction(bestResult) &&
       !suppliedHtml.trim() &&
       !isHardAuthOrPaymentDenial &&
-      !isFactualPaywallResult
+      !isFactualPaywallExtraction(bestResult)
     ) {
       // Stage 2a: Firecrawl Local v2 (non-cloud container only)
       const firecrawlLocalUrl = (env?.FIRECRAWL_LOCAL_URL || "").trim();
@@ -6567,7 +6611,7 @@ export async function handleWebExtract(
       }
 
       // Stage 2b: Cloudflare Browser Run (bounded dynamic rendering)
-      if (isThinExtraction(bestResult)) {
+      if (isThinExtraction(bestResult) && !isFactualPaywallExtraction(bestResult)) {
         const browserRunUrl = (env?.CF_BROWSER_RUN_URL || "").trim();
         const browserGate = browserRunUrl
           ? admitEdgeExtractionFallback(env, {
@@ -6606,7 +6650,7 @@ export async function handleWebExtract(
         !isDiscoverContext &&
         (env?.ALLOW_PAID_EXTRACTION_FALLBACK || "").trim().toLowerCase() === "true";
 
-      if (isThinExtraction(bestResult)) {
+      if (isThinExtraction(bestResult) && !isFactualPaywallExtraction(bestResult)) {
         if (!allowPaidCloudFallback) {
           skippedProviders.push("exa_contents", "firecrawl", "apify_crawler");
         } else {
@@ -6625,7 +6669,7 @@ export async function handleWebExtract(
             bestResult = pickRicherExtraction(bestResult, exaResult);
           }
 
-          if (isThinExtraction(bestResult)) {
+          if (isThinExtraction(bestResult) && !isFactualPaywallExtraction(bestResult)) {
             const firecrawlTransport = resolveFirecrawlTransport(env);
             const firecrawlEndpoint = firecrawlTransport.baseUrl
               ? `${firecrawlTransport.baseUrl}/scrape`
@@ -6658,7 +6702,7 @@ export async function handleWebExtract(
             }
           }
 
-          if (isThinExtraction(bestResult)) {
+          if (isThinExtraction(bestResult) && !isFactualPaywallExtraction(bestResult)) {
             const apifyToken = (env?.APIFY_API_TOKEN || "").trim();
             const apifyGate = apifyToken
               ? admitEdgeExtractionFallback(env, {

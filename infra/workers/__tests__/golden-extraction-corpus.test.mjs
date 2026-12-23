@@ -1513,4 +1513,192 @@ describe("Per-Article Factual Paywall Hardening & $0 Direct-Fetch False-Positive
     </body></html>`;
     assert.equal((await extractArticleFromHtml(hiddenBannerHtml, url, false, false)).access_state, "public_full");
   });
+
+  it("preserves factual paywall_preview across Firecrawl/Browser/Exa fallback waterfall and classifies fallback markdown teasers (#59)", async () => {
+    const originalFetch = globalThis.fetch;
+    const targetUrl = "https://www.bloomberg.com/news/articles/2026-12-23/markets-paywall-test";
+    const localFirecrawlUrl = "http://firecrawl.internal:3002";
+    const browserRunUrl = "https://browser-run.internal/render";
+    const makeTrackingBucket = () => {
+      const puts = [];
+      return {
+        puts,
+        bucket: {
+          async get() {
+            return null;
+          },
+          async put(key, value) {
+            puts.push({ key, value });
+          },
+        },
+      };
+    };
+
+    try {
+      // (a) Stage 1 HTTP 403 -> Firecrawl Local returns paywall HTML + longer teaser markdown.
+      // MUST return paywall_preview from HTML without falling through to markdown or Stage 2b/3 or R2 caching.
+      let browserCalls = 0;
+      let exaCalls = 0;
+      const bucketA = makeTrackingBucket();
+      globalThis.fetch = async (input) => {
+        const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (reqUrl === targetUrl) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        if (reqUrl === `${localFirecrawlUrl}/v2/scrape`) {
+          return Response.json({
+            success: true,
+            data: {
+              html: `<!doctype html><html><head><title>Markets Paywall</title>
+                <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>
+              </head><body><article><h1>Markets Paywall</h1><p>Short opening teaser paragraph about global bond yields.</p></article>
+                <div class="paywall-banner"><p>Subscribe to Bloomberg to continue reading.</p></div>
+              </body></html>`,
+              markdown: [
+                "# Markets Paywall",
+                "",
+                "Short opening teaser paragraph about global bond yields and liquidity shifts across major financial hubs.",
+                "",
+                "Additional teaser summary text that is slightly longer than the HTML excerpt so markdown would win on char count if not stopped.",
+                "",
+                "Institutional investors are watching central bank announcements carefully across Frankfurt, London, and Tokyo.",
+              ].join("\n"),
+              metadata: {
+                title: "Markets Paywall",
+                sourceURL: targetUrl,
+              },
+            },
+          });
+        }
+        if (reqUrl === browserRunUrl) {
+          browserCalls += 1;
+          return new Response("<html><body>should not be called</body></html>", { status: 200 });
+        }
+        if (reqUrl === "https://api.exa.ai/contents") {
+          exaCalls += 1;
+          return Response.json({ results: [] });
+        }
+        throw new Error(`Unexpected fetch URL in (a): ${reqUrl}`);
+      };
+
+      const respA = await handleWebExtract(makeExtractRequest({ url: targetUrl }), {
+        FIRECRAWL_LOCAL_URL: localFirecrawlUrl,
+        CF_BROWSER_RUN_URL: browserRunUrl,
+        EXA_API_KEY: "test-exa-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+        CONTENT_BUCKET: bucketA.bucket,
+      });
+      assert.equal(respA.status, 200);
+      const dataA = await respA.json();
+      assert.equal(dataA.access_state, "paywall_preview");
+      assert.equal(dataA.extractor_provider, "firecrawl_local");
+      assert.equal(browserCalls, 0, "Stage 2b Browser Run must not run after Firecrawl Local paywall_preview");
+      assert.equal(exaCalls, 0, "Stage 3 Exa must not run after Firecrawl Local paywall_preview");
+      assert.equal(
+        bucketA.puts.filter((p) => p.key.startsWith("cache/extract/")).length,
+        0,
+        "paywall_preview must never be written to public extract R2 cache"
+      );
+
+      // (b) Stage 1 HTTP 403 -> Stage 2b CF Browser Run returns thin paywall_preview HTML ->
+      // Stage 3 Exa (with ALLOW_PAID_EXTRACTION_FALLBACK=true) MUST NOT be called or overwrite paywall_preview.
+      exaCalls = 0;
+      const bucketB = makeTrackingBucket();
+      globalThis.fetch = async (input) => {
+        const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (reqUrl === targetUrl) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        if (reqUrl === browserRunUrl) {
+          return new Response(
+            `<!doctype html><html><head><title>Locked Feature</title>
+              <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>
+            </head><body><article><h1>Locked Feature</h1><p>Brief subscriber preview lead paragraph.</p></article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (reqUrl === "https://api.exa.ai/contents") {
+          exaCalls += 1;
+          return Response.json({
+            results: [
+              {
+                url: targetUrl,
+                title: "Locked Feature",
+                text: "Paragraph one of cached Exa text.\n\nParagraph two of cached Exa text.\n\nParagraph three of cached Exa text that would overwrite paywall_preview if Stage 3 ran.",
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch URL in (b): ${reqUrl}`);
+      };
+
+      const respB = await handleWebExtract(makeExtractRequest({ url: targetUrl }), {
+        CF_BROWSER_RUN_URL: browserRunUrl,
+        EXA_API_KEY: "test-exa-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+        CONTENT_BUCKET: bucketB.bucket,
+      });
+      assert.equal(respB.status, 200);
+      const dataB = await respB.json();
+      assert.equal(dataB.access_state, "paywall_preview");
+      assert.equal(dataB.fallback_reason, "paywall_jsonld_declared");
+      assert.equal(dataB.extractor_provider, "cf_browser_run");
+      assert.equal(exaCalls, 0, "Stage 3 Exa must halt once Stage 2b returns paywall_preview");
+      assert.equal(bucketB.puts.filter((p) => p.key.startsWith("cache/extract/")).length, 0);
+
+      // (c) Stage 1 HTTP 403 -> Fallback markdown-only paywall teaser MUST classify as paywall_preview
+      const bucketC = makeTrackingBucket();
+      globalThis.fetch = async (input) => {
+        const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (reqUrl === targetUrl) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        if (reqUrl === `${localFirecrawlUrl}/v2/scrape`) {
+          return Response.json({
+            success: true,
+            data: {
+              markdown: [
+                "# Paid Story",
+                "",
+                "Macroeconomic shifts across global trade corridors are reshaping sovereign debt issuance and long-term industrial investment.",
+                "",
+                "Policymakers in Europe and Asia face difficult trade-offs between fiscal restraint and supply-chain resilience over the coming decade.",
+                "",
+                "Subscribe to The New York Times to continue reading.",
+              ].join("\n"),
+              metadata: {
+                title: "Paid Story",
+                sourceURL: targetUrl,
+              },
+            },
+          });
+        }
+        throw new Error(`Unexpected fetch URL in (c): ${reqUrl}`);
+      };
+
+      const respC = await handleWebExtract(makeExtractRequest({ url: targetUrl }), {
+        FIRECRAWL_LOCAL_URL: localFirecrawlUrl,
+        CONTENT_BUCKET: bucketC.bucket,
+      });
+      assert.equal(respC.status, 200);
+      const dataC = await respC.json();
+      assert.equal(dataC.access_state, "paywall_preview");
+      assert.equal(dataC.fallback_reason, "paywall_teaser_detected");
+      assert.equal(dataC.extractor_provider, "firecrawl_local");
+      assert.equal(bucketC.puts.filter((p) => p.key.startsWith("cache/extract/")).length, 0);
+
+      // (d) Inert <template> microdata/meta tags stay public_full on Edge extractArticleFromHtml
+      const templateMetaHtml = `<!doctype html><html><head><title>Inert Template Meta</title></head><body>
+        <article><h1>Inert Template Meta</h1>${makeParagraphs(14)}</article>
+        <template>
+          <meta itemprop="isAccessibleForFree" content="false">
+          <meta name="article:access" content="paid">
+        </template>
+      </body></html>`;
+      assert.equal((await extractArticleFromHtml(templateMetaHtml, targetUrl, false, false)).access_state, "public_full");
+      assert.equal((await extractArticleFromHtml(templateMetaHtml, targetUrl, true, false)).access_state, "public_full");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
