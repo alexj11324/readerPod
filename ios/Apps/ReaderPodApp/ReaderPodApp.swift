@@ -100,7 +100,10 @@ struct ReaderPodApp: App {
             }
         } else if acceptanceScreen == "reader", launchArguments.contains("--local-translation-article") {
             initialStore = Self.localAcceptanceStore()
-            ReaderContinuityAcceptanceSeed.prepareFreshLaunch(in: initialStore)
+            let seedState: LibraryState = launchArguments.contains("--unsaved-article") ? .inbox : .queue
+            ReaderContinuityAcceptanceSeed.prepareFreshLaunch(in: initialStore, state: seedState)
+        } else if acceptanceScreen == "reader_toolbar_translate" {
+            initialStore = Self.localAcceptanceStore()
         } else if acceptanceScreen == "reader_bilingual", launchArguments.contains("--local-bilingual-article") {
             initialStore = Self.localAcceptanceStore()
             if LiveServicesManager.productReadLease == nil, let article = Self.bilingualAcceptanceArticle() {
@@ -1439,6 +1442,12 @@ private struct AdaptiveRootView: View {
         case "reader_continuity_reopen":
             ReaderContinuityAcceptanceHostView(store: store)
                 .id(screen)
+        case "reader_toolbar_translate":
+            let mode = ProcessInfo.processInfo.arguments
+                .firstIndex(of: "--toolbar-mode")
+                .flatMap { ProcessInfo.processInfo.arguments.dropFirst($0 + 1).first } ?? "unsaved_pushed"
+            ReaderToolbarTranslateAcceptanceHostView(store: store, mode: mode)
+                .id("\(screen)-\(mode)")
         case "reader_audio":
             if let firstItem {
                 NavigationStack {

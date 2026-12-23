@@ -1060,15 +1060,21 @@ struct ReaderListenToolbarButton: View {
 
     var body: some View {
         Button(action: onTap) {
-            Image(systemName: isActivePlayback ? "speaker.wave.2.fill" : "speaker.wave.2")
-                .font(.subheadline.weight(isSessionActiveOnArticle ? .semibold : .medium))
-                .foregroundStyle(iconTint)
-                .symbolEffect(
-                    .variableColor.iterative.dimInactiveLayers,
-                    options: .repeating,
-                    isActive: isActivePlayback && !reduceMotion
-                )
+            Label {
+                Text(isPlaying ? "Pause audio" : "Listen to article")
+            } icon: {
+                Image(systemName: isActivePlayback ? "speaker.wave.2.fill" : "speaker.wave.2")
+                    .font(.subheadline.weight(isSessionActiveOnArticle ? .semibold : .medium))
+                    .symbolEffect(
+                        .variableColor.iterative.dimInactiveLayers,
+                        options: .repeating,
+                        isActive: isActivePlayback && !reduceMotion
+                    )
+            }
+            .labelStyle(.iconOnly)
+            .foregroundStyle(iconTint)
         }
+        .tint(isSessionActiveOnArticle ? iconTint : nil)
         .accessibilityLabel(isPlaying ? "Pause audio" : "Listen to article")
         .accessibilityValue(isActivePlayback ? "Playing" : (isSessionActiveOnArticle ? "Paused" : "Off"))
         .accessibilityIdentifier("reader.toolbar.listen")

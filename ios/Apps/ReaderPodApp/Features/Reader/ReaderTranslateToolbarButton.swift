@@ -270,10 +270,12 @@ public enum ReaderTranslationPolicy {
 /// Native iOS 26 toolbar button for 1-tap translation (`Original <-> Preferred Layout`) with
 /// long-press menu for Display Mode, per-source-language Auto-Translate, and Target Language.
 ///
-/// Smart-hides (`EmptyView`) when the article is already in the user's preferred reading language.
+/// Visibility gating belongs at the enclosing `ToolbarItem` level so the button body stays
+/// structurally unconditional (avoiding SwiftUI/Liquid Glass toolbar slot recycling bugs).
 public struct ReaderTranslateToolbarButton: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let articleLanguage: ArticleLanguageCode
+    public let targetLanguage: SupportedLanguage
     public let isTranslating: Bool
     public let isTranslated: Bool
     public let globalAutoTranslate: Bool
@@ -285,6 +287,7 @@ public struct ReaderTranslateToolbarButton: View {
 
     public init(
         articleLanguage: ArticleLanguageCode,
+        targetLanguage: SupportedLanguage = LanguagePreferences.shared.preferredReadingLanguage,
         isTranslating: Bool,
         isTranslated: Bool,
         globalAutoTranslate: Bool = false,
@@ -295,6 +298,7 @@ public struct ReaderTranslateToolbarButton: View {
         onSelectTargetLanguage: ((TranslationLanguage) -> Void)? = nil
     ) {
         self.articleLanguage = articleLanguage
+        self.targetLanguage = targetLanguage
         self.isTranslating = isTranslating
         self.isTranslated = isTranslated
         self.globalAutoTranslate = globalAutoTranslate
@@ -316,77 +320,87 @@ public struct ReaderTranslateToolbarButton: View {
         )
     }
 
+    private var accessibilityTitle: String {
+        if isTranslating {
+            return String(localized: "Stop translating")
+        }
+        return isTranslated
+            ? String(localized: "Turn off translation")
+            : String(localized: "Translate article")
+    }
+
     public var body: some View {
-        if preferences.shouldOfferTranslation(articleLanguage: articleLanguage) {
-            Menu {
-                Section("Display Mode") {
-                    modeButton(.original, title: "Original")
-                    modeButton(.bilingual, title: "Bilingual")
-                    modeButton(.fullTranslation, title: "Translated")
-                }
+        Menu {
+            Section("Display Mode") {
+                modeButton(.original, title: "Original")
+                modeButton(.bilingual, title: "Bilingual")
+                modeButton(.fullTranslation, title: "Translated")
+            }
 
-                let langName = LanguagePreferences.displayName(for: articleLanguage)
-                Button {
-                    let nextEnabled = !isAutoTranslateActiveForArticle
-                    ReaderTranslationPolicy.setAutoTranslate(nextEnabled, for: articleLanguage)
-                    if nextEnabled {
-                        let targetMode = displayMode == .original
-                            ? ReaderTranslationPolicy.preferredTranslationLayout
-                            : displayMode
-                        onSelectMode(targetMode)
-                    }
-                } label: {
-                    if isAutoTranslateActiveForArticle {
-                        Label("Stop Auto-Translating \(langName)", systemImage: "xmark.circle")
-                    } else {
-                        Label("Always Translate \(langName)", systemImage: "translate")
-                    }
-                }
-
-                Section("Translate To") {
-                    Button {
-                        let systemLang = LanguagePreferences.defaultPreferredLanguage()
-                        preferences.followsSystemLanguage = true
-                        preferences.preferredReadingLanguage = systemLang
-                        onSelectTargetLanguage?(systemLang)
-                    } label: {
-                        let title = String(localized: "System (\(LanguagePreferences.defaultPreferredLanguage().displayName))")
-                        if preferences.followsSystemLanguage {
-                            Label(title, systemImage: "checkmark")
-                        } else {
-                            Text(title)
-                        }
-                    }
-
-                    ForEach(SupportedLanguage.allCases) { lang in
-                        Button {
-                            preferences.followsSystemLanguage = false
-                            preferences.preferredReadingLanguage = lang
-                            onSelectTargetLanguage?(lang)
-                        } label: {
-                            if !preferences.followsSystemLanguage && preferences.preferredReadingLanguage == lang {
-                                Label(lang.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(lang.displayName)
-                            }
-                        }
-                    }
+            let langName = LanguagePreferences.displayName(for: articleLanguage)
+            Button {
+                let nextEnabled = !isAutoTranslateActiveForArticle
+                ReaderTranslationPolicy.setAutoTranslate(nextEnabled, for: articleLanguage)
+                if nextEnabled {
+                    let targetMode = displayMode == .original
+                        ? ReaderTranslationPolicy.preferredTranslationLayout
+                        : displayMode
+                    onSelectMode(targetMode)
                 }
             } label: {
-                let activeTint: Color = isOverDarkMasthead ? .white : Color(uiColor: .systemBlue)
+                if isAutoTranslateActiveForArticle {
+                    Label("Stop Auto-Translating \(langName)", systemImage: "xmark.circle")
+                } else {
+                    Label("Always Translate \(langName)", systemImage: "translate")
+                }
+            }
+
+            Section("Translate To") {
+                Button {
+                    let systemLang = LanguagePreferences.defaultPreferredLanguage()
+                    preferences.followsSystemLanguage = true
+                    preferences.preferredReadingLanguage = systemLang
+                    onSelectTargetLanguage?(systemLang)
+                } label: {
+                    let title = String(localized: "System (\(LanguagePreferences.defaultPreferredLanguage().displayName))")
+                    if preferences.followsSystemLanguage {
+                        Label(title, systemImage: "checkmark")
+                    } else {
+                        Text(title)
+                    }
+                }
+
+                ForEach(SupportedLanguage.allCases) { lang in
+                    Button {
+                        preferences.followsSystemLanguage = false
+                        preferences.preferredReadingLanguage = lang
+                        onSelectTargetLanguage?(lang)
+                    } label: {
+                        if !preferences.followsSystemLanguage && targetLanguage == lang {
+                            Label(lang.displayName, systemImage: "checkmark")
+                        } else {
+                            Text(lang.displayName)
+                        }
+                    }
+                }
+            }
+        } label: {
+            let activeTint: Color = isOverDarkMasthead ? .white : Color(uiColor: .systemBlue)
+            Label {
+                Text(accessibilityTitle)
+            } icon: {
                 Image(systemName: "translate")
                     .font(.subheadline.weight(isTranslating ? .semibold : .medium))
-                    .foregroundStyle((isTranslating || isTranslated) ? activeTint : .primary)
                     .symbolEffect(.pulse, options: .repeating, isActive: isTranslating && !reduceMotion)
-            } primaryAction: {
-                onToggleTranslate()
             }
-            .accessibilityLabel(
-                isTranslating
-                    ? "Stop translating"
-                    : (isTranslated ? "Turn off translation" : "Translate article")
-            )
+            .labelStyle(.iconOnly)
+            .foregroundStyle((isTranslating || isTranslated) ? activeTint : .primary)
+        } primaryAction: {
+            onToggleTranslate()
         }
+        .tint((isTranslating || isTranslated) ? (isOverDarkMasthead ? .white : Color(uiColor: .systemBlue)) : nil)
+        .accessibilityLabel(accessibilityTitle)
+        .accessibilityIdentifier("reader.toolbar.translate")
     }
 
     @ViewBuilder
