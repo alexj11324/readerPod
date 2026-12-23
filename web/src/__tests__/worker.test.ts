@@ -80,6 +80,19 @@ describe('Cloudflare Worker security headers & routing', () => {
     expect(body.code).toBe('gateway_unavailable');
   });
 
+  it('keeps alternate production URLs disabled without disabling the staging hostname or the production custom origin', () => {
+    type Config = { workers_dev?: boolean; preview_urls?: boolean; vars?: { PUBLIC_APP_ORIGIN?: string };
+      services?: Array<{ binding: string; service: string }> };
+    const production = JSON.parse(wranglerRaw) as Config;
+    const staging = JSON.parse(stagingWranglerRaw) as Config;
+    expect(production.workers_dev).toBe(false);
+    expect(production.preview_urls).toBe(false);
+    expect(production.vars?.PUBLIC_APP_ORIGIN).toBe('https://app.getreaderpod.app');
+    expect(production.services).toContainEqual({ binding: 'API_GATEWAY', service: 'readerpod-edge-gateway' });
+    expect(staging.workers_dev).toBe(true);
+    expect(staging.preview_urls).toBe(false);
+  });
+
   it('keeps /oauth/* and /v1/* in wrangler.jsonc run_worker_first and defense-in-depth public/_headers', () => {
     const wrangler = JSON.parse(wranglerRaw) as {
       assets?: { run_worker_first?: string[] };
