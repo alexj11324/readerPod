@@ -460,7 +460,7 @@ struct ArticleHeroBannerView: View {
                 placeholder: {
                     ZStack {
                         theme.secondarySurfaceColor(for: systemColorScheme)
-                        ProgressView()
+                        DelayedInlineImageProgress()
                     }
                 },
                 failure: {
