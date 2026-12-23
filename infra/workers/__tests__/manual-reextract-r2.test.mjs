@@ -622,7 +622,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
     }
   });
 
-  it("prevents percent-encoded or repeated-slash Personal API Token bypass and never forwards client preextracted_content", async () => {
+  it("prevents percent-encoded or repeated-slash reextract bypass (rejecting retired PATs and guarding Clerk JWTs) and never forwards client preextracted_content", async () => {
     const targetUrl = "https://example-journal.org/essays/pat-encoded-path";
     const freshHtml = `<!doctype html>
       <html>
@@ -670,6 +670,28 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
     ];
 
     try {
+      // 1. Retired PATs fail closed with 401 across all percent-encoded/repeated-slash variants
+      for (const path of pathsToTest) {
+        const patResp = await worker.fetch(
+          new Request(`https://api.getreaderpod.app${path}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${patSecret}`,
+              "X-ReaderPod-Manual-Reextract": "1",
+            },
+            body: JSON.stringify({ preextracted_content: { title: "SPOOFED" } }),
+          }),
+          { WORKER_SHARED_SECRET: "real-edge-secret-999", CONTENT_BUCKET: bucket },
+          { waitUntil() {} }
+        );
+        assert.equal(patResp.status, 401, `Retired PAT must fail closed on ${path}`);
+      }
+
+      // 2. Valid Clerk session JWT across percent-encoded/repeated-slash variants MUST still route through handleLibraryItemReextract and strip client preextracted_content
+      setClerkJwtVerifierForTests(async (tok) =>
+        tok === "valid-reextract-jwt" ? { ok: true, sub: "reextract-owner-user", sid: "sess_reextract" } : { ok: false, reason: "invalid" }
+      );
       for (const path of pathsToTest) {
         const containerCalls = [];
         setContainerFetchForTests(async (req) => {
@@ -697,7 +719,6 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
             containerCalls.push({
               step: "reextract",
               manualReextractHeader: req.headers.get("X-ReaderPod-Manual-Reextract"),
-              apiUserId: req.headers.get("X-ReaderPod-Api-User-Id"),
               workerSecret: req.headers.get("X-Worker-Secret"),
               body: JSON.parse(await req.text()),
             });
@@ -710,7 +731,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${patSecret}`,
+            Authorization: "Bearer valid-reextract-jwt",
             "X-ReaderPod-Manual-Reextract": "1",
             "CF-Connecting-IP": `198.51.100.${pathsToTest.indexOf(path) + 10}`,
           },
@@ -733,7 +754,6 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
         assert.equal(containerCalls[0].manualReextractHeader, null, path);
         assert.equal(containerCalls[1].step, "reextract", path);
         assert.equal(containerCalls[1].manualReextractHeader, "1", path);
-        assert.equal(containerCalls[1].apiUserId, "pat-owner-user", path);
         assert.equal(containerCalls[1].workerSecret, "real-edge-secret-999", path);
         assert.equal(containerCalls[1].body.preextracted_content.title, "Authoritative Origin Essay", path);
       }
@@ -743,7 +763,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
         `https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/%ZZeextract`,
         {
           method: "POST",
-          headers: { Authorization: `Bearer ${patSecret}` },
+          headers: { Authorization: "Bearer valid-reextract-jwt" },
         }
       );
       const malformedResp = await worker.fetch(
@@ -753,6 +773,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       );
       assert.equal(malformedResp.status, 400);
     } finally {
+      setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
     }

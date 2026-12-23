@@ -7,9 +7,7 @@ import {
 import { EdgeBudgetAdmissionError } from "./cost-budget-guard";
 import {
   extractBearerToken,
-  isPersonalApiTokenValue,
   verifyClerkJWT,
-  verifyPersonalApiToken,
   type IntegrationsEnv,
 } from "./integrations";
 import { readBoundedBytes } from "./bounded-body";
@@ -105,8 +103,6 @@ export interface FolioMemoryEnv extends IntegrationsEnv, ReaderPodAIEnv {
 
 export interface FolioMemoryRouteOptions {
   authenticatedUserId?: string;
-  authType?: "personal_api_token" | "bearer";
-  tokenScopes?: string[];
   fetchBackend?: (request: Request) => Promise<Response>;
 }
 
@@ -928,10 +924,7 @@ async function resolveStrictMemoryAuth(
   request: Request,
   env: FolioMemoryEnv,
   options: FolioMemoryRouteOptions
-): Promise<
-  | { ok: true; userId: string; authType: "personal_api_token" | "bearer"; tokenScopes?: string[] }
-  | { ok: false; response: Response }
-> {
+): Promise<{ ok: true; userId: string } | { ok: false; response: Response }> {
   if (options.authenticatedUserId) {
     const validUserId = validateFolioMemoryUserId(options.authenticatedUserId);
     if (!validUserId) {
@@ -947,8 +940,6 @@ async function resolveStrictMemoryAuth(
     return {
       ok: true,
       userId: validUserId,
-      authType: options.authType ?? "bearer",
-      tokenScopes: options.tokenScopes,
     };
   }
 
@@ -961,27 +952,6 @@ async function resolveStrictMemoryAuth(
         401,
         { "WWW-Authenticate": "Bearer" }
       ),
-    };
-  }
-
-  if (isPersonalApiTokenValue(token)) {
-    const verified = await verifyPersonalApiToken(request, env);
-    const validUserId = verified.ok ? validateFolioMemoryUserId(verified.userId) : null;
-    if (!validUserId) {
-      return {
-        ok: false,
-        response: privateJsonResponse(
-          { code: "UNAUTHORIZED", message: "Invalid or revoked personal API token." },
-          401,
-          { "WWW-Authenticate": 'Bearer error="invalid_token"' }
-        ),
-      };
-    }
-    return {
-      ok: true,
-      userId: validUserId,
-      authType: "personal_api_token",
-      tokenScopes: verified.scopes,
     };
   }
 
@@ -1004,7 +974,6 @@ async function resolveStrictMemoryAuth(
   return {
     ok: true,
     userId: validUserId,
-    authType: "bearer",
   };
 }
 
@@ -1270,23 +1239,11 @@ export async function handleFolioMemoryRoute(
 
   if (normalizedPath === "/v1/folio/memory") {
     if (request.method === "GET") {
-      if (auth.authType === "personal_api_token" && auth.tokenScopes && !auth.tokenScopes.includes("read")) {
-        return privateJsonResponse(
-          { code: "FORBIDDEN", message: "Personal API token requires 'read' scope." },
-          403
-        );
-      }
       const doc = await readUserFolioMemory(env.CONTENT_BUCKET, auth.userId);
       return privateJsonResponse(doc, 200);
     }
 
     if (request.method === "PUT") {
-      if (auth.authType === "personal_api_token" && auth.tokenScopes && !auth.tokenScopes.includes("write")) {
-        return privateJsonResponse(
-          { code: "FORBIDDEN", message: "Personal API token requires 'write' scope." },
-          403
-        );
-      }
       const parsed = await readJsonObjectBody(request, false);
       if (!parsed.ok) return parsed.response;
 

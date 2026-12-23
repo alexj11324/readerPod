@@ -115,20 +115,26 @@ import {
   handleHNTranslateComments,
 } from "./hacker-news";
 import {
-  extractPersonalApiToken,
+  extractBearerToken,
   handleForwardingInbox,
   handleInboundForwardedEmail,
   handleIntegrationsRoute,
+  retiredApiTokensResponse,
   retiredIntegration,
   hasValidInternalWorkerSecret,
-  isPersonalApiTokenValue,
+  isStructurallyRs256Jwt,
   resetClerkJwksCacheForTests,
   setClerkJwtVerifierForTests,
   verifyClerkJWT,
-  verifyPersonalApiToken,
   type InboundEmailMessage,
   type IntegrationsEnv,
 } from "./integrations";
+import {
+  handleOAuthProtectedResourceMetadata,
+  isMcpProtectedResourceMetadataPath,
+  mcpUnauthorizedResponse,
+  verifyMcpOAuthJwt,
+} from "./mcp-oauth";
 import { capturePostHogEvent } from "./authors";
 import {
   beginFeedObservation, type DiscoverResponseObservation, type FeedReviewSink,
@@ -334,6 +340,7 @@ export interface Env
   RSSHUB_BASE_URL?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
+  MCP_RESOURCE_URL?: string;
   CLERK_SECRET_KEY?: string;
   CLOUDFLARE_R2_BUCKET?: string;
   CLOUDFLARE_R2_ENDPOINT?: string;
@@ -795,17 +802,88 @@ async function checkExistingProductOwner(
   }
 }
 
+async function checkExistingMcpOwner(
+  request: Request,
+  env: Env,
+  oauthUserId: string,
+  options?: { ctx?: Pick<ExecutionContext, "waitUntil"> }
+): Promise<"active" | "denied" | "unavailable"> {
+  const ordinary = env.RELEASE_PAIR_MODE === undefined && env.RELEASE_EXPECTED_DJANGO_ARTIFACT === undefined;
+  if (!ordinary && (env.RELEASE_PAIR_MODE !== "artifact-v1" ||
+      !matchesPairedDjango(env, env.RELEASE_EXPECTED_DJANGO_ARTIFACT))) return "unavailable";
+  const workerSecret = getConfiguredWorkerSecret(env);
+  if (!workerSecret || !oauthUserId) return "unavailable";
+
+  const releasePairMode = env.RELEASE_PAIR_MODE ?? "";
+  const expectedArtifact = env.RELEASE_EXPECTED_DJANGO_ARTIFACT ?? "";
+
+  if (readPositiveProductAdmissionCache(oauthUserId, releasePairMode, expectedArtifact)) {
+    return "active";
+  }
+
+  const runCheck = async (signal: AbortSignal): Promise<"active" | "denied" | "unavailable"> => {
+    // Verify active existing owner via private Django binding using internal Edge identity ONLY
+    // (never forward the caller's MCP OAuth Authorization header to Django).
+    const headers = new Headers({
+      "X-Worker-Secret": workerSecret,
+      "X-ReaderPod-Api-User-Id": oauthUserId,
+    });
+    let reply: Response | null = null;
+    try {
+      const check = new Request(new URL(OWNER_SESSION_PATH, request.url), {
+        headers,
+        redirect: "manual",
+        signal,
+      });
+      reply = await fetchPairedDiscoverBackend(env, check);
+      if (reply?.status === 401 || reply?.status === 403) {
+        invalidateProductAdmissionCache(oauthUserId);
+        return "denied";
+      }
+      if (hasExistingOwnerReceipt(reply)) {
+        writePositiveProductAdmissionCache(oauthUserId, releasePairMode, expectedArtifact);
+        return "active";
+      }
+    } catch {
+      // Unavailable authority is not an anonymous product fallback.
+    } finally {
+      await reply?.body?.cancel().catch(() => {});
+    }
+    return "unavailable";
+  };
+
+  if (request.signal?.aborted) {
+    return runCheck(composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS, request.signal));
+  }
+
+  const inflightKey = `mcp\u0000${oauthUserId}\u0000${releasePairMode}\u0000${expectedArtifact}`;
+  try {
+    return await productAdmissionFlight.run(
+      inflightKey,
+      () => runCheck(composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS)),
+      {
+        ctx: options?.ctx,
+        maxFlightMs: OWNER_SESSION_COLD_START_TIMEOUT_MS + 1_000,
+        callerSignal: request.signal,
+        onFollowerTimeout: () =>
+          runCheck(composeBoundedSignal(OWNER_SESSION_COLD_START_TIMEOUT_MS, request.signal)),
+      }
+    );
+  } catch {
+    return "unavailable";
+  }
+}
+
 export async function verifyOptionalEdgeAuth(
   request: Request,
   env: Env,
-  preverifiedApiUserId?: string,
   requireSignedIdentity = false,
 ): Promise<
   | {
       ok: true;
       trustedWorker: boolean;
       userId?: string;
-      authType?: "worker_secret" | "personal_api_token" | "bearer" | "anonymous";
+      authType?: "worker_secret" | "bearer" | "anonymous";
     }
   | { ok: false; response: Response }
 > {
@@ -822,45 +900,19 @@ export async function verifyOptionalEdgeAuth(
         ok: false,
         response: Response.json(
           { code: "UNAUTHORIZED", message: "Malformed Authorization Bearer token" },
-          { status: 401, headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' } }
+          {
+            status: 401,
+            headers: {
+              "WWW-Authenticate": 'Bearer error="invalid_token"',
+              "Cache-Control": "private, no-store",
+              Vary: "Authorization",
+            },
+          }
         ),
       };
     }
 
     const token = match[1].trim();
-    if (isPersonalApiTokenValue(token)) {
-      if (preverifiedApiUserId) {
-        return {
-          ok: true,
-          trustedWorker: false,
-          userId: preverifiedApiUserId,
-          authType: "personal_api_token",
-        };
-      }
-      const verified = await verifyPersonalApiToken(request, env);
-      if (!verified.ok || !verified.userId) {
-        return {
-          ok: false,
-          response: Response.json(
-            { code: "UNAUTHORIZED", message: "Invalid or revoked personal API token" },
-            {
-              status: 401,
-              headers: {
-                "WWW-Authenticate": 'Bearer error="invalid_token"',
-                "Cache-Control": "no-store",
-              },
-            }
-          ),
-        };
-      }
-      return {
-        ok: true,
-        trustedWorker: false,
-        userId: verified.userId,
-        authType: "personal_api_token",
-      };
-    }
-
     if (requireStrictAuth) {
       const verifiedJwt = await verifyClerkJWT(token, env, {
         requireActiveSession: requireSignedIdentity,
@@ -879,7 +931,8 @@ export async function verifyOptionalEdgeAuth(
               status: 401,
               headers: {
                 "WWW-Authenticate": 'Bearer error="invalid_token"',
-                "Cache-Control": "no-store",
+                "Cache-Control": "private, no-store",
+                Vary: "Authorization",
               },
             }
           ),
@@ -893,6 +946,24 @@ export async function verifyOptionalEdgeAuth(
       };
     }
 
+    // Even in non-strict preview mode, reject any non-RS256-JWT static bearer token with zero R2 I/O.
+    if (!isStructurallyRs256Jwt(token)) {
+      return {
+        ok: false,
+        response: Response.json(
+          { code: "UNAUTHORIZED", message: "Static personal API tokens have been retired." },
+          {
+            status: 401,
+            headers: {
+              "WWW-Authenticate": 'Bearer error="invalid_token"',
+              "Cache-Control": "private, no-store",
+              Vary: "Authorization",
+            },
+          }
+        ),
+      };
+    }
+
     return { ok: true, trustedWorker: false, authType: "bearer" };
   }
 
@@ -901,7 +972,14 @@ export async function verifyOptionalEdgeAuth(
       ok: false,
       response: Response.json(
         { code: "UNAUTHORIZED", message: "Bearer token or X-Worker-Secret is required" },
-        { status: 401, headers: { "WWW-Authenticate": "Bearer" } }
+        {
+          status: 401,
+          headers: {
+            "WWW-Authenticate": "Bearer",
+            "Cache-Control": "private, no-store",
+            Vary: "Authorization",
+          },
+        }
       ),
     };
   }
@@ -1011,7 +1089,6 @@ async function resolveDiscoverSignalUserId(
   const match = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
   if (!match) return undefined;
   const token = match[1].trim();
-  if (isPersonalApiTokenValue(token)) return undefined;
   const verified = await verifyClerkJWT(token, env, { requireActiveSession: true });
   return verified.ok && verified.sub ? verified.sub : undefined;
 }
@@ -7568,6 +7645,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
     }
 
+    // RFC 9728 Protected Resource Metadata for OAuth 2.1 MCP discovery (public, unauthenticated)
+    if (isMcpProtectedResourceMetadataPath(endpointPath)) {
+      return handleOAuthProtectedResourceMetadata(request, env);
+    }
+
     if (request.method === "OPTIONS" && endpointPath.startsWith("/v1/")) {
       return handleCorsPreflight(request, env);
     }
@@ -7576,24 +7658,89 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return initializeNativeProductAccount(request,env,url);
     }
 
-    let verifiedApiUserId: string | undefined;
-    let verifiedApiTokenScopes: string[] | undefined;
-    if (endpointPath.startsWith("/v1/") && extractPersonalApiToken(request)) {
-      const verified = await verifyPersonalApiToken(request, env);
-      if (!verified.ok || !verified.userId) {
+    // Dedicated OAuth 2.1 + existing-owner admission gate for /v1/mcp (Spec 009 / ADR-0925).
+    // Bypasses generic bare WWW-Authenticate: Bearer so every 401 advertises RFC 9728 resource_metadata.
+    if (endpointPath === "/v1/mcp") {
+      const limited = checkEdgeRateLimit(request, env, "mcp");
+      if (limited) return limited;
+
+      const token = extractBearerToken(request);
+      if (!token) {
+        return mcpUnauthorizedResponse(env, {
+          code: "UNAUTHORIZED",
+          message: "OAuth 2.1 Bearer access token is required for MCP access.",
+        });
+      }
+
+      const oauthResult = await verifyMcpOAuthJwt(token, env);
+      if (!oauthResult.ok) {
+        const code = oauthResult.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
+        const message =
+          oauthResult.reason === "token_expired"
+            ? "OAuth 2.1 access token has expired."
+            : "Invalid or unverified MCP OAuth 2.1 access token.";
+        return mcpUnauthorizedResponse(env, {
+          code,
+          message,
+          error: "invalid_token",
+          errorDescription: message,
+        });
+      }
+
+      const oauthUserId = oauthResult.sub;
+      const admission = await checkExistingMcpOwner(request, env, oauthUserId, { ctx });
+      if (admission === "denied") {
+        return mcpUnauthorizedResponse(env, {
+          code: "UNAUTHORIZED",
+          message: "Active ReaderPod account required for MCP access.",
+          error: "invalid_token",
+          errorDescription: "Active ReaderPod account required for MCP access.",
+        });
+      }
+      if (admission !== "active") {
         return Response.json(
-          { code: "UNAUTHORIZED", message: "Invalid or revoked personal API token" },
-          {
-            status: 401,
-            headers: {
-              "WWW-Authenticate": 'Bearer error="invalid_token"',
-              "Cache-Control": "no-store",
-            },
-          }
+          { code: "account_access_unavailable", message: "MCP owner verification is temporarily unavailable." },
+          { status: 503, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" } }
         );
       }
-      verifiedApiUserId = verified.userId;
-      verifiedApiTokenScopes = verified.scopes;
+
+      const workerSecret = getConfiguredWorkerSecret(env);
+      const hasBackend = Boolean(env.DJANGO_BACKEND || containerFetchOverride);
+      const fetchBackend = hasBackend
+        ? (backendReq: Request) => {
+            const headers = new Headers(backendReq.headers);
+            headers.delete("Authorization");
+            return fetchDjangoContainer(
+              env,
+              buildContainerForwardRequest(new Request(backendReq, { headers }), {
+                verifiedApiUserId: oauthUserId,
+                workerSecret,
+              })
+            );
+          }
+        : undefined;
+      const importUrl = hasBackend
+        ? (importReq: Request) => {
+            const headers = new Headers(importReq.headers);
+            headers.delete("Authorization");
+            return handleLibraryImportWithEdgeSSOT(
+              new Request(importReq, { headers }),
+              env,
+              ctx,
+              oauthUserId
+            );
+          }
+        : undefined;
+      const trustedMcpWorkerTier = hasValidWorkerSecret(request, env)
+        ? request.headers.get("X-ReaderPod-Verified-Tier")
+        : null;
+
+      return handleMcpRequest(request, env, {
+        authenticatedUserId: oauthUserId,
+        fetchBackend,
+        importUrl,
+        trustedWorkerTierHeader: trustedMcpWorkerTier,
+      });
     }
 
     if (
@@ -7610,8 +7757,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (limited) return limited;
       const correlationId = activeRequestIdStore.getStore() || resolveSafeRequestId(request);
       return handleForwardingInbox(request, env, {
-        verifiedApiUserId,
-        verifiedApiTokenScopes,
         fetchBackend:
           env.DJANGO_BACKEND || containerFetchOverride
             ? (backendReq) => {
@@ -7631,13 +7776,19 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const retiredIntegrationPath = RETIRED_EXPORT.test(endpointPath) ||
       endpointPath === "/v1/integrations/kindle/send" || endpointPath === "/v1/integrations/sync/notion" ||
       endpointPath === "/v1/integrations/sync/notion/import";
-    const isStaticRetirement = retiredIntegrationPath ||
+    const isRetiredApiTokensPath =
+      endpointPath === "/v1/integrations/tokens" || endpointPath.startsWith("/v1/integrations/tokens/");
+    const isRetiredCliLibraryPath = request.method === "GET" && endpointPath === "/v1/library";
+    const isStaticRetirement =
+      retiredIntegrationPath ||
+      isRetiredApiTokensPath ||
+      isRetiredCliLibraryPath ||
       (request.method === "POST" && endpointPath === "/v1/articles/classify");
     const productOperator = hasValidWorkerSecret(request, env) &&
       isProductOperatorRequest(request.method, endpointPath, url);
     const isErasureOrRevocation = isAccountErasureOrRevocationRoute(request.method, endpointPath);
     if (isSignedProductRoute(request.method, endpointPath) && !productOperator) {
-      const access = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
+      const access = await verifyOptionalEdgeAuth(request, env, true);
       if (!access.ok) return access.response;
       if (!access.userId) {
         return Response.json({code: "sign_in_required"}, {status: 401, headers: {"WWW-Authenticate": "Bearer"}});
@@ -7658,7 +7809,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         const admission = await checkExistingProductOwner(
           request,
           env,
-          verifiedApiUserId,
+          undefined,
           access.userId,
           { bypassCache: isErasureOrRevocation, ctx }
         );
@@ -7676,26 +7827,47 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           ok: true as const,
           trustedWorker: false,
           userId: productSubject,
-          authType: (verifiedApiUserId ? "personal_api_token" : "bearer") as
-            | "personal_api_token"
-            | "bearer",
+          authType: "bearer" as const,
         });
       }
-      return verifyOptionalEdgeAuth(request, routeEnv, verifiedApiUserId, requireSigned);
+      return verifyOptionalEdgeAuth(request, routeEnv, requireSigned);
     };
 
     const configuredWorkerSecret = getConfiguredWorkerSecret(env);
     const delegatedDjangoSubject =
-      verifiedApiUserId ??
-      (configuredWorkerSecret &&
+      configuredWorkerSecret &&
       productSubject &&
       shouldForwardVerifiedSubjectToDjango(endpointPath)
         ? productSubject
-        : undefined);
+        : undefined;
 
     if (retiredIntegrationPath) return retiredIntegration();
+    if (isRetiredApiTokensPath) {
+      if (request.method === "GET" && endpointPath === "/v1/integrations/tokens") {
+        return retiredApiTokensResponse(404);
+      }
+      return retiredApiTokensResponse(410);
+    }
+    if (isRetiredCliLibraryPath) {
+      return Response.json(
+        {
+          ok: false,
+          code: "CLI_API_RETIRED",
+          error_code: "CLI_API_RETIRED",
+          message:
+            "The CLI /v1/library endpoint has been retired. Use /v1/library/items or connect AI agents via OAuth 2.1 at /v1/mcp.",
+        },
+        {
+          status: 410,
+          headers: {
+            "Cache-Control": "private, no-store",
+            Vary: "Authorization",
+          },
+        }
+      );
+    }
     if (endpointPath === EXPORT_DIRECTORY) {
-      const exportResp = await activeExportDirectory(request, env, verifiedApiUserId);
+      const exportResp = await activeExportDirectory(request, env);
       if ((exportResp.status === 401 || exportResp.status === 403) && productSubject) {
         invalidateProductAdmissionCache(productSubject);
       }
@@ -7726,54 +7898,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     if (request.method === "POST" && url.pathname === "/v1/email/send-template") {
       return handleSendTemplateEmail(request, env);
-    }
-    if (request.method === "GET" && (url.pathname === "/v1/library" || url.pathname === "/v1/library/")) {
-      const hasWorkerSecret = hasValidWorkerSecret(request, env);
-      const hasAuthHeader = Boolean((request.headers.get("Authorization") || "").trim());
-      if (!hasWorkerSecret && !hasAuthHeader) {
-        return Response.json(
-          { code: "UNAUTHORIZED", message: "Authorization Bearer token is required" },
-          { status: 401, headers: { "WWW-Authenticate": "Bearer", "Cache-Control": "no-store" } }
-        );
-      }
-      const auth = await resolveRouteAuth();
-      if (!auth.ok) return auth.response;
-
-      if (!env.DJANGO_BACKEND && !containerFetchOverride) {
-        return Response.json(
-          {
-            code: "BACKEND_UNAVAILABLE",
-            message: "Django backend container binding is not configured.",
-          },
-          { status: 503, headers: { "Cache-Control": "no-store" } }
-        );
-      }
-
-      const forwarded = buildContainerForwardRequest(request, {
-        pathname: "/v1/library/items",
-        verifiedApiUserId:
-          auth.authType === "personal_api_token"
-            ? auth.userId
-            : configuredWorkerSecret && auth.userId
-              ? auth.userId
-              : undefined,
-        workerSecret: configuredWorkerSecret,
-      });
-      try {
-        const libraryResp = await fetchDjangoContainer(env, forwarded);
-        if ((libraryResp.status === 401 || libraryResp.status === 403) && productSubject) {
-          invalidateProductAdmissionCache(productSubject);
-        }
-        return libraryResp;
-      } catch (err) {
-        return Response.json(
-          {
-            code: "BACKEND_UNAVAILABLE",
-            message: err instanceof Error ? err.message : "Django backend request failed.",
-          },
-          { status: 503, headers: { "Cache-Control": "no-store" } }
-        );
-      }
     }
     if (request.method === "GET" && url.pathname === "/v1/quota/me") {
       const ledgerKey = productSubject
@@ -7951,7 +8075,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
 
       const authHeader = request.headers.get("Authorization");
       const workerSecret = getConfiguredWorkerSecret(env);
-      const forwardedUserId = verifiedApiUserId ?? (workerSecret ? productSubject : undefined);
+      const forwardedUserId = workerSecret ? productSubject : undefined;
       const fetchBackend =
         env.DJANGO_BACKEND || containerFetchOverride
           ? (backendReq: Request) => {
@@ -7971,8 +8095,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
 
       const memoryResp = await handleFolioMemoryRoute(request, env, {
         authenticatedUserId: productSubject,
-        authType: verifiedApiUserId ? "personal_api_token" : "bearer",
-        tokenScopes: verifiedApiTokenScopes,
         fetchBackend,
       });
       if (quotaGate) {
@@ -7985,54 +8107,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         );
       }
       if (memoryResp) return memoryResp;
-    }
-    if (endpointPath === "/v1/mcp") {
-      const limited = checkEdgeRateLimit(request, env, "mcp");
-      if (limited) return limited;
-      const authHeader = request.headers.get("Authorization");
-      const workerSecret = getConfiguredWorkerSecret(env);
-      // Strictly never forward X-ReaderPod-Api-User-Id for Clerk Bearer sessions on /v1/mcp;
-      // Personal API Tokens retain verifiedApiUserId because Django validates PATs via Edge delegation.
-      const forwardedUserId = verifiedApiUserId;
-      const hasBackend = Boolean(env.DJANGO_BACKEND || containerFetchOverride);
-      const fetchBackend = hasBackend
-        ? (backendReq: Request) => {
-            const headers = new Headers(backendReq.headers);
-            if (authHeader && !headers.has("Authorization")) {
-              headers.set("Authorization", authHeader);
-            }
-            return fetchDjangoContainer(
-              env,
-              buildContainerForwardRequest(new Request(backendReq, { headers }), {
-                verifiedApiUserId: forwardedUserId,
-                workerSecret,
-              })
-            );
-          }
-        : undefined;
-      const importUrl = hasBackend
-        ? (importReq: Request) => {
-            const headers = new Headers(importReq.headers);
-            if (authHeader && !headers.has("Authorization")) {
-              headers.set("Authorization", authHeader);
-            }
-            return handleLibraryImportWithEdgeSSOT(
-              new Request(importReq, { headers }),
-              env,
-              ctx,
-              forwardedUserId
-            );
-          }
-        : undefined;
-
-      return handleMcpRequest(request, env, {
-        authenticatedUserId: productSubject,
-        authType: verifiedApiUserId ? "personal_api_token" : "bearer",
-        tokenScopes: verifiedApiTokenScopes,
-        fetchBackend,
-        importUrl,
-        trustedWorkerTierHeader: trustedRouteWorkerTier,
-      });
     }
     if (
       request.method === "POST" &&
@@ -8271,7 +8345,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             env,
             buildContainerForwardRequest(forwarded, {
               pathname: "/v1/reader-audio/audio/synthesize",
-              verifiedApiUserId,
               workerSecret: getConfiguredWorkerSecret(env),
             })
           ),
@@ -8529,7 +8602,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         fetchPairedDiscoverBackend(
           env,
           buildContainerForwardRequest(effectiveRequest, {
-            verifiedApiUserId,
             workerSecret: getConfiguredWorkerSecret(env),
             // One established private completion route for every Edge-owned
             // section. Its bodyless receipt is scoped to this one shortlist.
@@ -8549,7 +8621,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         const viewportOffered = request.headers.get("X-ReaderPod-Discover-Viewport-Accepts") === "imp5";
         const wantsViewport = hasViewportAck || viewportOffered;
         const pairedViewport = wantsViewport && canUseBackend && !!verifiedDiscoverUserId &&
-          !verifiedApiUserId && env.DISCOVER_VIEWPORT_OWNER_MODE === VIEWPORT_OWNER_PROTOCOL &&
+          env.DISCOVER_VIEWPORT_OWNER_MODE === VIEWPORT_OWNER_PROTOCOL &&
           !!getConfiguredWorkerSecret(env);
         const fixtureViewport = !pairedViewport && hasViewportAck && canUseBackend &&
           !!discoverViewportFixtureHistory && await permitsDiscoverViewport(
@@ -8674,7 +8746,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return handleDiscoverSectionPage(effectiveRequest, slug, env, ctx, completion);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/reading-events") {
-      return handleReadingEvent(request, env, verifiedApiUserId ?? productSubject);
+      return handleReadingEvent(request, env, productSubject);
     }
     if (request.method === "POST" && url.pathname === "/v1/discover/signals") {
       const signalUserId = productSubject;
@@ -8734,7 +8806,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           ? fetchPairedDiscoverBackend(
               env,
               buildContainerForwardRequest(request, {
-                verifiedApiUserId,
                 workerSecret: getConfiguredWorkerSecret(env),
               })
             ).catch(() => null)
@@ -8749,7 +8820,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       url.pathname.startsWith("/v1/discover/catalog/operating-policy/")
     ) {
       const hasUserContext =
-        Boolean(verifiedApiUserId) ||
         Boolean((request.headers.get("Authorization") || "").trim()) ||
         Boolean((request.headers.get("X-ReaderPod-Api-User-Id") || "").trim());
       if (!hasValidWorkerSecret(request, env) || hasUserContext) {
@@ -8757,7 +8827,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           return fetchDjangoContainer(
             env,
             buildContainerForwardRequest(request, {
-              verifiedApiUserId,
               workerSecret: getConfiguredWorkerSecret(env),
             })
           );
@@ -8800,7 +8869,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       request.method === "POST" &&
       (url.pathname === "/v1/library/imports" || url.pathname === "/v1/library/imports/")
     ) {
-      return handleLibraryImportWithEdgeSSOT(request, env, ctx, verifiedApiUserId);
+      return handleLibraryImportWithEdgeSSOT(request, env, ctx);
     }
     const normalizedEndpointPath = endpointPath.replace(/\/{2,}/g, "/");
     const reextractMatch =
@@ -8810,7 +8879,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     if (reextractMatch) {
       const limited = checkEdgeRateLimit(request, env, "extract");
       if (limited) return limited;
-      return handleLibraryItemReextract(request, reextractMatch[1], env, ctx, verifiedApiUserId);
+      return handleLibraryItemReextract(request, reextractMatch[1], env, ctx);
     }
     if (isExtensionApiPath(endpointPath)) {
       const limited = checkEdgeRateLimit(request, env, "extensions");
@@ -8853,7 +8922,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       return forwardDjangoWithTimeoutResponse(
         env,
         buildContainerForwardRequest(request, {
-          verifiedApiUserId,
           workerSecret: getConfiguredWorkerSecret(env),
           ...(extensionBodyText !== undefined ? { bodyOverride: extensionBodyText } : {}),
         })
@@ -8884,7 +8952,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           env,
           buildContainerForwardRequest(forwarded, {
             pathname: "/v1/reader-audio/audio/transcribe",
-            verifiedApiUserId: auth.userId ?? verifiedApiUserId,
+            verifiedApiUserId: auth.userId,
             workerSecret: getConfiguredWorkerSecret(env),
           })
         )

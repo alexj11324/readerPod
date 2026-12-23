@@ -1743,7 +1743,44 @@ def test_public_erasure_endpoints_never_auto_provision_missing_profile(sync_user
     assert unprov_get.status_code == 401
     assert not UserProfile.objects.filter(clerk_user_id=unprovisioned_sub).exists()
 
-    # 5. Existing owner with valid Clerk RS256 Bearer JWT (no CLERK_SECRET_KEY) -> truthful 503
+    # 5. Active existing owner MUST still be rejected (401) when X-Worker-Secret or X-ReaderPod-Api-User-Id is present (Spec 009 FR-004)
+    active_worker_only = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=body,
+        content_type="application/json",
+        headers={
+            "X-Worker-Secret": settings.WORKER_SHARED_SECRET,
+            "X-ReaderPod-Api-User-Id": owner.clerk_user_id,
+        },
+    )
+    assert active_worker_only.status_code == 401
+
+    active_worker_plus_jwt = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=body,
+        content_type="application/json",
+        headers={
+            "X-Worker-Secret": settings.WORKER_SHARED_SECRET,
+            "X-ReaderPod-Api-User-Id": owner.clerk_user_id,
+            "Authorization": f"Bearer {sign(owner.clerk_user_id)}",
+        },
+    )
+    assert active_worker_plus_jwt.status_code == 401
+
+    active_pat_attempt = app.post(
+        "/v1/sync/account/erasure-requests",
+        data=body,
+        content_type="application/json",
+        headers={
+            "X-Worker-Secret": settings.WORKER_SHARED_SECRET,
+            "X-ReaderPod-Api-User-Id": owner.clerk_user_id,
+            "Authorization": "Bearer rp_live_0123456789abcdef0123456789abcdef",
+        },
+    )
+    assert active_pat_attempt.status_code == 401
+    assert UserProfile.objects.filter(id=owner.id).exists()
+
+    # 6. Existing owner with direct valid Clerk RS256 Bearer JWT (no worker headers, no CLERK_SECRET_KEY) -> truthful 503
     existing_resp = app.post(
         "/v1/sync/account/erasure-requests",
         data=body,
