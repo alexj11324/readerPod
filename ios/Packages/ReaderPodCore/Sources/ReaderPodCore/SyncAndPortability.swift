@@ -61,6 +61,75 @@ public struct DeltaSyncChange: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+public struct SyncPullChangeDTO: Codable, Equatable, Sendable, Identifiable {
+    public var id: Int64 { seq }
+    public let seq: Int64
+    public let entityType: SyncEntityType
+    public let entityID: String
+    public let operation: SyncOperation
+    public let entityVersion: Int
+    public let originDeviceID: String
+    public let createdAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case seq
+        case entityType = "entity_type"
+        case entityID = "entity_id"
+        case operation
+        case entityVersion = "entity_version"
+        case originDeviceID = "origin_device_id"
+        case createdAt = "created_at"
+    }
+
+    public init(
+        seq: Int64,
+        entityType: SyncEntityType,
+        entityID: String,
+        operation: SyncOperation,
+        entityVersion: Int,
+        originDeviceID: String,
+        createdAt: Date = Date()
+    ) {
+        self.seq = seq
+        self.entityType = entityType
+        self.entityID = entityID
+        self.operation = operation
+        self.entityVersion = entityVersion
+        self.originDeviceID = originDeviceID
+        self.createdAt = createdAt
+    }
+}
+
+public struct SyncPullResponseDTO: Codable, Equatable, Sendable {
+    public let resyncRequired: Bool
+    public let minValidCursor: Int64
+    public let nextCursor: Int64
+    public let hasMore: Bool
+    public let changes: [SyncPullChangeDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case resyncRequired = "resync_required"
+        case minValidCursor = "min_valid_cursor"
+        case nextCursor = "next_cursor"
+        case hasMore = "has_more"
+        case changes
+    }
+
+    public init(
+        resyncRequired: Bool,
+        minValidCursor: Int64,
+        nextCursor: Int64,
+        hasMore: Bool,
+        changes: [SyncPullChangeDTO]
+    ) {
+        self.resyncRequired = resyncRequired
+        self.minValidCursor = minValidCursor
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+        self.changes = changes
+    }
+}
+
 public struct LocalSyncCursorRecord: Codable, FetchableRecord, PersistableRecord, Equatable, Sendable, Identifiable {
     public static let databaseTableName = "local_sync_cursor"
 

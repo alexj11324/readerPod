@@ -256,6 +256,8 @@ public final class ReaderPodAppStore {
         }
     }
     public var isRefreshingFeeds: Bool = false
+    /// Timestamp of the latest successful pure cloud-sync Feeds pull (`syncFeedsFromCloud()`).
+    public var lastFeedsCloudSyncedAt: Date? = nil
     public var undoSnapshot: LibraryUndoSnapshot?
     private var undoPreviousAnnotations: [ReaderAnnotation]?
     private var undoAutoDismissTask: Task<Void, Never>?
@@ -446,6 +448,11 @@ public final class ReaderPodAppStore {
     private let apiClient: ReaderPodAPIClient?
     private let interactiveAPIClient: ReaderPodAPIClient?
     private let syncEngine: OfflineImportSyncEngine?
+    internal var cloudFeedDatabase: ReaderPodDatabase? { database }
+    internal var cloudFeedLibraryStore: LibraryStore? { libraryStore }
+    internal var cloudFeedDefaultAPIClient: ReaderPodAPIClient? { interactiveAPIClient ?? apiClient }
+    @ObservationIgnored internal var cloudFeedAPIClientOverride: ReaderPodAPIClient? = nil
+    @ObservationIgnored internal var cloudFeedSessionAdmissionOverride: (@MainActor () async -> CloudFeedSessionAdmission?)? = nil
     @ObservationIgnored private var backgroundQueueHydrationTask: Task<Void, Never>? = nil
     @ObservationIgnored private var articleReadingStatesByKey: [String: ArticleReadingStateRecord] = [:]
     internal let spotlightIndexService: CoreSpotlightIndexService
@@ -508,7 +515,12 @@ public final class ReaderPodAppStore {
             self.syncEngine = nil
         }
         self.previewOnboarding = overrideOnboardingCompleted
-        self.subscriptions = subscriptions.isEmpty ? Self.loadPersistedSubscriptions() : subscriptions
+        if !subscriptions.isEmpty {
+            self.subscriptions = subscriptions
+            try? self.libraryStore?.replaceAllFeedSubscriptions(subscriptions.map { $0.toRecord() })
+        } else {
+            self.subscriptions = Self.loadPersistedSubscriptions(from: self.libraryStore)
+        }
         self.annotations = Self.loadPersistedAnnotations()
         let persistedLanguagePrefs = Self.loadPersistedLanguagePreferences()
         var initialLanguagePrefs = persistedLanguagePrefs ?? LanguageAudioPreferences()
@@ -815,6 +827,7 @@ public final class ReaderPodAppStore {
 
         let defaults = UserDefaults.standard
         defaults.removeObject(forKey: Self.subscriptionsDefaultsKey)
+        lastFeedsCloudSyncedAt = nil
         defaults.removeObject(forKey: Self.annotationsDefaultsKey)
         defaults.removeObject(forKey: Self.readingActivityTimestampsDefaultsKey)
         defaults.removeObject(forKey: Self.dismissedDiscoverTargetsDefaultsKey)
@@ -944,7 +957,7 @@ public final class ReaderPodAppStore {
         return nil
     }
 
-    private func makeViewModel(from dto: LibraryItemDTO, blocks: [ContentBlock], fallbackSummary: String? = nil) -> LibraryItemViewModel {
+    internal func makeViewModel(from dto: LibraryItemDTO, blocks: [ContentBlock], fallbackSummary: String? = nil) -> LibraryItemViewModel {
         let art = dto.article
         let estMin: Int = {
             if let durationSeconds = art.durationSeconds, durationSeconds > 0 {
@@ -4239,6 +4252,9 @@ public final class ReaderPodAppStore {
     /// - Permanent feed errors (404/410, invalidURL, unsafeURL, noFeedFound) surface `.error` immediately.
     /// - Repeated transient failures transition `status = .error` at `visibleIssueFailureThreshold` (3).
     internal func recordFeedRefreshFailure(subscriptionID: String, error: Error) {
+        // Under pure cloud-sync mode (Spec 011), server health metadata is authoritative;
+        // never fabricate client-side failure counters or error badges.
+        guard !LiveServicesManager.isFeatureEnabled(.feedsCloudSyncOnly) else { return }
         let category: FeedRefreshErrorCategory = (error as? RSSFeedFetcherError)?.errorCategory
             ?? FeedRefreshErrorCategory.classify(error, isDeviceOffline: isOfflineMode)
         if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled || category == .cancelled {
@@ -4917,18 +4933,45 @@ public final class ReaderPodAppStore {
     }
 
     private func persistSubscriptions() {
+        if let libraryStore {
+            do {
+                try libraryStore.replaceAllFeedSubscriptions(subscriptions.map { $0.toRecord() })
+                // Clear any legacy UserDefaults copy once GRDB owns subscriptions so unfollowing
+                // the last feed can never resurrect stale rows on relaunch (D3).
+                UserDefaults.standard.removeObject(forKey: Self.subscriptionsDefaultsKey)
+            } catch {
+                // Keep fallback untouched if GRDB write fails.
+            }
+            return
+        }
         let dtos = subscriptions.map(PersistedSubscriptionDTO.init(from:))
         if let data = try? JSONEncoder().encode(dtos) {
             UserDefaults.standard.set(data, forKey: Self.subscriptionsDefaultsKey)
         }
     }
 
-    private static func loadPersistedSubscriptions() -> [FeedSubscriptionItem] {
+    private static func loadPersistedSubscriptions(from libraryStore: LibraryStore? = nil) -> [FeedSubscriptionItem] {
+        if let libraryStore,
+           let grdbRecords = try? libraryStore.fetchFeedSubscriptions(),
+           !grdbRecords.isEmpty {
+            UserDefaults.standard.removeObject(forKey: subscriptionsDefaultsKey)
+            return grdbRecords.map(FeedSubscriptionItem.init(record:))
+        }
         guard let data = UserDefaults.standard.data(forKey: subscriptionsDefaultsKey),
               let dtos = try? JSONDecoder().decode([PersistedSubscriptionDTO].self, from: data) else {
             return []
         }
-        return dtos.map { $0.toModel() }
+        let migrated = dtos.map { $0.toModel() }
+        if let libraryStore {
+            if migrated.isEmpty {
+                UserDefaults.standard.removeObject(forKey: subscriptionsDefaultsKey)
+            } else if (try? libraryStore.replaceAllFeedSubscriptions(migrated.map { $0.toRecord() })) != nil {
+                // Remove legacy UserDefaults key immediately after lossless GRDB migration so
+                // subsequent unfollow-all + relaunch stays empty instead of resurrecting deleted feeds.
+                UserDefaults.standard.removeObject(forKey: subscriptionsDefaultsKey)
+            }
+        }
+        return migrated
     }
 
     private func persistAnnotations() {
@@ -5112,6 +5155,13 @@ private struct PersistedSubscriptionDTO: Codable {
     let authorID: String?
     let feedID: String?
     let authorAvatarURL: String?
+    let feedSourceID: String?
+    let siteURL: String?
+    let routeKindRaw: String?
+    let pollCadenceTierRaw: String?
+    let pollIntervalMinutes: Int?
+    let lastPolledAt: Date?
+    let nextPollAt: Date?
 
     init(from item: FeedSubscriptionItem) {
         self.id = item.id
@@ -5126,6 +5176,13 @@ private struct PersistedSubscriptionDTO: Codable {
         self.authorID = item.authorID
         self.feedID = item.feedID
         self.authorAvatarURL = item.authorAvatarURL
+        self.feedSourceID = item.feedSourceID
+        self.siteURL = item.siteURL
+        self.routeKindRaw = item.routeKind?.rawValue
+        self.pollCadenceTierRaw = item.pollCadenceTier?.rawValue
+        self.pollIntervalMinutes = item.pollIntervalMinutes
+        self.lastPolledAt = item.lastPolledAt
+        self.nextPollAt = item.nextPollAt
     }
 
     func toModel() -> FeedSubscriptionItem {
@@ -5141,7 +5198,14 @@ private struct PersistedSubscriptionDTO: Codable {
             sourceKind: sourceKindRaw.flatMap(FollowedSourceKind.init(rawValue:)),
             authorID: authorID,
             feedID: feedID,
-            authorAvatarURL: authorAvatarURL
+            authorAvatarURL: authorAvatarURL,
+            feedSourceID: feedSourceID,
+            siteURL: siteURL,
+            routeKind: routeKindRaw.flatMap(FeedRouteKind.init(rawValue:)),
+            pollCadenceTier: pollCadenceTierRaw.flatMap(FeedPollCadenceTier.init(rawValue:)),
+            pollIntervalMinutes: pollIntervalMinutes,
+            lastPolledAt: lastPolledAt,
+            nextPollAt: nextPollAt
         )
     }
 }

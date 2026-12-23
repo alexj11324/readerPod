@@ -24,6 +24,10 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
     case dataExportEnabled = "data_export_enabled"
     /// Remote-controlled Xiaomi MiMo TTS voice visibility (kept off while EDGE_MIMO_TTS_APPROVED is disabled).
     case mimoVoicesEnabled = "mimo_voices_enabled"
+    /// Spec 011 (ADR-0957 / ADR-0564): switches iOS Feeds pull-to-refresh to pure cloud sync (0 client upstream scrapes).
+    case feedsCloudSyncOnly = "feeds_cloud_sync_only"
+    /// Spec 011 Phase 4 (ADR-0957 / ADR-0564): enables optional Pro single-source manual feed refresh with 15m server cooldown.
+    case proManualFeedRefreshEnabled = "pro_manual_feed_refresh_enabled"
 
     /// Fail-safe local default used when PostHog is unconfigured, offline,
     /// or has not defined a remote value for this flag.
@@ -58,6 +62,12 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
             return false
         case .mimoVoicesEnabled:
             // Xiaomi MiMo voices stay hidden while server billing approval is off.
+            return false
+        case .feedsCloudSyncOnly:
+            // Pure cloud-sync Feeds pull-to-refresh stays off until Phase 3 PostHog rollout.
+            return false
+        case .proManualFeedRefreshEnabled:
+            // Pro manual single-source refresh stays off until Phase 4 rollout.
             return false
         }
     }
