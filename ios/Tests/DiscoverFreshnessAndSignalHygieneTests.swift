@@ -2003,9 +2003,8 @@ struct DiscoverFreshnessAndSignalHygieneTests {
                 ]
             ]
             let data = try JSONSerialization.data(withJSONObject: payload)
-            let extracted = try #require(
-                LiveWebArticleExtractor.decodeEdgeExtractResponse(data: data, requestedURL: url)
-            )
+            let decoded = try LiveWebArticleExtractor.decodeEdgeExtractResponse(data: data, requestedURL: url)
+            let extracted = try #require(decoded)
             #expect(extracted.accessState == .publicFull, "Expected .publicFull for \(pub.domain)")
             #expect(extracted.blocks.count == 3, "Expected all 3 full blocks preserved for \(pub.domain)")
             #expect(extracted.estimatedReadingMinutes == 6)
@@ -2114,9 +2113,11 @@ struct DiscoverFreshnessAndSignalHygieneTests {
             ]
         ]
         let authorizedData = try JSONSerialization.data(withJSONObject: authorizedPayload)
-        let authorizedExtracted = try #require(
-            LiveWebArticleExtractor.decodeEdgeExtractResponse(data: authorizedData, requestedURL: authorizedURL)
+        let decodedAuthorized = try LiveWebArticleExtractor.decodeEdgeExtractResponse(
+            data: authorizedData,
+            requestedURL: authorizedURL
         )
+        let authorizedExtracted = try #require(decodedAuthorized)
         #expect(authorizedExtracted.accessState == .authorizedFull)
         #expect(authorizedExtracted.blocks.count == 2)
 
@@ -2190,9 +2191,8 @@ struct DiscoverFreshnessAndSignalHygieneTests {
                 "blocks": []
             ]
             let data = try JSONSerialization.data(withJSONObject: payload)
-            let extracted = try #require(
-                LiveWebArticleExtractor.decodeEdgeExtractResponse(data: data, requestedURL: url)
-            )
+            let decoded = try LiveWebArticleExtractor.decodeEdgeExtractResponse(data: data, requestedURL: url)
+            let extracted = try #require(decoded)
             #expect(extracted.accessState == .paywallPreview)
             #expect(extracted.estimatedReadingMinutes == 0)
             #expect(extracted.blocks.contains(where: { $0.blockType == "cover" }))
@@ -2418,10 +2418,11 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         <p>Subscribe to continue reading this article.</p>
         </article></body></html>
         """
+        let teaserURL = try #require(URL(string: "https://local-paper.example.com/transit-budget"))
         let teaserArticle = try #require(
             LiveWebArticleExtractor.extractFromCapturedHTML(
                 html: teaserOnlyHTML,
-                baseURL: try #require(URL(string: "https://local-paper.example.com/transit-budget"))
+                baseURL: teaserURL
             )
         )
         #expect(teaserArticle.accessState == .paywallPreview)

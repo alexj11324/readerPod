@@ -1277,6 +1277,152 @@ final class ReaderPodSnapshotTests: XCTestCase {
         XCTAssertNotNil(pgArtwork.url)
         XCTAssertTrue(pgArtwork.isCircular, "Personal author portrait must remain circular.")
     }
+
+    func testDiscoverSixteenByNineGridPairsInTwoColumnsWhileUltrawidePromotes() throws {
+        let store = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(),
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.discoverAdmissionOverride = { false }
+        store.isDebugProOverrideEnabled = true
+        store.applyPaidSubscriptionTier(.pro)
+        store.dismissedDiscoverTargets = []
+
+        let yaleCoverURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/yale-e360-16x9.png"))
+        let bloombergCoverURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/bloomberg-16x9.png"))
+        let economistBannerURL = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/economist-2to1.png"))
+        RemoteImageCache.shared.seedMemoryCache(makeDeterministicHeroImage(size: CGSize(width: 640, height: 360)), for: yaleCoverURL)
+        RemoteImageCache.shared.seedMemoryCache(makeDeterministicHeroImage(size: CGSize(width: 640, height: 360)), for: bloombergCoverURL)
+        RemoteImageCache.shared.seedMemoryCache(makeDeterministicHeroImage(size: CGSize(width: 800, height: 400)), for: economistBannerURL)
+
+        let yaleCard = DiscoverCardItem(
+            id: "grid-yale-16x9",
+            articleID: "art-grid-yale-16x9",
+            canonicalURL: "https://e360.yale.edu/features/grid-storage-breakthrough",
+            sourceName: "Yale E360",
+            sourceDomain: "e360.yale.edu",
+            authors: ["Fred Pearce"],
+            title: "How Grid-Scale Batteries Are Reshaping Power Networks",
+            summary: "Long-duration storage is rapidly replacing peaking fossil plants across major grids.",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: 12,
+            coverImageURL: yaleCoverURL.absoluteString,
+            coverImageWidth: 1600,
+            coverImageHeight: 900,
+            coverImageAspectRatio: 16.0 / 9.0,
+            editorialTone: .sage,
+            topics: ["climate"],
+            reasonKind: .editorialPick,
+            reasonLabel: "Deep Reads",
+            publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            blocks: []
+        )
+        let bloombergCard = DiscoverCardItem(
+            id: "grid-bloomberg-16x9",
+            articleID: "art-grid-bloomberg-16x9",
+            canonicalURL: "https://www.bloomberg.com/news/articles/2026-12-23/semiconductor-fabs",
+            sourceName: "Bloomberg",
+            sourceDomain: "bloomberg.com",
+            authors: ["Ian King"],
+            title: "Inside the Race to Build Next-Generation Chip Fabs",
+            summary: "Public filings reveal accelerating capital investment in advanced lithography.",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: 11,
+            coverImageURL: bloombergCoverURL.absoluteString,
+            coverImageWidth: 1600,
+            coverImageHeight: 900,
+            coverImageAspectRatio: 16.0 / 9.0,
+            editorialTone: .navy,
+            topics: ["tech"],
+            reasonKind: .editorialPick,
+            reasonLabel: "Deep Reads",
+            publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            blocks: []
+        )
+        let economistWideCard = DiscoverCardItem(
+            id: "grid-economist-wide",
+            articleID: "art-grid-economist-wide",
+            canonicalURL: "https://www.economist.com/science-and-technology/2026/12/23/fusion-magnets",
+            sourceName: "The Economist",
+            sourceDomain: "economist.com",
+            authors: ["Science Desk"],
+            title: "High-Temperature Superconductors Enter Industrial Scale",
+            summary: "Ultrawide editorial feature banner demonstrating >= 1.9 full-width promotion.",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: 10,
+            coverImageURL: economistBannerURL.absoluteString,
+            coverImageWidth: 1600,
+            coverImageHeight: 800,
+            coverImageAspectRatio: 2.0,
+            editorialTone: .slate,
+            topics: ["science"],
+            reasonKind: .editorialPick,
+            reasonLabel: "Deep Reads",
+            publishedAt: Date(timeIntervalSince1970: 1_796_800_000),
+            blocks: []
+        )
+
+        XCTAssertFalse(yaleCard.isWideBannerArtwork)
+        XCTAssertFalse(bloombergCard.isWideBannerArtwork)
+        XCTAssertTrue(economistWideCard.isWideBannerArtwork)
+
+        let plannedRows = DiscoverAdaptiveLayoutPlanner.planRows(
+            cards: [yaleCard, bloombergCard, economistWideCard],
+            sectionSlug: "deep_reads",
+            isRegularWidth: false
+        )
+        XCTAssertEqual(plannedRows.count, 2)
+        if case .editorialPair(let left, let right, _) = plannedRows[0] {
+            XCTAssertEqual(left.id, yaleCard.id)
+            XCTAssertEqual(right.id, bloombergCard.id)
+        } else {
+            XCTFail("Expected 16:9 cards to pair in a 2-column .editorialPair row")
+        }
+        if case .wideFeature(let wide, _, let isLead) = plannedRows[1] {
+            XCTAssertEqual(wide.id, economistWideCard.id)
+            XCTAssertFalse(isLead)
+        } else {
+            XCTFail("Expected 2.0 ultrawide banner to promote into .wideFeature")
+        }
+
+        store.liveDiscoverSections = [
+            LiveDiscoverSectionModel(
+                slug: "deep_reads",
+                title: "Deep Reads",
+                subtitle: "Long-form essays",
+                isPersonalized: false,
+                hasMore: false,
+                items: [yaleCard, bloombergCard, economistWideCard]
+            )
+        ]
+
+        for trait in multiTraitMatrix {
+            let rendered = try renderSwiftUIView(
+                NavigationStack {
+                    DiscoverView(store: store)
+                },
+                minHeight: trait.size.height,
+                trait: trait
+            )
+            let cgImage = try XCTUnwrap(rendered.cgImage)
+            let variance = try computePixelLuminanceStdDev(
+                in: cgImage,
+                cropRect: CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)
+            )
+            XCTAssertGreaterThan(variance, 10.0, "Discover 2-column grid must render visible content at \(trait.suffix)")
+            let attachment = XCTAttachment(image: rendered)
+            attachment.name = "discover_2col_16x9_\(trait.suffix)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
 }
 
 final class DiscoverBylineSemanticsTests: XCTestCase {
