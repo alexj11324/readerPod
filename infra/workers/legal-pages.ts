@@ -23,7 +23,15 @@ function renderPage(
     "@context": "https://schema.org",
     "@type": path === "/support" ? "ContactPage" : "WebPage",
     url: canonical, name: label, description, inLanguage: "en",
-    publisher: { "@type": "Organization", name: "ReaderPod", url: origin + "/" },
+    publisher: {
+      "@type": "Organization",
+      name: "ReaderPod",
+      url: origin + "/",
+      sameAs: [
+        "https://apps.apple.com/us/app/readerpod/id6844244508",
+        "https://www.producthunt.com/products/readerpod",
+      ],
+    },
     isPartOf: { "@type": "WebSite", name: "ReaderPod", url: origin + "/" },
   }).replaceAll("<", "\\u003c");
   const html = `<!doctype html>
@@ -76,6 +84,8 @@ function renderPage(
     ${bodyHtml}
     <nav>
       <a href="/">Home</a>
+      <a href="/guides">Guides</a>
+      <a href="/zh">中文</a>
       <a href="/privacy">Privacy Policy</a>
       <a href="/terms">Terms of Service</a>
       <a href="/support">Support</a>

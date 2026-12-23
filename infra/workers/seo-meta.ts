@@ -1,0 +1,516 @@
+// First-party Edge Technical SEO & AEO endpoints for https://getreaderpod.app:
+// /robots.txt, /sitemap.xml, /sitemap-index.xml, /sitemap-0.xml, /llms.txt, /llms-full.txt,
+// and idempotent homepage HTML structured-data + hreflang enrichment.
+
+import type { SeoAlternateLink, SeoPageEntry } from "./seo-types";
+import {
+  APP_STORE_URL,
+  SEO_SITE_ORIGIN,
+  WEB_APP_URL,
+  buildOrganizationSchema,
+  buildSoftwareApplicationSchema,
+  toCanonicalSeoUrl,
+} from "./seo-page-layout";
+import { ALL_SEO_PAGES, normalizeSeoPath } from "./seo-pages";
+
+const DEFAULT_LASTMOD = "2026-12-23";
+const LEGAL_LASTMOD = "2026-12-22";
+
+const ALLOWED_CRAWLERS = [
+  "Googlebot",
+  "Bingbot",
+  "Applebot",
+  "OAI-SearchBot",
+  "GPTBot",
+  "ChatGPT-User",
+  "ClaudeBot",
+  "PerplexityBot",
+  "Twitterbot",
+  "facebookexternalhit",
+] as const;
+
+const HOMEPAGE_ALTERNATES: readonly SeoAlternateLink[] = [
+  { hreflang: "en", href: `${SEO_SITE_ORIGIN}/` },
+  { hreflang: "zh-Hans", href: `${SEO_SITE_ORIGIN}/zh` },
+  { hreflang: "x-default", href: `${SEO_SITE_ORIGIN}/` },
+];
+
+const CURATED_EN_LLMS_LINKS: ReadonlyArray<{ path: string; title: string; summary: string }> = [
+  {
+    path: "/guides",
+    title: "ReaderPod Guides and Comparisons",
+    summary: "Editorial hub covering reading workflows, comparisons, and product guides.",
+  },
+  {
+    path: "/bilingual-reading",
+    title: "Bilingual Reading on iPhone and iPad",
+    summary: "Paragraph-by-paragraph translation, supported locales, and offline bilingual reading.",
+  },
+  {
+    path: "/listen-to-articles",
+    title: "Listen to Web Articles on iPhone and iPad",
+    summary: "Read-along AI narration with synced text, Standard voices, and Frontier voices.",
+  },
+  {
+    path: "/alternatives/pocket",
+    title: "Best Pocket Alternative for iPhone and iPad",
+    summary: "Migration guide and feature comparison after Mozilla retired Pocket.",
+  },
+  {
+    path: "/alternatives/omnivore",
+    title: "Best Omnivore Alternative for iPhone and iPad",
+    summary: "RSS, newsletters, highlights, Readwise sync, and MCP OAuth workflows.",
+  },
+  {
+    path: "/compare/readwise-reader",
+    title: "ReaderPod vs Readwise Reader",
+    summary: "Honest comparison of iOS native reading, bilingual translation, audio voices, and pricing.",
+  },
+  {
+    path: "/compare/matter",
+    title: "ReaderPod vs Matter",
+    summary: "Side-by-side comparison of reading experience, Feeds, bilingual translation, and Folio.",
+  },
+  {
+    path: "/guides/rss-newsletter-reader-iphone",
+    title: "RSS and Newsletter Reader for iPhone and iPad",
+    summary: "Follow RSS feeds in Feeds, use a personal forwarding address, or opt into read-only Gmail sync.",
+  },
+  {
+    path: "/guides/ai-reading-assistant-folio",
+    title: "Folio AI Reading Assistant",
+    summary: "Paragraph-grounded summaries, passage Q&A inside the reader, and OAuth MCP library access.",
+  },
+];
+
+const CURATED_ZH_LLMS_LINKS: ReadonlyArray<{ path: string; title: string; summary: string }> = [
+  {
+    path: "/zh",
+    title: "ReaderPod 中文主页",
+    summary: "iPhone 与 iPad 离线阅读、双语对照、AI 语音听文章与 Folio 伴读介绍及套餐说明。",
+  },
+  {
+    path: "/zh/bilingual-reading",
+    title: "英文文章双语对照阅读指南",
+    summary: "外刊、技术博客与 Newsletter 的逐段双语翻译、离线保存与朗读方案。",
+  },
+  {
+    path: "/zh/listen-to-articles",
+    title: "iPhone/iPad AI 听文章指南",
+    summary: "原文与译文 AI 朗读、同步字幕高亮、倍速播放及 Standard 与 Frontier 语音说明。",
+  },
+  {
+    path: "/zh/pocket-alternative",
+    title: "Pocket 停服后的 iOS 替代方案对比",
+    summary: "ReaderPod、Readwise Reader、Matter 与 Instapaper 的客观功能与定价对比。",
+  },
+];
+
+const SEO_META_ROUTES = new Set([
+  "/robots.txt",
+  "/sitemap.xml",
+  "/sitemap-index.xml",
+  "/sitemap-0.xml",
+  "/llms.txt",
+  "/llms-full.txt",
+]);
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
+}
+
+function escapeJsonLd(value: unknown): string {
+  return JSON.stringify(value).replaceAll("<", "\\u003c");
+}
+
+export function isSeoMetaRoute(pathname: string): boolean {
+  return SEO_META_ROUTES.has(normalizeSeoPath(pathname));
+}
+
+export function handleRobotsTxt(): Response {
+  const sections: string[] = [
+    [
+      "User-agent: *",
+      "Allow: /",
+      "Disallow: /v1/",
+      "Disallow: /admin/",
+    ].join("\n"),
+    ...ALLOWED_CRAWLERS.map((agent) =>
+      [
+        `User-agent: ${agent}`,
+        "Allow: /",
+        "Disallow: /v1/",
+        "Disallow: /admin/",
+      ].join("\n")
+    ),
+    `Sitemap: ${SEO_SITE_ORIGIN}/sitemap-index.xml`,
+  ];
+
+  return new Response(`${sections.join("\n\n")}\n`, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+}
+
+export function handleSitemapRedirect(): Response {
+  return new Response(null, {
+    status: 301,
+    headers: {
+      Location: `${SEO_SITE_ORIGIN}/sitemap-index.xml`,
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+}
+
+function resolveLatestLastmod(pages: readonly SeoPageEntry[]): string {
+  let latest = DEFAULT_LASTMOD;
+  for (const page of pages) {
+    if (page.lastModified && page.lastModified > latest) {
+      latest = page.lastModified;
+    }
+  }
+  return latest;
+}
+
+export function handleSitemapIndex(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES): Response {
+  const lastmod = resolveLatestLastmod(pages);
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap>
+    <loc>${SEO_SITE_ORIGIN}/sitemap-0.xml</loc>
+    <lastmod>${escapeXml(lastmod)}</lastmod>
+  </sitemap>
+</sitemapindex>
+`;
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/xml; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+}
+
+interface SitemapUrlRecord {
+  loc: string;
+  lastmod?: string;
+  alternates: readonly SeoAlternateLink[];
+}
+
+export function handleSitemapUrls(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES): Response {
+  const byLoc = new Map<string, SitemapUrlRecord>();
+
+  // 1. Canonical homepage with en / zh-Hans / x-default alternates
+  byLoc.set(`${SEO_SITE_ORIGIN}/`, {
+    loc: `${SEO_SITE_ORIGIN}/`,
+    lastmod: resolveLatestLastmod(pages),
+    alternates: HOMEPAGE_ALTERNATES,
+  });
+
+  // 2. Legal and support disclosures
+  for (const legalPath of ["/privacy", "/terms", "/support"] as const) {
+    const loc = `${SEO_SITE_ORIGIN}${legalPath}`;
+    byLoc.set(loc, {
+      loc,
+      lastmod: LEGAL_LASTMOD,
+      alternates: [],
+    });
+  }
+
+  // 3. All registered SEO & AEO pages (deduplicated by canonical loc)
+  for (const page of pages) {
+    const loc = toCanonicalSeoUrl(page.path);
+    byLoc.set(loc, {
+      loc,
+      lastmod: page.lastModified || DEFAULT_LASTMOD,
+      alternates: page.alternates.map((alt) => ({
+        hreflang: alt.hreflang,
+        href: toCanonicalSeoUrl(alt.href),
+      })),
+    });
+  }
+
+  // Deterministic ordering: homepage first, then lexicographical by loc
+  const sorted = [...byLoc.values()].sort((a, b) => {
+    if (a.loc === `${SEO_SITE_ORIGIN}/`) return -1;
+    if (b.loc === `${SEO_SITE_ORIGIN}/`) return 1;
+    return a.loc.localeCompare(b.loc);
+  });
+
+  const urlNodes = sorted
+    .map((entry) => {
+      const lines = [`  <url>`, `    <loc>${escapeXml(entry.loc)}</loc>`];
+      if (entry.lastmod) {
+        lines.push(`    <lastmod>${escapeXml(entry.lastmod)}</lastmod>`);
+      }
+      const seenAlt = new Set<string>();
+      for (const alt of entry.alternates) {
+        const key = `${alt.hreflang}|${alt.href}`;
+        if (seenAlt.has(key)) continue;
+        seenAlt.add(key);
+        lines.push(
+          `    <xhtml:link rel="alternate" hreflang="${escapeXml(alt.hreflang)}" href="${escapeXml(alt.href)}" />`
+        );
+      }
+      lines.push(`  </url>`);
+      return lines.join("\n");
+    })
+    .join("\n");
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+${urlNodes}
+</urlset>
+`;
+
+  return new Response(xml, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/xml; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+}
+
+export function handleLlmsTxt(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES): Response {
+  const registeredByPath = new Map<string, SeoPageEntry>();
+  for (const page of pages) {
+    registeredByPath.set(normalizeSeoPath(page.path), page);
+  }
+
+  const enLines: string[] = [];
+  const seenEn = new Set<string>();
+  for (const item of CURATED_EN_LLMS_LINKS) {
+    const normalized = normalizeSeoPath(item.path);
+    seenEn.add(normalized);
+    const registered = registeredByPath.get(normalized);
+    const title = registered ? registered.title : item.title;
+    const summary = registered ? registered.metaDescription : item.summary;
+    enLines.push(`- [${title}](${SEO_SITE_ORIGIN}${normalized}): ${summary}`);
+  }
+  for (const page of pages) {
+    const normalized = normalizeSeoPath(page.path);
+    if (page.lang === "en" && !seenEn.has(normalized)) {
+      seenEn.add(normalized);
+      enLines.push(`- [${page.title}](${SEO_SITE_ORIGIN}${normalized}): ${page.metaDescription}`);
+    }
+  }
+
+  const zhLines: string[] = [];
+  const seenZh = new Set<string>();
+  for (const item of CURATED_ZH_LLMS_LINKS) {
+    const normalized = normalizeSeoPath(item.path);
+    seenZh.add(normalized);
+    const registered = registeredByPath.get(normalized);
+    const title = registered ? registered.title : item.title;
+    const summary = registered ? registered.metaDescription : item.summary;
+    zhLines.push(`- [${title}](${SEO_SITE_ORIGIN}${normalized}): ${summary}`);
+  }
+  for (const page of pages) {
+    const normalized = normalizeSeoPath(page.path);
+    if (page.lang === "zh-Hans" && !seenZh.has(normalized)) {
+      seenZh.add(normalized);
+      zhLines.push(`- [${page.title}](${SEO_SITE_ORIGIN}${normalized}): ${page.metaDescription}`);
+    }
+  }
+
+  const md = `# ReaderPod
+
+> ReaderPod is a personal reading and knowledge library for iPhone and iPad by Aspectly Labs. Collect articles, RSS feeds, newsletters, and DRM-free PDFs to read offline, translate side-by-side, listen with natural AI voices, and think alongside Folio.
+
+## Core Pages
+
+- [ReaderPod Home](${SEO_SITE_ORIGIN}/): Product overview, reading workflow, and App Store download.
+- [ReaderPod on the App Store](${APP_STORE_URL}): Native iOS and iPadOS app (App Store ID 6844244508).
+- [ReaderPod Web App](${WEB_APP_URL}): Companion web app for saving, reading, and highlighting.
+- [Privacy Policy](${SEO_SITE_ORIGIN}/privacy): Data handling, private library isolation, export, and account deletion.
+- [Terms of Service](${SEO_SITE_ORIGIN}/terms): Plans, quotas, complimentary 7-day trial, and App Store billing terms.
+- [Support](${SEO_SITE_ORIGIN}/support): Help with saving links, forwarding newsletters, subscriptions, and connections.
+
+## English Guides and Comparisons
+
+${enLines.join("\n")}
+
+## Simplified Chinese Pages
+
+${zhLines.join("\n")}
+
+## Machine-Readable References
+
+- [Complete Reference (llms-full.txt)](${SEO_SITE_ORIGIN}/llms-full.txt): Full factual product specification, pricing, quotas, privacy model, and contact details.
+- [Sitemap Index](${SEO_SITE_ORIGIN}/sitemap-index.xml): Canonical XML sitemap index for getreaderpod.app.
+- [Robots Policy](${SEO_SITE_ORIGIN}/robots.txt): Crawler access rules for search and AI bots.
+`;
+
+  return new Response(md, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+}
+
+export function handleLlmsFullTxt(): Response {
+  const md = `# ReaderPod: Complete Product Reference
+
+> Canonical factual reference for ReaderPod (published by Aspectly Labs). Website: ${SEO_SITE_ORIGIN}. App Store ID: 6844244508.
+
+## 1. Product Overview
+
+- **Product Name:** ReaderPod
+- **Publisher:** Aspectly Labs
+- **Category:** News / Reading & Knowledge Library
+- **Website:** ${SEO_SITE_ORIGIN}
+- **App Store:** ${APP_STORE_URL} (App Store ID: \`6844244508\`)
+- **Companion Web App:** ${WEB_APP_URL}
+- **Positioning:** A personal reading and knowledge library for iPhone and iPad where curious readers collect articles, RSS feeds, newsletters, and DRM-free PDFs to read offline, translate side-by-side, listen with natural AI voices, and think alongside Folio.
+- **Core Promise:** Save anything you want to read in one tap, read it offline in a calm article-first reader, switch on paragraph-by-paragraph bilingual translation or read-along AI narration whenever you want, and ask Folio questions grounded in your reading and highlights.
+
+## 2. Platforms and Supported Locales
+
+- **Native Apps:** iPhone and iPad (adaptive native layouts for both screen sizes), with iOS Share Sheet integration for one-tap saving from Safari and other apps.
+- **Browser & Web Companion:** Chromium browser extension (Chrome, Brave, Edge, and Arc) signed in with OAuth 2.0 + PKCE, plus the companion web app at ${WEB_APP_URL}.
+- **Supported App Locales (7):** \`en\` (English), \`zh-Hans\` (Simplified Chinese), \`zh-Hant\` (Traditional Chinese), \`fr\` (French), \`ja\` (Japanese), \`es\` (Spanish), \`ko\` (Korean).
+
+## 3. Navigation and Reading Experience
+
+ReaderPod organizes reading into four primary tabs in order, plus two secondary destinations:
+
+1. **Discover:** Editorial carousels recommending long-form stories based on your interests and reading history.
+2. **Feeds:** RSS subscriptions and newsletters (including your personal \`@mail.getreaderpod.app\` forwarding address and optional read-only Gmail newsletter sync on Plus and Pro).
+3. **Queue:** Saved articles, newsletters, DRM-free PDFs, and podcast or YouTube links ready for offline reading and listening.
+4. **Search:** Full search across the public catalog and your personal library.
+
+Secondary destinations:
+- **Notebook:** Your saved highlights, notes, and annotations.
+- **Archive:** Completed reading kept searchable without crowding Queue.
+
+Inside the reader:
+- **Offline Article-First Reader:** Clean, distraction-free offline reading with customizable typeface, spacing, and page color, plus native DRM-free PDF viewing.
+- **Bilingual Translation:** Paragraph-by-paragraph side-by-side translation (including English to Simplified Chinese and other language pairs). Re-opening an already-translated article does not double-count against monthly translation allowances.
+- **Read-Along AI Audio:** Natural AI narration for both original and translated text with synchronized highlighted captions, playback speed controls, and sleep timer.
+- **Folio (AI Reading Assistant):** In-reader assistant named \`Folio\` for article summaries and passage-grounded Q&A anchored to the specific paragraphs and highlights you are reading.
+- **Connections & Export:** Readwise highlight sync, OAuth MCP connection so you can connect your library to external AI tools, and portable Markdown or JSON data export.
+
+## 4. Plans, Pricing, and Quotas
+
+USD base pricing (regional App Store pricing shown at checkout governs). Eligible new accounts receive a silent **7-day complimentary trial** on sign-in: no payment card is required, and the trial stops automatically after 7 days with no automatic charge.
+
+| Feature | Free ($0) | ReaderPod Plus ($9.99/mo or $83.99/yr) | ReaderPod Pro ($19.99/mo or $143.99/yr) |
+| --- | --- | --- | --- |
+| Queue, offline reader, highlights & notes, native DRM-free PDFs | Included | Included | Included |
+| One-tap saving (iOS Share Sheet & Chromium browser extension) | Included | Included | Included |
+| RSS feeds & Following | Up to 50 | Up to 500 | Up to 2,000 |
+| Bilingual translations (per unique article) | 15/month | 150/month | 500/month |
+| Folio AI assistant queries | 30/month | 200/month | 600/month |
+| MCP access (OAuth) | 5/day | Unlimited | Unlimited |
+| Standard AI voices (read-along narration) | Not included | Unlimited | Unlimited |
+| Frontier AI voices | Not included | Not included | 5 hours/month (automatic fallback to unlimited Standard AI voices after 5h/mo) |
+| Newsletter forwarding & optional Gmail sync | Not included | Included | Included |
+| Discover editorial picks | Not included | Included | Included |
+| 7-day complimentary trial | Silent trial on sign-in | 7-day free trial | 7-day free trial |
+
+## 5. Privacy, Data Isolation, and Publisher Rights
+
+- **Three-Zone Isolation:** Public discovery metadata (Zone A), private personal libraries (Zone B), and authorized content (Zone C) are strictly isolated per user across storage, caches, and APIs. Private library items, highlights, notes, forwarded newsletters, and authorized browser captures are never exposed in public discovery or shared with other users.
+- **Publisher Rights:** ReaderPod respects publisher rights and never bypasses paywalls or shares credentials.
+- **No Data Sale or Cross-App Tracking:** ReaderPod does not sell personal data and does not track users across third-party apps or websites. Product analytics can be turned off in-app via Settings -> Share Usage Analytics.
+- **Browser Extension Privacy:** Least-privilege, user-initiated capture only. The Chromium extension does not monitor browsing history in the background and complies with Chrome Web Store Limited Use requirements.
+- **Account Deletion & Data Portability:** Users can delete their account directly inside the app via Settings -> Account -> Delete Account (fail-closed deletion that reports honestly if end-to-end deletion cannot be confirmed) and export their library in Markdown or JSON.
+
+## 6. Official Links and Contacts
+
+- **Website:** ${SEO_SITE_ORIGIN}
+- **App Store:** ${APP_STORE_URL}
+- **Web App:** ${WEB_APP_URL}
+- **Privacy Policy:** ${SEO_SITE_ORIGIN}/privacy
+- **Terms of Service:** ${SEO_SITE_ORIGIN}/terms
+- **Support:** ${SEO_SITE_ORIGIN}/support
+- **General & Founder:** founder@getreaderpod.app
+- **Support Email:** support@getreaderpod.app
+- **Privacy Requests:** privacy@getreaderpod.app
+- **Legal Inquiries:** legal@getreaderpod.app
+`;
+
+  return new Response(md, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/markdown; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+}
+
+export function enrichHomepageHtml(html: string): string {
+  const headCloseMatch = /<\/head>/i.exec(html);
+  if (!headCloseMatch || headCloseMatch.index === undefined) {
+    return html;
+  }
+
+  const injections: string[] = [];
+
+  // Inject missing bidirectional hreflang links idempotently.
+  for (const alt of HOMEPAGE_ALTERNATES) {
+    const escapedLang = alt.hreflang.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const hasHreflang = new RegExp(
+      `<link\\b[^>]*\\brel=["']alternate["'][^>]*\\bhreflang=["']${escapedLang}["']|<link\\b[^>]*\\bhreflang=["']${escapedLang}["'][^>]*\\brel=["']alternate["']`,
+      "i"
+    ).test(html);
+    if (!hasHreflang) {
+      injections.push(`<link rel="alternate" hreflang="${alt.hreflang}" href="${alt.href}" />`);
+    }
+  }
+
+  // Inject authoritative SoftwareApplication + Organization JSON-LD idempotently.
+  const hasEnrichedJsonLd =
+    html.includes('id="readerpod-seo-jsonld"') ||
+    (html.includes('"@type":"SoftwareApplication"') && html.includes(APP_STORE_URL));
+  if (!hasEnrichedJsonLd) {
+    const graph = {
+      "@context": "https://schema.org",
+      "@graph": [buildOrganizationSchema(), buildSoftwareApplicationSchema()],
+    };
+    injections.push(
+      `<script id="readerpod-seo-jsonld" type="application/ld+json">${escapeJsonLd(graph)}</script>`
+    );
+  }
+
+  if (injections.length === 0) {
+    return html;
+  }
+
+  const insertAt = headCloseMatch.index;
+  return `${html.slice(0, insertAt)}${injections.join("\n")}\n${html.slice(insertAt)}`;
+}
+
+export function handleSeoMetaRoute(
+  pathname: string,
+  pages: readonly SeoPageEntry[] = ALL_SEO_PAGES
+): Response | null {
+  const normalized = normalizeSeoPath(pathname);
+  switch (normalized) {
+    case "/robots.txt":
+      return handleRobotsTxt();
+    case "/sitemap.xml":
+      return handleSitemapRedirect();
+    case "/sitemap-index.xml":
+      return handleSitemapIndex(pages);
+    case "/sitemap-0.xml":
+      return handleSitemapUrls(pages);
+    case "/llms.txt":
+      return handleLlmsTxt(pages);
+    case "/llms-full.txt":
+      return handleLlmsFullTxt();
+    default:
+      return null;
+  }
+}

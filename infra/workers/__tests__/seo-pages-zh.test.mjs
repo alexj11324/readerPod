@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { ZH_SEO_PAGES } from "../seo-pages-zh.ts";
+
+const EXPECTED_PATHS = [
+  "/zh",
+  "/zh/bilingual-reading",
+  "/zh/listen-to-articles",
+  "/zh/pocket-alternative",
+];
+
+const EXPECTED_ALTERNATES = {
+  "/zh": [
+    { hreflang: "en", href: "https://getreaderpod.app/" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/" },
+  ],
+  "/zh/bilingual-reading": [
+    { hreflang: "en", href: "https://getreaderpod.app/bilingual-reading" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/bilingual-reading" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/bilingual-reading" },
+  ],
+  "/zh/listen-to-articles": [
+    { hreflang: "en", href: "https://getreaderpod.app/listen-to-articles" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/listen-to-articles" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/listen-to-articles" },
+  ],
+  "/zh/pocket-alternative": [
+    { hreflang: "en", href: "https://getreaderpod.app/alternatives/pocket" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/pocket-alternative" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/alternatives/pocket" },
+  ],
+};
+
+const BANNED_ENGINEERING_JARGON = [
+  /\bREST\s+API\b/i,
+  /\bAPI\s+Token\b/i,
+  /\bAPI\s+Access\b/i,
+  /\bCLI\b/,
+  /\bTextKit\s*2\b/i,
+  /\bGRDB\b/,
+  /\bCloudflare\s+R2\b/i,
+  /\bDefuddle\b/i,
+  /\bRSSHub\b/i,
+  /\bStoreKit\s*2\b/i,
+  /\bClerk\b/,
+  /\bRevenueCat\b/i,
+  /\bPostHog\b/i,
+  /\bSwiftUI\b/,
+  /\bAVQueuePlayer\b/,
+  /co[-\s]?reader/i,
+  /\bNotion\b/i,
+  /\bKindle\b/i,
+  /\bOPML\b/i,
+  /\b(safari|firefox)\s*(?:浏览器)?(?:扩展|插件|extension)/i,
+];
+
+const VOID_HTML_TAGS = new Set(["meta", "br", "hr", "img", "link", "input"]);
+
+function stripHtml(html) {
+  return html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function countCjkChars(text) {
+  return (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+}
+
+function collectPageText(page) {
+  const parts = [
+    page.title,
+    page.metaDescription,
+    page.eyebrow,
+    page.h1,
+    page.lead,
+    stripHtml(page.bodyHtml),
+    page.ctaHeading ?? "",
+    page.ctaBody ?? "",
+    ...(page.quickAnswers ?? []).flatMap((qa) => [qa.question, qa.answer]),
+  ];
+  return parts.join("\n");
+}
+
+function assertBalancedHtmlTags(route, html) {
+  const stack = [];
+  for (const match of html.matchAll(/<\/?([a-zA-Z0-9]+)\b[^>]*>/g)) {
+    const token = match[0];
+    const tag = match[1].toLowerCase();
+    if (VOID_HTML_TAGS.has(tag) || token.endsWith("/>")) continue;
+    if (token.startsWith("</")) {
+      const opened = stack.pop();
+      assert.equal(opened, tag, `${route}: mismatched closing tag </${tag}> (expected </${opened}>)`);
+    } else {
+      stack.push(tag);
+    }
+  }
+  assert.deepEqual(stack, [], `${route}: unclosed HTML tags: ${stack.join(", ")}`);
+}
+
+test("all 4 Simplified Chinese SEO pages exist with lang zh-Hans and unique titles/descriptions", () => {
+  assert.deepEqual(
+    ZH_SEO_PAGES.map((p) => p.path),
+    EXPECTED_PATHS
+  );
+
+  const titles = new Set();
+  const descriptions = new Set();
+
+  for (const page of ZH_SEO_PAGES) {
+    assert.equal(page.lang, "zh-Hans", `${page.path}: lang must be zh-Hans`);
+    assert.equal(page.lastModified, "2026-12-23", `${page.path}: lastModified must be 2026-12-23`);
+    assert.ok(page.title.trim().length > 0, `${page.path}: title required`);
+    assert.ok(page.metaDescription.trim().length > 0, `${page.path}: metaDescription required`);
+    assert.ok(page.h1.trim().length > 0, `${page.path}: h1 required`);
+    assert.ok(page.lead.trim().length > 0, `${page.path}: lead required`);
+    assert.ok(page.breadcrumbs.length >= 1, `${page.path}: breadcrumbs required`);
+    assert.ok(Array.isArray(page.quickAnswers) && page.quickAnswers.length >= 3, `${page.path}: quickAnswers required`);
+    titles.add(page.title);
+    descriptions.add(page.metaDescription);
+  }
+
+  assert.equal(titles.size, EXPECTED_PATHS.length, "All titles must be unique");
+  assert.equal(descriptions.size, EXPECTED_PATHS.length, "All meta descriptions must be unique");
+  assert.equal(ZH_SEO_PAGES[0].schemaType, "WebPage");
+  for (const articlePage of ZH_SEO_PAGES.slice(1)) {
+    assert.equal(articlePage.schemaType, "Article");
+  }
+});
+
+test("zero em-dashes and zero banned engineering jargon across all Chinese pages", () => {
+  for (const page of ZH_SEO_PAGES) {
+    const fullText = collectPageText(page);
+    assert.ok(!fullText.includes("—"), `${page.path}: must contain zero em-dashes (—)`);
+    assert.ok(!page.bodyHtml.includes("—"), `${page.path}: bodyHtml must contain zero em-dashes (—)`);
+
+    for (const pattern of BANNED_ENGINEERING_JARGON) {
+      assert.doesNotMatch(fullText, pattern, `${page.path}: matched banned term ${pattern}`);
+    }
+  }
+});
+
+test("every page has substantial Chinese prose (>= 800 CJK chars), balanced HTML, no h1 in bodyHtml, and exact alternates", () => {
+  for (const page of ZH_SEO_PAGES) {
+    assertBalancedHtmlTags(page.path, page.bodyHtml);
+    assert.doesNotMatch(page.bodyHtml, /<h1\b/i, `${page.path}: bodyHtml must not contain <h1>`);
+    assert.match(page.bodyHtml, /<h2>.+<\/h2>/, `${page.path}: bodyHtml must contain <h2> headings`);
+    assert.match(page.bodyHtml, /<table>[\s\S]+<\/table>/, `${page.path}: bodyHtml must contain a comparison <table>`);
+
+    const bodyAndLeadCjk = countCjkChars(`${page.lead}\n${stripHtml(page.bodyHtml)}`);
+    assert.ok(
+      bodyAndLeadCjk >= 800,
+      `${page.path}: expected >= 800 CJK chars in lead+bodyHtml, got ${bodyAndLeadCjk}`
+    );
+
+    assert.deepEqual(
+      page.alternates,
+      EXPECTED_ALTERNATES[page.path],
+      `${page.path}: alternates must match bidirectional en / zh-Hans / x-default contract`
+    );
+  }
+});
+
+test("pricing and quota facts match .agents/product-marketing.md accurately", () => {
+  const expectedNumbers = [
+    /\$0/,
+    /\$9\.99/,
+    /\$83\.99/,
+    /\$19\.99/,
+    /\$143\.99/,
+    /\b50\b/,
+    /\b500\b/,
+    /\b2,000\b/,
+    /\b15\b/,
+    /\b150\b/,
+    /\b30\b/,
+    /\b200\b/,
+    /\b600\b/,
+    /5\s*小时/,
+    /7\s*天免费试用/,
+    /\bFolio\b/,
+  ];
+
+  for (const page of ZH_SEO_PAGES) {
+    const fullText = collectPageText(page);
+    for (const pattern of expectedNumbers) {
+      assert.match(fullText, pattern, `${page.path}: expected accurate plan/quota fact ${pattern}`);
+    }
+    assert.doesNotMatch(
+      fullText,
+      /(?:Free|免费版)[^。\n]{0,20}(?<!不)(?:包含|提供)[^。\n]{0,20}(?:Standard|Frontier)\s*AI\s*语音/,
+      `${page.path}: Free must not include AI voices`
+    );
+    assert.doesNotMatch(fullText, /无限量?\s*(?:双语)?翻译/, `${page.path}: must not claim unlimited translation`);
+    assert.doesNotMatch(fullText, /无限量?\s*Folio/, `${page.path}: must not claim unlimited Folio`);
+  }
+
+  // Verify Free exclusions (AI voices, Newsletter forwarding/Gmail sync, Discover) are accurately stated
+  const zhHome = ZH_SEO_PAGES.find((p) => p.path === "/zh");
+  assert.match(zhHome.bodyHtml, /<td>AI 语音听文章<\/td>\s*<td>不含<\/td>/);
+  assert.match(zhHome.bodyHtml, /<td>Newsletter 邮箱转发与 Gmail 同步<\/td>\s*<td>不含<\/td>/);
+  assert.match(zhHome.bodyHtml, /<td>Discover 精选推荐<\/td>\s*<td>不含<\/td>/);
+
+  // Verify Free 5/day MCP (OAuth) is accurately disclosed on /zh, /zh/listen-to-articles, /zh/pocket-alternative
+  for (const path of ["/zh", "/zh/listen-to-articles", "/zh/pocket-alternative"]) {
+    const page = ZH_SEO_PAGES.find((p) => p.path === path);
+    const text = collectPageText(page);
+    assert.match(text, /每天\s*5\s*次/, `${path}: must accurately state Free 5/day MCP (OAuth)`);
+    assert.match(text, /MCP（OAuth）/, `${path}: must specify MCP (OAuth)`);
+  }
+});
