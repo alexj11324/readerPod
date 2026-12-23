@@ -1,0 +1,476 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { XMLParser, XMLValidator } from "fast-xml-parser";
+import { handlePublicSiteRoute } from "../legal-pages.ts";
+import {
+  enrichHomepageHtml,
+  handleLlmsFullTxt,
+  handleLlmsTxt,
+  handleRobotsTxt,
+  handleSeoMetaRoute,
+  handleSitemapIndex,
+  handleSitemapRedirect,
+  handleSitemapUrls,
+} from "../seo-meta.ts";
+import { APP_STORE_URL, ORGANIZATION_SAME_AS, PRODUCT_HUNT_URL, renderSeoPage } from "../seo-page-layout.ts";
+import { ALL_SEO_PAGES, handleSeoContentRoute } from "../seo-pages.ts";
+
+const VOID_HTML_TAGS = new Set(["meta", "br", "hr", "img", "link", "input"]);
+
+function assertBalancedHtmlTags(label, html) {
+  const withoutStyleOrScript = html
+    .replace(/<style>[\s\S]*?<\/style>/g, "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+  const stack = [];
+  for (const match of withoutStyleOrScript.matchAll(/<\/?([a-zA-Z0-9]+)\b[^>]*>/g)) {
+    const token = match[0];
+    const tag = match[1].toLowerCase();
+    if (VOID_HTML_TAGS.has(tag) || token.endsWith("/>")) continue;
+    if (token.startsWith("</")) {
+      const opened = stack.pop();
+      assert.equal(opened, tag, `${label}: mismatched closing tag </${tag}> (expected </${opened}>)`);
+    } else {
+      stack.push(tag);
+    }
+  }
+  assert.deepEqual(stack, [], `${label}: unclosed HTML tags: ${stack.join(", ")}`);
+}
+
+const SAMPLE_PAGES = [
+  {
+    path: "/guides",
+    lang: "en",
+    title: "ReaderPod Guides and Comparisons",
+    metaDescription: "Explore practical guides for offline reading, bilingual translation, and AI audio on iPhone and iPad.",
+    eyebrow: "Guides",
+    h1: "ReaderPod Guides and Comparisons",
+    lead: "Practical guides to getting more from your reading library on iPhone and iPad.",
+    lastModified: "2026-12-23",
+    ogType: "website",
+    schemaType: "CollectionPage",
+    breadcrumbs: [
+      { name: "Home", path: "/" },
+      { name: "Guides", path: "/guides" },
+    ],
+    alternates: [
+      { hreflang: "en", href: "https://getreaderpod.app/guides" },
+      { hreflang: "x-default", href: "https://getreaderpod.app/guides" },
+    ],
+    bodyHtml: "<h2>Start Here</h2><p>Browse guides on bilingual reading, audio narration, and RSS feeds.</p>",
+    relatedPaths: ["/bilingual-reading"],
+  },
+  {
+    path: "/bilingual-reading",
+    lang: "en",
+    title: "Bilingual Reading on iPhone and iPad",
+    metaDescription: "Read long-form web articles and newsletters side by side in English and Chinese with ReaderPod.",
+    eyebrow: "Bilingual Reading",
+    h1: "Bilingual Reading on iPhone and iPad: Read Articles Side by Side",
+    lead: "Turn any saved web article or newsletter into a paragraph-by-paragraph bilingual read.",
+    lastModified: "2026-12-24",
+    ogType: "article",
+    schemaType: "Article",
+    breadcrumbs: [
+      { name: "Home", path: "/" },
+      { name: "Guides", path: "/guides" },
+      { name: "Bilingual Reading", path: "/bilingual-reading" },
+    ],
+    alternates: [
+      { hreflang: "en", href: "https://getreaderpod.app/bilingual-reading" },
+      { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/bilingual-reading" },
+      { hreflang: "x-default", href: "https://getreaderpod.app/bilingual-reading" },
+    ],
+    bodyHtml: `<h2>How Side-by-Side Translation Works</h2>
+<p>Open any saved article in Queue and toggle bilingual view.</p>
+<div class="callout"><p>Re-opening an already-translated article never double-counts your monthly quota.</p></div>
+<table><thead><tr><th>Plan</th><th>Translations/Month</th></tr></thead><tbody><tr><td>Free</td><td>15</td></tr><tr><td>Plus</td><td>150</td></tr><tr><td>Pro</td><td>500</td></tr></tbody></table>`,
+    quickAnswers: [
+      {
+        question: "How many articles can I translate on the Free plan?",
+        answer: "Free includes 15 unique bilingual article translations per month.",
+      },
+      {
+        question: "Does re-opening a translated article use another credit?",
+        answer: "No. Re-opening an already-translated article never double-counts.",
+      },
+    ],
+    relatedPaths: ["/guides", "/zh/bilingual-reading"],
+  },
+  {
+    path: "/zh/bilingual-reading",
+    lang: "zh-Hans",
+    title: "iPhone 与 iPad 英文文章双语对照阅读指南",
+    metaDescription: "使用 ReaderPod 在 iPhone 和 iPad 上离线进行英文长文逐段双语对照阅读与听书。",
+    eyebrow: "双语阅读",
+    h1: "iPhone 与 iPad 英文文章双语对照阅读指南",
+    lead: "把英文外刊、技术博客与 Newsletter 存进 ReaderPod，随时切换逐段双语对照。",
+    lastModified: "2026-12-23",
+    schemaType: "WebPage",
+    breadcrumbs: [
+      { name: "中文首页", path: "/zh" },
+      { name: "双语阅读指南", path: "/zh/bilingual-reading" },
+    ],
+    alternates: [
+      { hreflang: "en", href: "/bilingual-reading" },
+      { hreflang: "zh-Hans", href: "/zh/bilingual-reading" },
+      { hreflang: "x-default", href: "/bilingual-reading" },
+    ],
+    bodyHtml: "<h2>逐段对照体验</h2><p>在阅读器中一键开启中英双语对照，支持离线再次打开。</p>",
+    quickAnswers: [
+      {
+        question: "免费版每月可以翻译多少篇文章？",
+        answer: "免费版每月包含 15 篇双语对照翻译，重复打开已翻译文章不重复计次。",
+      },
+    ],
+  },
+];
+
+test("/robots.txt allows search and AI crawlers, blocks /v1/ and /admin/, and advertises sitemap-index.xml", async () => {
+  const res = handleRobotsTxt();
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "text/plain; charset=utf-8");
+  assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+
+  const body = await res.text();
+  assert.match(body, /^User-agent: \*\nAllow: \/\nDisallow: \/v1\/\nDisallow: \/admin\//);
+  for (const bot of [
+    "Googlebot",
+    "Bingbot",
+    "Applebot",
+    "OAI-SearchBot",
+    "GPTBot",
+    "ChatGPT-User",
+    "ClaudeBot",
+    "PerplexityBot",
+    "Twitterbot",
+    "facebookexternalhit",
+  ]) {
+    assert.match(body, new RegExp(`User-agent: ${bot}\\nAllow: /`));
+  }
+  assert.match(body, /Sitemap: https:\/\/getreaderpod\.app\/sitemap-index\.xml/);
+});
+
+test("/sitemap.xml 301-redirects to /sitemap-index.xml and /sitemap-index.xml is valid XML", async () => {
+  const redirect = handleSitemapRedirect();
+  assert.equal(redirect.status, 301);
+  assert.equal(redirect.headers.get("location"), "https://getreaderpod.app/sitemap-index.xml");
+
+  const indexRes = handleSitemapIndex(SAMPLE_PAGES);
+  assert.equal(indexRes.status, 200);
+  assert.equal(indexRes.headers.get("content-type"), "application/xml; charset=utf-8");
+  const xml = await indexRes.text();
+  assert.equal(XMLValidator.validate(xml), true);
+
+  const parser = new XMLParser({ ignoreAttributes: false });
+  const parsed = parser.parse(xml);
+  assert.equal(parsed.sitemapindex.sitemap.loc, "https://getreaderpod.app/sitemap-0.xml");
+  assert.equal(parsed.sitemapindex.sitemap.lastmod, "2026-12-24");
+});
+
+test("/sitemap-0.xml is valid XML with xhtml hreflang links, deduplication, and deterministic sorting", async () => {
+  const duplicatedAndUnsorted = [SAMPLE_PAGES[2], SAMPLE_PAGES[0], SAMPLE_PAGES[1], SAMPLE_PAGES[1]];
+  const res1 = handleSitemapUrls(duplicatedAndUnsorted);
+  const res2 = handleSitemapUrls(SAMPLE_PAGES);
+  assert.equal(res1.status, 200);
+  assert.equal(res1.headers.get("content-type"), "application/xml; charset=utf-8");
+
+  const xml1 = await res1.text();
+  const xml2 = await res2.text();
+  assert.equal(xml1, xml2, "sitemap-0.xml output must be deterministic and deduplicated");
+  assert.equal(XMLValidator.validate(xml1), true);
+  assert.match(xml1, /xmlns:xhtml="http:\/\/www\.w3\.org\/1999\/xhtml"/);
+
+  const parser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@_" });
+  const parsed = parser.parse(xml1);
+  const urls = parsed.urlset.url;
+  assert.ok(Array.isArray(urls));
+
+  const locs = urls.map((u) => u.loc);
+  assert.equal(locs[0], "https://getreaderpod.app/");
+  assert.equal(new Set(locs).size, locs.length, "sitemap URLs must be deduplicated");
+  assert.deepEqual(locs, [
+    "https://getreaderpod.app/",
+    "https://getreaderpod.app/bilingual-reading",
+    "https://getreaderpod.app/guides",
+    "https://getreaderpod.app/privacy",
+    "https://getreaderpod.app/support",
+    "https://getreaderpod.app/terms",
+    "https://getreaderpod.app/zh/bilingual-reading",
+  ]);
+
+  const homeEntry = urls[0];
+  const homeAlternates = homeEntry["xhtml:link"].map((l) => [l["@_hreflang"], l["@_href"]]);
+  assert.deepEqual(homeAlternates, [
+    ["en", "https://getreaderpod.app/"],
+    ["zh-Hans", "https://getreaderpod.app/zh"],
+    ["x-default", "https://getreaderpod.app/"],
+  ]);
+
+  const zhEntry = urls.find((u) => u.loc === "https://getreaderpod.app/zh/bilingual-reading");
+  assert.equal(zhEntry.lastmod, "2026-12-23");
+  const zhAlts = zhEntry["xhtml:link"].map((l) => [l["@_hreflang"], l["@_href"]]);
+  assert.deepEqual(zhAlts, [
+    ["en", "https://getreaderpod.app/bilingual-reading"],
+    ["zh-Hans", "https://getreaderpod.app/zh/bilingual-reading"],
+    ["x-default", "https://getreaderpod.app/bilingual-reading"],
+  ]);
+});
+
+test("/llms.txt and /llms-full.txt are factual, grounded in product-marketing.md, and zero-slop", async () => {
+  const llmsRes = handleLlmsTxt(SAMPLE_PAGES);
+  assert.equal(llmsRes.status, 200);
+  assert.equal(llmsRes.headers.get("content-type"), "text/markdown; charset=utf-8");
+  const llmsText = await llmsRes.text();
+  assert.match(llmsText, /^# ReaderPod/m);
+  assert.match(llmsText, /https:\/\/getreaderpod\.app\/guides/);
+  assert.match(llmsText, /https:\/\/getreaderpod\.app\/bilingual-reading/);
+  assert.match(llmsText, /https:\/\/getreaderpod\.app\/listen-to-articles/);
+  assert.match(llmsText, /https:\/\/getreaderpod\.app\/alternatives\/pocket/);
+  assert.match(llmsText, /https:\/\/getreaderpod\.app\/zh/);
+  assert.match(llmsText, /https:\/\/getreaderpod\.app\/llms-full\.txt/);
+  assert.match(llmsText, /https:\/\/getreaderpod\.app\/sitemap-index\.xml/);
+  assert.match(llmsText, /https:\/\/getreaderpod\.app\/robots\.txt/);
+  assert.doesNotMatch(llmsText, /—/, "/llms.txt must not contain em-dashes");
+
+  const fullRes = handleLlmsFullTxt();
+  assert.equal(fullRes.status, 200);
+  assert.equal(fullRes.headers.get("content-type"), "text/markdown; charset=utf-8");
+  const fullText = await fullRes.text();
+
+  // Factual grounding checks
+  assert.match(fullText, /Aspectly Labs/);
+  assert.match(fullText, /6844244508/);
+  assert.match(fullText, /\bDiscover\b[\s\S]*\bFeeds\b[\s\S]*\bQueue\b[\s\S]*\bSearch\b/);
+  assert.match(fullText, /\bNotebook\b/);
+  assert.match(fullText, /\bArchive\b/);
+  assert.match(fullText, /\bFolio\b/);
+  for (const locale of ["en", "zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"]) {
+    assert.match(fullText, new RegExp(`\`${locale}\``));
+  }
+  assert.match(fullText, /\$0/);
+  assert.match(fullText, /\$9\.99\/mo/);
+  assert.match(fullText, /\$83\.99\/yr/);
+  assert.match(fullText, /\$19\.99\/mo/);
+  assert.match(fullText, /\$143\.99\/yr/);
+  assert.match(fullText, /Up to 50/);
+  assert.match(fullText, /Up to 500/);
+  assert.match(fullText, /Up to 2,000/);
+  assert.match(fullText, /15\/month/);
+  assert.match(fullText, /150\/month/);
+  assert.match(fullText, /500\/month/);
+  assert.match(fullText, /30\/month/);
+  assert.match(fullText, /200\/month/);
+  assert.match(fullText, /600\/month/);
+  assert.match(fullText, /5\/day/);
+  assert.match(fullText, /5 hours\/month/);
+  assert.match(fullText, /7-day complimentary trial/);
+  assert.match(fullText, /Zone A/);
+  assert.match(fullText, /Zone B/);
+  assert.match(fullText, /Zone C/);
+  assert.match(fullText, /founder@getreaderpod\.app/);
+  assert.match(fullText, /support@getreaderpod\.app/);
+  assert.match(fullText, /privacy@getreaderpod\.app/);
+  assert.match(fullText, /legal@getreaderpod\.app/);
+
+  // Zero slop and zero banned internal engineering jargon
+  assert.doesNotMatch(fullText, /—/, "/llms-full.txt must not contain em-dashes");
+  for (const banned of [
+    /\bREST API\b/i,
+    /\bAPI Token\b/i,
+    /\bTextKit 2\b/i,
+    /\bGRDB\b/,
+    /\bCloudflare R2\b/i,
+    /\bDefuddle\b/i,
+    /\bRSSHub\b/i,
+    /\bStoreKit 2\b/i,
+    /\bClerk\b/,
+    /\bRevenueCat\b/,
+    /\bPostHog\b/,
+    /\bSwiftUI\b/,
+    /\bAVQueuePlayer\b/,
+    /\bcrafted\b/i,
+    /\belevate\b/i,
+    /\bzero clutter\b/i,
+    /\bunlock your potential\b/i,
+    /\breimagine\b/i,
+    /\bsupercharge\b/i,
+    /\beffortlessly\b/i,
+    /\bseamlessly\b/i,
+  ]) {
+    assert.doesNotMatch(fullText, banned, `/llms-full.txt must not match banned pattern ${banned}`);
+  }
+});
+
+test("enrichHomepageHtml injects SoftwareApplication + Organization JSON-LD and hreflang idempotently", () => {
+  const original = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ReaderPod</title>
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"ReaderPod"}</script>
+</head>
+<body><main>Hello Ploy</main><script src="/_p/script.js"></script></body>
+</html>`;
+
+  const enrichedOnce = enrichHomepageHtml(original);
+  const enrichedTwice = enrichHomepageHtml(enrichedOnce);
+  assert.equal(enrichedTwice, enrichedOnce, "enrichHomepageHtml must be strictly idempotent");
+
+  // Preserves existing Ploy markup and scripts verbatim
+  assert.ok(enrichedOnce.includes('<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"ReaderPod"}</script>'));
+  assert.ok(enrichedOnce.includes('<script src="/_p/script.js"></script>'));
+
+  // Injects bidirectional hreflang tags before </head>
+  const head = enrichedOnce.match(/<head>[\s\S]*?<\/head>/i)?.[0] ?? "";
+  assert.ok(head.includes('<link rel="alternate" hreflang="en" href="https://getreaderpod.app/" />'));
+  assert.ok(head.includes('<link rel="alternate" hreflang="zh-Hans" href="https://getreaderpod.app/zh" />'));
+  assert.ok(head.includes('<link rel="alternate" hreflang="x-default" href="https://getreaderpod.app/" />'));
+
+  // Validates injected JSON-LD @graph
+  const jsonLdMatch = head.match(/<script id="readerpod-seo-jsonld" type="application\/ld\+json">([\s\S]*?)<\/script>/);
+  assert.ok(jsonLdMatch, "expected injected readerpod-seo-jsonld script tag");
+  const parsed = JSON.parse(jsonLdMatch[1]);
+  assert.equal(parsed["@context"], "https://schema.org");
+  assert.ok(Array.isArray(parsed["@graph"]));
+
+  const org = parsed["@graph"].find((n) => n["@type"] === "Organization");
+  assert.equal(org.name, "ReaderPod");
+  assert.equal(org.legalName, "Aspectly Labs");
+  assert.deepEqual(org.sameAs, [APP_STORE_URL, PRODUCT_HUNT_URL]);
+  assert.deepEqual(org.sameAs, [...ORGANIZATION_SAME_AS]);
+  // Product Hunt stays strictly in JSON-LD sameAs — never rendered as visible markup
+  const bodyOnly = enrichedOnce.replace(/<head>[\s\S]*?<\/head>/i, "");
+  assert.doesNotMatch(bodyOnly, /producthunt/i);
+
+  const app = parsed["@graph"].find((n) => n["@type"] === "SoftwareApplication");
+  assert.equal(app.name, "ReaderPod");
+  assert.equal(app.applicationCategory, "NewsApplication");
+  assert.equal(app.operatingSystem, "iOS, iPadOS");
+  assert.equal(app.downloadUrl, APP_STORE_URL);
+  assert.equal(app.installUrl, APP_STORE_URL);
+  assert.equal(app.aggregateRating, undefined, "must not fabricate AggregateRating");
+  assert.deepEqual(
+    app.offers.map((o) => [o.price, o.priceCurrency]),
+    [
+      ["0", "USD"],
+      ["9.99", "USD"],
+      ["19.99", "USD"],
+    ]
+  );
+
+  // Does not duplicate an already-present hreflang link
+  const withExistingEn = `<html><head><link rel="alternate" hreflang="en" href="https://getreaderpod.app/" /></head><body></body></html>`;
+  const enrichedExisting = enrichHomepageHtml(withExistingEn);
+  assert.equal([...enrichedExisting.matchAll(/hreflang="en"/g)].length, 1);
+
+  // Safe no-op when </head> is absent
+  assert.equal(enrichHomepageHtml("<div>fragment</div>"), "<div>fragment</div>");
+});
+
+test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated types, and all required links", async () => {
+  for (const entry of SAMPLE_PAGES) {
+    const res = renderSeoPage(entry, SAMPLE_PAGES);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.equal(res.headers.get("cache-control"), "public, max-age=300");
+
+    const html = await res.text();
+    assert.ok(html.startsWith("<!doctype html>"));
+    assert.ok(html.includes(`<html lang="${entry.lang}">`));
+    assert.ok(html.includes('<meta name="robots" content="index, follow" />'));
+    assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${entry.path}" />`));
+    assert.ok(html.includes('content="https://getreaderpod.app/readerpod-share.jpg"'));
+    assert.ok(html.includes(`href="${APP_STORE_URL}"`));
+    assert.ok(html.includes('href="https://app.getreaderpod.app"'));
+    assert.doesNotMatch(html, /—/, `${entry.path} layout must not inject em-dashes`);
+    assertBalancedHtmlTags(entry.path, html);
+
+    // Footer nav contains all required paths
+    for (const navPath of [
+      "/",
+      "/guides",
+      "/bilingual-reading",
+      "/listen-to-articles",
+      "/alternatives/pocket",
+      "/zh",
+      "/privacy",
+      "/terms",
+      "/support",
+    ]) {
+      assert.ok(html.includes(`href="${navPath}"`), `${entry.path} footer must link to ${navPath}`);
+    }
+
+    // Valid JSON-LD @graph
+    const jsonLdMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+    assert.ok(jsonLdMatch, `${entry.path} must include JSON-LD script`);
+    const graphDoc = JSON.parse(jsonLdMatch[1]);
+    assert.equal(graphDoc["@context"], "https://schema.org");
+    const graph = graphDoc["@graph"];
+    assert.ok(Array.isArray(graph));
+
+    const types = graph.map((node) => node["@type"]);
+    assert.ok(types.includes("Organization"));
+    assert.ok(types.includes("WebSite"));
+    assert.ok(types.includes("BreadcrumbList"));
+    assert.ok(types.includes(entry.schemaType));
+    assert.ok(types.includes("SoftwareApplication"));
+    assert.ok(!types.includes("FAQPage"), "must not emit deprecated FAQPage schema");
+    assert.ok(!types.includes("HowTo"), "must not emit deprecated HowTo schema");
+
+    const org = graph.find((n) => n["@type"] === "Organization");
+    assert.equal(org.name, "ReaderPod");
+    assert.equal(org.legalName, "Aspectly Labs");
+    assert.equal(org.url, "https://getreaderpod.app");
+    assert.equal(org.logo, "https://getreaderpod.app/readerpod-icon.png");
+    assert.deepEqual(org.sameAs, [APP_STORE_URL, PRODUCT_HUNT_URL]);
+    const bodyWithoutHead = html.replace(/<head>[\s\S]*?<\/head>/i, "");
+    assert.doesNotMatch(bodyWithoutHead, /producthunt/i, `${entry.path} must not render visible Product Hunt badge`);
+
+    const app = graph.find((n) => n["@type"] === "SoftwareApplication");
+    assert.equal(app.aggregateRating, undefined);
+    assert.equal(app.offers.length, 3);
+
+    if (entry.schemaType === "Article") {
+      const article = graph.find((n) => n["@type"] === "Article");
+      assert.equal(article.headline, entry.h1);
+      assert.equal(article.datePublished, entry.lastModified);
+      assert.equal(article.dateModified, entry.lastModified);
+      assert.equal(article.inLanguage, entry.lang);
+      assert.ok(article.author);
+      assert.ok(article.publisher);
+      assert.equal(article.image, "https://getreaderpod.app/readerpod-share.jpg");
+      assert.equal(article.mainEntityOfPage["@id"], `https://getreaderpod.app${entry.path}`);
+    }
+
+    if (entry.quickAnswers && entry.quickAnswers.length > 0) {
+      assert.match(html, /<section class="quick-answers"/);
+      for (const qa of entry.quickAnswers) {
+        assert.ok(html.includes(`<h3>${qa.question}</h3>`));
+      }
+    }
+  }
+});
+
+test("handleSeoContentRoute supports trailing-slash normalization and returns null for unknown paths", async () => {
+  assert.deepEqual(ALL_SEO_PAGES, []);
+  const res = handleSeoContentRoute("/bilingual-reading/", SAMPLE_PAGES);
+  assert.ok(res instanceof Response);
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /Bilingual Reading on iPhone and iPad/);
+  assert.equal(handleSeoContentRoute("/does-not-exist", SAMPLE_PAGES), null);
+  assert.equal(handleSeoMetaRoute("/does-not-exist"), null);
+});
+
+test("legal-pages.ts includes Organization sameAs (App Store + Product Hunt, JSON-LD only) and /guides + /zh footer links", async () => {
+  for (const path of ["/privacy", "/terms", "/support"]) {
+    const res = handlePublicSiteRoute(path);
+    assert.ok(res);
+    const html = await res.text();
+    const schema = JSON.parse(html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)[1]);
+    assert.deepEqual(schema.publisher.sameAs, [APP_STORE_URL, PRODUCT_HUNT_URL]);
+    const bodyOnly = html.replace(/<head>[\s\S]*?<\/head>/i, "");
+    assert.doesNotMatch(bodyOnly, /producthunt/i);
+    assert.ok(html.includes('<a href="/guides">Guides</a>'));
+    assert.ok(html.includes('<a href="/zh">中文</a>'));
+  }
+});

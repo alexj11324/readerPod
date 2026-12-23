@@ -99,6 +99,8 @@ test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & L
   assert.equal(res.headers.get("X-ReaderPod-Site-Origin"), "ploy");
   const body = await res.text();
   assert.match(body, /href="https:\/\/getreaderpod\.app\/"/);
+  assert.match(body, /<link rel="alternate" hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh" \/>/);
+  assert.match(body, /id="readerpod-seo-jsonld"/);
 });
 
 test("handlePloySiteProxy falls back to built-in home page when Ploy upstream returns 502", async () => {
@@ -227,4 +229,164 @@ test("public page variants resolve in at most one hop with matching metadata eve
       }
     }
   }
+});
+
+test("www.getreaderpod.app redirects to https://getreaderpod.app with 301 preserving path and query", async () => {
+  for (const method of ["GET", "HEAD"]) {
+    for (const protocol of ["http", "https"]) {
+      for (const pathAndQuery of ["/", "/guides?utm_source=search", "/zh/bilingual-reading?ref=nav"]) {
+        const res = await handlePloySiteProxy(
+          new Request(`${protocol}://www.getreaderpod.app${pathAndQuery}`, { method }),
+          DEFAULT_PLOY_SITE_ORIGIN,
+          () => {
+            throw new Error("www redirect should not fetch Ploy");
+          }
+        );
+        assert.equal(res.status, 301);
+        assert.equal(res.headers.get("location"), `https://getreaderpod.app${pathAndQuery}`);
+      }
+    }
+  }
+});
+
+test("handlePloySiteProxy serves first-party SEO meta routes directly for GET and HEAD without hitting Ploy", async () => {
+  const noFetch = () => {
+    throw new Error("SEO meta routes must not fetch Ploy");
+  };
+
+  for (const method of ["GET", "HEAD"]) {
+    const robots = await handlePloySiteProxy(new Request("https://getreaderpod.app/robots.txt", { method }), undefined, noFetch);
+    assert.equal(robots.status, 200);
+    assert.match(robots.headers.get("content-type") || "", /text\/plain/);
+    const robotsBody = await robots.text();
+    if (method === "HEAD") assert.equal(robotsBody, "");
+    else assert.match(robotsBody, /Sitemap: https:\/\/getreaderpod\.app\/sitemap-index\.xml/);
+
+    const sitemapRedirect = await handlePloySiteProxy(new Request("https://getreaderpod.app/sitemap.xml", { method }), undefined, noFetch);
+    assert.equal(sitemapRedirect.status, 301);
+    assert.equal(sitemapRedirect.headers.get("location"), "https://getreaderpod.app/sitemap-index.xml");
+
+    const sitemapIndex = await handlePloySiteProxy(new Request("https://getreaderpod.app/sitemap-index.xml", { method }), undefined, noFetch);
+    assert.equal(sitemapIndex.status, 200);
+    assert.match(sitemapIndex.headers.get("content-type") || "", /application\/xml/);
+    if (method === "HEAD") assert.equal(await sitemapIndex.text(), "");
+    else assert.match(await sitemapIndex.text(), /https:\/\/getreaderpod\.app\/sitemap-0\.xml/);
+
+    const sitemapUrls = await handlePloySiteProxy(new Request("https://getreaderpod.app/sitemap-0.xml", { method }), undefined, noFetch);
+    assert.equal(sitemapUrls.status, 200);
+    assert.match(sitemapUrls.headers.get("content-type") || "", /application\/xml/);
+    if (method === "HEAD") assert.equal(await sitemapUrls.text(), "");
+    else assert.match(await sitemapUrls.text(), /<loc>https:\/\/getreaderpod\.app\/<\/loc>/);
+
+    const llms = await handlePloySiteProxy(new Request("https://getreaderpod.app/llms.txt", { method }), undefined, noFetch);
+    assert.equal(llms.status, 200);
+    assert.match(llms.headers.get("content-type") || "", /text\/markdown/);
+    if (method === "HEAD") assert.equal(await llms.text(), "");
+    else assert.match(await llms.text(), /# ReaderPod/);
+
+    const llmsFull = await handlePloySiteProxy(new Request("https://getreaderpod.app/llms-full.txt", { method }), undefined, noFetch);
+    assert.equal(llmsFull.status, 200);
+    assert.match(llmsFull.headers.get("content-type") || "", /text\/markdown/);
+    if (method === "HEAD") assert.equal(await llmsFull.text(), "");
+    else assert.match(await llmsFull.text(), /6844244508/);
+
+    const slashAlias = await handlePloySiteProxy(new Request("https://getreaderpod.app/robots.txt/", { method }), undefined, noFetch);
+    assert.equal(slashAlias.status, 308);
+    assert.equal(slashAlias.headers.get("location"), "https://getreaderpod.app/robots.txt");
+  }
+});
+
+test("handlePloySiteProxy serves registered first-party SEO content pages and normalizes trailing slashes", async () => {
+  const samplePages = [
+    {
+      path: "/guides",
+      lang: "en",
+      title: "ReaderPod Reading Guides",
+      metaDescription: "Practical reading guides for iPhone and iPad.",
+      eyebrow: "Guides",
+      h1: "ReaderPod Reading Guides",
+      lead: "Explore guides for offline reading, bilingual translation, and AI audio.",
+      lastModified: "2026-12-23",
+      schemaType: "CollectionPage",
+      breadcrumbs: [
+        { name: "Home", path: "/" },
+        { name: "Guides", path: "/guides" },
+      ],
+      alternates: [
+        { hreflang: "en", href: "https://getreaderpod.app/guides" },
+        { hreflang: "x-default", href: "https://getreaderpod.app/guides" },
+      ],
+      bodyHtml: "<h2>Featured Guides</h2><p>Start with bilingual reading or audio narration.</p>",
+    },
+  ];
+  const noFetch = () => {
+    throw new Error("SEO content pages must not fetch Ploy");
+  };
+
+  for (const method of ["GET", "HEAD"]) {
+    const slashRes = await handlePloySiteProxy(
+      new Request("https://getreaderpod.app/guides/?ref=nav", { method }),
+      DEFAULT_PLOY_SITE_ORIGIN,
+      noFetch,
+      samplePages
+    );
+    assert.equal(slashRes.status, 308);
+    assert.equal(slashRes.headers.get("location"), "https://getreaderpod.app/guides?ref=nav");
+
+    const httpSlashRes = await handlePloySiteProxy(
+      new Request("http://getreaderpod.app/guides/?ref=nav", { method }),
+      DEFAULT_PLOY_SITE_ORIGIN,
+      noFetch,
+      samplePages
+    );
+    assert.equal(httpSlashRes.status, 308);
+    assert.equal(httpSlashRes.headers.get("location"), "https://getreaderpod.app/guides?ref=nav");
+
+    const pageRes = await handlePloySiteProxy(
+      new Request("https://getreaderpod.app/guides", { method }),
+      DEFAULT_PLOY_SITE_ORIGIN,
+      noFetch,
+      samplePages
+    );
+    assert.equal(pageRes.status, 200);
+    assert.match(pageRes.headers.get("content-type") || "", /text\/html/);
+    assert.equal(pageRes.headers.get("cache-control"), "public, max-age=300");
+    const body = await pageRes.text();
+    if (method === "HEAD") {
+      assert.equal(body, "");
+    } else {
+      assert.match(body, /<h1>ReaderPod Reading Guides<\/h1>/);
+      assert.match(body, /<link rel="canonical" href="https:\/\/getreaderpod\.app\/guides" \/>/);
+    }
+  }
+});
+
+test("handlePloySiteProxy only enriches 200 text/html homepage responses and leaves subpaths untouched", async () => {
+  const mockFetch = async (url) => {
+    const u = new URL(String(url));
+    if (u.pathname === "/") {
+      return new Response("<html><head><title>ReaderPod</title></head><body>Home</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    }
+    return new Response("<html><head><title>Other</title></head><body>Other</body></html>", {
+      status: 200,
+      headers: { "content-type": "text/html; charset=utf-8" },
+    });
+  };
+
+  const homeRes = await handlePloySiteProxy(new Request("https://getreaderpod.app/"), DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
+  const homeHtml = await homeRes.text();
+  assert.match(homeHtml, /id="readerpod-seo-jsonld"/);
+  assert.match(homeHtml, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh"/);
+
+  const otherRes = await handlePloySiteProxy(
+    new Request("https://getreaderpod.app/blog/launch"),
+    DEFAULT_PLOY_SITE_ORIGIN,
+    mockFetch
+  );
+  const otherHtml = await otherRes.text();
+  assert.doesNotMatch(otherHtml, /id="readerpod-seo-jsonld"/);
+  assert.doesNotMatch(otherHtml, /hreflang="zh-Hans"/);
 });

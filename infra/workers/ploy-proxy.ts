@@ -2,6 +2,9 @@
 // while keeping all backend/API routes (/v1/*, /admin/*, /health, /.well-known/*) on the Cloudflare Worker.
 
 import { handlePublicSiteRoute } from "./legal-pages";
+import { enrichHomepageHtml, handleSeoMetaRoute, isSeoMetaRoute } from "./seo-meta";
+import { ALL_SEO_PAGES, findSeoPage, handleSeoContentRoute } from "./seo-pages";
+import type { SeoPageEntry } from "./seo-types";
 
 export const DEFAULT_PLOY_SITE_ORIGIN = "https://my-site-267c9698.ploy.build";
 export const PUBLIC_SITE_ORIGIN = "https://getreaderpod.app";
@@ -45,35 +48,72 @@ export function rewritePloyOriginText(body: string, ployOrigin: string, publicOr
   return result;
 }
 
+function toHeadIfNeeded(method: string, response: Response): Response {
+  return method === "HEAD"
+    ? new Response(null, { status: response.status, headers: response.headers })
+    : response;
+}
+
 export async function handlePloySiteProxy(
   request: Request,
   ployOriginRaw?: string,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  seoPages: readonly SeoPageEntry[] = ALL_SEO_PAGES
 ): Promise<Response> {
   const incomingUrl = new URL(request.url);
+  const publicRead = request.method === "GET" || request.method === "HEAD";
+
+  // Consolidate www.getreaderpod.app onto the canonical apex domain in a single hop.
+  if (incomingUrl.hostname.toLowerCase() === "www.getreaderpod.app") {
+    const target = new URL(incomingUrl.href);
+    target.protocol = "https:";
+    target.hostname = "getreaderpod.app";
+    target.port = "";
+    return Response.redirect(target.href, publicRead ? 301 : 308);
+  }
+
   // App Review and the signed app must read the exact same versioned legal & support
   // disclosures (/privacy, /terms, /support) without stale marketing-origin drift.
-  // Keep all other marketing site paths (including /) on their existing Ploy origin.
-  const normalizedPath = incomingUrl.pathname.replace(/\/+$/, "");
+  // First-party technical SEO endpoints (/robots.txt, /sitemap*, /llms*.txt) and SEO/AEO
+  // editorial pages are also served directly from the Worker.
+  const normalizedPath =
+    incomingUrl.pathname.length > 1
+      ? incomingUrl.pathname.replace(/\/+$/, "")
+      : incomingUrl.pathname;
   const isVersionedLegalPage =
     normalizedPath === "/privacy" ||
     normalizedPath === "/terms" ||
     normalizedPath === "/support";
-  const publicRead = request.method === "GET" || request.method === "HEAD";
+  const isSeoMetaPath = isSeoMetaRoute(normalizedPath);
+  const isSeoContentPath =
+    normalizedPath !== "/" && findSeoPage(normalizedPath, seoPages) !== undefined;
+  const isFirstPartySlashNormalized =
+    isVersionedLegalPage || isSeoMetaPath || isSeoContentPath;
+
   if (publicRead && (incomingUrl.origin === PUBLIC_SITE_ORIGIN || incomingUrl.origin === "http://getreaderpod.app")) {
-    const normalizePath = isVersionedLegalPage && incomingUrl.pathname !== normalizedPath;
+    const normalizePath = isFirstPartySlashNormalized && incomingUrl.pathname !== normalizedPath;
     if (incomingUrl.protocol === "http:" || normalizePath) {
       incomingUrl.protocol = "https:";
       if (normalizePath) incomingUrl.pathname = normalizedPath;
       return Response.redirect(incomingUrl.href, 308);
     }
   }
-  if (isVersionedLegalPage && publicRead) {
+  if (publicRead && isVersionedLegalPage) {
     const page = handlePublicSiteRoute(normalizedPath);
     if (page) {
-      return request.method === "HEAD"
-        ? new Response(null, { status: page.status, headers: page.headers })
-        : page;
+      return toHeadIfNeeded(request.method, page);
+    }
+  }
+  if (publicRead && isSeoMetaPath) {
+    const metaResponse = handleSeoMetaRoute(normalizedPath, seoPages);
+    if (metaResponse) {
+      return toHeadIfNeeded(request.method, metaResponse);
+    }
+  }
+  if (publicRead && isSeoContentPath) {
+    const seoResponse = handleSeoContentRoute(normalizedPath, seoPages);
+    if (seoResponse) {
+      return toHeadIfNeeded(request.method, seoResponse);
     }
   }
   const ployOrigin = (ployOriginRaw || DEFAULT_PLOY_SITE_ORIGIN).trim().replace(/\/+$/, "");
@@ -195,7 +235,14 @@ export async function handlePloySiteProxy(
   const contentType = responseHeaders.get("content-type") || "";
   if (isRewritableTextContentType(contentType)) {
     const rawText = await upstreamResponse.text();
-    const rewritten = rewritePloyOriginText(rawText, ployOrigin, publicOrigin);
+    let rewritten = rewritePloyOriginText(rawText, ployOrigin, publicOrigin);
+    if (
+      (incomingUrl.pathname === "/" || incomingUrl.pathname === "") &&
+      upstreamResponse.status === 200 &&
+      contentType.toLowerCase().includes("text/html")
+    ) {
+      rewritten = enrichHomepageHtml(rewritten);
+    }
     return new Response(rewritten, {
       status: upstreamResponse.status,
       statusText: upstreamResponse.statusText,
