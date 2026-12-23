@@ -453,6 +453,7 @@ public final class ReaderPodAppStore {
     internal var cloudFeedDefaultAPIClient: ReaderPodAPIClient? { interactiveAPIClient ?? apiClient }
     @ObservationIgnored internal var cloudFeedAPIClientOverride: ReaderPodAPIClient? = nil
     @ObservationIgnored internal var cloudFeedSessionAdmissionOverride: (@MainActor () async -> CloudFeedSessionAdmission?)? = nil
+    @ObservationIgnored internal var discoverAdmissionOverride: (@MainActor () async -> Bool)? = nil
     @ObservationIgnored private var backgroundQueueHydrationTask: Task<Void, Never>? = nil
     @ObservationIgnored private var articleReadingStatesByKey: [String: ArticleReadingStateRecord] = [:]
     internal let spotlightIndexService: CoreSpotlightIndexService
@@ -1481,8 +1482,24 @@ public final class ReaderPodAppStore {
         try store.database.saveLibraryEdition(item.toLocalRecord, blocks: item.blocks, document: document)
     }
 
+    private func hasDiscoverProductAdmission() async -> Bool {
+        if let discoverAdmissionOverride {
+            return await discoverAdmissionOverride()
+        }
+        guard authTokenProvider is ClerkAuthTokenProvider else {
+            return true
+        }
+        return (try? await LiveServicesManager.requireProductAdmission()) != nil
+    }
+
     public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
         guard !Task.isCancelled else { return }
+
+        if !forceRefresh {
+            guard await hasDiscoverProductAdmission(), !Task.isCancelled else {
+                return
+            }
+        }
 
         // Hydrate instantaneously from bounded disk cache if memory is empty.
         if liveDiscoverSections.isEmpty,
@@ -1657,6 +1674,7 @@ public final class ReaderPodAppStore {
     /// `.open`/`.save`/`.dismiss`) or past its passive TTL (> 600s), without flashing a
     /// loading skeleton or dropping offline cached cards.
     public func refreshDiscoverIfStale() async {
+        guard await hasDiscoverProductAdmission(), !Task.isCancelled else { return }
         if liveDiscoverSections.isEmpty,
            let cached = discoverService.loadCachedFeedSnapshot(allowExpired: true) {
             applyLiveDiscoverResponse(cached)

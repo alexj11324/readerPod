@@ -1732,4 +1732,146 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(events[2].1["is_forced"] == .bool(true))
         #expect(events[2].1["error_category"] == .string("cancelled"))
     }
+
+    @Test("LiveDiscoverService fails closed across all Discover routes when requireAuthToken is true and token is nil or blank")
+    func liveDiscoverServiceFailsClosedAcrossAllRoutesWithoutToken() async {
+        for rawToken in [String?.none, .some("   \n  ")] {
+            let (tempDir, cacheURL) = makeTempCacheURL()
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let clock = MockClock()
+            let transport = StubHTTPTransport()
+            let client = ResilientHTTPClient(
+                configuration: ResilientHTTPClientConfiguration(defaultTimeout: 5, maxRetries: 0),
+                transport: transport,
+                sleeper: { _ in },
+                nowProvider: { clock.now() }
+            )
+            let service = LiveDiscoverService(
+                httpClient: client,
+                interactiveHTTPClient: client,
+                cacheFileURL: cacheURL,
+                apiBaseURLProvider: { URL(string: "https://api.example.com/v1")! },
+                userIDProvider: { nil },
+                authTokenProvider: { rawToken },
+                nowProvider: { clock.now() }
+            )
+
+            let feedResult = await service.fetchFeedResult(forceRefresh: true)
+            guard case .failure(let category) = feedResult else {
+                Issue.record("Expected missing bearer token to fail closed with .unauthorized")
+                return
+            }
+            #expect(category == .unauthorized)
+
+            await service.recordSignal(
+                .dismiss,
+                itemURL: "https://example.com/story",
+                section: "top_picks"
+            )
+            let related = await service.fetchRelated(url: "https://example.com/story", title: "Story")
+            let updatedTopics = await service.updatePreferredTopics(["technology"])
+            let resetOK = await service.resetHiddenPreferences()
+
+            #expect(related.isEmpty)
+            #expect(!updatedTopics)
+            #expect(!resetOK)
+            #expect(transport.allRequests().isEmpty)
+        }
+    }
+
+    @Test("LiveDiscoverService still supports explicit requireAuthToken = false for local acceptance stub transports")
+    func liveDiscoverServiceAllowsExplicitAuthOptOutForLocalAcceptanceTransport() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let feed = makeMultiSectionFeed(
+            topCard: makeCard(id: "opt1", url: "https://example.com/opt1", title: "Local Acceptance Story"),
+            secondCard: makeCard(id: "opt2", url: "https://example.com/opt2", title: "Second Story"),
+            thirdCard: makeCard(id: "opt3", url: "https://example.com/opt3", title: "Third Story")
+        )
+        try transport.enqueueFeedResponse(feed, statusCode: 200)
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(defaultTimeout: 5, maxRetries: 0),
+            transport: transport,
+            sleeper: { _ in },
+            nowProvider: { clock.now() }
+        )
+        let service = LiveDiscoverService(
+            httpClient: client,
+            interactiveHTTPClient: client,
+            cacheFileURL: cacheURL,
+            apiBaseURLProvider: { URL(string: "https://discover.invalid/v1")! },
+            userIDProvider: { nil },
+            authTokenProvider: { nil },
+            requireAuthToken: false,
+            nowProvider: { clock.now() }
+        )
+
+        let result = await service.fetchFeedResult(forceRefresh: false)
+        guard case .success(let response) = result else {
+            Issue.record("Expected requireAuthToken = false stub service to succeed")
+            return
+        }
+        #expect(response.sections.first?.cards.first?.id == "opt1")
+        #expect(transport.feedRequests().count == 1)
+    }
+
+    @Test("ReaderPodAppStore skips passive Discover network fetches and failure telemetry when signed out, while explicit force refresh fails closed")
+    func readerPodAppStoreSkipsPassiveDiscoverRefreshWhenSignedOut() async throws {
+        final class RecordingSink: ReliabilityTelemetrySink {
+            private let lock = OSAllocatedUnfairLock<[(String, [String: ReliabilityPropertyValue])]>(initialState: [])
+            func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
+                lock.withLock { $0.append((event, properties)) }
+            }
+            var events: [(String, [String: ReliabilityPropertyValue])] {
+                lock.withLock { $0 }
+            }
+        }
+
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let sink = RecordingSink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: true)
+        )
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(defaultTimeout: 5, maxRetries: 0),
+            transport: transport,
+            sleeper: { _ in },
+            nowProvider: { clock.now() }
+        )
+        let service = LiveDiscoverService(
+            httpClient: client,
+            interactiveHTTPClient: client,
+            cacheFileURL: cacheURL,
+            apiBaseURLProvider: { URL(string: "https://api.example.com/v1")! },
+            userIDProvider: { nil },
+            authTokenProvider: { nil },
+            nowProvider: { clock.now() },
+            telemetry: emitter
+        )
+        let store = try makeIsolatedStore(discoverService: service)
+        store.discoverAdmissionOverride = { false }
+
+        await store.fetchDiscoverFromCloud(forceRefresh: false)
+        await store.refreshDiscoverIfStale()
+
+        #expect(transport.allRequests().isEmpty)
+        #expect(sink.events.isEmpty)
+        #expect(store.discoverErrorCategory == nil)
+        #expect(store.discoverErrorMessage == nil)
+
+        // Explicit manual force-refresh while unauthenticated still fails closed locally without hitting the network.
+        await store.fetchDiscoverFromCloud(forceRefresh: true)
+        #expect(transport.allRequests().isEmpty)
+        #expect(store.discoverErrorCategory == .unauthorized)
+    }
 }
