@@ -1,8 +1,76 @@
 @import "tailwindcss";
 
 @layer base {
+  html,
   body {
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Segoe UI", Roboto, sans-serif;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    caret-color: #0052AD;
+  }
+
+  ::selection {
+    background-color: rgba(0, 82, 173, 0.14);
+    color: inherit;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    html,
+    body {
+      caret-color: #6BB8FF;
+    }
+
+    ::selection {
+      background-color: rgba(107, 184, 255, 0.24);
+    }
+  }
+
+  button:focus-visible,
+  a:focus-visible {
+    outline: 2px solid rgba(0, 82, 173, 0.45);
+    outline-offset: 1px;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    button:focus-visible,
+    a:focus-visible {
+      outline-color: rgba(107, 184, 255, 0.5);
+    }
+  }
+
+  ::-webkit-scrollbar {
+    width: 4px;
+    height: 4px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(128, 128, 136, 0.28);
+    border-radius: 999px;
+  }
+}
+
+@keyframes rp-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.rp-panel-enter {
+  animation: rp-panel-in 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rp-panel-enter {
+    animation: none;
   }
 }
