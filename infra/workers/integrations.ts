@@ -1,16 +1,14 @@
 /**
  * ReaderPod Edge Integrations Worker Module
  *
- * Implements real external integrations and personal API token management:
+ * Implements real external integrations and Clerk JWT verification:
  * - GET    /v1/integrations/gmail/connect        (Google OAuth2 authorization URL / emulator)
  * - GET    /v1/integrations/gmail/callback       (Google OAuth2 authorization code exchange)
  * - POST   /v1/integrations/gmail/senders        (Newsletter sender discovery)
  * - POST   /v1/integrations/gmail/sync           (Targeted followed-sender sync + structured HTML blocks)
  * - GET    /v1/integrations/forwarding/inbox     (Cloudflare Email Routing forwarded newsletters inbox)
  * - POST   /v1/integrations/sync/readwise        (Readwise Highlights v2 API export)
- * - GET    /v1/integrations/tokens               (List active personal API tokens from R2)
- * - POST   /v1/integrations/tokens               (Mint rp_live_... token, store SHA-256 hash in R2)
- * - DELETE /v1/integrations/tokens/:id           (Revoke personal API token in R2)
+ * - GET/POST/DELETE /v1/integrations/tokens*     (Retired fail-closed endpoints — Spec 009 / ADR-0925)
  */
 
 import { decodeWords } from "postal-mime";
@@ -34,6 +32,7 @@ export interface IntegrationsEnv {
   WORKER_SHARED_SECRET?: string;
   CLERK_ISSUER?: string;
   CLERK_JWKS_URL?: string;
+  MCP_RESOURCE_URL?: string;
   GMAIL_CLIENT_ID?: string;
   GMAIL_CLIENT_SECRET?: string;
   GMAIL_REDIRECT_URI?: string;
@@ -45,17 +44,10 @@ export type ForwardingBackendFetcher = (request: Request) => Promise<Response>;
 
 export interface ForwardingInboxOptions {
   fetchBackend?: ForwardingBackendFetcher;
-  verifiedApiUserId?: string;
-  verifiedApiTokenScopes?: string[];
 }
 
 export interface InboundEmailOptions {
   fetchBackend?: ForwardingBackendFetcher;
-}
-
-interface R2ObjectLike {
-  text?: () => Promise<string>;
-  json?: <T = unknown>() => Promise<T>;
 }
 
 export interface InboundEmailMessage {
@@ -95,9 +87,32 @@ const GMAIL_SYNC_MAX_RESULTS = 30;
 const GMAIL_SYNC_BATCH_SIZE = 10;
 const MAX_INBOUND_EMAIL_BYTES = 8 * 1024 * 1024;
 const DEFAULT_READWISE_API_BASE = "https://readwise.io";
-const MAX_ACTIVE_TOKENS_PER_USER = 25;
-const ACTIVE_TOKEN_SCOPES = new Set(["read", "write", "sync", "inbox"]);
-const retiredScope = (scope: string) => ["kindle", "notion"].includes(scope.trim().toLowerCase());
+export const DEFAULT_MCP_RESOURCE_URL = "https://getreaderpod.app/v1/mcp";
+
+export function resolveCanonicalMcpResourceUrl(
+  env?: Pick<IntegrationsEnv, "MCP_RESOURCE_URL">
+): string {
+  const raw = (env?.MCP_RESOURCE_URL || "").trim();
+  if (!raw) return DEFAULT_MCP_RESOURCE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return DEFAULT_MCP_RESOURCE_URL;
+  }
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    return DEFAULT_MCP_RESOURCE_URL;
+  }
+  const isLocalHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+  if (parsed.protocol !== "https:" && !isLocalHttp) {
+    return DEFAULT_MCP_RESOURCE_URL;
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  return `${parsed.origin}${cleanPath || "/v1/mcp"}`;
+}
+
 export function retiredIntegration(): Response {
   return jsonResponse({
     ok: false, code: "INTEGRATION_RETIRED", error_code: "INTEGRATION_RETIRED",
@@ -105,7 +120,21 @@ export function retiredIntegration(): Response {
   }, 410, { "Cache-Control": "private, no-store" });
 }
 
-const MAX_REVOKED_HISTORY_PER_USER = 50;
+export function retiredApiTokensResponse(status: 404 | 410): Response {
+  return jsonResponse(
+    {
+      ok: false,
+      code: "API_TOKENS_RETIRED",
+      error_code: "API_TOKENS_RETIRED",
+      message: "Personal API tokens have been retired. Connect AI agents via OAuth 2.1 at /v1/mcp.",
+    },
+    status,
+    {
+      "Cache-Control": "private, no-store",
+      Vary: "Authorization",
+    }
+  );
+}
 
 function jsonResponse(payload: unknown, status: number = 200, extraHeaders?: Record<string, string>): Response {
   return Response.json(payload, {
@@ -1478,29 +1507,13 @@ export async function handleInboundForwardedEmail(
   }
 }
 
-async function readR2Json<T>(bucket: R2Bucket, key: string): Promise<T | null> {
-  const obj = (await bucket.get(key)) as R2ObjectLike | null;
-  if (!obj) return null;
-  try {
-    if (typeof obj.text === "function") {
-      return JSON.parse(await obj.text()) as T;
-    }
-    if (typeof obj.json === "function") {
-      return await obj.json<T>();
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 export async function handleForwardingInbox(
   request: Request,
   env: IntegrationsEnv,
   options?: ForwardingInboxOptions
 ): Promise<Response> {
   // ALWAYS fail closed on end-user identity regardless of EDGE_REQUIRE_AUTH,
-  // and never accept bare service secrets or untrusted X-ReaderPod-User-Id hints.
+  // and never accept bare service secrets, retired PATs, MCP-audience tokens, or untrusted user hints.
   const authHeader = (request.headers.get("Authorization") || "").trim();
   const bearerMatch = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
   if (!bearerMatch) {
@@ -1508,7 +1521,7 @@ export async function handleForwardingInbox(
       {
         ok: false,
         code: "UNAUTHORIZED",
-        message: "A verified Clerk JWT or personal API token is required.",
+        message: "A verified Clerk JWT is required.",
       },
       401,
       { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": "Bearer" }
@@ -1516,51 +1529,18 @@ export async function handleForwardingInbox(
   }
 
   const bearerToken = bearerMatch[1].trim();
-  let authMode: "clerk_jwt" | "personal_api_token";
-  let verifiedApiUserId: string | undefined;
-
-  if (isPersonalApiTokenValue(bearerToken)) {
-    let scopes = options?.verifiedApiTokenScopes;
-    verifiedApiUserId = options?.verifiedApiUserId;
-    if (!verifiedApiUserId || !scopes) {
-      const verified = await verifyPersonalApiToken(request, env);
-      if (!verified.ok || !verified.userId) {
-        return jsonResponse(
-          { ok: false, code: "UNAUTHORIZED", message: "Personal API token is invalid or revoked." },
-          401,
-          { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"' }
-        );
-      }
-      verifiedApiUserId = verified.userId;
-      scopes = verified.scopes || [];
-    }
-    if (!scopes.includes("inbox") && !scopes.includes("read")) {
-      return jsonResponse(
-        {
-          ok: false,
-          code: "INSUFFICIENT_SCOPE",
-          message: "Personal API token requires read or inbox scope.",
-        },
-        403,
-        PRIVATE_INBOX_HEADERS
-      );
-    }
-    authMode = "personal_api_token";
-  } else {
-    const verifiedJwt = await verifyClerkJWT(bearerToken, env);
-    if (!verifiedJwt.ok || !verifiedJwt.sub) {
-      const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
-      const message =
-        verifiedJwt.reason === "token_expired"
-          ? "Authorization token has expired."
-          : "Invalid or unverified Clerk JWT.";
-      return jsonResponse(
-        { ok: false, code, message },
-        401,
-        { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"' }
-      );
-    }
-    authMode = "clerk_jwt";
+  const verifiedJwt = await verifyClerkJWT(bearerToken, env);
+  if (!verifiedJwt.ok || !verifiedJwt.sub) {
+    const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
+    const message =
+      verifiedJwt.reason === "token_expired"
+        ? "Authorization token has expired."
+        : "Invalid or unverified Clerk JWT.";
+    return jsonResponse(
+      { ok: false, code, message },
+      401,
+      { ...PRIVATE_INBOX_HEADERS, "WWW-Authenticate": 'Bearer error="invalid_token"' }
+    );
   }
 
   const reqUrl = new URL(request.url);
@@ -1603,21 +1583,7 @@ export async function handleForwardingInbox(
   if (requestId) {
     backendHeaders.set("X-Request-Id", requestId);
   }
-
-  if (authMode === "personal_api_token") {
-    const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
-    if (!workerSecret || !verifiedApiUserId) {
-      return jsonResponse(
-        { ok: false, code: "FORWARDING_INBOX_UNAVAILABLE", message: "Forwarding inbox authority is unavailable." },
-        503,
-        PRIVATE_INBOX_HEADERS
-      );
-    }
-    backendHeaders.set("X-Worker-Secret", workerSecret);
-    backendHeaders.set("X-ReaderPod-Api-User-Id", verifiedApiUserId);
-  } else {
-    backendHeaders.set("Authorization", authHeader);
-  }
+  backendHeaders.set("Authorization", authHeader);
 
   try {
     const backendResp = await options.fetchBackend(
@@ -1870,77 +1836,14 @@ export async function handleReadwiseSync(request: Request, env: IntegrationsEnv)
 }
 
 // ============================================================================
-// 5. Personal API Tokens: GET/POST /v1/integrations/tokens, DELETE /v1/integrations/tokens/:id
+// 5. Clerk RS256 JWT Verification & Retired Personal API Token Endpoints
 // ============================================================================
-
-interface StoredApiTokenRecord {
-  id: string;
-  name: string;
-  prefix: string;
-  token_hash: string;
-  scopes: string[];
-  created_at: string;
-  last_used_at: string | null;
-  revoked_at: string | null;
-}
-
-interface PublicApiToken {
-  id: string;
-  name: string;
-  prefix: string;
-  scopes: string[];
-  created_at: string;
-  last_used_at: string | null;
-}
-
-function toPublicToken(record: StoredApiTokenRecord): PublicApiToken {
-  return {
-    id: record.id,
-    name: record.name,
-    prefix: record.prefix,
-    scopes: record.scopes.filter(scope=>ACTIVE_TOKEN_SCOPES.has(scope)),
-    created_at: record.created_at,
-    last_used_at: record.last_used_at,
-  };
-}
-
-function sanitizeUserKey(raw: string): string {
-  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
-  return cleaned || "default";
-}
-
-const TOKEN_INDEX_R2_PREFIX = "integrations/token-index";
-
-interface StoredTokenIndexEntry {
-  user_id: string;
-  token_id: string;
-  prefix: string;
-  scopes?: string[];
-  created_at: string;
-}
-
-export interface PersonalApiTokenVerificationResult {
-  ok: boolean;
-  userId?: string;
-  tokenId?: string;
-  scopes?: string[];
-}
-
-export type AuthenticatedTokenOwnerResult =
-  | {
-      ok: true;
-      userKey: string;
-      source: "jwt" | "personal_api_token" | "worker_secret";
-    }
-  | {
-      ok: false;
-      response: Response;
-    };
 
 export interface ClerkJwtVerificationResult {
   ok: boolean;
   sub?: string;
   iss?: string;
+  aud?: string | string[];
   sid?: string;
   activeSession?: boolean;
   reason?: string;
@@ -1948,6 +1851,8 @@ export interface ClerkJwtVerificationResult {
 
 export interface ClerkJwtVerificationOptions {
   requireActiveSession?: boolean;
+  requiredAudience?: string;
+  requireConfiguredIssuer?: boolean;
 }
 
 export type ClerkJwtVerifierHook = (
@@ -1980,11 +1885,11 @@ export function resetClerkJwksCacheForTests(): void {
   clerkJwksCache.clear();
 }
 
-function normalizeIssuerUrl(raw: string): string {
+export function normalizeIssuerUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, "");
 }
 
-function isAllowedClerkIssuer(issuer: string, configuredIssuer: string): boolean {
+export function isAllowedClerkIssuer(issuer: string, configuredIssuer: string): boolean {
   const cleanIssuer = normalizeIssuerUrl(issuer);
   if (!cleanIssuer) return false;
   let parsed: URL;
@@ -2032,6 +1937,7 @@ async function fetchClerkJwksKeys(
       headers: { Accept: "application/json" },
     });
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
       return { keys: [], fromCache: false, missRefreshed: bypassCache };
     }
     const data = (await resp.json()) as { keys?: unknown };
@@ -2067,7 +1973,7 @@ async function fetchClerkJwksKeys(
 
 export async function verifyClerkJWT(
   token: string,
-  env: Pick<IntegrationsEnv, "CLERK_JWKS_URL" | "CLERK_ISSUER">,
+  env: Pick<IntegrationsEnv, "CLERK_JWKS_URL" | "CLERK_ISSUER" | "MCP_RESOURCE_URL">,
   options?: ClerkJwtVerificationOptions
 ): Promise<ClerkJwtVerificationResult> {
   if (clerkJwtVerifierOverride) {
@@ -2082,12 +1988,22 @@ export async function verifyClerkJWT(
 
   const [headerB64, payloadB64, sigB64] = parts;
   let header: { alg?: unknown; kid?: unknown };
-  let payload: { sub?: unknown; iss?: unknown; exp?: unknown; nbf?: unknown; sid?: unknown; sts?: unknown; act?: unknown };
+  let payload: {
+    sub?: unknown;
+    iss?: unknown;
+    aud?: unknown;
+    exp?: unknown;
+    nbf?: unknown;
+    sid?: unknown;
+    sts?: unknown;
+    act?: unknown;
+  };
   try {
     header = JSON.parse(base64UrlToUtf8(headerB64)) as { alg?: unknown; kid?: unknown };
     payload = JSON.parse(base64UrlToUtf8(payloadB64)) as {
       sub?: unknown;
       iss?: unknown;
+      aud?: unknown;
       exp?: unknown;
       nbf?: unknown;
       sid?: unknown;
@@ -2142,6 +2058,45 @@ export async function verifyClerkJWT(
     return { ok: false, reason: "missing_sid" };
   }
 
+  // RFC 7519 audience parsing & Spec 009 fail-closed MCP audience isolation:
+  // - When `requiredAudience` is supplied (only by /v1/mcp), exact match is required.
+  // - Otherwise (all non-MCP routes by default), reject any token whose `aud` includes the
+  //   canonical MCP resource URI (after trim + trailing-slash normalization) so single- or
+  //   multi-audience MCP OAuth tokens can never access non-MCP product APIs.
+  let audiences: string[] = [];
+  let rawAud: string | string[] | undefined;
+  if (payload.aud !== undefined) {
+    if (typeof payload.aud === "string") {
+      if (!payload.aud.trim()) {
+        return { ok: false, reason: "invalid_aud" };
+      }
+      audiences = [payload.aud];
+      rawAud = payload.aud;
+    } else if (
+      Array.isArray(payload.aud) &&
+      payload.aud.every((entry) => typeof entry === "string" && entry.trim().length > 0)
+    ) {
+      audiences = payload.aud as string[];
+      rawAud = [...audiences];
+    } else {
+      return { ok: false, reason: "invalid_aud" };
+    }
+  }
+
+  if (options?.requiredAudience !== undefined) {
+    if (audiences.length === 0) {
+      return { ok: false, reason: "missing_aud" };
+    }
+    if (!audiences.includes(options.requiredAudience)) {
+      return { ok: false, reason: "audience_mismatch" };
+    }
+  } else {
+    const canonicalMcpResource = resolveCanonicalMcpResourceUrl(env);
+    if (audiences.some((entry) => entry.trim().replace(/\/+$/, "") === canonicalMcpResource)) {
+      return { ok: false, reason: "mcp_audience_not_allowed" };
+    }
+  }
+
   const nowSec = Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
     return { ok: false, reason: "missing_exp" };
@@ -2157,6 +2112,11 @@ export async function verifyClerkJWT(
 
   const configuredIssuer = normalizeIssuerUrl(env.CLERK_ISSUER || "");
   const tokenIssuer = typeof payload.iss === "string" ? normalizeIssuerUrl(payload.iss) : "";
+  if (options?.requireConfiguredIssuer) {
+    if (!configuredIssuer || !isAllowedClerkIssuer(configuredIssuer, configuredIssuer)) {
+      return { ok: false, reason: "issuer_not_configured" };
+    }
+  }
   if (configuredIssuer && tokenIssuer !== configuredIssuer) {
     return { ok: false, reason: "issuer_mismatch" };
   }
@@ -2220,6 +2180,7 @@ export async function verifyClerkJWT(
           ok: true,
           sub,
           iss: tokenIssuer || undefined,
+          aud: rawAud,
           sid: validSid,
           activeSession: Boolean(validSid),
         };
@@ -2232,10 +2193,6 @@ export async function verifyClerkJWT(
   return { ok: false, reason: "invalid_signature" };
 }
 
-function tokenIndexR2Key(tokenHash: string): string {
-  return `${TOKEN_INDEX_R2_PREFIX}/${tokenHash}.json`;
-}
-
 export function extractBearerToken(request: Request): string | null {
   const authHeader = (request.headers.get("Authorization") || "").trim();
   if (!authHeader) return null;
@@ -2243,14 +2200,15 @@ export function extractBearerToken(request: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
-export function isPersonalApiTokenValue(token: string): boolean {
-  return token.toLowerCase().startsWith("rp_live_");
-}
-
-export function extractPersonalApiToken(request: Request): string | null {
-  const token = extractBearerToken(request);
-  if (!token || !isPersonalApiTokenValue(token)) return null;
-  return token;
+export function isStructurallyRs256Jwt(token: string): boolean {
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) return false;
+  try {
+    const header = JSON.parse(base64UrlToUtf8(parts[0])) as { alg?: unknown };
+    return Boolean(header && typeof header === "object" && header.alg === "RS256");
+  } catch {
+    return false;
+  }
 }
 
 export function hasValidInternalWorkerSecret(
@@ -2270,320 +2228,37 @@ export function hasValidInternalWorkerSecret(
   return false;
 }
 
-export async function verifyPersonalApiToken(
-  request: Request,
-  env: IntegrationsEnv
-): Promise<PersonalApiTokenVerificationResult> {
-  const token = extractPersonalApiToken(request);
-  if (!token) {
-    return { ok: false };
-  }
-  if (!/^rp_live_[A-Za-z0-9_-]{8,}$/i.test(token)) {
-    return { ok: false };
-  }
-  if (!env.CONTENT_BUCKET) {
-    return { ok: false };
-  }
-
-  const tokenHash = await sha256Hex(token);
-  const indexEntry = await readR2Json<StoredTokenIndexEntry>(
-    env.CONTENT_BUCKET,
-    tokenIndexR2Key(tokenHash)
-  );
-  if (!indexEntry || typeof indexEntry.user_id !== "string" || !indexEntry.user_id.trim()) {
-    return { ok: false };
-  }
-
-  // An index can outlive its owner during revocation or account erasure.
-  // Only a unique, current owner record confers authority and scopes.
-  const userId = sanitizeUserKey(indexEntry.user_id);
-  if (userId !== indexEntry.user_id || typeof indexEntry.token_id !== "string" || !indexEntry.token_id.trim()) {
-    return { ok: false };
-  }
-  const userRecords = await readUserTokens(env.CONTENT_BUCKET, userId);
-  const matches = userRecords.filter((r) => r.token_hash === tokenHash || r.id === indexEntry.token_id);
-  const record = matches[0];
-  if (
-    matches.length !== 1 ||
-    !record ||
-    record.token_hash !== tokenHash ||
-    record.id !== indexEntry.token_id ||
-    record.revoked_at !== null ||
-    !Array.isArray(record.scopes) ||
-    !record.scopes.length ||
-    !record.scopes.every((scope) => typeof scope === "string" && scope.trim().length > 0)
-  ) {
-    return { ok: false };
-  }
-
-  // Historical entries stay intact and can still be listed/revoked. Retired-only
-  // scopes can no longer authenticate, even if a secondary index outlives them.
-  const scopes = record.scopes.filter(scope => ACTIVE_TOKEN_SCOPES.has(scope));
-  if (!scopes.length) return { ok: false };
-  return { ok: true, userId, tokenId: record.id, scopes };
-}
-
-export async function resolveAuthenticatedTokenOwner(
-  request: Request,
-  env: IntegrationsEnv
-): Promise<AuthenticatedTokenOwnerResult> {
-  const authHeader = (request.headers.get("Authorization") || "").trim();
-  if (authHeader) {
-    const bearerMatch = /^Bearer\s+([A-Za-z0-9._~+/=-]{8,})$/i.exec(authHeader);
-    if (!bearerMatch) {
-      return {
-        ok: false,
-        response: jsonResponse(
-          { ok: false, code: "UNAUTHORIZED", message: "Malformed Authorization Bearer token." },
-          401,
-          { "WWW-Authenticate": 'Bearer error="invalid_token"' }
-        ),
-      };
-    }
-
-    const token = bearerMatch[1].trim();
-    if (isPersonalApiTokenValue(token)) {
-      const verified = await verifyPersonalApiToken(request, env);
-      if (!verified.ok || !verified.userId) {
-        return {
-          ok: false,
-          response: jsonResponse(
-            { ok: false, code: "UNAUTHORIZED", message: "Personal API token is invalid or revoked." },
-            401,
-            { "WWW-Authenticate": 'Bearer error="invalid_token"' }
-          ),
-        };
-      }
-      return { ok: true, userKey: sanitizeUserKey(verified.userId), source: "personal_api_token" };
-    }
-
-    const verifiedJwt = await verifyClerkJWT(token, env, { requireActiveSession: true });
-    if (!verifiedJwt.ok || !verifiedJwt.sub) {
-      const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
-      const message =
-        verifiedJwt.reason === "token_expired"
-          ? "Authorization token has expired."
-          : "Invalid or unverified Clerk JWT.";
-      return {
-        ok: false,
-        response: jsonResponse(
-          { ok: false, code, message },
-          401,
-          { "WWW-Authenticate": 'Bearer error="invalid_token"' }
-        ),
-      };
-    }
-    return { ok: true, userKey: sanitizeUserKey(verifiedJwt.sub), source: "jwt" };
-  }
-
-  if (hasValidInternalWorkerSecret(request, env)) {
-    const explicitUser = (request.headers.get("X-ReaderPod-User-Id") || "").trim();
-    return {
-      ok: true,
-      userKey: explicitUser ? sanitizeUserKey(explicitUser) : "default",
-      source: "worker_secret",
-    };
-  }
-
-  // ALWAYS fail closed on /v1/integrations/tokens* regardless of EDGE_REQUIRE_AUTH
-  return {
-    ok: false,
-    response: jsonResponse(
-      {
-        ok: false,
-        code: "UNAUTHORIZED",
-        message: "A verified Clerk JWT, personal API token, or X-Worker-Secret is required.",
-      },
-      401,
-      { "WWW-Authenticate": "Bearer" }
-    ),
-  };
-}
-
-async function readUserTokens(bucket: R2Bucket, userKey: string): Promise<StoredApiTokenRecord[]> {
-  const key = `integrations/tokens/${userKey}.json`;
-  const obj = (await bucket.get(key)) as R2ObjectLike | null;
-  if (!obj) return [];
-  try {
-    let rawData: unknown;
-    if (typeof obj.text === "function") {
-      rawData = JSON.parse(await obj.text());
-    } else if (typeof obj.json === "function") {
-      rawData = await obj.json();
-    } else {
-      return [];
-    }
-    const records = Array.isArray(rawData)
-      ? rawData
-      : rawData && typeof rawData === "object" && Array.isArray((rawData as { tokens?: unknown[] }).tokens)
-        ? (rawData as { tokens: unknown[] }).tokens
-        : [];
-    return records.filter(
-      (r): r is StoredApiTokenRecord =>
-        Boolean(r) &&
-        typeof r === "object" &&
-        typeof (r as StoredApiTokenRecord).id === "string" &&
-        typeof (r as StoredApiTokenRecord).token_hash === "string"
-    );
-  } catch {
-    return [];
-  }
-}
-
-async function writeUserTokens(bucket: R2Bucket, userKey: string, records: StoredApiTokenRecord[]): Promise<void> {
-  const key = `integrations/tokens/${userKey}.json`;
-  const active = records.filter((r) => !r.revoked_at);
-  const revoked = records.filter((r) => Boolean(r.revoked_at)).slice(-MAX_REVOKED_HISTORY_PER_USER);
-  const payload = JSON.stringify(
-    {
-      version: 1,
-      updated_at: new Date().toISOString(),
-      tokens: [...active, ...revoked],
-    },
-    null,
-    2
-  );
-  await bucket.put(key, payload);
-}
-
-export async function handleListApiTokens(request: Request, env: IntegrationsEnv): Promise<Response> {
-  if (!env.CONTENT_BUCKET) {
-    return jsonResponse({ ok: false, code: "STORAGE_UNCONFIGURED", message: "R2 CONTENT_BUCKET is not bound." }, 503);
-  }
-  const owner = await resolveAuthenticatedTokenOwner(request, env);
-  if (!owner.ok) return owner.response;
-  const records = await readUserTokens(env.CONTENT_BUCKET, owner.userKey);
-  const activeTokens = records.filter((r) => !r.revoked_at).map(toPublicToken);
-  return jsonResponse({
-    ok: true,
-    tokens: activeTokens,
-  });
-}
-
-export async function handleCreateApiToken(request: Request, env: IntegrationsEnv): Promise<Response> {
-  if (!env.CONTENT_BUCKET) {
-    return jsonResponse({ ok: false, code: "STORAGE_UNCONFIGURED", message: "R2 CONTENT_BUCKET is not bound." }, 503);
-  }
-  const owner = await resolveAuthenticatedTokenOwner(request, env);
-  if (!owner.ok) return owner.response;
-  const userKey = owner.userKey;
-
-  const parsed = await safeJsonBody<{ name?: string; scopes?: string[] }>(request);
-  if (!parsed.ok) return parsed.response;
-
-  const name = (parsed.data.name || "").trim();
-  if (!name || name.length > 80) {
-    return jsonResponse(
-      { ok: false, code: "INVALID_REQUEST", message: "Token name is required (1-80 characters)." },
-      400
-    );
-  }
-
-  // A stale request must not silently become the more powerful default read/write pair.
-  if (parsed.data.scopes !== undefined && !Array.isArray(parsed.data.scopes)) {
-    return jsonResponse({ok:false,code:"INVALID_REQUEST",message:"Expected a list of token scopes."},400);
-  }
-  if (Array.isArray(parsed.data.scopes) && parsed.data.scopes.some(v => retiredScope(String(v)))) {
-    return retiredIntegration();
-  }
-  const requestedScopes = Array.isArray(parsed.data.scopes)
-    ? parsed.data.scopes.map((s) => String(s).trim().toLowerCase()).filter((s) => ACTIVE_TOKEN_SCOPES.has(s))
-    : [];
-  if (parsed.data.scopes?.length && !requestedScopes.length) {
-    return jsonResponse({ok:false,code:"INVALID_REQUEST",message:"No supported token scope."},400);
-  }
-  const scopes = requestedScopes.length > 0 ? Array.from(new Set(requestedScopes)) : ["read", "write"];
-
-  const records = await readUserTokens(env.CONTENT_BUCKET, userKey);
-  const activeCount = records.filter((r) => !r.revoked_at).length;
-  if (activeCount >= MAX_ACTIVE_TOKENS_PER_USER) {
-    return jsonResponse(
-      {
-        ok: false,
-        code: "TOKEN_LIMIT_REACHED",
-        message: `Maximum of ${MAX_ACTIVE_TOKENS_PER_USER} active API tokens reached. Revoke an existing token first.`,
-      },
-      400
-    );
-  }
-
-  const secret = `rp_live_${randomHex(24)}`;
-  const tokenHash = await sha256Hex(secret);
-  const createdAt = new Date().toISOString();
-  const record: StoredApiTokenRecord = {
-    id: `tok_${randomHex(8)}`,
-    name,
-    prefix: secret.slice(0, 16),
-    token_hash: tokenHash,
-    scopes,
-    created_at: createdAt,
-    last_used_at: null,
-    revoked_at: null,
-  };
-
-  const indexEntry: StoredTokenIndexEntry = {
-    user_id: userKey,
-    token_id: record.id,
-    prefix: record.prefix,
-    scopes: record.scopes,
-    created_at: createdAt,
-  };
-
-  records.push(record);
-  await Promise.all([
-    writeUserTokens(env.CONTENT_BUCKET, userKey, records),
-    env.CONTENT_BUCKET.put(tokenIndexR2Key(tokenHash), JSON.stringify(indexEntry)),
-  ]);
-
-  const publicToken = toPublicToken(record);
-  return jsonResponse(
-    {
-      ok: true,
-      id: publicToken.id,
-      name: publicToken.name,
-      prefix: publicToken.prefix,
-      created_at: publicToken.created_at,
-      token: publicToken,
-      secret,
-    },
-    201
-  );
-}
-
-export async function handleRevokeApiToken(
+async function handleRetiredApiTokensEndpoint(
   request: Request,
   env: IntegrationsEnv,
-  tokenId: string
+  path: string
 ): Promise<Response> {
-  if (!env.CONTENT_BUCKET) {
-    return jsonResponse({ ok: false, code: "STORAGE_UNCONFIGURED", message: "R2 CONTENT_BUCKET is not bound." }, 503);
+  // Always fail closed with 401 when unauthenticated, even if handleIntegrationsRoute is called directly.
+  const token = extractBearerToken(request);
+  if (!token) {
+    return jsonResponse(
+      { ok: false, code: "UNAUTHORIZED", message: "A verified Clerk session JWT is required." },
+      401,
+      { "Cache-Control": "private, no-store", Vary: "Authorization", "WWW-Authenticate": "Bearer" }
+    );
   }
-  const owner = await resolveAuthenticatedTokenOwner(request, env);
-  if (!owner.ok) return owner.response;
-  const userKey = owner.userKey;
-
-  const cleanId = tokenId.trim();
-  if (!cleanId) {
-    return jsonResponse({ ok: false, code: "INVALID_REQUEST", message: "Token id is required." }, 400);
+  const verifiedJwt = await verifyClerkJWT(token, env, { requireActiveSession: true });
+  if (!verifiedJwt.ok || !verifiedJwt.sub) {
+    const code = verifiedJwt.reason === "token_expired" ? "TOKEN_EXPIRED" : "UNAUTHORIZED";
+    return jsonResponse(
+      { ok: false, code, message: "Invalid or unverified Clerk JWT." },
+      401,
+      {
+        "Cache-Control": "private, no-store",
+        Vary: "Authorization",
+        "WWW-Authenticate": 'Bearer error="invalid_token"',
+      }
+    );
   }
-
-  const records = await readUserTokens(env.CONTENT_BUCKET, userKey);
-  const target = records.find((r) => r.id === cleanId && !r.revoked_at);
-  if (!target) {
-    return jsonResponse({ ok: false, code: "TOKEN_NOT_FOUND", message: "API token not found." }, 404);
+  if (request.method === "GET" && path === "/v1/integrations/tokens") {
+    return retiredApiTokensResponse(404);
   }
-
-  target.revoked_at = new Date().toISOString();
-  await Promise.all([
-    writeUserTokens(env.CONTENT_BUCKET, userKey, records),
-    env.CONTENT_BUCKET.delete(tokenIndexR2Key(target.token_hash)),
-  ]);
-
-  return jsonResponse({
-    ok: true,
-    revoked: true,
-    id: cleanId,
-  });
+  return retiredApiTokensResponse(410);
 }
 
 // ============================================================================
@@ -2598,7 +2273,7 @@ export async function handleIntegrationsRoute(
   const url = new URL(request.url);
   let path: string;
   try {
-    path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
+    path = decodeURIComponent(url.pathname).replace(/\/{2,}/g, "/").replace(/\/+$/, "");
   } catch {
     return jsonResponse({ ok: false, code: "INVALID_PATH", message: "Invalid request path." }, 400);
   }
@@ -2630,15 +2305,8 @@ export async function handleIntegrationsRoute(
   if (request.method === "POST" && path === "/v1/integrations/sync/readwise") {
     return handleReadwiseSync(request, env);
   }
-  if (request.method === "GET" && path === "/v1/integrations/tokens") {
-    return handleListApiTokens(request, env);
-  }
-  if (request.method === "POST" && path === "/v1/integrations/tokens") {
-    return handleCreateApiToken(request, env);
-  }
-  if (request.method === "DELETE" && path.startsWith("/v1/integrations/tokens/")) {
-    const tokenId = path.slice("/v1/integrations/tokens/".length);
-    return handleRevokeApiToken(request, env, tokenId);
+  if (path === "/v1/integrations/tokens" || path.startsWith("/v1/integrations/tokens/")) {
+    return handleRetiredApiTokensEndpoint(request, env, path);
   }
 
   return null;

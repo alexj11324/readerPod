@@ -3,7 +3,7 @@ from django.db import connection
 from ninja import NinjaAPI
 from ninja.testing import TestClient
 
-from apps.accounts.auth import ClerkBearerAuth
+from apps.accounts.auth import ClerkBearerAuth, DirectClerkSessionBearerAuth
 from apps.accounts.models import UserProfile
 from apps.audio.service import audio_store
 from apps.extended.service import document_binary_store
@@ -85,7 +85,17 @@ def sync_client(monkeypatch, sync_users):
     def fake_authenticate(self, request, token: str):
         return token_map.get(token)
 
+    def fake_direct_authenticate(self, request, token: str):
+        if (
+            request.headers.get("X-Worker-Secret")
+            or request.headers.get("X-ReaderPod-Api-User-Id")
+            or token.strip().lower().startswith(("rp_live_", "rp_pat_"))
+        ):
+            return None
+        return token_map.get(token)
+
     monkeypatch.setattr(ClerkBearerAuth, "authenticate", fake_authenticate)
+    monkeypatch.setattr(DirectClerkSessionBearerAuth, "authenticate", fake_direct_authenticate)
 
     test_api = NinjaAPI(urls_namespace="test_sync_api", auth=ClerkBearerAuth())
     test_api.add_router("", sync_router)

@@ -2,16 +2,95 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
-import worker, { setContainerFetchForTests } from "../index.ts";
+import worker, {
+  resetClerkJwksCacheForTests,
+  resetProductAdmissionCacheForTests,
+  setClerkJwtVerifierForTests,
+  setContainerFetchForTests,
+} from "../index.ts";
 import { sha256Hex } from "../integrations.ts";
+import { DEFAULT_MCP_RESOURCE_URL } from "../mcp-oauth.ts";
 import { writeUserFolioMemory } from "../folio-memory.ts";
 import { handleMcpRequest, MCP_MAX_ARTICLE_CHARS, scoreRecallCandidates } from "../mcp-server.ts";
 
+const TEST_CLERK_ISSUER = "https://clerk.getreaderpod.app";
+const TEST_CLERK_JWKS_URL = `${TEST_CLERK_ISSUER}/.well-known/jwks.json`;
+const EXPECTED_RESOURCE_METADATA = "https://getreaderpod.app/.well-known/oauth-protected-resource/v1/mcp";
+
+function toBase64Url(input) {
+  const buf = typeof input === "string" ? Buffer.from(input, "utf8") : Buffer.from(input);
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function createOAuthFixture(t) {
+  resetClerkJwksCacheForTests();
+  resetProductAdmissionCacheForTests();
+  setClerkJwtVerifierForTests(null);
+  const keyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const publicJwk = {
+    ...(await crypto.subtle.exportKey("jwk", keyPair.publicKey)),
+    kid: "kid_mcp_suite_1",
+    use: "sig",
+    alg: "RS256",
+  };
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const target = typeof input === "string" ? input : input.url;
+    if (target === TEST_CLERK_JWKS_URL) {
+      return Response.json({ keys: [publicJwk] });
+    }
+    throw new Error(`Unexpected outbound fetch in mcp-server.test.mjs: ${target}`);
+  });
+  t.after(() => {
+    resetClerkJwksCacheForTests();
+    resetProductAdmissionCacheForTests();
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  });
+  const signOAuthToken = async (sub, overrides = {}) => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const headerB64 = toBase64Url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "kid_mcp_suite_1" }));
+    const payloadB64 = toBase64Url(
+      JSON.stringify({
+        sub,
+        iss: TEST_CLERK_ISSUER,
+        aud: DEFAULT_MCP_RESOURCE_URL,
+        exp: nowSec + 300,
+        nbf: nowSec - 5,
+        ...overrides,
+      })
+    );
+    const sig = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      keyPair.privateKey,
+      new TextEncoder().encode(`${headerB64}.${payloadB64}`)
+    );
+    return `${headerB64}.${payloadB64}.${toBase64Url(new Uint8Array(sig))}`;
+  };
+  return {
+    envBase: { CLERK_ISSUER: TEST_CLERK_ISSUER, CLERK_JWKS_URL: TEST_CLERK_JWKS_URL },
+    signOAuthToken,
+  };
+}
+
 function createInMemoryR2Bucket() {
   const store = new Map();
+  let getCount = 0;
   return {
     store,
+    get getCount() {
+      return getCount;
+    },
     async get(key) {
+      getCount += 1;
       const entry = store.get(key);
       if (!entry) return null;
       return {
@@ -45,37 +124,18 @@ function createInMemoryR2Bucket() {
   };
 }
 
-async function seedPersonalApiToken(bucket, { userId, token, scopes = ["read", "write"] }) {
+async function seedLegacyPatObjectsInR2(bucket, { userId, token }) {
   const tokenHash = await sha256Hex(token);
-  const tokenId = `tok_${userId}`;
   await bucket.put(
     `integrations/tokens/${userId}.json`,
     JSON.stringify({
       version: 1,
-      updated_at: "2026-12-19T00:00:00.000Z",
-      tokens: [
-        {
-          id: tokenId,
-          name: "Claude Code MCP",
-          prefix: token.slice(0, 16),
-          token_hash: tokenHash,
-          scopes,
-          created_at: "2026-12-19T00:00:00.000Z",
-          last_used_at: null,
-          revoked_at: null,
-        },
-      ],
+      tokens: [{ id: `tok_${userId}`, token_hash: tokenHash, scopes: ["read", "write"], revoked_at: null }],
     })
   );
   await bucket.put(
     `integrations/token-index/${tokenHash}.json`,
-    JSON.stringify({
-      user_id: userId,
-      token_id: tokenId,
-      prefix: token.slice(0, 16),
-      scopes,
-      created_at: "2026-12-19T00:00:00.000Z",
-    })
+    JSON.stringify({ user_id: userId, token_id: `tok_${userId}`, scopes: ["read", "write"] })
   );
 }
 
@@ -96,15 +156,20 @@ const SAMPLE_ITEM_ID = "11111111-2222-4333-8444-555555555555";
 const SAMPLE_ARTICLE_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 
 describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
-  it("fails closed with 401 + WWW-Authenticate on missing or bad auth across POST and GET", async () => {
+  it("fails closed with 401 + RFC 9728 WWW-Authenticate on missing auth or retired PATs with zero R2 lookups", async () => {
     const bucket = createInMemoryR2Bucket();
+    const legacyPat = "rp_live_deadbeef000000000000";
+    await seedLegacyPatObjectsInR2(bucket, { userId: "user_legacy", token: legacyPat });
 
     const noAuthPost = await handleMcpRequest(
       rpcRequest("tools/list", {}),
       { CONTENT_BUCKET: bucket }
     );
     assert.equal(noAuthPost.status, 401);
-    assert.equal(noAuthPost.headers.get("WWW-Authenticate"), "Bearer");
+    assert.equal(
+      noAuthPost.headers.get("WWW-Authenticate"),
+      `Bearer resource_metadata="${EXPECTED_RESOURCE_METADATA}"`
+    );
     assert.equal(noAuthPost.headers.get("Cache-Control"), "private, no-store");
 
     const noAuthGet = await handleMcpRequest(
@@ -112,20 +177,26 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
       { CONTENT_BUCKET: bucket }
     );
     assert.equal(noAuthGet.status, 401);
-    assert.equal(noAuthGet.headers.get("WWW-Authenticate"), "Bearer");
+    assert.equal(
+      noAuthGet.headers.get("WWW-Authenticate"),
+      `Bearer resource_metadata="${EXPECTED_RESOURCE_METADATA}"`
+    );
 
-    const badPat = await handleMcpRequest(
-      rpcRequest("initialize", {}, { token: "rp_live_deadbeef000000000000" }),
+    const retiredPat = await handleMcpRequest(
+      rpcRequest("initialize", {}, { token: legacyPat }),
       { CONTENT_BUCKET: bucket }
     );
-    assert.equal(badPat.status, 401);
-    assert.match(badPat.headers.get("WWW-Authenticate") || "", /^Bearer/);
+    assert.equal(retiredPat.status, 401);
+    assert.match(retiredPat.headers.get("WWW-Authenticate") || "", /error="invalid_token"/);
+    assert.match(retiredPat.headers.get("WWW-Authenticate") || "", /resource_metadata="/);
+    assert.equal(bucket.getCount, 0, "Retired PAT must perform zero R2 lookups");
   });
 
-  it("handles initialize, notifications/initialized, ping, GET discovery, and invalid JSON-RPC errors", async () => {
+  it("handles initialize (2025-06-18, 2025-03-26, 2024-11-05), notifications/initialized, ping, GET discovery, and invalid JSON-RPC errors under OAuth 2.1", async (t) => {
+    const { envBase, signOAuthToken } = await createOAuthFixture(t);
     const bucket = createInMemoryR2Bucket();
-    const token = "rp_live_mcp_protocol_token_0001";
-    await seedPersonalApiToken(bucket, { userId: "user_mcp_1", token });
+    const token = await signOAuthToken("user_mcp_1");
+    const env = { ...envBase, CONTENT_BUCKET: bucket };
 
     // Authenticated GET discovery
     const getResp = await handleMcpRequest(
@@ -133,17 +204,25 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
         method: "GET",
         headers: { Authorization: `Bearer ${token}` },
       }),
-      { CONTENT_BUCKET: bucket }
+      env
     );
     assert.equal(getResp.status, 200);
     const getJson = await getResp.json();
     assert.equal(getJson.transport, "streamable-http");
     assert.equal(getJson.serverInfo.name, "readerpod");
+    assert.deepEqual(getJson.protocol_versions, ["2025-06-18", "2025-03-26", "2024-11-05"]);
 
-    // initialize (2025-03-26 and 2024-11-05)
+    // initialize defaults to 2025-06-18 and negotiates 2024-11-05
+    const defaultInitResp = await handleMcpRequest(
+      rpcRequest("initialize", {}, { id: "init-default", token }),
+      env
+    );
+    assert.equal(defaultInitResp.status, 200);
+    assert.equal((await defaultInitResp.json()).result.protocolVersion, "2025-06-18");
+
     const initResp = await handleMcpRequest(
       rpcRequest("initialize", { protocolVersion: "2024-11-05" }, { id: "init-1", token }),
-      { CONTENT_BUCKET: bucket }
+      env
     );
     assert.equal(initResp.status, 200);
     const initJson = await initResp.json();
@@ -156,14 +235,14 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
     // notifications/initialized -> 202 Accepted
     const notifResp = await handleMcpRequest(
       rpcRequest("notifications/initialized", {}, { id: undefined, token }),
-      { CONTENT_BUCKET: bucket }
+      env
     );
     assert.equal(notifResp.status, 202);
 
     // ping -> {}
     const pingResp = await handleMcpRequest(
       rpcRequest("ping", {}, { id: 42, token }),
-      { CONTENT_BUCKET: bucket }
+      env
     );
     assert.equal(pingResp.status, 200);
     assert.deepEqual((await pingResp.json()).result, {});
@@ -178,7 +257,7 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
         },
         body: "{not valid json",
       }),
-      { CONTENT_BUCKET: bucket }
+      env
     );
     assert.equal(parseErrResp.status, 400);
     assert.equal((await parseErrResp.json()).error.code, -32700);
@@ -193,7 +272,7 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
         },
         body: JSON.stringify({ jsonrpc: "1.0", id: 2, method: "ping" }),
       }),
-      { CONTENT_BUCKET: bucket }
+      env
     );
     assert.equal(invalidReqResp.status, 400);
     assert.equal((await invalidReqResp.json()).error.code, -32600);
@@ -201,22 +280,22 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
     // Unknown method (-32601)
     const unknownMethodResp = await handleMcpRequest(
       rpcRequest("nonexistent/method", {}, { id: 3, token }),
-      { CONTENT_BUCKET: bucket }
+      env
     );
     assert.equal((await unknownMethodResp.json()).error.code, -32601);
 
     // Unknown tool (-32602)
     const unknownToolResp = await handleMcpRequest(
       rpcRequest("tools/call", { name: "delete_everything", arguments: {} }, { id: 4, token }),
-      { CONTENT_BUCKET: bucket }
+      env
     );
     assert.equal((await unknownToolResp.json()).error.code, -32602);
   });
 
-  it("lists and executes all 7 MCP tools and all 3 MCP resources with strict user scoping & SSRF guards", async () => {
+  it("lists and executes all 7 MCP tools and all 3 MCP resources with strict user scoping & SSRF guards under OAuth 2.1", async (t) => {
+    const { envBase, signOAuthToken } = await createOAuthFixture(t);
     const bucket = createInMemoryR2Bucket();
-    const token = "rp_live_mcp_all_tools_token_0001";
-    await seedPersonalApiToken(bucket, { userId: "user_mcp_tools", token, scopes: ["read", "write"] });
+    const token = await signOAuthToken("user_mcp_tools");
     await writeUserFolioMemory(bucket, "user_mcp_tools", {
       content_markdown: "# Reading Memory\n\n## Interests\n- Systems engineering\n",
       auto_inject_enabled: true,
@@ -356,7 +435,7 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
     };
 
     const opts = { fetchBackend: mockBackend, importUrl: mockBackend };
-    const env = { CONTENT_BUCKET: bucket };
+    const env = { ...envBase, CONTENT_BUCKET: bucket };
 
     // tools/list
     const listToolsResp = await handleMcpRequest(rpcRequest("tools/list", {}, { id: 10, token }), env, opts);
@@ -523,60 +602,68 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
     assert.equal((await unknownRes.json()).error.code, -32002);
   });
 
-  it("enforces read-only Personal API Token scope on write MCP tools and wires cleanly through worker.fetch", async (t) => {
+  it("routes /v1/mcp cleanly through worker.fetch with OAuth 2.1, RFC 9728 challenges, and existing-owner admission", async (t) => {
+    const { envBase, signOAuthToken } = await createOAuthFixture(t);
     const bucket = createInMemoryR2Bucket();
-    const roToken = "rp_live_mcp_readonly_token_0001";
-    await seedPersonalApiToken(bucket, { userId: "user_ro", token: roToken, scopes: ["read"] });
+    const oauthToken = await signOAuthToken("user_mcp_routed");
 
     setContainerFetchForTests(async (req) => {
-      const receipt = existingOwnerReceipt(req, `Bearer ${roToken}`);
-      if (receipt) return receipt;
+      if (new URL(req.url).pathname === "/v1/internal/accounts/product-session") {
+        assert.equal(req.headers.get("Authorization"), null);
+        assert.equal(req.headers.get("X-Worker-Secret"), "test-worker-secret");
+        assert.equal(req.headers.get("X-ReaderPod-Api-User-Id"), "user_mcp_routed");
+        return existingOwnerReceipt(req, null);
+      }
       return new Response("Not Found", { status: 404 });
     });
-    t.after(() => setContainerFetchForTests(null));
 
     const env = {
+      ...envBase,
       CONTENT_BUCKET: bucket,
       WORKER_SHARED_SECRET: "test-worker-secret",
     };
 
-    // Through worker.fetch: missing auth -> 401
+    // Through worker.fetch: missing auth -> 401 with RFC 9728 resource_metadata
     const unauth = await worker.fetch(
       rpcRequest("initialize", {}),
       env,
       {}
     );
     assert.equal(unauth.status, 401);
-    assert.equal(unauth.headers.get("WWW-Authenticate"), "Bearer");
+    assert.equal(
+      unauth.headers.get("WWW-Authenticate"),
+      `Bearer resource_metadata="${EXPECTED_RESOURCE_METADATA}"`
+    );
 
-    // Through worker.fetch: valid read-only PAT can initialize and read memory, but cannot mutate memory
+    // Through worker.fetch: valid OAuth 2.1 JWT initializes and mutates owner's reading memory cleanly
     const initResp = await worker.fetch(
-      rpcRequest("initialize", { protocolVersion: "2025-03-26" }, { id: 1, token: roToken }),
+      rpcRequest("initialize", { protocolVersion: "2025-03-26" }, { id: 1, token: oauthToken }),
       env,
       {}
     );
     assert.equal(initResp.status, 200);
     assert.equal((await initResp.json()).result.protocolVersion, "2025-03-26");
 
-    const writeBlocked = await worker.fetch(
+    const writeOk = await worker.fetch(
       rpcRequest(
         "tools/call",
-        { name: "update_reading_memory", arguments: { section: "Interests", entry: "Should fail" } },
-        { id: 2, token: roToken }
+        { name: "update_reading_memory", arguments: { section: "Interests", entry: "OAuth 2.1 MCP" } },
+        { id: 2, token: oauthToken }
       ),
       env,
       {}
     );
-    assert.equal(writeBlocked.status, 200);
-    assert.equal((await writeBlocked.json()).result.isError, true);
+    assert.equal(writeOk.status, 200);
+    const writeBody = await writeOk.json();
+    assert.equal(writeBody.result.isError, undefined);
+    assert.equal(writeBody.result.structuredContent.updated, true);
   });
 
-  it("executes recall_reading_context across memory, highlights, and articles (EN + CJK) with partial degradation and strict auth", async () => {
+  it("executes recall_reading_context across memory, highlights, and articles (EN + CJK) with partial degradation and strict OAuth 2.1 auth", async (t) => {
+    const { envBase, signOAuthToken } = await createOAuthFixture(t);
     const bucket = createInMemoryR2Bucket();
-    const tokenA = "rp_live_mcp_recall_user_a_00001";
-    const tokenB = "rp_live_mcp_recall_user_b_00002";
-    await seedPersonalApiToken(bucket, { userId: "user_recall_a", token: tokenA, scopes: ["read", "write"] });
-    await seedPersonalApiToken(bucket, { userId: "user_recall_b", token: tokenB, scopes: ["read"] });
+    const tokenA = await signOAuthToken("user_recall_a");
+    const tokenB = await signOAuthToken("user_recall_b");
 
     // Seed User A cited memory (EN + CJK)
     await writeUserFolioMemory(bucket, "user_recall_a", {
@@ -714,7 +801,7 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
       return new Response("Not Found", { status: 404 });
     };
 
-    const env = { CONTENT_BUCKET: bucket };
+    const env = { ...envBase, CONTENT_BUCKET: bucket };
     const opts = { fetchBackend: mockBackend };
 
     // 1. Fail-closed 401 on unauthenticated recall_reading_context
