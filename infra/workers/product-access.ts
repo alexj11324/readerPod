@@ -141,9 +141,10 @@ const FEED_SUBSCRIPTION_REFRESH_ROUTE_RE =
 export function isDirectDjangoProxyRoute(method: string, path: string): boolean {
   const upper = method.toUpperCase();
   const normalized = normalizeProductPath(path);
-  if (normalized === "/v1/library" || normalized === "/v1/extended/exports/integrations") {
+  if (normalized === "/v1/extended/exports/integrations") {
     return upper === "GET";
   }
+  if (normalized === "/v1/library") return false;
   if (normalized === "/v1/library/imports" && upper === "POST") return false;
   if (normalized === "/v1/feeds/subscriptions" && upper === "POST") return false;
   if (upper === "POST" && FEED_SUBSCRIPTION_REFRESH_ROUTE_RE.test(normalized)) return false;
@@ -249,10 +250,7 @@ export function isRetiredCatalogRefresh(path: string, url: URL): boolean {
 export function isProductOperatorRequest(method: string, path: string, url: URL): boolean {
   if (method === "GET" && (path === "/v1/email/preview" || isRetiredCatalogRefresh(path, url))) return true;
   // The existing author & live feed-directory refresh services still independently check the Worker secret.
-  if (method === "POST" && (path === "/v1/authors/enrich" || path === "/v1/feeds/directory/refresh")) return true;
-  // Internal token administration retains its own existing per-owner service contract.
-  if ((method === "GET" || method === "POST") && path === "/v1/integrations/tokens") return true;
-  return method === "DELETE" && /^\/v1\/integrations\/tokens\/[^/]+$/.test(path);
+  return method === "POST" && (path === "/v1/authors/enrich" || path === "/v1/feeds/directory/refresh");
 }
 
 export function hideSignedProductFromSharedCaches(response: Response, path: string): Response {

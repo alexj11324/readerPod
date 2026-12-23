@@ -2295,6 +2295,7 @@ describe("Property Suite 5: Folio Memory Size/Isolation & Cloud MCP / Refresh Au
       "Basic dXNlcjpwYXNz",
       "Token rp_pat_fake",
       "Bearer not-a-real-jwt",
+      "Bearer rp_live_00000000000000000000000000000000",
       "Bearer rp_pat_00000000000000000000000000000000",
     ];
 
@@ -2381,6 +2382,18 @@ describe("Property Suite 5: Folio Memory Size/Isolation & Cloud MCP / Refresh Au
         );
         assert.equal(
           isProductOperatorRequest("GET", "/v1/folio/memory", new URL("https://readerpod.invalid/v1/folio/memory")),
+          false
+        );
+        assert.equal(
+          isProductOperatorRequest("GET", "/v1/integrations/tokens", new URL("https://readerpod.invalid/v1/integrations/tokens")),
+          false
+        );
+        assert.equal(
+          isProductOperatorRequest("POST", "/v1/integrations/tokens", new URL("https://readerpod.invalid/v1/integrations/tokens")),
+          false
+        );
+        assert.equal(
+          isProductOperatorRequest("DELETE", "/v1/integrations/tokens/tok_1", new URL("https://readerpod.invalid/v1/integrations/tokens/tok_1")),
           false
         );
 

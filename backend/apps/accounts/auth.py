@@ -81,6 +81,25 @@ class ClerkEnrollmentIdentityAuth(HttpBearer):
         return _clerk_identity(token, enrollment=True)
 
 
+_RETIRED_PAT_PREFIXES = ("rp_live_", "rp_pat_")
+
+
+def _is_retired_pat_token(token: str) -> bool:
+    return token.strip().lower().startswith(_RETIRED_PAT_PREFIXES)
+
+
+def _has_retired_pat_authorization(request: Any, token: str | None = None) -> bool:
+    if token is not None and _is_retired_pat_token(token):
+        return True
+    auth_header = _extract_header(request, "Authorization", "HTTP_AUTHORIZATION")
+    if not auth_header:
+        return False
+    parts = auth_header.split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer" and _is_retired_pat_token(parts[1]):
+        return True
+    return _is_retired_pat_token(auth_header)
+
+
 def active_product_profile(subject: str) -> UserProfile | None:
     """One existing-owner lookup; never provision a profile or read product data."""
     from apps.sync.models import ErasureRequest
@@ -89,8 +108,25 @@ def active_product_profile(subject: str) -> UserProfile | None:
     return UserProfile.objects.filter(clerk_user_id=subject).filter(~Exists(held)).first()
 
 
+class DirectClerkSessionBearerAuth(HttpBearer):
+    """Require a direct interactive Clerk session JWT for an active owner; reject bridged worker headers."""
+
+    def authenticate(self, request: Any, token: str) -> UserProfile | None:
+        if _has_retired_pat_authorization(request, token):
+            return None
+        if (
+            _extract_header(request, "X-Worker-Secret", "HTTP_X_WORKER_SECRET")
+            or _extract_header(request, "X-ReaderPod-Api-User-Id", "HTTP_X_READERPOD_API_USER_ID")
+        ):
+            return None
+        identity = _clerk_identity(token, enrollment=True)
+        if identity is None:
+            return None
+        return active_product_profile(identity[0])
+
+
 class ClerkBearerAuth(HttpBearer):
-    """Authenticate an active existing owner, via a Clerk session or the verified Edge identity."""
+    """Authenticate an active existing owner via a Clerk session or an internal Edge-verified subject (never retired PATs)."""
 
     def _verified_worker_subject(self, request: Any) -> str | None:
         expected_secret = _get_worker_shared_secret()
@@ -109,6 +145,8 @@ class ClerkBearerAuth(HttpBearer):
         return user
 
     def __call__(self, request: Any) -> UserProfile | None:
+        if _has_retired_pat_authorization(request):
+            return None
         subject = self._verified_worker_subject(request)
         if subject is not None:
             # Never substitute a second identity when this verified owner is held.
@@ -116,6 +154,8 @@ class ClerkBearerAuth(HttpBearer):
         return super().__call__(request)
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
+        if _has_retired_pat_authorization(request, token):
+            return None
         subject = self._verified_worker_subject(request)
         if subject is not None:
             return self._worker_profile(request, subject)
