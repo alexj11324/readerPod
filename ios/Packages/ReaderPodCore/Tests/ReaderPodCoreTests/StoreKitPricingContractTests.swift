@@ -864,12 +864,20 @@ struct StoreKitPricingContractTests {
             ("API token", #"\bAPI\s+[Tt]okens?\b"#),
             ("API key copy", #"\bAPI\s+[Kk]eys?\b"#),
             ("Token placeholder", #"<YOUR_API_TOKEN>"#),
+            ("Retired CLI libraryCommand", #"libraryCommand"#),
+            ("Retired API/CLI debug route", #""api_cli""#),
+            ("Retired PAT creation copy", #"Give this token a descriptive name"#),
             ("Free unlimited standard voices row", #"Standard AI voices \(unlimited\)"#),
             ("Legacy unlimited standard voices fallback", #"Unlimited standard voices remain available"#),
             ("Unlimited translation claim", #"\b[Uu]nlimited\s+translation\b"#),
             ("Unlimited Folio claim", #"\b[Uu]nlimited\s+Folio\b"#),
             ("Bundled RSS and newsletter row", #"RSS\s*&\s*[Nn]ewsletter\s+[Ff]orwarding"#)
         ]
+
+        let retiredViewFile = iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileAPIAndCLISettingsView.swift")
+        let canonicalMCPViewFile = iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileMCPSettingsView.swift")
+        #expect(!FileManager.default.fileExists(atPath: retiredViewFile.path))
+        #expect(FileManager.default.fileExists(atPath: canonicalMCPViewFile.path))
 
         let scanRoots = [
             iosDir.appendingPathComponent("Apps/ReaderPodApp"),
@@ -903,7 +911,10 @@ struct StoreKitPricingContractTests {
             "PaywallComparisonRow(feature: \"Standard AI voices (unlimited)\", free: .included)",
             "Text(\"Unlimited standard voices remain available.\")",
             "Text(\"Create a personal API token\")",
-            "Text(\"RSS & newsletter forwarding\")"
+            "Text(\"RSS & newsletter forwarding\")",
+            "ReaderPodLinks.libraryCommand(baseURL: url)",
+            "case \"api_cli\":",
+            "Text(\"Give this token a descriptive name\")"
         ]
         for sample in injectedBadCopy {
             let matched = try bannedPatterns.contains { try containsRegexMatch($0.regex, in: sample) }
