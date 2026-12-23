@@ -274,7 +274,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     }
 
     public var isWideBannerArtwork: Bool {
-        preferredArtworkAspectRatio >= 1.75
+        preferredArtworkAspectRatio >= 1.9
     }
 
     public func hash(into hasher: inout Hasher) {

@@ -654,7 +654,7 @@ public struct AuthorPortraitAvatarView: View {
     }
 
     /// Signal-driven check returning `true` when `rawDomain` is an independent personal-blog host
-    /// eligible for site-icon fallback (never bundled publisher brands, paywalled publications,
+    /// eligible for site-icon fallback (never bundled publisher brands, known major publications,
     /// multi-tenant UGC platforms, author-scoped columnist feeds, or multi-author AuthorDirectory hosts).
     public nonisolated static func isEligibleForPersonalSiteIconFallback(
         authorName: String, domain rawDomain: String, authorID: String? = nil,
@@ -664,7 +664,7 @@ public struct AuthorPortraitAvatarView: View {
         guard !clean.isEmpty, clean.contains(".") else { return false }
         if let feedURL, !feedURL.isEmpty, AuthorIdentityMatcher.isAuthorScopedFeedURL(feedURL) { return false }
         if SourceFaviconView.hasBundledBrand(for: clean)
-            || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(clean)
+            || LiveWebArticleExtractor.isKnownPublisherDisplayHost(clean)
             || AuthorIdentityMatcher.isMultiTenantPlatformHost(clean) {
             return false
         }

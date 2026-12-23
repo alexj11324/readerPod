@@ -2174,12 +2174,9 @@ public final class ReaderPodAppStore {
         }
 
         let sourceType = detectSourceType(host: host, path: parsed.path, xSaveMode: xSaveMode)
-        let isPaywallHandoffHost = LiveWebArticleExtractor.isNonAllowlistedPaywallURL(parsed)
         let nextOrder = (items.map(\.queueOrder).min() ?? 1000.0) - 100.0
         let articleID = UUID().uuidString
-        let placeholderText = isPaywallHandoffHost
-            ? ""
-            : "Queued for extraction from \(host). Offline copy will sync automatically."
+        let placeholderText = "Queued for extraction from \(host). Offline copy will sync automatically."
         let locator = LocatorBuilder.blockLocator(position: 0, plainText: placeholderText)
 
         let newItem = normalizeAuthors(for: LibraryItemViewModel(
@@ -2189,7 +2186,7 @@ public final class ReaderPodAppStore {
             canonicalURL: normalizedURL,
             sourceDomain: host,
             title: LiveWebArticleExtractor.cleanFallbackTitle(for: parsed),
-            authors: isPaywallHandoffHost ? [LiveWebArticleExtractor.publisherDisplayName(for: host)] : [],
+            authors: [],
             summary: placeholderText,
             state: .queue,
             queueOrder: nextOrder,
@@ -2197,7 +2194,7 @@ public final class ReaderPodAppStore {
             isFavorite: false,
             tags: cleanTags,
             note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-            accessState: isPaywallHandoffHost ? .paywallPreview : .publicFull,
+            accessState: .publicFull,
             fallbackReason: nil,
             importStatus: "queued",
             estimatedMinutes: 0,
@@ -2205,7 +2202,7 @@ public final class ReaderPodAppStore {
             savedAt: Date(),
             progressLocatorID: nil,
             progressRatio: 0,
-            blocks: isPaywallHandoffHost ? [] : [
+            blocks: [
                 ContentBlock(
                     locatorID: locator,
                     position: 0,
@@ -3035,7 +3032,7 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private func applyExtractedWebArticle(
+    internal func applyExtractedWebArticle(
         _ extracted: ExtractedWebArticle,
         targetID: String,
         fallbackLocalID: String,
@@ -3129,8 +3126,9 @@ public final class ReaderPodAppStore {
             updated.summary = ""
         }
         let isPaywallHandoff = extracted.accessState == .paywallPreview
-            || extracted.paywallPolicy == "allowlist_handoff"
-            || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(updated.sourceDomain)
+            || (extracted.accessState != .publicFull
+                && extracted.accessState != .authorizedFull
+                && extracted.paywallPolicy == "allowlist_handoff")
         let previousTextCount = updated.blocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         let previousChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
         let extractedTextBlocks = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover" }

@@ -1874,4 +1874,400 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(transport.allRequests().isEmpty)
         #expect(store.discoverErrorCategory == .unauthorized)
     }
+
+    // MARK: - 14. Shadow Paywall Removal & 16:9 Grid Artwork Invariants
+
+    @Test("isWideBannerArtwork keeps 16:9 thumbnails in 2-column grids and promotes only >= 1.9 ultrawide banners")
+    func wideBannerArtworkThresholdKeepsSixteenByNineInGridAndPromotesUltrawide() {
+        func makeArtworkCard(
+            id: String,
+            domain: String = "e360.yale.edu",
+            width: Int? = nil,
+            height: Int? = nil,
+            aspectRatio: Double? = nil
+        ) -> DiscoverCardItem {
+            DiscoverCardItem(
+                id: id,
+                articleID: "art-\(id)",
+                canonicalURL: "https://\(domain)/\(id)",
+                sourceName: domain,
+                sourceDomain: domain,
+                authors: ["Editorial Writer"],
+                title: "Story \(id)",
+                summary: "Detailed environmental reporting.",
+                detectedLanguage: "en",
+                translatedTitle: nil,
+                translatedSummary: nil,
+                readingTimeMinutes: 11,
+                coverImageURL: "https://cdn.\(domain)/\(id).jpg",
+                coverImageWidth: width,
+                coverImageHeight: height,
+                coverImageAspectRatio: aspectRatio,
+                editorialTone: .slate,
+                topics: ["climate"],
+                reasonKind: .editorialPick,
+                reasonLabel: "Deep Reads",
+                publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+                blocks: []
+            )
+        }
+
+        // Standard 16:9 (1.778) and sub-1.9 landscape thumbnails must NOT break out into full-width hero cards.
+        let yaleSixteenByNineRatio = makeArtworkCard(id: "yale-16x9-ratio", aspectRatio: 16.0 / 9.0)
+        let yaleSixteenByNineDims = makeArtworkCard(id: "yale-16x9-dims", width: 1600, height: 900)
+        let oldThresholdCard = makeArtworkCard(id: "ratio-175", aspectRatio: 1.75)
+        let justBelowThreshold = makeArtworkCard(id: "ratio-189", aspectRatio: 1.89)
+        #expect(!yaleSixteenByNineRatio.isWideBannerArtwork)
+        #expect(!yaleSixteenByNineDims.isWideBannerArtwork)
+        #expect(!oldThresholdCard.isWideBannerArtwork)
+        #expect(!justBelowThreshold.isWideBannerArtwork)
+
+        // Genuine ultrawide banners (>= 1.9, e.g. 1.9, 2.0, X Article 2.2) MUST still promote to wide banners.
+        let exactThreshold = makeArtworkCard(id: "ratio-190", aspectRatio: 1.9)
+        let twoToOneBanner = makeArtworkCard(id: "ratio-200", width: 1600, height: 800)
+        let xArticleBanner = makeArtworkCard(id: "x-article", domain: "x.com")
+        #expect(exactThreshold.isWideBannerArtwork)
+        #expect(twoToOneBanner.isWideBannerArtwork)
+        #expect(xArticleBanner.isWideBannerArtwork)
+
+        // Two 16:9 thumbnails in Deep Reads pair cleanly into a 2-column .editorialPair row;
+        // a 2.0 ultrawide banner promotes cleanly to a full-width .wideFeature row.
+        let rows = DiscoverAdaptiveLayoutPlanner.planRows(
+            cards: [yaleSixteenByNineRatio, yaleSixteenByNineDims, twoToOneBanner],
+            sectionSlug: "deep_reads",
+            isRegularWidth: false
+        )
+        #expect(rows.count == 2)
+        if case .editorialPair(let left, let right, _) = rows[0] {
+            #expect(left.id == yaleSixteenByNineRatio.id)
+            #expect(right.id == yaleSixteenByNineDims.id)
+        } else {
+            Issue.record("Expected two 16:9 thumbnails to pair cleanly in .editorialPair, got \(rows[0])")
+        }
+        if case .wideFeature(let banner, let aspect, let isLead) = rows[1] {
+            #expect(banner.id == twoToOneBanner.id)
+            #expect(!isLead)
+            #expect(aspect >= 1.9)
+        } else {
+            Issue.record("Expected 2.0 ultrawide banner to promote into .wideFeature, got \(rows[1])")
+        }
+    }
+
+    @Test("Non-owner-held major publishers with server access_state public_full render full blocks and are never overridden to paywall_preview")
+    func majorPublishersWithPublicFullRenderFullBlocksAcrossExtractorAndStore() throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        let publishers: [(domain: String, url: String, publisherName: String)] = [
+            ("bloomberg.com", "https://www.bloomberg.com/news/articles/2026-12-23/global-grid-modernization", "Bloomberg"),
+            ("economist.com", "https://www.economist.com/science-and-technology/2026/12/23/fusion-magnets", "The Economist"),
+            ("barrons.com", "https://www.barrons.com/articles/semiconductor-supply-chains-2026", "Barron's"),
+            ("scmp.com", "https://www.scmp.com/tech/big-tech/article/3299999/open-weights-research", "South China Morning Post")
+        ]
+
+        for (index, pub) in publishers.enumerated() {
+            let url = try #require(URL(string: pub.url))
+            let payload: [String: Any] = [
+                "title": "Full Public Report from \(pub.publisherName)",
+                "authors": ["Staff Reporter"],
+                "site_name": pub.publisherName,
+                "summary": "A complete public article verified by the extraction service.",
+                "access_state": "public_full",
+                "paywall_policy": "open_web",
+                "estimated_reading_minutes": 6,
+                "canonical_url": pub.url,
+                "blocks": [
+                    [
+                        "locator_id": "blk_0",
+                        "position": 0,
+                        "block_type": "paragraph",
+                        "plain_text": "First full paragraph of reported journalism from \(pub.publisherName) covering infrastructure investment trends across major regions."
+                    ],
+                    [
+                        "locator_id": "blk_1",
+                        "position": 1,
+                        "block_type": "paragraph",
+                        "plain_text": "Second full paragraph detailing empirical benchmarks, supply chain metrics, and independent engineering audits published this week."
+                    ],
+                    [
+                        "locator_id": "blk_2",
+                        "position": 2,
+                        "block_type": "paragraph",
+                        "plain_text": "Third full paragraph concluding the report with policy outlook and long-term capital allocation forecasts for readers."
+                    ]
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let extracted = try #require(
+                LiveWebArticleExtractor.decodeEdgeExtractResponse(data: data, requestedURL: url)
+            )
+            #expect(extracted.accessState == .publicFull, "Expected .publicFull for \(pub.domain)")
+            #expect(extracted.blocks.count == 3, "Expected all 3 full blocks preserved for \(pub.domain)")
+            #expect(extracted.estimatedReadingMinutes == 6)
+
+            // Verify ReaderPodAppStore.applyExtractedWebArticle keeps full blocks and .publicFull state.
+            let queuedItem = LibraryItemViewModel(
+                id: "queued-\(index)",
+                articleID: "art-queued-\(index)",
+                sourceType: .web,
+                canonicalURL: pub.url,
+                sourceDomain: pub.domain,
+                title: "Queued Title",
+                authors: [],
+                summary: "Queued for extraction from \(pub.domain).",
+                state: .queue,
+                queueOrder: Double(index),
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "queued",
+                estimatedMinutes: 0,
+                publishedAt: nil,
+                savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+                progressLocatorID: nil,
+                progressRatio: 0,
+                blocks: [
+                    ContentBlock(
+                        locatorID: "blk_placeholder",
+                        position: 0,
+                        blockType: "paragraph",
+                        plainText: "Queued for extraction from \(pub.domain). Offline copy will sync automatically."
+                    )
+                ],
+                transcriptMetadata: nil,
+                transcriptSegments: []
+            )
+            store.items.append(queuedItem)
+            store.applyExtractedWebArticle(extracted, targetID: queuedItem.id, fallbackLocalID: queuedItem.id)
+            let updatedInStore = try #require(store.items.first(where: { $0.id == queuedItem.id }))
+            #expect(updatedInStore.accessState == .publicFull, "Store must not override \(pub.domain) to paywall_preview")
+            #expect(updatedInStore.importStatus == "ready")
+            #expect(updatedInStore.blocks.count == 3)
+            #expect(updatedInStore.fallbackReason == nil)
+
+            // Verify ReaderPodAppStore+Features preview extraction also keeps full blocks and .publicFull.
+            let previewItem = LibraryItemViewModel(
+                id: "preview-\(index)",
+                articleID: "art-preview-\(index)",
+                sourceType: .web,
+                canonicalURL: pub.url,
+                sourceDomain: pub.domain,
+                title: "Preview Title",
+                authors: [],
+                summary: "",
+                state: .queue,
+                queueOrder: 0,
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "queued",
+                estimatedMinutes: 0,
+                publishedAt: nil,
+                savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+                progressLocatorID: nil,
+                progressRatio: 0,
+                blocks: [],
+                transcriptMetadata: nil,
+                transcriptSegments: []
+            )
+            let appliedPreview = store.applyPreviewExtractionResult(extracted, to: previewItem)
+            #expect(appliedPreview.accessState == .publicFull)
+            #expect(appliedPreview.importStatus == "ready")
+            #expect(appliedPreview.blocks.count == 3)
+        }
+    }
+
+    @Test("Factual paywall_preview, paywall_direct, HTTP 401/402/403, and paywalled HTML cleanly render Safari paywall handoff")
+    func factualPaywallsAndHTTPAuthWallsRenderSafariHandoffCleanly() throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        // 1. Server factual access_state == "paywall_preview" and "paywall_direct" on any publisher.
+        let edgePaywallCases: [(accessState: String, url: String, domain: String)] = [
+            ("paywall_preview", "https://www.bloomberg.com/news/articles/2026-12-23/subscriber-story", "bloomberg.com"),
+            ("paywall_direct", "https://www.wsj.com/markets/hard-paywall-story", "wsj.com"),
+            ("paywall_preview", "https://regional-journal.example.com/subscribers/investigation", "regional-journal.example.com")
+        ]
+
+        for (index, testCase) in edgePaywallCases.enumerated() {
+            let url = try #require(URL(string: testCase.url))
+            let payload: [String: Any] = [
+                "title": "Subscriber Investigation \(index)",
+                "authors": ["Investigative Desk"],
+                "lead_excerpt": "An authorized summary preview before the publisher paywall.",
+                "hero_image_url": "https://cdn.example.com/hero-\(index).jpg",
+                "access_state": testCase.accessState,
+                "fallback_reason": "publisher_paywall",
+                "canonical_url": testCase.url,
+                "blocks": []
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let extracted = try #require(
+                LiveWebArticleExtractor.decodeEdgeExtractResponse(data: data, requestedURL: url)
+            )
+            #expect(extracted.accessState == .paywallPreview)
+            #expect(extracted.estimatedReadingMinutes == 0)
+            #expect(extracted.blocks.contains(where: { $0.blockType == "cover" }))
+            #expect(extracted.blocks.contains(where: { $0.plainText.contains("authorized summary preview") }))
+
+            let item = LibraryItemViewModel(
+                id: "pw-\(index)",
+                articleID: "art-pw-\(index)",
+                sourceType: .web,
+                canonicalURL: testCase.url,
+                sourceDomain: testCase.domain,
+                title: "Queued Story",
+                authors: [],
+                summary: "",
+                state: .queue,
+                queueOrder: Double(index),
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "queued",
+                estimatedMinutes: 0,
+                publishedAt: nil,
+                savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+                progressLocatorID: nil,
+                progressRatio: 0,
+                blocks: [],
+                transcriptMetadata: nil,
+                transcriptSegments: []
+            )
+            store.items.append(item)
+            store.applyExtractedWebArticle(extracted, targetID: item.id, fallbackLocalID: item.id)
+            let updated = try #require(store.items.first(where: { $0.id == item.id }))
+            #expect(updated.accessState == .paywallPreview)
+            #expect(updated.importStatus == "fallback")
+            let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+                accessState: updated.accessState,
+                bodyCompleteness: updated.bodyCompleteness,
+                importStatus: updated.importStatus,
+                proseBlockCount: 1,
+                isTranscriptOrMedia: false,
+                transcriptSegmentCount: 0
+            )
+            #expect(openAction == .showPaywallHandoff)
+
+            let previewApplied = store.applyPreviewExtractionResult(extracted, to: item)
+            #expect(previewApplied.accessState == .paywallPreview)
+            #expect(previewApplied.importStatus == "fallback")
+        }
+
+        // 2. Direct/offline HTTP 401, 402, 403 produce clean Safari paywall handoff (not a failure error);
+        //    HTTP 404 and 429 continue to return .failure(.httpStatus(...)).
+        let wallURL = try #require(URL(string: "https://www.economist.com/finance/2026/12/23/central-bank-outlook"))
+        let deniedHTML = Data(
+            """
+            <html><head>
+            <title>403 Forbidden</title>
+            <meta property="og:title" content="Central Bank Outlook for 2027" />
+            <meta property="og:description" content="Subscribers can read the full macroeconomic forecast." />
+            <meta property="og:image" content="https://cdn.economist.com/cover.jpg" />
+            </head><body><p>Access denied.</p></body></html>
+            """.utf8
+        )
+        for statusCode in [401, 402, 403] {
+            let result = LiveWebArticleExtractor.classifyDirectHTTPResponse(
+                statusCode: statusCode,
+                data: deniedHTML,
+                contentType: "text/html; charset=utf-8",
+                effectiveURL: wallURL
+            )
+            guard case .success(let handoff) = result else {
+                Issue.record("Expected HTTP \(statusCode) to produce clean Safari paywall handoff, got \(result)")
+                continue
+            }
+            #expect(handoff.accessState == .paywallPreview)
+            #expect(handoff.fallbackReason == "http_\(statusCode)_paywall")
+            #expect(handoff.estimatedReadingMinutes == 0)
+            #expect(handoff.title == "Central Bank Outlook for 2027")
+            #expect(handoff.heroImageURL?.absoluteString == "https://cdn.economist.com/cover.jpg")
+        }
+
+        for nonPaywallStatus in [404, 429, 503] {
+            let result = LiveWebArticleExtractor.classifyDirectHTTPResponse(
+                statusCode: nonPaywallStatus,
+                data: Data("error".utf8),
+                contentType: "text/html",
+                effectiveURL: wallURL
+            )
+            #expect(result == .failure(.httpStatus(nonPaywallStatus)))
+        }
+
+        // 3. Offline HTML paywall/teaser detection honors Constitution IV while allowing full public articles.
+        let paywalledJSONLDHTML = """
+        <html><head>
+        <title>Subscriber Deep Dive</title>
+        <meta property="og:description" content="Lead preview paragraph for readers." />
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"NewsArticle","isAccessibleForFree":false,"wordCount":1200}
+        </script>
+        </head><body><article>
+        <p>Lead preview paragraph for readers.</p>
+        <p>Subscribe to continue reading the full analysis.</p>
+        </article></body></html>
+        """
+        let lockedArticle = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: paywalledJSONLDHTML, baseURL: wallURL)
+        )
+        #expect(lockedArticle.accessState == .paywallPreview)
+        #expect(lockedArticle.fallbackReason == "jsonld_not_accessible_for_free")
+        #expect(lockedArticle.estimatedReadingMinutes == 0)
+
+        let teaserOnlyHTML = """
+        <html><head><title>Teaser Article</title></head>
+        <body><article>
+        <p>Short opening paragraph introducing the investigation into regional transit budgets.</p>
+        <p>Subscribe to continue reading this article.</p>
+        </article></body></html>
+        """
+        let teaserArticle = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(
+                html: teaserOnlyHTML,
+                baseURL: try #require(URL(string: "https://local-paper.example.com/transit-budget"))
+            )
+        )
+        #expect(teaserArticle.accessState == .paywallPreview)
+        #expect(teaserArticle.fallbackReason == "paywall_teaser_detected")
+
+        let publicMajorPublisherHTML = """
+        <html><head>
+        <title>Open Public Briefing on Grid Batteries</title>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"NewsArticle","isAccessibleForFree":true,"author":{"@type":"Person","name":"Jane Reporter"}}
+        </script>
+        </head><body><article>
+        <p>Utility-scale grid batteries deployed across three continents reached record installation capacity this quarter, according to verified public filings and energy market operators.</p>
+        <p>Analysts note that falling lithium iron phosphate cell prices and faster interconnection queues enabled regional utilities to replace peaking gas turbines ahead of schedule.</p>
+        <p>Independent grid reliability reviews show evening ramp stability improved significantly during winter demand peaks without raising wholesale consumer tariffs.</p>
+        </article></body></html>
+        """
+        let publicBloombergURL = try #require(URL(string: "https://www.bloomberg.com/news/articles/2026-12-23/grid-batteries"))
+        let publicExtracted = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: publicMajorPublisherHTML, baseURL: publicBloombergURL)
+        )
+        #expect(publicExtracted.accessState == .publicFull)
+        #expect(publicExtracted.blocks.count >= 3)
+        #expect(publicExtracted.estimatedReadingMinutes >= 1)
+    }
 }
