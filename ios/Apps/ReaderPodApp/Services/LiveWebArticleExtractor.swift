@@ -127,7 +127,6 @@ public enum LiveWebArticleExtractor {
         "subscribe to continue reading",
         "subscribe to read the full",
         "already a subscriber",
-        "sign in to read",
         "create a free account to continue",
         "become a member to read",
         "this article is for subscribers only",
@@ -627,7 +626,11 @@ public enum LiveWebArticleExtractor {
 
     private static func containsPaywallTeaserMarker(_ text: String) -> Bool {
         let lower = text.lowercased()
-        return paywallTeaserMarkers.contains { lower.contains($0) }
+        if paywallTeaserMarkers.contains(where: { lower.contains($0) }) {
+            return true
+        }
+        let signInToReadRegex = #/\bsign[ \t]+in[ \t]+to[ \t]+read(?:[ \t]+(?:the[ \t]+)?(?:full|rest|entire|this|more)\b|[ \t]*[.!?:]?(?=$|\n))/#.ignoresCase()
+        return lower.firstMatch(of: signInToReadRegex) != nil
     }
 
     /// Primary HTML extraction via Cloudflare Edge Worker DOM-tree + Readability (`POST <apiBaseURL>/extract`).
@@ -2986,11 +2989,14 @@ public enum LiveWebArticleExtractor {
         }()
 
         let visibleHTML = stripInertNonVisibleHTML(from: html)
-        let hasVisiblePaywallDOM = hasVisiblePaywallBanner(in: visibleHTML)
-        let visibleTextLower = extractVisibleBodyText(from: visibleHTML).lowercased()
+        let paywallScanHTML = stripSiteChromeAndCodeForPaywallScan(from: visibleHTML)
+        let hasVisiblePaywallDOM = hasVisiblePaywallBanner(in: paywallScanHTML)
+        let primaryPaywallScanScope = selectPrimaryContentContainer(from: paywallScanHTML)
+        let primaryVisibleTextLower = extractVisibleBodyText(from: primaryPaywallScanScope).lowercased()
+        let fullPaywallScanTextLower = extractVisibleBodyText(from: paywallScanHTML).lowercased()
         let microdataAccessibleForFree = extractMicrodataAccessibleForFree(in: visibleHTML)
 
-        // Strip scripts, styles, nav, footer, header, comments, aside, forms
+        // Strip scripts, styles, templates, nav, footer, header, comments, aside, forms
         let cleanedHTML = stripNoiseElements(from: html)
 
         // Prefer <article> or <main> container when it has substantial content
@@ -3055,26 +3061,30 @@ public enum LiveWebArticleExtractor {
         }
 
         let articleAccess = extractMetaContent(
-            in: html,
+            in: visibleHTML,
             keys: ["lp.article:access", "article:access", "article.access"]
         )?.lowercased()
         let contentTier = extractMetaContent(
-            in: html,
+            in: visibleHTML,
             keys: ["article:content_tier", "article.content_tier", "content_tier"]
         )?.lowercased()
         let articleTemplate = extractMetaContent(
-            in: html,
+            in: visibleHTML,
             keys: ["article.template", "article:template"]
         )?.lowercased()
         let hasExplicitPaidAccessMeta = isPaidAccessMetaValue(articleAccess)
             || isPaidAccessMetaValue(contentTier)
+            || isPaidAccessMetaValue(articleTemplate)
         let declaredNotFree = jsonLD.isAccessibleForFree == false || microdataAccessibleForFree == false
         let isPaidMeta = declaredNotFree
             || hasExplicitPaidAccessMeta
             || articleTemplate == "preview"
 
-        let hasVisiblePaywallTeaser = containsPaywallTeaserMarker(visibleTextLower)
-            || containsExplicitPaywallActionPhrase(visibleTextLower)
+        let hasPrimaryPaywallTeaser = containsPaywallTeaserMarker(primaryVisibleTextLower)
+            || containsExplicitPaywallActionPhrase(primaryVisibleTextLower)
+            || containsStandaloneSubscribersOnlyLine(primaryVisibleTextLower)
+        let hasOverlayExplicitPaywallCTA = containsExplicitPaywallActionPhrase(fullPaywallScanTextLower)
+        let hasVisiblePaywallTeaser = hasPrimaryPaywallTeaser || hasOverlayExplicitPaywallCTA
         let hasExtractedText = rawBlocks.contains { $0.type != "image" && $0.type != "cover" && !$0.text.isEmpty }
         if !hasExtractedText {
             if let metaDescription, !metaDescription.isEmpty {
@@ -3089,11 +3099,19 @@ public enum LiveWebArticleExtractor {
         let combinedProseLower = blocks
             .filter { $0.blockType != "image" && $0.blockType != "cover" && $0.blockType != "video" }
             .map(\.plainText)
-            .joined(separator: " ")
+            .joined(separator: "\n")
             .lowercased()
         let hasProsePaywallTeaser = containsPaywallTeaserMarker(combinedProseLower)
             || containsExplicitPaywallActionPhrase(combinedProseLower)
-        let hasExplicitPaywallWall = hasVisiblePaywallDOM || hasVisiblePaywallTeaser || hasProsePaywallTeaser
+            || containsStandaloneSubscribersOnlyLine(combinedProseLower)
+        let hasShortBodyOverlayTeaser = wordCount < 220
+            && jsonLD.isAccessibleForFree != true
+            && (containsPaywallTeaserMarker(fullPaywallScanTextLower)
+                || containsStandaloneSubscribersOnlyLine(fullPaywallScanTextLower))
+        let hasExplicitPaywallWall = hasVisiblePaywallDOM
+            || hasVisiblePaywallTeaser
+            || hasProsePaywallTeaser
+            || hasShortBodyOverlayTeaser
         let paywallFallbackReason: String? = {
             if isAuthorizedCapture {
                 return nil
@@ -3223,33 +3241,93 @@ public enum LiveWebArticleExtractor {
         return result
     }
 
-    private static func hasVisiblePaywallBanner(in visibleHTML: String) -> Bool {
-        let dataPaywallRegex = #/\bdata-paywall\s*=\s*(?:"\s*true\s*"|'\s*true\s*'|true\b)/#.ignoresCase()
-        if visibleHTML.firstMatch(of: dataPaywallRegex) != nil {
-            return true
+    private static func stripSiteChromeAndCodeForPaywallScan(from visibleHTML: String) -> String {
+        var result = visibleHTML
+        for tag in ["header", "nav", "footer", "aside", "pre", "code"] {
+            result = regexReplace(#"<\s*"# + tag + #"\b[^>]*>[\s\S]*?</\s*"# + tag + #"\s*>"#, in: result, with: "\n")
         }
-        let paywallClassOrIDRegex = #/\b(?:class|id)\s*=\s*(?:"(?:[^"]*\s)?(?:paywall|paywall-banner|paywall-modal|paywall-gate|paywall-overlay|subscriber-wall|meter-paywall)(?:\s[^"]*)?"|'(?:[^']*\s)?(?:paywall|paywall-banner|paywall-modal|paywall-gate|paywall-overlay|subscriber-wall|meter-paywall)(?:\s[^']*)?')/#.ignoresCase()
-        return visibleHTML.firstMatch(of: paywallClassOrIDRegex) != nil
+        return result
     }
 
-    private static func extractVisibleBodyText(from visibleHTML: String) -> String {
+    private static let paywallBannerDOMTokens: Set<String> = [
+        "paywall",
+        "paywall-banner",
+        "paywall-modal",
+        "paywall-gate",
+        "paywall-overlay",
+        "subscriber-wall",
+        "meter-paywall"
+    ]
+
+    private static func hasVisiblePaywallBanner(in paywallScanHTML: String) -> Bool {
+        let openingTagRegex = #/<[a-z][a-z0-9:-]*\b[^>]*>/#.ignoresCase()
+        let hiddenAttrRegex = #/\s+hidden(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s/>]+))?(?=$|[\s/>])/#.ignoresCase()
+        let ariaHiddenTrueRegex = #/\s+aria-hidden\s*=\s*(?:"\s*true\s*"|'\s*true\s*'|true(?=$|[\s/>]))/#.ignoresCase()
+        let dataPaywallTrueRegex = #/\s+data-paywall\s*=\s*(?:"\s*true\s*"|'\s*true\s*'|true(?=$|[\s/>]))/#.ignoresCase()
+        let classOrIDAttrRegex = #/\s+(?:class|id)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s/>]+))/#.ignoresCase()
+
+        for match in paywallScanHTML.matches(of: openingTagRegex) {
+            let tag = String(match.output)
+            if tag.firstMatch(of: hiddenAttrRegex) != nil || tag.firstMatch(of: ariaHiddenTrueRegex) != nil {
+                continue
+            }
+            if tag.firstMatch(of: dataPaywallTrueRegex) != nil {
+                return true
+            }
+            for attrMatch in tag.matches(of: classOrIDAttrRegex) {
+                let rawValue: String? = attrMatch.output.1.map(String.init)
+                    ?? attrMatch.output.2.map(String.init)
+                    ?? attrMatch.output.3.map(String.init)
+                guard let rawValue else { continue }
+                let tokens = rawValue
+                    .lowercased()
+                    .split(whereSeparator: \.isWhitespace)
+                    .map(String.init)
+                if tokens.contains(where: { paywallBannerDOMTokens.contains($0) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func extractVisibleBodyText(from html: String) -> String {
         let bodyScope: String
-        if let bodyMatch = visibleHTML.firstMatch(of: #/<body\b[^>]*>([\s\S]*?)</body>/#.ignoresCase()) {
+        if let bodyMatch = html.firstMatch(of: #/<body\b[^>]*>([\s\S]*?)</body>/#.ignoresCase()) {
             bodyScope = String(bodyMatch.output.1)
         } else {
-            bodyScope = regexReplace(#"<head\b[^>]*>[\s\S]*?</head>"#, in: visibleHTML, with: " ")
+            bodyScope = regexReplace(#"<head\b[^>]*>[\s\S]*?</head>"#, in: html, with: "\n")
         }
-        let withBreaks = regexReplace(
-            #"</?(?:p|div|section|article|aside|header|footer|h[1-6]|li|button|a|span|br)\b[^>]*>"#,
+        let withBoundaryNewlines = regexReplace(
+            #"</?(?:p|div|section|article|main|aside|header|footer|nav|h[1-6]|li|ul|ol|tr|td|th|dt|dd|figcaption|blockquote|form|label|button|a|br|hr)\b[^>]*>"#,
             in: bodyScope,
-            with: " "
+            with: "\n"
         )
-        return normalizeWhitespace(decodeHTMLEntities(stripHTMLTags(withBreaks)))
+        let withoutInline = regexReplace(
+            #"</?(?:span|strong|b|em|i|font|u|small|sub|sup|mark|abbr|cite|time|ins|del|s|strike)\b[^>]*>"#,
+            in: withBoundaryNewlines,
+            with: ""
+        )
+        let tagsStripped = regexReplace(#"<[^>]+>"#, in: withoutInline, with: "\n")
+        let decoded = decodeHTMLEntities(tagsStripped)
+        return decoded
+            .components(separatedBy: .newlines)
+            .map { line in
+                line.replacingOccurrences(of: #"[ \t\r]+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
     }
 
     private static func containsExplicitPaywallActionPhrase(_ lowerText: String) -> Bool {
-        let phraseRegex = #/\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)|\bsubscribers?\s+only\b|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b|\b(?:sign in|log in|register)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:continue|keep|finish|read)\b/#.ignoresCase()
+        let phraseRegex = #/\b(?:subscribe|sign[ \t]+in|register|log[ \t]+in)(?:[ \t]+[^\s.,;!?]+){0,7}[ \t]+to[ \t]+(?:(?:continue|keep|finish)[ \t]+reading|read[ \t]+(?:the[ \t]+)?(?:full|rest|entire|this)(?:[ \t]+(?:of[ \t]+this[ \t]+)?(?:article|story|piece))?\b)|\bunlock[ \t]+(?:the|this)[ \t]+(?:full[ \t]+)?(?:article|story|piece)\b/#.ignoresCase()
         return lowerText.firstMatch(of: phraseRegex) != nil
+    }
+
+    private static func containsStandaloneSubscribersOnlyLine(_ lowerText: String) -> Bool {
+        let badgeRegex = #/(?m)^[ \t]*(?:for[ \t]+)?subscribers?[ \t]+only[.!?:]?[ \t]*$/#.ignoresCase()
+        return lowerText.firstMatch(of: badgeRegex) != nil
     }
 
     private static func isPaidAccessMetaValue(_ rawValue: String?) -> Bool {
@@ -3541,6 +3619,7 @@ public enum LiveWebArticleExtractor {
             #"<!--[\s\S]*?-->"#,
             #"<script\b[^>]*>[\s\S]*?</script>"#,
             #"<style\b[^>]*>[\s\S]*?</style>"#,
+            #"<template\b[^>]*>[\s\S]*?</template>"#,
             #"<noscript\b[^>]*>[\s\S]*?</noscript>"#,
             #"<svg\b[^>]*>[\s\S]*?</svg>"#,
             #"<nav\b[^>]*>[\s\S]*?</nav>"#,

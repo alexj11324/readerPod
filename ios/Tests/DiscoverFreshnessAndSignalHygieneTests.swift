@@ -2710,8 +2710,120 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         )
         #expect(inertTemplatePublic.accessState == .publicFull)
 
+        // 4b. False-positive hardening & paid article:template parity (blind-review #3 repros):
+        //     - Global site chrome (<header>/<nav>/<aside>) with "Already a subscriber?", adjacent
+        //       "Sign in" + "To Read" links, and related-story "Subscribers Only" badges never downgrade
+        //       a full free public article.
+        //     - Inert <template> paywall markup placed INSIDE <article> never leaks into blocks.
+        //     - Code examples (<code/pre>) and normal prose ("sign in with their passkey to continue...")
+        //       never false-positive paywall banners or action phrases.
+        //     - Paid article:template values (premium/subscriber/paid_preview) fail closed while
+        //       commented-out / <template> meta tags never trigger isPaidMeta.
+        let freeLongArticle = Array(repeating: "Open scientific datasets from coastal observatories confirm steady improvements in grid storage efficiency across regional transmission networks.", count: 18).joined(separator: " ")
+
+        let freemiumNavChromeHTML = """
+        <html><head>
+        <title>Open Policy Analysis</title>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"NewsArticle","isAccessibleForFree":true}
+        </script>
+        </head><body>
+        <header><nav><span>Already a subscriber?</span><a href="/login">Sign in</a></nav></header>
+        <article><p>\(freeLongArticle)</p></article>
+        </body></html>
+        """
+        let freemiumNavResult = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: freemiumNavChromeHTML, baseURL: publicBloombergURL)
+        )
+        #expect(freemiumNavResult.accessState == .publicFull)
+
+        let adjacentNavLinksHTML = """
+        <html><head><title>Open Engineering Essay</title></head><body>
+        <header><a href="/login">Sign in</a><a href="/saved">To Read</a></header>
+        <div><a href="/login">Sign in</a><a href="/saved">To Read</a></div>
+        <article><p>\(freeLongArticle)</p></article>
+        </body></html>
+        """
+        let adjacentNavResult = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: adjacentNavLinksHTML, baseURL: publicBloombergURL)
+        )
+        #expect(adjacentNavResult.accessState == .publicFull)
+
+        let asideRelatedSubscribersOnlyHTML = """
+        <html><head>
+        <title>Open Climate Report</title>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","@type":"NewsArticle","isAccessibleForFree":true}
+        </script>
+        </head><body>
+        <article><p>\(freeLongArticle)</p></article>
+        <aside><h3>Related Stories</h3><span>Subscribers Only</span></aside>
+        </body></html>
+        """
+        let asideRelatedResult = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: asideRelatedSubscribersOnlyHTML, baseURL: publicBloombergURL)
+        )
+        #expect(asideRelatedResult.accessState == .publicFull)
+
+        let templateInsideArticleHTML = """
+        <html><head><title>Open Article With Nested Template</title></head><body>
+        <article>
+        <p>\(freeLongArticle)</p>
+        <template><div class="paywall"><h2>Subscribe to continue reading</h2></div></template>
+        </article>
+        </body></html>
+        """
+        let templateInsideArticleResult = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: templateInsideArticleHTML, baseURL: publicBloombergURL)
+        )
+        #expect(templateInsideArticleResult.accessState == .publicFull)
+        #expect(!templateInsideArticleResult.blocks.contains { $0.plainText.lowercased().contains("subscribe to continue reading") })
+
+        let techCodeAndNormalProseHTML = """
+        <html><head><title>Authentication &amp; Webhooks Engineering Guide</title></head><body>
+        <article>
+        <p>Users sign in with their passkey to continue the setup flow across enterprise identity providers.</p>
+        <p>Developers register an application to read webhook events, and team members sign in to read webhook events in the audit console.</p>
+        <p>When auditing third-party markup, parsers ignore code snippets such as <code>&lt;div class="paywall"&gt;</code> and block samples below.</p>
+        <pre>data-paywall="true"</pre>
+        <p>Sign in to continue the discussion in the open community forum.</p>
+        </article>
+        </body></html>
+        """
+        let techProseResult = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: techCodeAndNormalProseHTML, baseURL: publicBloombergURL)
+        )
+        #expect(techProseResult.accessState == .publicFull)
+
+        for paidTemplateValue in ["premium", "subscriber", "paid_preview"] {
+            let paidTemplateHTML = """
+            <html><head>
+            <title>Paid Template Story</title>
+            <meta name="article:template" content="\(paidTemplateValue)" />
+            </head><body><article><p>\(freeLongArticle)</p></article></body></html>
+            """
+            let paidTemplateResult = try #require(
+                LiveWebArticleExtractor.extractFromCapturedHTML(html: paidTemplateHTML, baseURL: publicBloombergURL)
+            )
+            #expect(paidTemplateResult.accessState == .paywallPreview)
+            #expect(paidTemplateResult.fallbackReason == "publisher_paid_metadata")
+        }
+
+        let commentedPaidMetaHTML = """
+        <html><head>
+        <title>Commented Meta Public Article</title>
+        <!-- <meta name="article:access" content="paid" /> -->
+        <template><meta name="article:template" content="premium" /></template>
+        </head><body><article><p>\(freeLongArticle)</p></article></body></html>
+        """
+        let commentedPaidMetaResult = try #require(
+            LiveWebArticleExtractor.extractFromCapturedHTML(html: commentedPaidMetaHTML, baseURL: publicBloombergURL)
+        )
+        #expect(commentedPaidMetaResult.accessState == .publicFull)
+
         // 5. WAF 403 .fetchFailed state & cache integrity in applyPreviewExtractionResult,
-        //    legacy allowlist_handoff + fetch_failed isolation, and showSavedBanner suppression.
+        //    legacy allowlist_handoff + fetch_failed isolation, Zone C saveURL / AuthorDirectory
+        //    protection, and showSavedBanner suppression.
         let fetchFailedLegacyPayload: [String: Any] = [
             "title": "Blocked Public Essay",
             "access_state": "fetch_failed",
@@ -2727,14 +2839,24 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         let unwrappedFetchFailed = try #require(decodedFetchFailed)
         #expect(unwrappedFetchFailed.accessState == .fetchFailed, "fetch_failed must never be misclassified as paywallPreview")
 
+        let wafAuthorDomain = "waf-author-integrity-\(UUID().uuidString.lowercased()).example.com"
+        let wafAuthorURL = try #require(URL(string: "https://\(wafAuthorDomain)/2026/grid-architecture"))
+        let wafWithPublisherAuthor = try LiveWebArticleExtractor.classifyDirectHTTPResponse(
+            statusCode: 403,
+            data: Data("<html><head><title>Just a moment...</title></head><body><script src=\"/cdn-cgi/challenge-platform/h/g/orchestrate/chl_page/v1\"></script><span>Cloudflare Ray ID: 987654321</span></body></html>".utf8),
+            contentType: "text/html",
+            effectiveURL: wafAuthorURL
+        ).get()
+        #expect(wafWithPublisherAuthor.accessState == .fetchFailed)
+
         let summaryPreviewItem = LibraryItemViewModel(
             id: "discover-waf-preview",
             articleID: "art-discover-waf-preview",
             sourceType: .web,
-            canonicalURL: wafURL.absoluteString,
-            sourceDomain: "public-magazine.example.com",
+            canonicalURL: wafAuthorURL.absoluteString,
+            sourceDomain: wafAuthorDomain,
             title: "Original Discover Headline",
-            authors: ["Editorial Staff"],
+            authors: ["Elena Vasquez"],
             summary: "Original summary from Discover feed.",
             state: .queue,
             queueOrder: 0,
@@ -2765,18 +2887,113 @@ struct DiscoverFreshnessAndSignalHygieneTests {
             codeLanguages: [:],
             locatorAliases: [:]
         )
-        let failedPreview = store.applyPreviewExtractionResult(wafArticle, to: summaryPreviewItem)
+        let failedPreview = store.applyPreviewExtractionResult(wafWithPublisherAuthor, to: summaryPreviewItem)
         #expect(failedPreview.accessState == .fetchFailed)
         #expect(failedPreview.bodyCompleteness == .empty)
         #expect(failedPreview.importStatus == "failed")
         #expect(failedPreview.fallbackReason == "http_403_waf_challenge")
         #expect(failedPreview.blocks.isEmpty)
         #expect(failedPreview.title == "Original Discover Headline")
+        #expect(failedPreview.authors == ["Elena Vasquez"])
         #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: summaryPreviewItem.articleID)?.blocks.count == 1)
 
         store.bannerMessage = nil
         store.items.append(summaryPreviewItem)
-        store.applyExtractedWebArticle(wafArticle, targetID: summaryPreviewItem.id, fallbackLocalID: summaryPreviewItem.id, showSavedBanner: true)
+        store.applyExtractedWebArticle(wafWithPublisherAuthor, targetID: summaryPreviewItem.id, fallbackLocalID: summaryPreviewItem.id, showSavedBanner: true)
+        let savedAfterWAF = try #require(store.items.first { $0.id == summaryPreviewItem.id })
         #expect(store.bannerMessage == nil, "showSavedBanner must not display 'Saved:' when accessState is .fetchFailed")
+        #expect(savedAfterWAF.accessState == .fetchFailed)
+        #expect(savedAfterWAF.bodyCompleteness == .empty)
+        #expect(savedAfterWAF.importStatus == "failed")
+        #expect(savedAfterWAF.title == "Original Discover Headline")
+        #expect(savedAfterWAF.authors == ["Elena Vasquez"], "WAF 403 .fetchFailed must preserve existing real authors")
+        #expect(savedAfterWAF.summary == "Original summary from Discover feed.")
+        if let wafFallbackAuthor = wafWithPublisherAuthor.authors.first {
+            #expect(
+                AuthorDirectory.profile(forAuthorName: wafFallbackAuthor, domain: wafAuthorDomain) == nil,
+                "WAF 403 .fetchFailed must never pollute AuthorDirectory with publisher fallback author"
+            )
+        }
+
+        // 5b. Zone C .authorizedFull items (including 1-block or coverless web items) skip anonymous
+        //     re-extraction in both saveURL paths and never pollute AuthorDirectory on rejected anonymous payloads.
+        let zoneCDomain = "zonec-integrity-\(UUID().uuidString.lowercased()).example.com"
+        let zoneCURL = try #require(URL(string: "https://\(zoneCDomain)/2026/subscriber-dispatch"))
+        let oneBlockZoneCItem = LibraryItemViewModel(
+            id: "zonec-one-block",
+            articleID: "art-zonec-one-block",
+            sourceType: .web,
+            canonicalURL: zoneCURL.absoluteString,
+            sourceDomain: zoneCDomain,
+            title: "Subscriber Dispatch",
+            authors: ["Claire Moreau"],
+            summary: "Authorized dispatch captured in Safari.",
+            state: .queue,
+            queueOrder: -10,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .authorizedFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 3,
+            publishedAt: nil,
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(
+                    locatorID: "blk_zonec_0",
+                    position: 0,
+                    blockType: "paragraph",
+                    plainText: "Complete single-paragraph subscriber note authorized via Safari session capture."
+                )
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .full
+        )
+        #expect(!ReaderPodAppStore.shouldAnonymouslyReExtractDuplicate(oneBlockZoneCItem))
+        #expect(!ReaderPodAppStore.shouldAnonymouslySupplementSyncedItem(oneBlockZoneCItem, backendTextCount: 0, backendHasCover: false))
+        #expect(!ReaderPodAppStore.shouldAnonymouslySupplementSyncedItem(oneBlockZoneCItem, backendTextCount: 1, backendHasCover: false))
+        #expect(!ReaderPodAppStore.shouldAnonymouslySupplementSyncedItem(oneBlockZoneCItem, backendTextCount: 5, backendHasCover: false))
+        #expect(ReaderPodAppStore.shouldAnonymouslySupplementSyncedItem(summaryPreviewItem, backendTextCount: 5, backendHasCover: false))
+
+        store.items.append(oneBlockZoneCItem)
+        store.bannerMessage = nil
+        let duplicateSaveResult = store.saveURL(zoneCURL.absoluteString)
+        #expect(duplicateSaveResult?.deduplicated == true)
+        #expect(duplicateSaveResult?.item.accessState == .authorizedFull)
+        #expect(store.bannerMessage == String(localized: "Already in your Queue."))
+
+        let rogueAuthorName = "Rogue Anonymous Bot \(UUID().uuidString.prefix(6))"
+        let anonymousPaywallOverZoneC = ExtractedWebArticle(
+            title: "Subscribe to continue",
+            authors: [rogueAuthorName],
+            summary: "Paywall summary",
+            heroImageURL: nil,
+            blocks: [],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .paywallPreview,
+            paywallPolicy: "html_paywall_handoff",
+            fallbackReason: "paywall_teaser_detected"
+        )
+        store.applyExtractedWebArticle(
+            anonymousPaywallOverZoneC,
+            targetID: oneBlockZoneCItem.id,
+            fallbackLocalID: oneBlockZoneCItem.id,
+            showSavedBanner: true
+        )
+        let preservedZoneC = try #require(store.items.first { $0.id == oneBlockZoneCItem.id })
+        #expect(preservedZoneC.accessState == .authorizedFull)
+        #expect(preservedZoneC.authors == ["Claire Moreau"])
+        #expect(preservedZoneC.blocks.count == 1)
+        #expect(
+            AuthorDirectory.profile(forAuthorName: rogueAuthorName, domain: zoneCDomain) == nil,
+            "Rejected anonymous extraction over Zone C .authorizedFull must never pollute AuthorDirectory"
+        )
     }
 }

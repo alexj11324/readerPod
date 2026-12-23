@@ -2145,10 +2145,7 @@ public final class ReaderPodAppStore {
                     for: updated.id
                 )
             }
-            let existingTextBlocks = updated.blocks.filter { $0.blockType != "image" }.count
-            let needsReExtract = (updated.accessState != .publicFull && updated.accessState != .authorizedFull)
-                || existingTextBlocks < 2
-                || updated.importStatus != "ready"
+            let needsReExtract = Self.shouldAnonymouslyReExtractDuplicate(updated)
             if needsReExtract {
                 let targetID = updated.id
                 Task { [weak self] in
@@ -2311,9 +2308,11 @@ public final class ReaderPodAppStore {
                     let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                     let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
                     let syncedNeedsAccessUpgrade = synced.accessState != .publicFull && synced.accessState != .authorizedFull
-                    if backendTextCount < 2
-                        || syncedNeedsAccessUpgrade
-                        || (synced.sourceType == .web && !backendHasCover) {
+                    if Self.shouldAnonymouslySupplementSyncedItem(
+                        synced,
+                        backendTextCount: backendTextCount,
+                        backendHasCover: backendHasCover
+                    ) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                         case .success(let extracted):
                             let extractedHasCover = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
@@ -3033,6 +3032,26 @@ public final class ReaderPodAppStore {
         }
     }
 
+    internal static func shouldAnonymouslyReExtractDuplicate(_ item: LibraryItemViewModel) -> Bool {
+        guard item.accessState != .authorizedFull else { return false }
+        let existingTextBlocks = item.blocks.filter { $0.blockType != "image" }.count
+        return item.accessState != .publicFull
+            || existingTextBlocks < 2
+            || item.importStatus != "ready"
+    }
+
+    internal static func shouldAnonymouslySupplementSyncedItem(
+        _ item: LibraryItemViewModel,
+        backendTextCount: Int,
+        backendHasCover: Bool
+    ) -> Bool {
+        guard item.accessState != .authorizedFull else { return false }
+        let syncedNeedsAccessUpgrade = item.accessState != .publicFull
+        return backendTextCount < 2
+            || syncedNeedsAccessUpgrade
+            || (item.sourceType == .web && !backendHasCover)
+    }
+
     internal func applyExtractedWebArticle(
         _ extracted: ExtractedWebArticle,
         targetID: String,
@@ -3043,6 +3062,44 @@ public final class ReaderPodAppStore {
             return
         }
         var updated = items[idx]
+        // Constitution IV/V (Zone C): never allow an anonymous extraction (.paywallPreview, .fetchFailed,
+        // .partialExtraction, or anonymous .publicFull) to strip/downgrade an existing .authorizedFull item
+        // or mutate its authors / AuthorDirectory metadata.
+        let existingHasSubstantialProse = updated.blocks.contains {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.plainText.hasPrefix("Queued for extraction")
+        }
+        if updated.accessState == .authorizedFull && existingHasSubstantialProse && extracted.accessState != .authorizedFull {
+            return
+        }
+        if extracted.accessState == .fetchFailed {
+            let previousChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
+            let updateDecision = BodyCompletenessPolicy.evaluateUpdate(
+                currentCompleteness: updated.bodyCompleteness,
+                currentBlockCount: updated.blocks.count,
+                currentCharCount: previousChars,
+                currentContentVersion: updated.contentVersion,
+                hasRenderedNonPlaceholderBody: updated.bodyCompleteness == .full && existingHasSubstantialProse,
+                incomingCompleteness: .empty,
+                incomingBlockCount: 0,
+                incomingCharCount: 0,
+                incomingIsPaywall: false
+            )
+            if updateDecision.blockedShorterOverwrite || (updated.bodyCompleteness == .full && existingHasSubstantialProse) {
+                return
+            }
+            updated.blocks = []
+            updated.accessState = .fetchFailed
+            updated.fallbackReason = extracted.fallbackReason ?? "fetch_failed"
+            updated.bodyCompleteness = .empty
+            updated.estimatedMinutes = 0
+            updated.importStatus = "failed"
+            items[idx] = updated
+            persist(updated, includeContent: true)
+            deduplicateLibraryItems(trigger: "article_save")
+            return
+        }
         let existingTitle = updated.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidateTitle = extracted.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidateURLForSlugCheck = extracted.canonicalURL ?? URL(string: updated.canonicalURL)
@@ -3125,16 +3182,6 @@ public final class ReaderPodAppStore {
             updated.summary = cleanedExtractedSummary
         } else if LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(updated.summary) {
             updated.summary = ""
-        }
-        // Constitution IV/V (Zone C): never allow an anonymous extraction (.paywallPreview, .fetchFailed,
-        // .partialExtraction, or anonymous .publicFull) to strip or downgrade an existing .authorizedFull item.
-        let existingHasSubstantialProse = updated.blocks.contains {
-            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !$0.plainText.hasPrefix("Queued for extraction")
-        }
-        if updated.accessState == .authorizedFull && existingHasSubstantialProse && extracted.accessState != .authorizedFull {
-            return
         }
         let isPaywallHandoff = extracted.accessState == .paywallPreview
             || (extracted.accessState != .publicFull
