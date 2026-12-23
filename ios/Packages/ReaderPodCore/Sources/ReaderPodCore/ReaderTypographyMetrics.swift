@@ -59,11 +59,12 @@ public enum ReaderTypographyMetrics {
     public static let minimumParagraphSpacing: Double = 24.0
     public static let headingExtraTopSpacing: Double = 12.0
 
-    /// Unclamped CJK optical body em-size relative to the Latin point size (0.90x by default).
-    /// Square CJK glyphs fill their full em-box and appear ~10% larger than Latin glyphs at equal point size.
-    public static func opticalCJKBodySize(fontSize: Double, scale: Double = 0.90) -> Double {
+    /// Unclamped CJK optical body em-size relative to the Latin point size (0.95x by default).
+    /// Balances thin-stroke Chinese serifs (`NotoSerifSC-Regular`) cleanly beside Latin prose
+    /// without making square CJK ideographs look undersized or frail.
+    public static func opticalCJKBodySize(fontSize: Double, scale: Double = 0.95) -> Double {
         let clampedFont = max(10.0, fontSize.isFinite ? fontSize : 19.0)
-        let clampedScale = min(1.0, max(0.75, scale.isFinite ? scale : 0.90))
+        let clampedScale = min(1.0, max(0.75, scale.isFinite ? scale : 0.95))
         return clampedFont * clampedScale
     }
 
@@ -144,7 +145,7 @@ public enum ReaderTypographyMetrics {
     /// on top of tall CJK fonts (such as `NotoSerifSC`'s ~1.44x intrinsic line height).
     ///
     /// At default (`fontSize = 19, userLineSpacing = 8`):
-    /// - CJK: `targetLineHeight ≈ 28.73pt` (~1.68x of 17.1pt optical CJK em, visual gap ~11.6pt)
+    /// - CJK: `targetLineHeight ≈ 30.69pt` (~1.70x of 18.05pt optical CJK em, visual gap ~12.6pt)
     /// - Latin: `targetLineHeight ≈ 29.64pt` (~1.56x of 19pt Latin em, visual gap ~11.6pt)
     /// Scales smoothly and strictly monotonically across `fontSize ∈ 14...28` and `userLineSpacing ∈ 2...16`.
     public static func lineMetrics(
@@ -164,7 +165,7 @@ public enum ReaderTypographyMetrics {
         let visualInkHeight: Double
 
         if isCJKDominant {
-            let ratio = 1.68 + (ls - 8.0) * 0.032
+            let ratio = 1.70 + (ls - 8.0) * 0.032
             idealTarget = cjkEm * ratio
             baseFloor = cjkEm * 1.38
             fallbackLineBox = cjkEm * 1.44
