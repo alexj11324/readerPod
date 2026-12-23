@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - 06C · Connections, Import a library & REST API (`33:422`–`33:1163`)
+// MARK: - 06C · Connections, Import a library & AI Agents (MCP) (`33:422`–`33:1163`)
 
 struct ConnectionsSettingsView: View {
     @Bindable var store: ReaderPodAppStore
@@ -259,15 +259,15 @@ struct ConnectionsSettingsView: View {
             // Section 4: Advanced (progressive disclosure — moved out of root Profile)
             Section("Advanced") {
                 NavigationLink {
-                    APIAndCLISettingsView()
+                    MCPAgentSettingsView()
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.md) {
-                        ConnectionBrandIcon(assetName: nil, fallbackSymbol: "terminal")
+                        ConnectionBrandIcon(assetName: nil, fallbackSymbol: "link")
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("API Access")
+                            Text("Connect AI Agents (MCP)")
                                 .font(DesignTokens.Typography.body)
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            Text("REST API, MCP & cURL")
+                            Text("Claude Code, Cursor & Antigravity")
                                 .font(DesignTokens.Typography.caption)
                                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                                 .lineLimit(1)
@@ -275,6 +275,7 @@ struct ConnectionsSettingsView: View {
                     }
                     .padding(.vertical, 2)
                 }
+                .accessibilityIdentifier("settings.connections.mcp")
             }
         }
         .listStyle(.insetGrouped)

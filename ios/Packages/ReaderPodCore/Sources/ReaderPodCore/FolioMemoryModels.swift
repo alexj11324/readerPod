@@ -666,8 +666,6 @@ public enum MCPAgentClientKind: String, CaseIterable, Identifiable, Sendable {
 }
 
 public enum MCPAgentConfigurationBuilder: Sendable {
-    public static let tokenPlaceholder = "<YOUR_API_TOKEN>"
-
     public static func mcpEndpointURL(from apiBaseURL: URL) -> URL? {
         guard apiBaseURL.scheme?.lowercased() == "https",
               let host = apiBaseURL.host,
@@ -685,7 +683,6 @@ public enum MCPAgentConfigurationBuilder: Sendable {
         endpointURL: URL
     ) -> String {
         let escapedURL = escapeJSONString(endpointURL.absoluteString)
-        let bearer = "Bearer \(tokenPlaceholder)"
         switch client {
         case .claudeCode:
             return """
@@ -693,10 +690,7 @@ public enum MCPAgentConfigurationBuilder: Sendable {
               "mcpServers": {
                 "readerpod": {
                   "type": "http",
-                  "url": "\(escapedURL)",
-                  "headers": {
-                    "Authorization": "\(bearer)"
-                  }
+                  "url": "\(escapedURL)"
                 }
               }
             }
@@ -706,10 +700,7 @@ public enum MCPAgentConfigurationBuilder: Sendable {
             {
               "mcpServers": {
                 "readerpod": {
-                  "url": "\(escapedURL)",
-                  "headers": {
-                    "Authorization": "\(bearer)"
-                  }
+                  "url": "\(escapedURL)"
                 }
               }
             }
@@ -719,10 +710,7 @@ public enum MCPAgentConfigurationBuilder: Sendable {
             {
               "mcpServers": {
                 "readerpod": {
-                  "serverUrl": "\(escapedURL)",
-                  "headers": {
-                    "Authorization": "\(bearer)"
-                  }
+                  "serverUrl": "\(escapedURL)"
                 }
               }
             }

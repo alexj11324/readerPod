@@ -11,10 +11,4 @@ public enum ReaderPodLinks {
         }
         return components.url
     }
-
-    public static func libraryCommand(baseURL: URL) -> String? {
-        guard baseURL.scheme?.lowercased() == "https" else { return nil }
-        let url = baseURL.appendingPathComponent("library").absoluteString.replacingOccurrences(of: "'", with: "%27")
-        return "curl -H 'Authorization: Bearer <YOUR_API_TOKEN>' '\(url)'"
-    }
 }

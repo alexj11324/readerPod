@@ -611,21 +611,23 @@ struct StoreKitPricingContractTests {
         #expect(src.contains("checkTrialOrIntroDiscountEligibility"))
         #expect(src.contains("offeringState = .unavailable("))
 
-        // Must reflect honest, shipped Free / Plus / Pro entitlements (zero hour promises, zero Co-Reader, zero CLI/Notion/Kindle)
+        // Must reflect honest, shipped Free / Plus / Pro entitlements (zero REST API, zero free unlimited voices, zero Co-Reader, zero CLI/Notion/Kindle)
         #expect(src.contains("Queue, offline reader & highlights"))
         #expect(src.contains("RSS feeds & Following"))
-        #expect(src.contains("Standard AI voices (unlimited)"))
-        #expect(src.contains("REST API access"))
+        #expect(src.contains("Newsletter forwarding & Gmail sync"))
         #expect(src.contains("Discover editorial picks"))
-        #expect(src.contains("Newsletter forwarding"))
+        #expect(src.contains("MCP access (OAuth)"))
         #expect(src.contains("Bilingual translation"))
         #expect(src.contains("Folio AI assistant"))
+        #expect(src.contains("Standard AI voices"))
         #expect(src.contains("Frontier AI voices"))
+        #expect(!src.contains("Standard AI voices (unlimited)"))
+        #expect(!src.contains("REST API access"))
         #expect(!src.contains("Co-Reader"))
         #expect(!src.contains("Co" + "Reader"))
 
-        // Discover and Newsletters must enforce the blurred Plus/Pro gate for Free / expired-trial users,
-        // while RSS Feeds (Inbox) and Following remain open to Free users.
+        // Discover, Newsletters, and Standard AI voices must enforce the Plus/Pro gate for Free / expired-trial users,
+        // while RSS Feeds (Inbox) and Following remain open to Free users (up to 50 feeds).
         let inboxSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Inbox/InboxListView.swift"), encoding: .utf8)
         let discoverSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/DiscoverView.swift"), encoding: .utf8)
         let followingSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Subscriptions/SubscriptionsView.swift"), encoding: .utf8)
@@ -634,6 +636,8 @@ struct StoreKitPricingContractTests {
         let newslettersSetupSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Inbox/InboxGmailAndNewslettersView.swift"), encoding: .utf8)
         let connectionsSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Profile/ProfileConnectionsView.swift"), encoding: .utf8)
         let voiceCatalogSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Audio/TTSVoiceCatalog.swift"), encoding: .utf8)
+        let audioControllerSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Audio/AudioPlayerController.swift"), encoding: .utf8)
+        let readerBodySrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Reader/ArticleReaderView+BodyCompleteness.swift"), encoding: .utf8)
         #expect(discoverSrc.contains(".proFeatureGate("))
         #expect(addSourcesSrc.contains(".proFeatureGate("))
         #expect(addSourcesSrc.contains("guard store.hasPlusAccess"))
@@ -643,7 +647,11 @@ struct StoreKitPricingContractTests {
         #expect(connectionsSrc.contains("guard store.hasPlusAccess"))
         #expect(!followingSrc.contains(".proFeatureGate("))
         #expect(!inboxSrc.contains("forceProGatePreview || !store.hasProAccess"))
+        #expect(voiceCatalogSrc.contains("hasStandardTTSAccess"))
         #expect(voiceCatalogSrc.contains("hasFrontierTTSAccess"))
+        #expect(audioControllerSrc.contains("hasStandardTTSAccess"))
+        #expect(audioControllerSrc.contains("tryFallbackToStandardVoiceAfterFrontierQuota"))
+        #expect(readerBodySrc.contains("hasStandardTTSAccess"))
 
         // Must keep Restore Purchases + Privacy + Terms via canonical ReaderPodLegalURLs (App Store Guidelines 3.1.1 / 3.1.2)
         #expect(src.contains("Restore Purchases"))
@@ -692,7 +700,7 @@ struct StoreKitPricingContractTests {
         #expect(!combinedPaywallSrc.contains("Podcast & YouTube transcription"))
         #expect(!combinedPaywallSrc.contains("MiMo"))
 
-        // Comparison matrix must accurately reflect real iOS & Edge enforcement
+        // Comparison matrix must accurately reflect the owner-approved Free / Plus / Pro plan table
         #expect(
             paywallSrc.contains(
                 #"PaywallComparisonRow(feature: "Queue, offline reader & highlights", free: .included, plus: .included, pro: .included)"#
@@ -700,17 +708,12 @@ struct StoreKitPricingContractTests {
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "RSS feeds & Following", free: .included, plus: .included, pro: .included)"#
+                #"PaywallComparisonRow(feature: "RSS feeds & Following", free: .count(50), plus: .count(500), pro: .count(2000))"#
             )
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "Standard AI voices (unlimited)", free: .included, plus: .included, pro: .included)"#
-            )
-        )
-        #expect(
-            paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "REST API access", free: .included, plus: .included, pro: .included)"#
+                #"PaywallComparisonRow(feature: "Newsletter forwarding & Gmail sync", free: .unavailable, plus: .included, pro: .included)"#
             )
         )
         #expect(
@@ -720,22 +723,27 @@ struct StoreKitPricingContractTests {
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "Newsletter forwarding", free: .unavailable, plus: .included, pro: .included)"#
+                #"PaywallComparisonRow(feature: "MCP access (OAuth)", free: .perDay(5), plus: .unlimited, pro: .unlimited)"#
             )
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "Bilingual translation", free: .limited, plus: .included, pro: .included)"#
+                #"PaywallComparisonRow(feature: "Bilingual translation", free: .perMonth(15), plus: .perMonth(150), pro: .perMonth(500))"#
             )
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "Folio AI assistant", free: .limited, plus: .included, pro: .included)"#
+                #"PaywallComparisonRow(feature: "Folio AI assistant", free: .perMonth(30), plus: .perMonth(200), pro: .perMonth(600))"#
             )
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "Frontier AI voices", free: .unavailable, plus: .unavailable, pro: .included)"#
+                #"PaywallComparisonRow(feature: "Standard AI voices", free: .unavailable, plus: .unlimited, pro: .unlimited)"#
+            )
+        )
+        #expect(
+            paywallSrc.contains(
+                #"PaywallComparisonRow(feature: "Frontier AI voices", free: .unavailable, plus: .unavailable, pro: .hoursPerMonth(5))"#
             )
         )
 
@@ -846,6 +854,61 @@ struct StoreKitPricingContractTests {
         #expect(detected.contains("Microsoft Edge neural synthesis"))
         #expect(detected.contains("Xiaomi MiMo voice"))
         #expect(detected.contains("MiMo speech model"))
+    }
+
+    @Test func permanentAntiRegressionGuardForRetiredAPIAccessAndFreeVoiceClaims() throws {
+        let iosDir = iosDirectoryURL()
+        let bannedPatterns: [(label: String, regex: String)] = [
+            ("REST API", #"\bREST\s+API\b"#),
+            ("API access", #"\bAPI\s+[Aa]ccess\b"#),
+            ("API token", #"\bAPI\s+[Tt]okens?\b"#),
+            ("API key copy", #"\bAPI\s+[Kk]eys?\b"#),
+            ("Token placeholder", #"<YOUR_API_TOKEN>"#),
+            ("Free unlimited standard voices row", #"Standard AI voices \(unlimited\)"#),
+            ("Legacy unlimited standard voices fallback", #"Unlimited standard voices remain available"#),
+            ("Unlimited translation claim", #"\b[Uu]nlimited\s+translation\b"#),
+            ("Unlimited Folio claim", #"\b[Uu]nlimited\s+Folio\b"#),
+            ("Bundled RSS and newsletter row", #"RSS\s*&\s*[Nn]ewsletter\s+[Ff]orwarding"#)
+        ]
+
+        let scanRoots = [
+            iosDir.appendingPathComponent("Apps/ReaderPodApp"),
+            iosDir.appendingPathComponent("Packages/ReaderPodCore/Sources")
+        ]
+        var violations: [String] = []
+        let fileManager = FileManager.default
+        for root in scanRoots {
+            guard let enumerator = fileManager.enumerator(
+                at: root,
+                includingPropertiesForKeys: [.isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for case let fileURL as URL in enumerator {
+                let ext = fileURL.pathExtension.lowercased()
+                guard ext == "swift" || ext == "xcstrings" else { continue }
+                let text = try String(contentsOf: fileURL, encoding: .utf8)
+                let relative = fileURL.path.replacingOccurrences(of: iosDir.path + "/", with: "")
+                for rule in bannedPatterns {
+                    if try containsRegexMatch(rule.regex, in: text) {
+                        violations.append("\(relative): matched banned rule '\(rule.label)'")
+                    }
+                }
+            }
+        }
+        #expect(violations.isEmpty, "Found retired pricing/API/voice copy in iOS sources/catalogs: \(violations)")
+
+        // Self-test: prove every critical anti-regression pattern genuinely triggers on injected bad copy
+        let injectedBadCopy = [
+            "PaywallComparisonRow(feature: \"REST API access\", free: .included)",
+            "PaywallComparisonRow(feature: \"Standard AI voices (unlimited)\", free: .included)",
+            "Text(\"Unlimited standard voices remain available.\")",
+            "Text(\"Create a personal API token\")",
+            "Text(\"RSS & newsletter forwarding\")"
+        ]
+        for sample in injectedBadCopy {
+            let matched = try bannedPatterns.contains { try containsRegexMatch($0.regex, in: sample) }
+            #expect(matched, "Expected anti-regression guard to catch: \(sample)")
+        }
     }
 
     @Test func promotionalOfferPopupAndReviewSettingsComplyWithAppleGuidelines() throws {

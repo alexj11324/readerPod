@@ -1956,7 +1956,7 @@ extension LiveServicesManager {
                     message: deletionError.localizedDescription,
                     recovery: .signInAgain
                 )
-            case .serverErasureFailed, .tokenRevocationFailed:
+            case .serverErasureFailed:
                 return AccountErrorPresentation(
                     title: defaultTitle,
                     message: deletionError.localizedDescription,
