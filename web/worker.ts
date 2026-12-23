@@ -11,7 +11,6 @@
 
 import { billingCheckout } from './billing-checkout';
 import { BILLING_PATHS } from './checkout-contract';
-export { CheckoutSlot } from './checkout-slot';
 
 export interface WorkerAssetFetcher {
   fetch(request: Request): Promise<Response>;

@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import worker, { CheckoutSlot, type WorkerEnv } from '../../worker';
+import worker, { type WorkerEnv } from '../../worker';
+import { CheckoutSlot } from '../../checkout-slot';
 import { BILLING_ORIGINS, BILLING_PATHS, stripePlans, type BillingMode } from '../../checkout-contract';
 
 const subject = 'user_QAFixtureAccount';
@@ -143,6 +144,7 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
     expect(slotName).toHaveBeenCalledWith(subject);
     expect(provider.creates).toHaveLength(1);
     const options = provider.creates[0];
+    expect(options.redirect).toBe('manual');
     const form = options.body as URLSearchParams;
     expect(form.get('managed_payments[enabled]')).toBe('true');
     expect(form.has('automatic_tax[enabled]')).toBe(false);
@@ -198,6 +200,15 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
       expect((await worker.fetch(request(), env)).status).toBe(503);
       expect(provider.creates).toHaveLength(1);
     }
+  });
+
+  it('does not follow redirect responses from the Stripe API with the restricted key', async () => {
+    const { env } = fixtures();
+    const provider = stripe();
+    provider.failCreate(new Response(null, { status: 302, headers: { Location: 'https://not-stripe.example/' } }));
+    expect((await worker.fetch(request(), env)).status).toBe(503);
+    expect(provider.api).toHaveBeenCalledTimes(2); // one price and one create, no follow
+    expect(provider.creates[0].redirect).toBe('manual');
   });
 
   it('reopens one cross-tab checkout, blocks overlapping or pending sessions, and permits retry only after provider-terminal state', async () => {

@@ -16,7 +16,7 @@ export function stripeConfig(mode: BillingMode, key?: string, catalog?: string):
 function stripeRequest(path: string, config: StripeConfig, headers: Record<string, string> = {}, body?: URLSearchParams) {
   return fetch('https://api.stripe.com/v1/' + path, {
     method: body ? 'POST' : 'GET',
-    redirect: 'error',
+    redirect: 'manual',
     headers: {
       Authorization: 'Bearer ' + config.key,
       'Stripe-Version': '2026-12-16.endive',
