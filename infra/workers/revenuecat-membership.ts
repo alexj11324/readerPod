@@ -97,10 +97,13 @@ export async function verifiedRevenueCatMembership(
         for (const candidate of entitlements) {
           const entitlement = record(candidate);
           const rawKey = entitlement?.lookup_key;
+          const stripeSandbox = environment === "sandbox" && subscription.store === "stripe";
           const tier: "pro" | "plus" | null =
-            rawKey === "pro" || (environment === "sandbox" && rawKey === "dev_pro")
+            rawKey === "pro" || (environment === "sandbox" && rawKey === "dev_pro") ||
+              (stripeSandbox && rawKey === "web_sandbox_pro")
               ? "pro"
-              : rawKey === "plus" || (environment === "sandbox" && rawKey === "dev_plus")
+              : rawKey === "plus" || (environment === "sandbox" && rawKey === "dev_plus") ||
+                (stripeSandbox && rawKey === "web_sandbox_plus")
                 ? "plus"
                 : null;
           if (!tier || (tier === "plus" && best.tier === "plus")) continue;

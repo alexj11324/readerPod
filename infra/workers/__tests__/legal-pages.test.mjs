@@ -274,3 +274,41 @@ test("/support aligns forwarding, Offer Codes, data export, analytics opt-out, a
   assert.match(html, /privacy@getreaderpod\.app/);
   assert.match(html, /support@getreaderpod\.app/);
 });
+
+test("website billing disclosure is conditional on availability, distinct from Apple, and points to provider receipts and cancellation", async () => {
+  const { html: terms } = await fetchRouteHtml("/terms");
+  const { html: privacy } = await fetchRouteHtml("/privacy");
+  const { html: support } = await fetchRouteHtml("/support");
+  assert.match(terms, /Where website checkout is available/);
+  assert.match(terms, /Stripe sells website subscriptions through Link as merchant of record/);
+  assert.match(terms, /applicable sales tax, VAT and GST in supported jurisdictions/);
+  assert.match(terms, /Website subscriptions renew automatically .*unless canceled before renewal/);
+  assert.match(terms, /Link emails receipts and invoices/);
+  assert.match(terms, /refund requests are handled directly by Apple/);
+  assert.match(privacy, /We send the account identifier to Stripe to link the purchase/);
+  assert.match(privacy, /ReaderPod never receives payment card details/);
+  assert.doesNotMatch(privacy, /exclusively by Apple/);
+  assert.match(support, /Restore or Manage an App Store Subscription/);
+  assert.match(support, /Manage a Website Subscription/);
+  for (const path of ["/terms", "/support"]) {
+    const { html } = await fetchRouteHtml(path);
+    assert.doesNotMatch(html, /href="\/membership"/);
+    assert.match(await handlePublicSiteRoute(path, true).text(), /href="\/membership"/);
+  }
+});
+
+test("apex membership route stays unpublished by default, redirects only to its fixed first-party page", async () => {
+  const { handlePloySiteProxy } = await import("../ploy-proxy.ts");
+  const noUpstream = () => { assert.fail("membership must not contact Ploy"); };
+  const req = (method) => new Request("https://getreaderpod.app/membership?next=https%3A%2F%2Fexample.com", { method });
+  const off = await handlePloySiteProxy(req("GET"), undefined, noUpstream);
+  assert.equal(off.status, 404);
+  assert.equal(off.headers.get("Cache-Control"), "no-store");
+  for (const method of ["GET", "HEAD"]) {
+    const on = await handlePloySiteProxy(req(method), undefined, noUpstream, undefined, true);
+    assert.equal(on.status, 302);
+    assert.equal(on.headers.get("Location"), "https://app.getreaderpod.app/membership");
+    assert.equal(on.headers.get("Cache-Control"), "no-store");
+  }
+  assert.equal((await handlePloySiteProxy(req("POST"), undefined, noUpstream, undefined, true)).status, 404);
+});

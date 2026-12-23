@@ -13,6 +13,8 @@ import { OAuthAuthorizePage } from './pages/OAuthAuthorizePage';
 import { OAuthCallbackPage } from './pages/OAuthCallbackPage';
 import { ReaderPage } from './pages/ReaderPage';
 import { SearchPage } from './pages/SearchPage';
+import { MembershipPage } from './pages/MembershipPage';
+import { BILLING_ORIGINS } from '../checkout-contract';
 import { SignInPage } from './pages/SignInPage';
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -70,6 +72,11 @@ export function AppRoutes() {
         <Route path="/article/:id" element={<ReaderPage key="library" />} />
       </Route>
 
+      {typeof window !== 'undefined' && Object.values(BILLING_ORIGINS).some(origin => origin === window.location.origin) && (
+        <Route path="/membership" element={<RequireAuth><MembershipPage mode={
+          window.location.origin === BILLING_ORIGINS.live ? 'live' : 'sandbox'
+        } /></RequireAuth>} />
+      )}
       <Route path="*" element={<Navigate to="/queue" replace />} />
     </Routes>
   );
