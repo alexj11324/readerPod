@@ -1528,7 +1528,7 @@ private struct AdaptiveRootView: View {
                     kind: .notion
                 )
             }
-        case "mcp_agents", "api_cli":
+        case "mcp_agents":
             NavigationStack {
                 MCPAgentSettingsView(
                     debugFallbackEndpointURL: URL(string: "https://preview.readerpod.example/mcp")
