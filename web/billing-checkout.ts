@@ -1,5 +1,5 @@
 import type { WorkerEnv } from './worker';
-import { BILLING_ORIGINS, isStripePlan, membershipState, stripePlans, managedCheckoutUrl, type BillingMode } from './checkout-contract';
+import { BILLING_ORIGINS, isQuoteRevision, isStripePlan, membershipState, stripePlans, managedCheckoutUrl, type BillingMode } from './checkout-contract';
 import { stripeConfig, stripePrice } from './stripe-checkout';
 
 const headers = {
@@ -26,7 +26,8 @@ export async function billingCheckout(request: Request, env: WorkerEnv, mode: Bi
     return json({ code: 'checkout_unavailable' }, 403);
   }
   const plan = request.headers.get('X-ReaderPod-Checkout-Plan');
-  if (post && !isStripePlan(plan)) {
+  const revision = request.headers.get('X-ReaderPod-Checkout-Quote');
+  if (post && (!isStripePlan(plan) || !isQuoteRevision(revision))) {
     return json({ code: 'checkout_unavailable' }, 400);
   }
   const authorization = request.headers.get('Authorization') ?? '';
@@ -68,9 +69,12 @@ export async function billingCheckout(request: Request, env: WorkerEnv, mode: Bi
     }
     const slot = env.BILLING_CHECKOUT_SLOTS.get(env.BILLING_CHECKOUT_SLOTS.idFromName(subject));
     const outcome = await slot.fetch(new Request('https://internal.readerpod/checkout', {
-      method: 'POST', body: JSON.stringify({ subject, plan, mode }),
+      method: 'POST', body: JSON.stringify({ subject, plan, mode, revision }),
     }));
-    if (outcome.status === 409) return json({ code: 'checkout_in_progress' }, 409);
+    if (outcome.status === 409) {
+      const { code } = await outcome.json() as { code?: string };
+      return json({ code: code === 'checkout_quote_changed' || code === 'checkout_quote_locked' || code === 'checkout_reconciliation_required' ? code : 'checkout_in_progress' }, 409);
+    }
     if (!outcome.ok) return json({ code: 'checkout_unavailable' }, 503);
     const session = await outcome.json() as { id?: unknown; url?: unknown };
     const url = managedCheckoutUrl(session.url, session.id, mode);

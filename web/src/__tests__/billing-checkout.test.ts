@@ -1,16 +1,39 @@
+// @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import worker, { CheckoutSlot, type WorkerEnv } from '../../worker';
 import { BILLING_ORIGINS, BILLING_PATHS, stripePlans, type BillingMode } from '../../checkout-contract';
 
 const subject = 'user_QAFixtureAccount';
 const catalog = Object.fromEntries(stripePlans.map((plan, index) => [plan, 'price_Fixture00000' + index]));
-const request = (mode: BillingMode = 'sandbox', opts: { method?: string; origin?: string; plan?: string; suffix?: string } = {}) => new Request(
+// Independently precomputed SHA-256 values for the fixture Stripe quotes.
+// The tests never ask the production quote builder to make the browser input.
+const revisions: Record<BillingMode, Record<string,string>> = {
+  "live": {
+    "plus-monthly:0": "90e7268c5b59941535118c4854c5693bd73e6ef2d8861fa4abed5473b5d20f65",
+    "plus-yearly:0": "52392113d2d026040b209e5411ba92b9260fe4cfa4c884a71ed5c7fb6835f54c",
+    "pro-monthly:0": "e0677c47e84cd779f33abb1a6c7b9608d222084c99d37d4fdc5951770d5d592a",
+    "pro-yearly:0": "ab92f3dc860fdb2c1a0b87a6a7a6f3337f2735e6b0a428029185ea99a38167b8"
+  },
+  "sandbox": {
+    "plus-monthly:0": "a2f09b0114858df4aaf6490404a80f0b1db7c37f1248591c787666ff517e0d19",
+    "plus-yearly:0": "bf63499024e84c3955d2b1a59140fb65a345583074c540e8b16882c96b6635f0",
+    "pro-monthly:0": "35a245caca06355fec1d64ac584787c70d7df5258d84c5a322c5a7c49a9e618b",
+    "pro-monthly:100": "9578268570840a28c63c62619e55cb035e638be3bd85e8f835766ed7f8df8ac8",
+    "pro-monthly:200": "4c43d4705b555b83efac85e382325266eeebfaf057778a5f4ca10c3e3a4b5b54",
+    "pro-yearly:0": "c6f40e4b0e6886b547afdfdc9280cbe1e6b2c926a03a1e1bb5541a12f1d4d049"
+  }
+};
+function revision(mode: BillingMode, plan: string, adjustment = 0) {
+  return revisions[mode][plan + ':' + adjustment] ?? '0'.repeat(64);
+}
+const request = (mode: BillingMode = 'sandbox', opts: { method?: string; origin?: string; plan?: string; suffix?: string; quote?: string } = {}) => new Request(
   BILLING_ORIGINS[mode] + BILLING_PATHS[mode] + (opts.suffix ?? ''), {
     method: opts.method ?? 'POST',
     headers: {
       Authorization: 'Bearer fixture.signed.token',
       Origin: opts.origin ?? BILLING_ORIGINS[mode],
       'X-ReaderPod-Checkout-Plan': opts.plan ?? 'pro-monthly',
+      'X-ReaderPod-Checkout-Quote': opts.quote ?? revision(mode, opts.plan ?? 'pro-monthly'),
       'X-ReaderPod-Membership': 'forged',
     },
   },
@@ -44,6 +67,8 @@ function fixtures(mode: BillingMode = 'sandbox', changes: Record<string, unknown
   return { env, api, slotName, resetInMemory: () => { slot = new CheckoutSlot(state, env); } };
 }
 function stripe(mode: BillingMode = 'sandbox', changes: Record<string, unknown> = {}) {
+  let createFailure: Response | undefined;
+  let quoteAdjustment = 0;
   let currentSession: Record<string, unknown> = {};
   let currentSubscription: Record<string, unknown> = {};
   const live = mode === 'live';
@@ -63,14 +88,21 @@ function stripe(mode: BillingMode = 'sandbox', changes: Record<string, unknown> 
     if (resource.startsWith('price_')) {
       return Response.json({
         id: resource, livemode: live, active: true, type: 'recurring', currency: 'usd',
-        unit_amount: 1000 + Object.values(catalog).indexOf(resource),
+        unit_amount: 1000 + Object.values(catalog).indexOf(resource) + quoteAdjustment,
         recurring: { interval: /[13]$/.test(resource) ? 'year' : 'month', interval_count: 1, usage_type: 'licensed' },
       });
     }
     if (resource === 'sessions') {
+      if (init.method === 'GET') return Response.json({ data: currentSession.id ? [currentSession] : [] });
       creates.push(init);
+      if (createFailure) {
+        const failure = createFailure;
+        createFailure = undefined;
+        return failure;
+      }
       num += 1;
-      currentSession = session;
+      const form = init.body as URLSearchParams;
+      currentSession = { ...session, client_reference_id: form.get('client_reference_id'), ...changes };
       return Response.json(currentSession);
     }
     if (resource.startsWith('cs_')) return Response.json(currentSession);
@@ -79,14 +111,15 @@ function stripe(mode: BillingMode = 'sandbox', changes: Record<string, unknown> 
   });
   vi.stubGlobal('fetch', api);
   return {
-    api, creates,
+    api, creates, failCreate: (response: Response) => { createFailure = response; },
+    adjustQuote: (amount: number) => { quoteAdjustment = amount; },
     session: (patch: Record<string, unknown>) => { currentSession = { ...currentSession, ...patch }; },
     subscription: (patch: Record<string, unknown>) => {
       currentSubscription = { id: 'sub_fixture', livemode: live, metadata: { readerpod_app_user_id: subject }, ...patch };
     },
   };
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe('ReaderPod billing worker and durable checkout slot', () => {
   it('exposes only provider amounts and creates a confirmed Managed session bound to the Gateway subject', async () => {
@@ -95,7 +128,7 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
     const catalogView = await worker.fetch(request('sandbox', { method: 'GET' }), env);
     expect(await catalogView.json()).toEqual({
       tier: 'free', status: 'expired',
-      plans: stripePlans.map((plan, index) => ({ plan, amount: 1000 + index, currency: 'usd' })),
+      plans: stripePlans.map((plan, index) => ({ plan, amount: 1000 + index, currency: 'usd', revision: revision('sandbox', plan) })),
     });
     const result = await worker.fetch(request(), env);
     expect(result.status).toBe(200);
@@ -118,7 +151,8 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
     expect(form.get('metadata[readerpod_app_user_id]')).toBe(subject);
     expect(form.get('subscription_data[metadata][readerpod_app_user_id]')).toBe(subject);
     expect(form.get('success_url')).toBe(BILLING_ORIGINS.sandbox + '/membership?result=submitted');
-    expect(new Headers(options.headers).get('Idempotency-Key')).toContain(subject);
+    expect(new Headers(options.headers).get('Idempotency-Key')).not.toContain(subject);
+    expect(new Headers(options.headers).get('Idempotency-Key')).toContain(form.get('client_reference_id'));
   });
 
   it('does not open publicly by default, uses only its own environment key, and uses the exact live route when activated', async () => {
@@ -147,7 +181,7 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
     ] as const) {
       expect((await worker.fetch(request(), fixtures('sandbox', change).env)).status).toBe(status);
     }
-    const unsigned = new Request(request(), { headers: { Origin: BILLING_ORIGINS.sandbox, 'X-ReaderPod-Checkout-Plan': 'plus-monthly' } });
+    const unsigned = new Request(request(), { headers: { Origin: BILLING_ORIGINS.sandbox, 'X-ReaderPod-Checkout-Plan': 'plus-monthly', 'X-ReaderPod-Checkout-Quote': revision('sandbox', 'plus-monthly') } });
     expect((await worker.fetch(unsigned, env)).status).toBe(401);
     expect(provider.api).not.toHaveBeenCalled();
   });
@@ -196,4 +230,73 @@ describe('ReaderPod billing worker and durable checkout slot', () => {
     expect(key(second.creates[0])).toBe(key(first.creates[0]));
     expect(String(second.creates[0].body)).toBe(String(first.creates[0].body));
   });
+
+  it('revalidates displayed quote without letting the browser select a provider Price', async () => {
+    const { env } = fixtures();
+    const provider = stripe();
+    provider.adjustQuote(100);
+    expect((await worker.fetch(request(), env)).status).toBe(409);
+    expect(provider.creates).toHaveLength(0);
+    const fresh = request('sandbox', { quote: revision('sandbox', 'pro-monthly', 100) });
+    expect((await worker.fetch(fresh, env)).status).toBe(200);
+    expect(provider.creates).toHaveLength(1);
+    expect((provider.creates[0].body as URLSearchParams).get('line_items[0][price]')).toBe(catalog['pro-monthly']);
+    expect((await worker.fetch(request(), env)).status).toBe(409);
+    provider.adjustQuote(200);
+    const latest = request('sandbox', { quote: revision('sandbox', 'pro-monthly', 200) });
+    const drift = await worker.fetch(latest, env);
+    expect(drift.status).toBe(409);
+    expect(await drift.json()).toEqual({ code: 'checkout_quote_locked' });
+    expect((await worker.fetch(request('sandbox', { quote: revision('sandbox', 'pro-monthly', 100) }), env)).status).toBe(409);
+    expect(provider.creates).toHaveLength(1);
+  });
+
+  it('opens another attempt only when the first provider response proves input validation rejected creation', async () => {
+    const { env } = fixtures();
+    const provider = stripe();
+    provider.failCreate(Response.json({ error: { type: 'invalid_request_error', code: 'parameter_unknown',
+      param: 'managed_payments[enabled]' } }, { status: 400, headers: { 'Request-Id': 'req_validation' } }));
+    expect((await worker.fetch(request(), env)).status).toBe(503);
+    expect((await worker.fetch(request('sandbox', { plan: 'plus-monthly' }), env)).status).toBe(200);
+    expect(new Headers(provider.creates[0].headers).get('Idempotency-Key'))
+      .not.toBe(new Headers(provider.creates[1].headers).get('Idempotency-Key'));
+  });
+
+  it('keeps an ambiguous hold even if a later response reports validation rejection, and never clears it by time or absence', async () => {
+    const { env } = fixtures();
+    const provider = stripe();
+    const clock = vi.spyOn(Date, 'now');
+    const start = 1800000000000;
+    clock.mockReturnValue(start);
+    provider.failCreate(Response.json({ error: { type: 'api_error' } }, { status: 500 }));
+    expect((await worker.fetch(request(), env)).status).toBe(503);
+    provider.failCreate(Response.json({ error: { type: 'invalid_request_error', code: 'parameter_invalid_integer',
+      param: 'expires_at' } }, { status: 400, headers: { 'Request-Id': 'req_validation' } }));
+    expect((await worker.fetch(request(), env)).status).toBe(503);
+    clock.mockReturnValue(start + 26 * 60 * 60 * 1000);
+    const response = await worker.fetch(request('sandbox', { plan: 'plus-monthly' }), env);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ code: 'checkout_reconciliation_required' });
+    expect(provider.creates).toHaveLength(2);
+  });
+
+  it('recovers a positively matched late session without another create, then starts fresh after verified expiration', async () => {
+    const { env, resetInMemory } = fixtures();
+    const provider = stripe('sandbox', { url: 'https://untrusted.example/checkout' });
+    const clock = vi.spyOn(Date, 'now');
+    const start = 1800000000000;
+    clock.mockReturnValue(start);
+    expect((await worker.fetch(request(), env)).status).toBe(503);
+    clock.mockReturnValue(start + 7 * 60 * 1000);
+    provider.session({ url: 'https://checkout.stripe.com/g/pay/cs_test_fixture1' });
+    const recovered = await worker.fetch(request(), env);
+    expect(recovered.status).toBe(200);
+    expect((await recovered.json()).id).toBe('cs_test_fixture1');
+    expect(provider.creates).toHaveLength(1);
+    resetInMemory();
+    provider.session({ status: 'expired', url: null });
+    expect((await worker.fetch(request(), env)).status).toBe(503); // second mocked create also has bad hosted URL
+    expect(provider.creates).toHaveLength(2);
+  });
+
 });

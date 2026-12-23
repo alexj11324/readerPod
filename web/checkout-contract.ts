@@ -10,12 +10,16 @@ export const BILLING_PATHS = {
   sandbox: '/billing/sandbox-checkout',
   live: '/billing/checkout',
 } as const;
-export type PlanQuote = { plan: StripePlan; amount: number; currency: 'usd' };
+export type PlanQuote = { plan: StripePlan; amount: number; currency: 'usd'; revision: string };
 export type MembershipTier = 'free' | 'plus' | 'pro';
 export type MembershipStatus = 'active' | 'grace_period' | 'expired';
 
 export function isStripePlan(value: unknown): value is StripePlan {
   return stripePlans.some((plan) => plan === value);
+}
+
+export function isQuoteRevision(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 }
 
 export function managedCheckoutUrl(raw: unknown, id: unknown, mode: BillingMode): string | null {

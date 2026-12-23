@@ -8,7 +8,7 @@ import { stripePlans } from '../../checkout-contract';
 const auth = vi.hoisted(() => ({ getToken: vi.fn(async () => 'signed.test.token'), user: { id: 'user_Fixture' } }));
 vi.mock('../lib/auth', () => ({ useReaderPodAuth: () => auth }));
 
-const plans = stripePlans.map((plan, index) => ({ plan, amount: 1200 + index, currency: 'usd' }));
+const plans = stripePlans.map((plan, index) => ({ plan, amount: 1200 + index, currency: 'usd', revision: String(index).repeat(64) }));
 afterEach(() => vi.unstubAllGlobals());
 
 describe('mounted membership page', () => {
@@ -27,7 +27,7 @@ describe('mounted membership page', () => {
     await waitFor(() => expect(navigate).toHaveBeenCalledExactlyOnceWith(url));
     expect(calls).toHaveBeenLastCalledWith('/billing/sandbox-checkout', expect.objectContaining({
       method: 'POST',
-      headers: { Authorization: 'Bearer signed.test.token', 'X-ReaderPod-Checkout-Plan': 'pro-yearly' },
+      headers: { Authorization: 'Bearer signed.test.token', 'X-ReaderPod-Checkout-Plan': 'pro-yearly', 'X-ReaderPod-Checkout-Quote': '3'.repeat(64) },
     }));
   });
 

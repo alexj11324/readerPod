@@ -41,15 +41,20 @@ export async function stripePrice(config: StripeConfig, plan: StripePlan): Promi
       !Number.isSafeInteger(amount) || amount <= 0 || price.recurring?.interval_count !== 1 ||
       price.recurring?.usage_type !== 'licensed' ||
       price.recurring.interval !== (plan.endsWith('-yearly') ? 'year' : 'month')) return null;
-  return { plan, amount, currency: 'usd' };
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(
+    [config.mode, plan, id, price.currency, amount, price.recurring.interval].join(':'),
+  ));
+  const revision = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  return { plan, amount, currency: 'usd', revision };
 }
 
 export async function createStripeCheckout(args: {
   config: StripeConfig; subject: string; priceId: string; attempt: string; origin: string; expiresAt: number;
-}): Promise<{ id: string; url: string } | null> {
+}): Promise<CreateResult> {
   const form = new URLSearchParams({
     mode: 'subscription',
     expires_at: String(args.expiresAt),
+    client_reference_id: args.attempt,
     'line_items[0][price]': args.priceId,
     'line_items[0][quantity]': '1',
     'managed_payments[enabled]': 'true',
@@ -60,32 +65,80 @@ export async function createStripeCheckout(args: {
   });
   const response = await stripeRequest('checkout/sessions', args.config, {
     'Content-Type': 'application/x-www-form-urlencoded',
-    'Idempotency-Key': ['readerpod', 'managed_payments', args.subject, args.attempt].join(':'),
+    'Idempotency-Key': ['readerpod', 'managed_payments', args.attempt].join(':'),
   }, form);
-  if (!response.ok) return null;
+  const requestId = stripeRequestId(response);
+  if (!response.ok) {
+    const result: unknown = await response.json().catch(() => null);
+    return { status: isPreExecutionRejection(response.status, requestId, result) ? 'rejected' : 'unknown', requestId };
+  }
   const checkout = await response.json() as StripeSession;
-  if (checkout.livemode !== (args.config.mode === 'live') || checkout.managed_payments?.enabled !== true ||
-      checkout.automatic_tax?.enabled === true || checkout.mode !== 'subscription' || checkout.status !== 'open' ||
-      checkout.metadata?.readerpod_app_user_id !== args.subject || typeof checkout.id !== 'string') return null;
+  if (!isBoundManagedSession(checkout, args.config.mode, args.subject, args.attempt) || checkout.status !== 'open') {
+    return { status: 'unknown', requestId };
+  }
   const url = managedCheckoutUrl(checkout.url, checkout.id, args.config.mode);
-  return url ? { id: checkout.id, url } : null;
+  return url ? { status: 'created', id: checkout.id, url } : { status: 'unknown', requestId };
+}
+
+type CreateResult = { status: 'created'; id: string; url: string } |
+  { status: 'rejected' | 'unknown'; requestId?: string };
+
+function stripeRequestId(response: Response): string | undefined {
+  const id = response.headers.get('Request-Id');
+  return id && /^req_[A-Za-z0-9]{1,128}$/.test(id) ? id : undefined;
+}
+
+function isPreExecutionRejection(status: number, requestId: string | undefined, value: unknown): boolean {
+  if (status !== 400 || !requestId || !value || typeof value !== 'object') return false;
+  const error = (value as { error?: { type?: unknown; code?: unknown; param?: unknown } }).error;
+  const parameterValidation = error?.code === 'parameter_missing' || error?.code === 'parameter_unknown' ||
+    error?.code === 'parameter_invalid_empty' || error?.code === 'parameter_invalid_integer';
+  return error?.type === 'invalid_request_error' && parameterValidation &&
+    typeof error.param === 'string' && new Set([
+      'expires_at', 'mode', 'client_reference_id', 'success_url', 'cancel_url', 'line_items[0][price]',
+      'line_items[0][quantity]', 'managed_payments', 'managed_payments[enabled]',
+    ]).has(error.param);
 }
 
 type StripeSession = {
   id?: string; url?: string; livemode?: boolean; mode?: string; status?: string; subscription?: string;
+  client_reference_id?: string;
   automatic_tax?: { enabled?: boolean }; managed_payments?: { enabled?: boolean };
   metadata?: { readerpod_app_user_id?: string };
 };
 
-export async function existingCheckout(config: StripeConfig, subject: string, id: string):
+function isBoundManagedSession(session: StripeSession, mode: BillingMode, subject: string, reference: string):
+    session is StripeSession & { id: string } {
+  const env = mode === 'live' ? 'live' : 'test';
+  return typeof session.id === 'string' && new RegExp('^cs_' + env + '_[A-Za-z0-9]{1,256}$').test(session.id) &&
+    session.livemode === (mode === 'live') && session.mode === 'subscription' &&
+    session.client_reference_id === reference && session.metadata?.readerpod_app_user_id === subject &&
+    session.managed_payments?.enabled === true && session.automatic_tax?.enabled !== true;
+}
+
+// Recovery accepts only a positive Stripe match for this server attempt;
+// missing, partial, or paginated-out results do not clear the hold.
+export async function recoverStripeSession(config: StripeConfig, subject: string, reference: string, createdAt: number) {
+  const query = new URLSearchParams({
+    'created[gte]': String(createdAt - 60),
+    'created[lte]': String(createdAt + 6 * 60),
+    limit: '25',
+  });
+  const response = await stripeRequest('checkout/sessions?' + query, config);
+  if (!response.ok) return null;
+  const page = await response.json() as { data?: StripeSession[] };
+  if (!Array.isArray(page.data)) return null;
+  const matching = page.data.filter(session => session && isBoundManagedSession(session, config.mode, subject, reference));
+  return matching.length === 1 ? matching[0].id! : null;
+}
+
+export async function existingCheckout(config: StripeConfig, subject: string, id: string, reference: string):
     Promise<{ status: 'open'; id: string; url: string } | { status: 'terminal' | 'blocked' }> {
   if (!/^cs_(?:test|live)_[A-Za-z0-9]{1,256}$/.test(id)) return { status: 'blocked' };
   const response = await stripeRequest('checkout/sessions/' + id, config);
   if (!response.ok) return { status: 'blocked' };
   const session = await response.json() as StripeSession;
-  if (session.id !== id || session.livemode !== (config.mode === 'live') || session.mode !== 'subscription' ||
-      session.metadata?.readerpod_app_user_id !== subject || session.managed_payments?.enabled !== true ||
-      session.automatic_tax?.enabled === true) return { status: 'blocked' };
+  if (session.id !== id || !isBoundManagedSession(session, config.mode, subject, reference)) return { status: 'blocked' };
   if (session.status === 'expired' && !session.subscription) return { status: 'terminal' };
   if (session.status === 'open') {
     const url = managedCheckoutUrl(session.url, id, config.mode);

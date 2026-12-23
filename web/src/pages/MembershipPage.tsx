@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
-  BILLING_PATHS, isStripePlan, managedCheckoutUrl, membershipState, stripePlans,
+  BILLING_PATHS, isQuoteRevision, isStripePlan, managedCheckoutUrl, membershipState, stripePlans,
   type BillingMode, type MembershipStatus, type MembershipTier, type PlanQuote, type StripePlan,
 } from '../../checkout-contract';
 import { BrandMark } from '../components/BrandMark';
@@ -11,6 +11,9 @@ const messages: Record<string, string> = {
   checkout_unavailable: 'Website checkout is unavailable right now.',
   sign_in_required: 'Sign in again to continue.',
   existing_membership: 'This account already has a paid membership. Manage it through the original store.',
+  checkout_reconciliation_required: 'We could not confirm the earlier checkout. Contact ReaderPod support before making another payment.',
+  checkout_quote_locked: 'An earlier checkout uses a different price. Wait for it to expire before checking out at the new price.',
+  checkout_quote_changed: 'This price has changed. Refresh membership to check the current price.',
   checkout_in_progress: 'An earlier checkout has not finished. Select the same plan to reopen it, or return after it expires.',
   membership_could_not_be_verified: 'Could not confirm this account’s membership. Try again in a moment.',
 };
@@ -29,7 +32,7 @@ function checkoutView(value: unknown): View | null {
   if (value.tier !== 'free' && value.status !== 'expired') return plans.length === 0 ? { ...value, plans } : null;
   if (plans.length !== stripePlans.length ||
       !plans.every(item => item && isStripePlan(item.plan) && item.currency === 'usd' &&
-        Number.isSafeInteger(item.amount) && item.amount > 0) ||
+        Number.isSafeInteger(item.amount) && item.amount > 0 && isQuoteRevision(item.revision)) ||
       new Set(plans.map(item => item.plan)).size !== stripePlans.length) return null;
   return { ...value, plans };
 }
@@ -88,7 +91,8 @@ export function MembershipPage({ mode, navigate = browserNavigate }: { mode: Bil
   }, [reload, user?.id]);
 
   async function openCheckout() {
-    if (busy.current || !view?.plans.some(quote => quote.plan === plan)) return;
+    const quote = view?.plans.find(item => item.plan === plan);
+    if (busy.current || !quote) return;
     busy.current = true;
     setPending(true);
     setMessage('');
@@ -104,7 +108,7 @@ export function MembershipPage({ mode, navigate = browserNavigate }: { mode: Bil
       }
       const response = await fetch(path, {
         method: 'POST',
-        headers: { Authorization: 'Bearer ' + token, 'X-ReaderPod-Checkout-Plan': plan },
+        headers: { Authorization: 'Bearer ' + token, 'X-ReaderPod-Checkout-Plan': plan, 'X-ReaderPod-Checkout-Quote': quote.revision },
         cache: 'no-store', redirect: 'error', signal: controller.signal,
       });
       const payload = await response.json() as { id?: unknown; url?: unknown; code?: string };
