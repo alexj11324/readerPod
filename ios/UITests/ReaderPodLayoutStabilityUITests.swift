@@ -336,6 +336,194 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
         attachScreenshot(named: "reader-layout-stability")
     }
 
+    /// Regression gate: first tap on the top-right Translate toolbar button on an unsaved
+    /// pushed article (Discover / Feeds, where `Save to Queue` sits directly beside Translate)
+    /// must immediately translate with ZERO spurious bottom dark Toast (`Saved to Queue`),
+    /// preserve the long-press Display Mode menu, and keep explicit Bookmark functional.
+    @MainActor
+    func testReaderToolbarTranslateFirstTapTranslatesWithoutSpuriousToastOnUnsavedArticle() throws {
+        app.launchArguments = ["--acceptance-screen", "reader_toolbar_translate", "--toolbar-mode", "unsaved_pushed"]
+        app.launch()
+        waitForForeground()
+
+        let openButton = app.buttons["reader.translateAcceptance.openArticle"].firstMatch
+        XCTAssertTrue(openButton.waitForExistence(timeout: 8), "Open article button must appear.")
+        openButton.tap()
+
+        let original = app.textViews.matching(NSPredicate(format: "value CONTAINS '[P00]'")).firstMatch
+        let translation = app.textViews.matching(NSPredicate(format: "value CONTAINS '[Z00]'")).firstMatch
+        XCTAssertTrue(original.waitForExistence(timeout: 8), "Original text [P00] must appear.")
+        XCTAssertFalse(translation.exists, "Article must start in original language mode.")
+
+        let navBar = app.navigationBars.firstMatch
+        XCTAssertTrue(navBar.waitForExistence(timeout: 6), "Navigation bar must exist.")
+
+        let toolbarTranslate = navBar.buttons["reader.toolbar.translate"].firstMatch
+        XCTAssertTrue(
+            toolbarTranslate.waitForExistence(timeout: 8),
+            "Toolbar Translate button (reader.toolbar.translate) must exist. NavBar:\n\(navBar.debugDescription)"
+        )
+        XCTAssertTrue(toolbarTranslate.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
+        let toolbarBookmark = navBar.buttons["reader.toolbar.bookmark"].firstMatch
+        XCTAssertTrue(
+            toolbarBookmark.waitForExistence(timeout: 4),
+            "Save to Queue toolbar button must exist on unsaved articles."
+        )
+        attachScreenshot(named: "after-unsaved-pushed-before-tap1")
+
+        // Tap #1 via physical screen coordinate at Translate button center.
+        let frame = toolbarTranslate.frame
+        let tapPoint = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            .withOffset(CGVector(dx: frame.midX, dy: frame.midY))
+        tapPoint.tap()
+
+        let appearedTranslatedOnFirstTap = translation.waitForExistence(timeout: 4)
+        let savedToast = app.staticTexts["Saved to Queue"].firstMatch
+        let spuriousToastAppeared = savedToast.exists
+        attachScreenshot(named: "after-unsaved-pushed-after-tap1")
+
+        XCTAssertFalse(
+            spuriousToastAppeared,
+            "First tap on toolbar Translate must NEVER trigger the 'Saved to Queue' bottom dark toast."
+        )
+        XCTAssertTrue(
+            appearedTranslatedOnFirstTap,
+            "First tap on toolbar Translate must immediately activate translation."
+        )
+        XCTAssertTrue(
+            toolbarBookmark.exists,
+            "Bookmark button must remain present after tapping Translate."
+        )
+
+        // Long-press on Translate must still open the native Display Mode / Translate To menu.
+        toolbarTranslate.press(forDuration: 1.0)
+        let bilingualMenuOption = app.buttons["Bilingual"].firstMatch
+        XCTAssertTrue(
+            bilingualMenuOption.waitForExistence(timeout: 4),
+            "Long-pressing reader.toolbar.translate must still present the native Display Mode menu."
+        )
+        bilingualMenuOption.tap()
+        XCTAssertTrue(
+            translation.waitForExistence(timeout: 4),
+            "Selecting Bilingual from the long-press menu must keep translation active."
+        )
+
+        // Explicit tap on Bookmark must still save to Queue, show the dark Toast, and hide Bookmark.
+        XCTAssertTrue(toolbarBookmark.waitForExistence(timeout: 4))
+        toolbarBookmark.tap()
+        XCTAssertTrue(
+            savedToast.waitForExistence(timeout: 4),
+            "Explicitly tapping Save to Queue must show the 'Saved to Queue' dark toast."
+        )
+        attachScreenshot(named: "after-unsaved-after-explicit-bookmark")
+        XCTAssertTrue(
+            toolbarBookmark.wait(for: \.exists, toEqual: false, timeout: 4),
+            "Bookmark button must hide after explicitly saving the article to Queue."
+        )
+    }
+
+    /// Regression gate: when `Save to Queue` mounts first while prose is pending and `Translate`
+    /// dynamically inserts ahead of it once full blocks arrive, Tap 1 on Translate must still
+    /// translate immediately with zero slot-recycling dispatch to `Save to Queue`.
+    @MainActor
+    func testReaderToolbarTranslateFirstTapAfterDynamicBookmarkThenTranslateReveal() throws {
+        app.launchArguments = ["--acceptance-screen", "reader_toolbar_translate", "--toolbar-mode", "bookmark_then_translate"]
+        app.launch()
+        waitForForeground()
+
+        let openButton = app.buttons["reader.translateAcceptance.openArticle"].firstMatch
+        XCTAssertTrue(openButton.waitForExistence(timeout: 8))
+        openButton.tap()
+
+        let original = app.textViews.matching(NSPredicate(format: "value CONTAINS '[P00]'")).firstMatch
+        let translation = app.textViews.matching(NSPredicate(format: "value CONTAINS '[Z00]'")).firstMatch
+        XCTAssertTrue(original.waitForExistence(timeout: 8))
+        XCTAssertFalse(translation.exists)
+
+        let navBar = app.navigationBars.firstMatch
+        let toolbarTranslate = navBar.buttons["reader.toolbar.translate"].firstMatch
+        let toolbarBookmark = navBar.buttons["reader.toolbar.bookmark"].firstMatch
+        XCTAssertTrue(toolbarTranslate.waitForExistence(timeout: 8))
+        XCTAssertTrue(toolbarTranslate.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(toolbarBookmark.waitForExistence(timeout: 4))
+
+        let frame = toolbarTranslate.frame
+        let tapPoint = app.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0))
+            .withOffset(CGVector(dx: frame.midX, dy: frame.midY))
+        tapPoint.tap()
+
+        let appearedTranslated = translation.waitForExistence(timeout: 4)
+        let savedToast = app.staticTexts["Saved to Queue"].firstMatch
+        XCTAssertFalse(
+            savedToast.exists,
+            "Dynamic Bookmark->Translate reveal must never recycle tap 1 onto 'Saved to Queue'."
+        )
+        XCTAssertTrue(appearedTranslated, "First tap on dynamically revealed Translate button must translate.")
+        XCTAssertTrue(toolbarBookmark.exists, "Bookmark button must stay intact after translating.")
+    }
+
+    /// Regression gate: saved Queue article (`isBookmarked == true`) translates on Tap 1 with zero
+    /// spurious toast and returns to Original on Tap 2.
+    @MainActor
+    func testReaderToolbarTranslateFirstTapAndToggleOnSavedArticle() throws {
+        app.launchArguments = ["--acceptance-screen", "reader_toolbar_translate", "--toolbar-mode", "saved_pushed"]
+        app.launch()
+        waitForForeground()
+
+        let openButton = app.buttons["reader.translateAcceptance.openArticle"].firstMatch
+        XCTAssertTrue(openButton.waitForExistence(timeout: 8))
+        openButton.tap()
+
+        let original = app.textViews.matching(NSPredicate(format: "value CONTAINS '[P00]'")).firstMatch
+        let translation = app.textViews.matching(NSPredicate(format: "value CONTAINS '[Z00]'")).firstMatch
+        XCTAssertTrue(original.waitForExistence(timeout: 8))
+        XCTAssertFalse(translation.exists)
+
+        let navBar = app.navigationBars.firstMatch
+        let toolbarTranslate = navBar.buttons["reader.toolbar.translate"].firstMatch
+        let toolbarBookmark = navBar.buttons["reader.toolbar.bookmark"].firstMatch
+        XCTAssertTrue(toolbarTranslate.waitForExistence(timeout: 8))
+        XCTAssertTrue(toolbarTranslate.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertFalse(toolbarBookmark.exists, "Bookmark button must be hidden on already-saved Queue articles.")
+        attachScreenshot(named: "after-saved-pushed-before-tap1")
+
+        toolbarTranslate.tap()
+        XCTAssertTrue(translation.waitForExistence(timeout: 4), "First tap must translate saved article.")
+        XCTAssertFalse(app.staticTexts["Saved to Queue"].firstMatch.exists)
+
+        toolbarTranslate.tap()
+        XCTAssertTrue(
+            translation.wait(for: \.exists, toEqual: false, timeout: 4),
+            "Second tap must return saved article to Original mode."
+        )
+    }
+
+    @MainActor
+    func testReaderInlineHeaderTranslatePillFirstTapTranslatesWithoutToastOnUnsavedArticle() throws {
+        app.launchArguments = ["--acceptance-screen", "reader", "--local-translation-article", "--unsaved-article"]
+        app.launch()
+        waitForForeground()
+
+        let original = app.textViews.matching(NSPredicate(format: "value CONTAINS '[P00]'")).firstMatch
+        let translation = app.textViews.matching(NSPredicate(format: "value CONTAINS '[Z00]'")).firstMatch
+        XCTAssertTrue(original.waitForExistence(timeout: 8))
+        XCTAssertFalse(translation.exists)
+
+        let headerPill = app.buttons["reader.header.translate"].firstMatch
+        XCTAssertTrue(headerPill.waitForExistence(timeout: 6), "Inline header Translate pill must exist.")
+        headerPill.tap()
+
+        XCTAssertTrue(
+            translation.waitForExistence(timeout: 4),
+            "First tap on inline header Translate pill must immediately translate."
+        )
+        XCTAssertFalse(
+            app.staticTexts["Saved to Queue"].firstMatch.exists,
+            "Inline header Translate pill must never trigger a Saved to Queue toast."
+        )
+    }
+
     /// Guard 4 (Post-Incident Permanent Regression Gate for PR #806):
     /// Reproduces "Exit -> Reopen -> First Swipe Jumps" on a 40-paragraph Bilingual article:
     /// 1. Open article, turn Bilingual ON, scroll deep mid-article, wait for idle flush.
