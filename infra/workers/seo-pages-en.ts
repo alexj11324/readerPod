@@ -1,40 +1,13 @@
 // High-intent English SEO and AEO editorial pages for https://getreaderpod.app.
 // Copy is grounded in .agents/product-marketing.md with zero engineering jargon and zero AI slop.
 
-export interface SeoAlternateLink {
-  hreflang: string;
-  href: string;
-}
-
-export interface SeoBreadcrumb {
-  name: string;
-  path: string;
-}
-
-export interface SeoFaqItem {
-  question: string;
-  answer: string;
-}
-
-export interface SeoPageEntry {
-  path: string;
-  lang: "en" | "zh-Hans";
-  title: string;
-  metaDescription: string;
-  eyebrow: string;
-  h1: string;
-  lead: string;
-  lastModified: string;
-  ogType?: "website" | "article";
-  schemaType: "WebPage" | "Article" | "CollectionPage";
-  breadcrumbs: readonly SeoBreadcrumb[];
-  alternates: readonly SeoAlternateLink[];
-  bodyHtml: string;
-  quickAnswers?: readonly SeoFaqItem[];
-  ctaHeading?: string;
-  ctaBody?: string;
-  relatedPaths?: readonly string[];
-}
+import type { SeoAlternateLink, SeoPageEntry } from "./seo-types";
+export type {
+  SeoAlternateLink,
+  SeoBreadcrumb,
+  SeoFaqItem,
+  SeoPageEntry,
+} from "./seo-types";
 
 const SITE_ORIGIN = "https://getreaderpod.app";
 const LAST_MODIFIED = "2026-12-23";

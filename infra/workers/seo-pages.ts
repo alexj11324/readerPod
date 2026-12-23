@@ -2,10 +2,13 @@
 
 import type { SeoPageEntry } from "./seo-types";
 import { normalizeCanonicalPath, renderSeoPage } from "./seo-page-layout";
+import { EN_SEO_PAGES } from "./seo-pages-en";
+import { ZH_SEO_PAGES } from "./seo-pages-zh";
 
-// Register EN_SEO_PAGES (from ./seo-pages-en) and ZH_SEO_PAGES (from ./seo-pages-zh)
-// here when integrating the parallel content branches.
-export const ALL_SEO_PAGES: readonly SeoPageEntry[] = [];
+export const ALL_SEO_PAGES: readonly SeoPageEntry[] = [
+  ...EN_SEO_PAGES,
+  ...ZH_SEO_PAGES,
+];
 
 export function normalizeSeoPath(pathname: string): string {
   return normalizeCanonicalPath(pathname);

@@ -452,13 +452,50 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
 });
 
 test("handleSeoContentRoute supports trailing-slash normalization and returns null for unknown paths", async () => {
-  assert.deepEqual(ALL_SEO_PAGES, []);
+  assert.equal(ALL_SEO_PAGES.length, 13);
   const res = handleSeoContentRoute("/bilingual-reading/", SAMPLE_PAGES);
   assert.ok(res instanceof Response);
   assert.equal(res.status, 200);
   assert.match(await res.text(), /Bilingual Reading on iPhone and iPad/);
   assert.equal(handleSeoContentRoute("/does-not-exist", SAMPLE_PAGES), null);
   assert.equal(handleSeoMetaRoute("/does-not-exist"), null);
+});
+
+test("integrated ALL_SEO_PAGES registry renders all 13 pages cleanly and populates all 17 sitemap URLs", async () => {
+  const paths = ALL_SEO_PAGES.map((p) => p.path);
+  assert.equal(new Set(paths).size, 13, "All 13 SEO pages must have unique paths");
+
+  // Sitemap-0 must contain homepage + 3 legal/support + 13 SEO pages = 17 canonical URLs
+  const sitemapRes = handleSitemapUrls();
+  assert.equal(sitemapRes.status, 200);
+  const xml = await sitemapRes.text();
+  assert.equal(XMLValidator.validate(xml), true, "Integrated sitemap-0.xml must be valid XML");
+  const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
+  assert.equal(locs.length, 17, `Expected 17 canonical URLs in sitemap-0.xml, got ${locs.length}`);
+  assert.equal(locs[0], "https://getreaderpod.app/");
+
+  for (const entry of ALL_SEO_PAGES) {
+    assert.ok(locs.includes(`https://getreaderpod.app${entry.path}`), `sitemap-0.xml missing ${entry.path}`);
+    const res = handleSeoContentRoute(entry.path);
+    assert.ok(res instanceof Response, `Expected Response for ${entry.path}`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.ok(html.includes(`<html lang="${entry.lang}">`), `${entry.path} lang attribute mismatch`);
+    assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${entry.path}" />`));
+    const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+    assert.ok(ldMatch, `${entry.path} missing JSON-LD`);
+    const parsed = JSON.parse(ldMatch[1]);
+    const graph = parsed["@graph"];
+    assert.ok(Array.isArray(graph));
+    const org = graph.find((n) => n["@type"] === "Organization");
+    assert.deepEqual(org.sameAs, [APP_STORE_URL, PRODUCT_HUNT_URL]);
+    const bodyOnly = html.replace(/<head>[\s\S]*?<\/head>/i, "");
+    assert.doesNotMatch(bodyOnly, /producthunt/i, `${entry.path} must not render visible Product Hunt badge`);
+    // Ensure relatedPaths resolve cleanly to existing pages
+    for (const rel of entry.relatedPaths || []) {
+      assert.ok(paths.includes(rel), `${entry.path} has dangling relatedPath ${rel}`);
+    }
+  }
 });
 
 test("legal-pages.ts includes Organization sameAs (App Store + Product Hunt, JSON-LD only) and /guides + /zh footer links", async () => {

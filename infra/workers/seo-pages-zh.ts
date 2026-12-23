@@ -1,40 +1,13 @@
 // Simplified Chinese (zh-Hans) SEO & AEO landing and guide pages for https://getreaderpod.app.
 // Grounded strictly in .agents/product-marketing.md with zero em-dashes and zero internal jargon.
 
-export interface SeoAlternateLink {
-  hreflang: string;
-  href: string;
-}
-
-export interface SeoBreadcrumb {
-  name: string;
-  path: string;
-}
-
-export interface SeoFaqItem {
-  question: string;
-  answer: string;
-}
-
-export interface SeoPageEntry {
-  path: string;
-  lang: "en" | "zh-Hans";
-  title: string;
-  metaDescription: string;
-  eyebrow: string;
-  h1: string;
-  lead: string;
-  lastModified: string;
-  ogType?: "website" | "article";
-  schemaType: "WebPage" | "Article" | "CollectionPage";
-  breadcrumbs: readonly SeoBreadcrumb[];
-  alternates: readonly SeoAlternateLink[];
-  bodyHtml: string;
-  quickAnswers?: readonly SeoFaqItem[];
-  ctaHeading?: string;
-  ctaBody?: string;
-  relatedPaths?: readonly string[];
-}
+import type { SeoAlternateLink, SeoPageEntry } from "./seo-types";
+export type {
+  SeoAlternateLink,
+  SeoBreadcrumb,
+  SeoFaqItem,
+  SeoPageEntry,
+} from "./seo-types";
 
 const SITE_ORIGIN = "https://getreaderpod.app";
 
