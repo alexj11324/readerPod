@@ -24,7 +24,7 @@ struct ReaderTypographyMetricsTests {
     @Test func defaultEditorialCalibrationMatchesAppleBooksAndCLREQRhythm() {
         let fontSize = 19.0
         let userLineSpacing = 8.0
-        let cjkIntrinsic = 17.0 * 1.437 // NotoSerifSC-Regular at 17pt
+        let cjkIntrinsic = 18.0 * 1.437 // NotoSerifSC-Regular at 18pt (0.95x optical scale)
         let latinIntrinsic = 19.0 * 1.000 // Newsreader-Regular at 19pt
 
         let cjk = ReaderTypographyMetrics.lineMetrics(
@@ -40,12 +40,12 @@ struct ReaderTypographyMetricsTests {
             intrinsicLineHeight: latinIntrinsic
         )
 
-        // Default CJK: ~28–29.5pt total line height (~1.65x–1.72x of 17pt optical CJK), visual gap ~11–12.5pt.
-        #expect(cjk.targetLineHeight >= 28.0 && cjk.targetLineHeight <= 29.5)
-        let cjkRatioToOptical17 = cjk.targetLineHeight / 17.0
-        #expect(cjkRatioToOptical17 >= 1.65 && cjkRatioToOptical17 <= 1.72)
-        #expect(cjk.estimatedInterLineGap >= 11.0 && cjk.estimatedInterLineGap <= 12.5)
-        // Must NOT stack +10pt blindly on top of NotoSerifSC's 24.43pt intrinsic line height.
+        // Default CJK: ~30.0–31.5pt total line height (~1.68x–1.75x of 18pt optical CJK), visual gap ~12.0–13.5pt.
+        #expect(cjk.targetLineHeight >= 30.0 && cjk.targetLineHeight <= 31.5)
+        let cjkRatioToOptical18 = cjk.targetLineHeight / 18.0
+        #expect(cjkRatioToOptical18 >= 1.68 && cjkRatioToOptical18 <= 1.75)
+        #expect(cjk.estimatedInterLineGap >= 12.0 && cjk.estimatedInterLineGap <= 13.5)
+        // Must NOT stack +10pt blindly on top of NotoSerifSC's 25.87pt intrinsic line height.
         #expect(cjk.effectiveLineSpacing < 6.0)
         #expect(cjk.minimumLineHeight >= cjkIntrinsic)
 
@@ -75,9 +75,9 @@ struct ReaderTypographyMetricsTests {
     @Test func exhaustiveGridEnforcesParagraphSpacingFloorAndStrictMonotonicity() {
         let intrinsicProfiles: [(String, (Double, Bool) -> Double)] = [
             ("zero", { _, _ in 0.0 }),
-            ("Newsreader+NotoSerifSC", { fs, cjk in cjk ? (fs * 0.90 * 1.437) : (fs * 1.000) }),
-            ("Literata+Shippori", { fs, cjk in cjk ? (fs * 0.90 * 1.448) : (fs * 1.485) }),
-            ("SourceSerif4+LXGW", { fs, cjk in cjk ? (fs * 0.90 * 1.317) : (fs * 1.371) })
+            ("Newsreader+NotoSerifSC", { fs, cjk in cjk ? (fs * 0.95 * 1.437) : (fs * 1.000) }),
+            ("Literata+Shippori", { fs, cjk in cjk ? (fs * 0.95 * 1.448) : (fs * 1.485) }),
+            ("SourceSerif4+LXGW", { fs, cjk in cjk ? (fs * 0.95 * 1.317) : (fs * 1.371) })
         ]
 
         for (_, intrinsicFn) in intrinsicProfiles {
@@ -158,7 +158,7 @@ struct ReaderTypographyMetricsTests {
             let ls = rng.nextDouble(in: 2.0...16.0)
             let isCJK = rng.nextUnit() >= 0.5
             let intrinsicRatio = rng.nextDouble(in: 1.0...1.50)
-            let intrinsic = (isCJK ? fs * 0.90 : fs) * intrinsicRatio
+            let intrinsic = (isCJK ? fs * 0.95 : fs) * intrinsicRatio
 
             let metrics = ReaderTypographyMetrics.lineMetrics(
                 fontSize: fs,
@@ -185,7 +185,7 @@ struct ReaderTypographyMetricsTests {
                 fontSize: fs + 0.5,
                 userLineSpacing: ls,
                 isCJKDominant: isCJK,
-                intrinsicLineHeight: (isCJK ? (fs + 0.5) * 0.90 : (fs + 0.5)) * intrinsicRatio
+                intrinsicLineHeight: (isCJK ? (fs + 0.5) * 0.95 : (fs + 0.5)) * intrinsicRatio
             )
             let bumpedLS = ReaderTypographyMetrics.paragraphSpacing(
                 fontSize: fs,
@@ -332,5 +332,71 @@ struct ReaderTypographyMetricsTests {
         )
         #expect(safe.targetLineHeight.isFinite && safe.targetLineHeight > 0)
         #expect(safe.minimumLineHeight.isFinite && safe.maximumLineHeight.isFinite)
+    }
+
+    @Test func cjkOpticalKerningComputesExactBoundariesWithoutMutatingUTF16Offsets() {
+        let fontSize = 18.0
+        let expectedKern = CJKOpticalKerning.boundaryKern(forFontSize: fontSize)
+        #expect(expectedKern >= fontSize * 0.16 && expectedKern <= fontSize * 0.20)
+
+        // 1. CJK <-> Digit transitions: "超过43万人玩了这个游戏"
+        // Indices: 0:超 1:过 2:4 3:3 4:万 5:人 ...
+        let numericSample = "超过43万人玩了这个游戏"
+        let originalCount = numericSample.utf16.count
+        let numericBoundaries = CJKOpticalKerning.boundaryAdjustments(in: numericSample, fontSize: fontSize)
+        #expect(numericSample.utf16.count == originalCount)
+        #expect(numericBoundaries == [
+            CJKOpticalKernAdjustment(utf16Location: 1, utf16Length: 1, kern: expectedKern),
+            CJKOpticalKernAdjustment(utf16Location: 3, utf16Length: 1, kern: expectedKern)
+        ])
+
+        // 2. CJK <-> Latin transitions: "在UK App Store上"
+        // Indices: 0:在 1:U 2:K 3:' ' 4:A 5:p 6:p 7:' ' 8:S 9:t 10:o 11:r 12:e 13:上
+        let latinSample = "在UK App Store上"
+        let latinBoundaries = CJKOpticalKerning.boundaryAdjustments(in: latinSample, fontSize: fontSize)
+        #expect(latinBoundaries == [
+            CJKOpticalKernAdjustment(utf16Location: 0, utf16Length: 1, kern: expectedKern),
+            CJKOpticalKernAdjustment(utf16Location: 12, utf16Length: 1, kern: expectedKern)
+        ])
+
+        // 3. Existing whitespace or CJK punctuation MUST produce 0 boundary adjustments (never double-spaces).
+        for spacedOrPunctuated in [
+            "我的足球游戏 38-0-0 在上线",
+            "在民主党全国委员会（DNC）敲定规则之后",
+            "《The New Republic》发表评论",
+            "所谓“App Store”生态",
+            "Pure English prose with 430000 players."
+        ] {
+            #expect(
+                CJKOpticalKerning.boundaryAdjustments(in: spacedOrPunctuated, fontSize: fontSize).isEmpty,
+                "Expected 0 kerning adjustments for: \(spacedOrPunctuated)"
+            )
+        }
+
+        // 4. Surrogate-pair CJK Extension B ideographs preserve exact UTF-16 length=2 and offsets.
+        let extB = "\u{20000}42\u{20000}"
+        let extBBoundaries = CJKOpticalKerning.boundaryAdjustments(in: extB, fontSize: fontSize)
+        #expect(extB.utf16.count == 6)
+        #expect(extBBoundaries == [
+            CJKOpticalKernAdjustment(utf16Location: 0, utf16Length: 2, kern: expectedKern),
+            CJKOpticalKernAdjustment(utf16Location: 3, utf16Length: 1, kern: expectedKern)
+        ])
+
+        // 5. Prose tracking applies subtly (+0.30pt..+0.40pt at 18–19pt) to CJK ideograph pairs only,
+        //    never to Latin runs, digits, or CJK punctuation.
+        let tracking19 = CJKOpticalKerning.ideographTracking(forFontSize: 19.0)
+        #expect(tracking19 >= 0.30 && tracking19 <= 0.40)
+        let proseAdj = CJKOpticalKerning.proseAdjustments(
+            in: "超过43万人。",
+            fontSize: fontSize,
+            includeIdeographTracking: true
+        )
+        let tracking18 = CJKOpticalKerning.ideographTracking(forFontSize: fontSize)
+        #expect(proseAdj == [
+            CJKOpticalKernAdjustment(utf16Location: 0, utf16Length: 1, kern: tracking18), // 超->过
+            CJKOpticalKernAdjustment(utf16Location: 1, utf16Length: 1, kern: expectedKern), // 过->4
+            CJKOpticalKernAdjustment(utf16Location: 3, utf16Length: 1, kern: expectedKern), // 3->万
+            CJKOpticalKernAdjustment(utf16Location: 4, utf16Length: 1, kern: tracking18) // 万->人 (人->。 stays 0)
+        ])
     }
 }
