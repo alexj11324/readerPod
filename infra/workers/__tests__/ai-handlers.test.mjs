@@ -959,48 +959,83 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
         assert.equal(workerSecretRes.authType, "worker_secret");
       }
 
-      // Invalid/unknown rp_live_* token is rejected with 401 even in preview mode
-      const unknownApiTokenReq = new Request("https://getreaderpod.app/v1/extract", {
-        method: "POST",
-        headers: { Authorization: "Bearer rp_live_deadbeef1234567890abcdef" },
-      });
-      const unknownRes = await verifyOptionalEdgeAuth(unknownApiTokenReq, openEnv);
-      assert.equal(unknownRes.ok, false);
-      if (!unknownRes.ok) assert.equal(unknownRes.response.status, 401);
-
-      // Valid R2-indexed rp_live_* token authenticates cleanly and resolves userId
-      const validSecret = "rp_live_0123456789abcdef0123456789abcdef";
-      const hash = await sha256Hex(validSecret);
+      // Retired rp_live_* and rp_pat_* tokens are ALWAYS rejected with 401 and ZERO R2 reads,
+      // even in preview mode and even if legacy token objects still exist in R2!
+      const legacySecret = "rp_live_0123456789abcdef0123456789abcdef";
+      const hash = await sha256Hex(legacySecret);
       await bucket.put(
         `integrations/token-index/${hash}.json`,
         JSON.stringify({
           user_id: "user_pat_42",
           token_id: "tok_pat_1",
-          prefix: validSecret.slice(0, 16),
+          prefix: legacySecret.slice(0, 16),
           created_at: new Date().toISOString(),
         })
       );
+      await bucket.put(
+        "integrations/tokens/user_pat_42.json",
+        JSON.stringify({
+          tokens: [{ id: "tok_pat_1", token_hash: hash, scopes: ["read"], revoked_at: null }],
+        })
+      );
 
-      const validApiTokenReq = new Request("https://getreaderpod.app/v1/library/items", {
-        headers: { Authorization: `Bearer ${validSecret}` },
-      });
-      const indexWithoutOwner = await verifyOptionalEdgeAuth(validApiTokenReq, strictEnv);
-      assert.equal(indexWithoutOwner.ok, false, "a retained index is not active ownership");
-      await bucket.put("integrations/tokens/user_pat_42.json", JSON.stringify({
-        tokens: [{id:"tok_pat_1", token_hash:hash, scopes:["read"], revoked_at:null}],
-      }));
-      const validPatRes = await verifyOptionalEdgeAuth(validApiTokenReq, strictEnv);
-      assert.equal(validPatRes.ok, true);
-      if (validPatRes.ok) {
-        assert.equal(validPatRes.userId, "user_pat_42");
-        assert.equal(validPatRes.authType, "personal_api_token");
+      let patR2Reads = 0;
+      const trackedOpenEnv = {
+        ...openEnv,
+        CONTENT_BUCKET: {
+          ...bucket,
+          async get(key) {
+            patR2Reads += 1;
+            return bucket.get(key);
+          },
+        },
+      };
+      const trackedStrictEnv = {
+        ...strictEnv,
+        CONTENT_BUCKET: trackedOpenEnv.CONTENT_BUCKET,
+      };
+
+      for (const retiredToken of [
+        "rp_live_deadbeef1234567890abcdef",
+        legacySecret,
+        "rp_pat_0123456789abcdef0123456789abcdef",
+      ]) {
+        const previewRes = await verifyOptionalEdgeAuth(
+          new Request("https://getreaderpod.app/v1/extract", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${retiredToken}` },
+          }),
+          trackedOpenEnv
+        );
+        assert.equal(previewRes.ok, false, `Preview mode must reject retired PAT ${retiredToken}`);
+        if (!previewRes.ok) assert.equal(previewRes.response.status, 401);
+
+        const strictRes = await verifyOptionalEdgeAuth(
+          new Request("https://getreaderpod.app/v1/library/items", {
+            headers: { Authorization: `Bearer ${retiredToken}` },
+          }),
+          trackedStrictEnv
+        );
+        assert.equal(strictRes.ok, false, `Strict mode must reject retired PAT ${retiredToken}`);
+        if (!strictRes.ok) assert.equal(strictRes.response.status, 401);
       }
+      assert.equal(patR2Reads, 0, "Retired PATs must trigger ZERO R2 reads");
 
-      // Revoking (deleting from R2 token-index) immediately causes 401
-      await bucket.delete(`integrations/token-index/${hash}.json`);
-      const revokedPatRes = await verifyOptionalEdgeAuth(validApiTokenReq, strictEnv);
-      assert.equal(revokedPatRes.ok, false);
-      if (!revokedPatRes.ok) assert.equal(revokedPatRes.response.status, 401);
+      // MCP-audience OAuth 2.1 JWT is rejected by default on non-MCP routes via verifyOptionalEdgeAuth
+      const mcpAudienceJwt = await signJwt({
+        sub: "user_1",
+        iss: "https://clerk.getreaderpod.app",
+        aud: "https://getreaderpod.app/v1/mcp",
+        exp: nowSec + 3600,
+      });
+      const mcpOnNonMcp = await verifyOptionalEdgeAuth(
+        new Request("https://getreaderpod.app/v1/library/items", {
+          headers: { Authorization: `Bearer ${mcpAudienceJwt}` },
+        }),
+        strictEnv
+      );
+      assert.equal(mcpOnNonMcp.ok, false, "MCP-audience token must be rejected on non-MCP routes");
+      if (!mcpOnNonMcp.ok) assert.equal(mcpOnNonMcp.response.status, 401);
     } finally {
       globalThis.fetch = originalFetch;
     }

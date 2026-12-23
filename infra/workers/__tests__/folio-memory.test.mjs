@@ -239,35 +239,37 @@ describe("Folio Cloud MEMORY.md Reading Memory", () => {
     assert.equal(userBDoc.content_markdown.includes("Distributed systems"), false);
   });
 
-  it("enforces strict 16 KB UTF-8 cap (including CJK) and personal API token scopes", async () => {
+  it("enforces strict 16 KB UTF-8 cap (including CJK) and rejects retired personal API tokens with zero R2 lookups", async (t) => {
     const bucket = createInMemoryR2Bucket();
-    const readOnlyToken = "rp_live_readonly1234567890abcdef";
-    const readWriteToken = "rp_live_readwrite1234567890abcde";
-    await seedPersonalApiToken(bucket, { userId: "user_pat_1", token: readOnlyToken, scopes: ["read"] });
-    await seedPersonalApiToken(bucket, { userId: "user_pat_2", token: readWriteToken, scopes: ["read", "write"] });
+    const legacyToken = "rp_live_readonly1234567890abcdef";
+    await seedPersonalApiToken(bucket, { userId: "user_pat_1", token: legacyToken, scopes: ["read", "write"] });
 
-    // Read-only token can GET but gets 403 on PUT
-    const roGet = await handleFolioMemoryRoute(
-      new Request("https://getreaderpod.app/v1/folio/memory", {
-        method: "GET",
-        headers: { Authorization: `Bearer ${readOnlyToken}` },
-      }),
-      { CONTENT_BUCKET: bucket }
-    );
-    assert.equal(roGet?.status, 200);
+    let r2GetCalls = 0;
+    const trackedBucket = {
+      ...bucket,
+      async get(key) {
+        r2GetCalls += 1;
+        return bucket.get(key);
+      },
+    };
 
-    const roPut = await handleFolioMemoryRoute(
-      new Request("https://getreaderpod.app/v1/folio/memory", {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${readOnlyToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ content_markdown: "# Reading Memory\n\n## Interests\n- Rust\n" }),
-      }),
-      { CONTENT_BUCKET: bucket }
+    // Retired PATs (rp_live_* and rp_pat_*) MUST return 401 with zero R2 reads
+    for (const retired of [legacyToken, "rp_pat_legacy1234567890abcdef"]) {
+      const denied = await handleFolioMemoryRoute(
+        new Request("https://getreaderpod.app/v1/folio/memory", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${retired}` },
+        }),
+        { CONTENT_BUCKET: trackedBucket }
+      );
+      assert.equal(denied?.status, 401);
+    }
+    assert.equal(r2GetCalls, 0, "Retired PATs must trigger zero R2 reads");
+
+    setClerkJwtVerifierForTests(async (tok) =>
+      tok === "jwt-memory-size-owner" ? { ok: true, sub: "user_mem_size_1" } : { ok: false, reason: "invalid" }
     );
-    assert.equal(roPut?.status, 403);
+    t.after(() => setClerkJwtVerifierForTests(null));
 
     // Exact 16 KB boundary: CJK char is 3 bytes in UTF-8 -> 5500 chars = 16,500 bytes > 16,384
     const oversizedCjk = `# Reading Memory\n\n## Interests\n- ${"深".repeat(5500)}\n`;
@@ -275,7 +277,7 @@ describe("Folio Cloud MEMORY.md Reading Memory", () => {
       new Request("https://getreaderpod.app/v1/folio/memory", {
         method: "PUT",
         headers: {
-          Authorization: `Bearer ${readWriteToken}`,
+          Authorization: "Bearer jwt-memory-size-owner",
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ content_markdown: oversizedCjk }),
@@ -292,7 +294,7 @@ describe("Folio Cloud MEMORY.md Reading Memory", () => {
       new Request("https://getreaderpod.app/v1/folio/memory", {
         method: "PUT",
         headers: {
-          Authorization: `Bearer ${readWriteToken}`,
+          Authorization: "Bearer jwt-memory-size-owner",
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ content_markdown: validAscii }),

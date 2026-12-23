@@ -109,6 +109,8 @@ import {
   handleHNLookup,
   handleHNTranslateComments,
 } from "./workers/hacker-news.ts";
+import worker, { setClerkJwtVerifierForTests } from "./workers/index.ts";
+import { handleOAuthProtectedResourceMetadata } from "./workers/mcp-oauth.ts";
 
 function assertKeys(obj, keys, label) {
   for (const k of keys) {
@@ -917,6 +919,118 @@ function assertKeys(obj, keys, label) {
   } finally {
     globalThis.fetch = originalFetch;
   }
+}
+
+// 9. Spec 009: RFC 9728 Protected Resource Metadata, /v1/mcp OAuth 2.1 challenge, and retired PAT/CLI contracts
+{
+  const oauthEnv = { CLERK_ISSUER: "https://clerk.getreaderpod.app" };
+  for (const pathname of [
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/v1/mcp",
+  ]) {
+    const resp = await worker.fetch(new Request(`https://getreaderpod.app${pathname}`), oauthEnv, {});
+    assert.equal(resp.status, 200, `GET ${pathname} must return 200`);
+    assert.equal(resp.headers.get("Cache-Control"), "public, max-age=300");
+    assert.equal(resp.headers.get("Access-Control-Allow-Origin"), "*");
+    const meta = await resp.json();
+    assertKeys(
+      meta,
+      [
+        "resource",
+        "authorization_servers",
+        "bearer_methods_supported",
+        "scopes_supported",
+        "resource_name",
+        "resource_documentation",
+      ],
+      `GET ${pathname}`
+    );
+    assert.equal(meta.resource, "https://getreaderpod.app/v1/mcp");
+    assert.deepEqual(meta.authorization_servers, ["https://clerk.getreaderpod.app"]);
+    assert.deepEqual(meta.bearer_methods_supported, ["header"]);
+  }
+
+  const unconfiguredMeta = handleOAuthProtectedResourceMetadata(
+    new Request("https://getreaderpod.app/.well-known/oauth-protected-resource/v1/mcp"),
+    {}
+  );
+  assert.equal(unconfiguredMeta.status, 503);
+
+  const unauthMcp = await worker.fetch(
+    new Request("https://getreaderpod.app/v1/mcp", { method: "POST" }),
+    oauthEnv,
+    {}
+  );
+  assert.equal(unauthMcp.status, 401);
+  assert.equal(
+    unauthMcp.headers.get("WWW-Authenticate"),
+    'Bearer resource_metadata="https://getreaderpod.app/.well-known/oauth-protected-resource/v1/mcp"'
+  );
+  assert.equal(unauthMcp.headers.get("Cache-Control"), "private, no-store");
+
+  const patMcp = await worker.fetch(
+    new Request("https://getreaderpod.app/v1/mcp", {
+      method: "POST",
+      headers: { Authorization: "Bearer rp_live_contract_retired_probe_01" },
+    }),
+    oauthEnv,
+    {}
+  );
+  assert.equal(patMcp.status, 401);
+  assert.match(patMcp.headers.get("WWW-Authenticate") || "", /error="invalid_token"/);
+  assert.match(
+    patMcp.headers.get("WWW-Authenticate") || "",
+    /resource_metadata="https:\/\/getreaderpod\.app\/\.well-known\/oauth-protected-resource\/v1\/mcp"/
+  );
+
+  // Retired PAT & CLI routes: 401 unauthenticated, 404 GET /v1/integrations/tokens, 410 POST/DELETE tokens & GET /v1/library
+  const unauthTokens = await worker.fetch(
+    new Request("https://getreaderpod.app/v1/integrations/tokens"),
+    oauthEnv,
+    {}
+  );
+  assert.equal(unauthTokens.status, 401);
+
+  setClerkJwtVerifierForTests(async (tok) =>
+    tok === "contract-session-jwt" ? { ok: true, sub: "user_contract_1", sid: "sess_contract" } : { ok: false }
+  );
+  try {
+    const authHeaders = { Authorization: "Bearer contract-session-jwt" };
+    const getTokens = await worker.fetch(
+      new Request("https://getreaderpod.app/v1/integrations/tokens", { headers: authHeaders }),
+      oauthEnv,
+      {}
+    );
+    assert.equal(getTokens.status, 404);
+    assert.equal((await getTokens.json()).code, "API_TOKENS_RETIRED");
+
+    const postTokens = await worker.fetch(
+      new Request("https://getreaderpod.app/v1/integrations/tokens", { method: "POST", headers: authHeaders }),
+      oauthEnv,
+      {}
+    );
+    assert.equal(postTokens.status, 410);
+    assert.equal((await postTokens.json()).code, "API_TOKENS_RETIRED");
+
+    const delTokens = await worker.fetch(
+      new Request("https://getreaderpod.app/v1/integrations/tokens/tok_1", { method: "DELETE", headers: authHeaders }),
+      oauthEnv,
+      {}
+    );
+    assert.equal(delTokens.status, 410);
+    assert.equal((await delTokens.json()).code, "API_TOKENS_RETIRED");
+
+    const cliLib = await worker.fetch(
+      new Request("https://getreaderpod.app/v1/library", { headers: authHeaders }),
+      oauthEnv,
+      {}
+    );
+    assert.equal(cliLib.status, 410);
+    assert.equal((await cliLib.json()).code, "CLI_API_RETIRED");
+  } finally {
+    setClerkJwtVerifierForTests(null);
+  }
+  console.log("  ✔ Spec 009 RFC 9728 metadata, /v1/mcp OAuth 2.1 challenge & retired PAT/CLI contracts verified");
 }
 
 console.log("PASS: All Edge Worker & Django Ninja API contracts verified.");
