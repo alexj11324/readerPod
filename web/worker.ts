@@ -19,8 +19,9 @@ export interface WorkerEnv {
   ASSETS: WorkerAssetFetcher;
   API_GATEWAY: WorkerAssetFetcher;
   PUBLIC_APP_ORIGIN?: string;
-  RC_SANDBOX_WEB_PURCHASE_LINK?: string;
   RC_SANDBOX_CHECKOUT_CLERK_SUBJECTS?: string;
+  STRIPE_SANDBOX_RESTRICTED_KEY?: string;
+  STRIPE_SANDBOX_PRICE_CATALOG?: string;
 }
 
 const SPA_SECURITY_HEADERS: Record<string, string> = {

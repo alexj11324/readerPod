@@ -1,4 +1,5 @@
 import type { WorkerEnv } from './worker';
+import { createStripeSandboxCheckout, isStripePlan, validCheckoutAttempt } from './stripe-sandbox-checkout';
 
 const STAGING_ORIGIN = 'https://readerpod-web-staging.orvilo-preview.workers.dev';
 export const BILLING_PREVIEW_PATH = '/billing/sandbox-checkout';
@@ -12,17 +13,6 @@ const headers = {
 const json = (body: object, status: number) =>
   new Response(JSON.stringify(body), { status, headers });
 
-function checkoutBase(value: string | undefined): URL | null {
-  try {
-    const url = new URL(value || '');
-    if (url.origin === 'https://pay.rev.cat' && !url.username && !url.password &&
-        /^\/[a-zA-Z0-9_-]{12,128}\/?$/.test(url.pathname) && !url.search && !url.hash) {
-      return url;
-    }
-  } catch { /* missing or malformed configuration is fail-closed */ }
-  return null;
-}
-
 function subjectFromGatewayVerifiedToken(auth: string): string | null {
   const encoded = auth.split('.')[1];
   if (!encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) return null;
@@ -35,13 +25,17 @@ function subjectFromGatewayVerifiedToken(auth: string): string | null {
 
 export async function sandboxCheckout(request: Request, env: WorkerEnv): Promise<Response> {
   const requestUrl = new URL(request.url);
-  const base = checkoutBase(env.RC_SANDBOX_WEB_PURCHASE_LINK);
+  const plan = request.headers.get('X-ReaderPod-Checkout-Plan');
+  const attempt = request.headers.get('X-ReaderPod-Checkout-Attempt');
   const allowlist = new Set((env.RC_SANDBOX_CHECKOUT_CLERK_SUBJECTS || '').split(',').map((s) => s.trim()));
-  if (!base || requestUrl.origin !== STAGING_ORIGIN || env.PUBLIC_APP_ORIGIN !== STAGING_ORIGIN) {
+  if (requestUrl.origin !== STAGING_ORIGIN || env.PUBLIC_APP_ORIGIN !== STAGING_ORIGIN) {
     return json({ code: 'checkout_unavailable' }, 404);
   }
   if (request.method !== 'POST' || request.headers.get('Origin') !== STAGING_ORIGIN || requestUrl.search) {
     return json({ code: 'checkout_unavailable' }, 403);
+  }
+  if (!isStripePlan(plan) || !validCheckoutAttempt(attempt)) {
+    return json({ code: 'checkout_unavailable' }, 400);
   }
   const authorization = request.headers.get('Authorization') ?? '';
   if (authorization.length > 8192 || !/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(authorization)) {
@@ -68,8 +62,11 @@ export async function sandboxCheckout(request: Request, env: WorkerEnv): Promise
     if (membership.tier !== 'free' && membership.status !== 'expired') {
       return json({ code: 'existing_membership' }, 409);
     }
-    base.pathname = base.pathname.replace(/\/$/, '') + '/' + encodeURIComponent(subject);
-    return json({ url: base.href }, 200);
+    const url = await createStripeSandboxCheckout({
+      subject, plan, attempt, stagingOrigin: STAGING_ORIGIN,
+      catalog: env.STRIPE_SANDBOX_PRICE_CATALOG, restrictedKey: env.STRIPE_SANDBOX_RESTRICTED_KEY,
+    });
+    return url ? json({ url }, 200) : json({ code: 'checkout_unavailable' }, 503);
   } catch {
     return json({ code: 'membership_could_not_be_verified' }, 503);
   }
