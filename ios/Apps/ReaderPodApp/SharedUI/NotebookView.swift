@@ -510,21 +510,30 @@ private struct ArticleNotebookContentView: View {
                     .fontWeight(.semibold)
                 }
             } else if hasCopyableContent {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !store.annotations.isEmpty {
+                if !store.annotations.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             if dailyReviewDeck.isEmpty {
                                 refreshDailyReviewDeck()
                             }
                             isPresentingDailyReviewSheet = true
                         } label: {
-                            Image(systemName: "book.closed")
-                                .font(.body.weight(.semibold))
+                            Label {
+                                Text("Daily Review")
+                            } icon: {
+                                Image(systemName: "book.closed")
+                                    .font(.body.weight(.semibold))
+                            }
+                            .labelStyle(.iconOnly)
                         }
+                        .id("notebook.toolbar.dailyReview")
                         .accessibilityLabel("Daily Review")
                         .accessibilityIdentifier("notebook.toolbar.dailyReview")
                     }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     notebookOptionsMenu
+                        .id("notebook.toolbar.more")
                 }
             }
         }

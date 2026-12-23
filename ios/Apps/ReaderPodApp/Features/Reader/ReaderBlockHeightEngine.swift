@@ -413,7 +413,7 @@ enum ReaderContinuityAcceptanceSeed {
     static let title = "Long-Form Zero-Jump Continuity Field Study"
     static let blockCount = 40
 
-    static func makeSeedItem() -> LibraryItemViewModel {
+    static func makeSeedItem(state: LibraryState = .queue) -> LibraryItemViewModel {
         let blocks: [ContentBlock] = (0..<blockCount).map { idx in
             let tag = String(format: "[P%02d]", idx)
             let text = "\(tag) Careful reading software must preserve your exact place when you leave mid-essay and return later. "
@@ -435,7 +435,7 @@ enum ReaderContinuityAcceptanceSeed {
             title: title,
             authors: ["ReaderPod Engineering"],
             summary: "Multi-screen deterministic continuity acceptance article for exit-reopen-first-swipe testing.",
-            state: .queue,
+            state: state,
             queueOrder: 1,
             isPinned: false,
             isFavorite: false,
@@ -456,8 +456,8 @@ enum ReaderContinuityAcceptanceSeed {
     }
 
     @discardableResult
-    static func prepareFreshLaunch(in store: ReaderPodAppStore) -> LibraryItemViewModel {
-        let seed = makeSeedItem()
+    static func prepareFreshLaunch(in store: ReaderPodAppStore, state: LibraryState = .queue) -> LibraryItemViewModel {
+        let seed = makeSeedItem(state: state)
         store.items.removeAll { $0.id == itemID }
         store.items.insert(seed, at: 0)
         store.setReadStatus(itemID: itemID, isRead: false)
@@ -509,6 +509,72 @@ struct ReaderContinuityAcceptanceHostView: View {
             guard !hasPrepared else { return }
             hasPrepared = true
             _ = ReaderContinuityAcceptanceSeed.prepareFreshLaunch(in: store)
+        }
+    }
+}
+
+struct ReaderToolbarTranslateAcceptanceHostView: View {
+    @Bindable var store: ReaderPodAppStore
+    let mode: String
+    @State private var isArticleOpen: Bool = false
+    @State private var hasPrepared: Bool = false
+
+    private var initialLibraryState: LibraryState {
+        mode == "saved_pushed" ? .queue : .inbox
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: DesignTokens.Spacing.lg) {
+                Text(verbatim: "Reader Toolbar Translate Acceptance (\(mode))")
+                    .font(.headline)
+                Button {
+                    isArticleOpen = true
+                } label: {
+                    Text(verbatim: "Open Article")
+                        .font(.body.weight(.semibold))
+                        .frame(minWidth: 220, minHeight: 48)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("reader.translateAcceptance.openArticle")
+            }
+            .navigationTitle("Discover")
+            .navigationDestination(isPresented: $isArticleOpen) {
+                if let item = store.items.first(where: { $0.id == ReaderContinuityAcceptanceSeed.itemID }) {
+                    ArticleReaderView(item: item, store: store)
+                        .task {
+                            guard mode == "bookmark_then_translate" else { return }
+                            try? await Task.sleep(for: .milliseconds(350))
+                            let full = ReaderContinuityAcceptanceSeed.makeSeedItem(state: .inbox)
+                            if let idx = store.items.firstIndex(where: { $0.id == ReaderContinuityAcceptanceSeed.itemID }) {
+                                store.items[idx] = full
+                            }
+                        }
+                }
+            }
+        }
+        .onAppear {
+            guard !hasPrepared else { return }
+            hasPrepared = true
+            _ = ReaderContinuityAcceptanceSeed.prepareFreshLaunch(in: store, state: initialLibraryState)
+            if mode == "bookmark_then_translate" {
+                // Simulate an unsaved article where Save-to-Queue mounts first (`isAwaitingExtraction == false`,
+                // `canRunFull == false`) before prose finishes loading and Translate inserts ahead of Bookmark.
+                if let idx = store.items.firstIndex(where: { $0.id == ReaderContinuityAcceptanceSeed.itemID }) {
+                    var pendingProse = store.items[idx]
+                    pendingProse.importStatus = "ready"
+                    pendingProse.bodyCompleteness = .full
+                    pendingProse.blocks = [
+                        ContentBlock(
+                            locatorID: "blk_div_0",
+                            position: 0,
+                            blockType: "divider",
+                            plainText: ""
+                        )
+                    ]
+                    store.items[idx] = pendingProse
+                }
+            }
         }
     }
 }
