@@ -302,8 +302,8 @@ public struct AddSourcesView: View {
                 }
 
                 if selectedTab == .feedsAndWriters {
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        if !visibleRouteBuilders.isEmpty {
+                    if !visibleRouteBuilders.isEmpty {
+                        ToolbarItem(placement: .topBarTrailing) {
                             Menu {
                                 ForEach(visibleRouteBuilders) { builder in
                                     Button {
@@ -315,10 +315,13 @@ public struct AddSourcesView: View {
                             } label: {
                                 Label("Add Platform Channel", systemImage: "plus.circle")
                             }
+                            .id("addSources.routeBuilder.menu")
                             .accessibilityLabel("Add platform channel")
                             .accessibilityIdentifier("addSources.routeBuilder.menu")
                         }
+                    }
 
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             activeModalSheet = .languagePicker
                         } label: {
@@ -329,6 +332,7 @@ public struct AddSourcesView: View {
                                         : DesignTokens.Colors.readableLink(for: colorScheme)
                                 )
                         }
+                        .id("add_sources.language_picker")
                         .accessibilityLabel("Filter feed languages: \(languagePreferences.feedDiscoveryPillLabel)")
                         .accessibilityIdentifier("add_sources.language_picker")
                     }

@@ -775,8 +775,14 @@ struct ReaderMoreOptionsMenu: View {
                 }
             }
         } label: {
-            Image(systemName: "ellipsis").font(.subheadline.weight(.medium))
+            Label {
+                Text("More reading options")
+            } icon: {
+                Image(systemName: "ellipsis").font(.subheadline.weight(.medium))
+            }
+            .labelStyle(.iconOnly)
         }
         .accessibilityLabel("More reading options")
+        .accessibilityIdentifier("reader.toolbar.more")
     }
 }
