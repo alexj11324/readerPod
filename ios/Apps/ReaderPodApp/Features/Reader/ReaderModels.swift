@@ -572,6 +572,23 @@ public enum ReaderTheme: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// High-contrast long-form prose ink dedicated to bilingual translations (WCAG AAA >= 9.5:1 on
+    /// warm themes, >= 11:1 on neutral/dark/pureBlack themes) — one subtle step softer than
+    /// `primaryTextColor` for effortless sustained reading while preserving clear original-vs-translation hierarchy.
+    public func translationTextColor(for systemScheme: ColorScheme) -> Color {
+        switch resolved(for: systemScheme) {
+        case .light, .matchSystem: return Color(red: 0.15, green: 0.16, blue: 0.19)
+        case .sepia: return Color(red: 0.28, green: 0.22, blue: 0.16)
+        case .dawn: return Color(red: 0.27, green: 0.21, blue: 0.20)
+        case .paper: return Color(red: 0.19, green: 0.19, blue: 0.18)
+        case .carbon: return Color(red: 0.85, green: 0.86, blue: 0.89)
+        case .dark: return Color(red: 0.85, green: 0.86, blue: 0.89)
+        case .pureBlack: return Color(red: 0.87, green: 0.88, blue: 0.90)
+        case .winter: return Color(red: 0.82, green: 0.87, blue: 0.93)
+        case .forest: return Color(red: 0.81, green: 0.89, blue: 0.84)
+        }
+    }
+
     public func secondaryTextColor(for systemScheme: ColorScheme) -> Color {
         switch resolved(for: systemScheme) {
         case .light, .matchSystem: return Color(red: 0.42, green: 0.43, blue: 0.47)
@@ -589,6 +606,7 @@ public enum ReaderTheme: String, CaseIterable, Identifiable, Sendable {
     public var backgroundColor: Color { backgroundColor(for: .light) }
     public var secondarySurfaceColor: Color { secondarySurfaceColor(for: .light) }
     public var primaryTextColor: Color { primaryTextColor(for: .light) }
+    public var translationTextColor: Color { translationTextColor(for: .light) }
     public var secondaryTextColor: Color { secondaryTextColor(for: .light) }
 
     public var preferredColorScheme: ColorScheme? {
@@ -879,9 +897,9 @@ public struct ReaderAppearanceSettings: Equatable, Sendable {
     public var lineSpacing: Double = 8
     public var marginWidth: ReaderMarginWidth = .standard
 
-    /// Optical size for Chinese/CJK blocks relative to Latin body size (square CJK glyphs appear ~10% larger at equal point size).
+    /// Optical size for Chinese/CJK blocks relative to Latin body size (0.95x balances thin CJK serif strokes cleanly).
     public var opticalChineseBodySize: CGFloat {
-        max(13.5, (CGFloat(fontSize) * 0.90 * 2).rounded() / 2)
+        max(13.5, (CGFloat(fontSize) * 0.95 * 2).rounded() / 2)
     }
 
     /// Calibrated inter-line spacing for CJK SwiftUI fallback views via `ReaderTypographyMetrics`
@@ -949,18 +967,51 @@ public struct ReaderAppearanceSettings: Equatable, Sendable {
         }
     }
 
+    private func applyCJKOpticalKerning(
+        to attr: inout AttributedString,
+        sourceText: String,
+        fontSize: CGFloat,
+        includeIdeographTracking: Bool
+    ) {
+        let adjustments = CJKOpticalKerning.proseAdjustments(
+            in: sourceText,
+            fontSize: Double(fontSize),
+            includeIdeographTracking: includeIdeographTracking
+        )
+        guard !adjustments.isEmpty else { return }
+        let utf16 = sourceText.utf16
+        for adjustment in adjustments {
+            guard adjustment.utf16Location >= 0,
+                  adjustment.utf16Location + adjustment.utf16Length <= utf16.count,
+                  let startUTF16 = utf16.index(utf16.startIndex, offsetBy: adjustment.utf16Location, limitedBy: utf16.endIndex),
+                  let endUTF16 = utf16.index(startUTF16, offsetBy: adjustment.utf16Length, limitedBy: utf16.endIndex),
+                  let attrStart = AttributedString.Index(startUTF16, within: attr),
+                  let attrEnd = AttributedString.Index(endUTF16, within: attr),
+                  attrStart < attrEnd else {
+                continue
+            }
+            attr[attrStart..<attrEnd].kern = CGFloat(adjustment.kern)
+        }
+    }
+
     public func applyPairedBodyFonts(
         to attr: inout AttributedString,
         sourceText: String,
         size: CGFloat? = nil
     ) {
         let baseSize = size ?? CGFloat(fontSize)
-        let cjkSize = max(12.5, (baseSize * 0.92 * 2).rounded() / 2)
+        let cjkSize = max(12.5, (baseSize * 0.95 * 2).rounded() / 2)
         applyPairedFonts(
             to: &attr,
             sourceText: sourceText,
             latinFont: fontFamily.bodyFont(size: baseSize),
             chineseFont: chineseFontFamily.bodyFont(size: cjkSize)
+        )
+        applyCJKOpticalKerning(
+            to: &attr,
+            sourceText: sourceText,
+            fontSize: cjkSize,
+            includeIdeographTracking: ReaderTypographyMetrics.isCJKDominant(sourceText)
         )
     }
 
@@ -972,13 +1023,19 @@ public struct ReaderAppearanceSettings: Equatable, Sendable {
         let baseSize = size ?? CGFloat(fontSize)
         let latinSize = max(14, baseSize - 0.5)
         let cjkSize = size != nil
-            ? max(12.5, (baseSize * 0.90 * 2).rounded() / 2)
+            ? max(12.5, (baseSize * 0.95 * 2).rounded() / 2)
             : opticalChineseBodySize
         applyPairedFonts(
             to: &attr,
             sourceText: sourceText,
             latinFont: fontFamily.bodyFont(size: latinSize),
             chineseFont: chineseFontFamily.bodyFont(size: cjkSize)
+        )
+        applyCJKOpticalKerning(
+            to: &attr,
+            sourceText: sourceText,
+            fontSize: cjkSize,
+            includeIdeographTracking: ReaderTypographyMetrics.isCJKDominant(sourceText)
         )
     }
 
@@ -987,12 +1044,18 @@ public struct ReaderAppearanceSettings: Equatable, Sendable {
         sourceText: String,
         size: CGFloat
     ) {
-        let cjkSize = max(15, (size * 0.93 * 2).rounded() / 2)
+        let cjkSize = max(15, (size * 0.95 * 2).rounded() / 2)
         applyPairedFonts(
             to: &attr,
             sourceText: sourceText,
             latinFont: fontFamily.titleFont(size: size),
             chineseFont: chineseFontFamily.titleFont(size: cjkSize)
+        )
+        applyCJKOpticalKerning(
+            to: &attr,
+            sourceText: sourceText,
+            fontSize: cjkSize,
+            includeIdeographTracking: false
         )
     }
 

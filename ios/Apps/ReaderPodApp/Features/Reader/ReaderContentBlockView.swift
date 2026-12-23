@@ -16,6 +16,9 @@ struct ReaderParagraphStyleContext {
     let cjkTranslationFont: UIFont?
     let primaryUIColor: UIColor
     let primaryDimmedUIColor: UIColor
+    let translationUIColor: UIColor
+    let translationDimmedUIColor: UIColor
+    let translationAccentBarUIColor: UIColor
     let secondaryUIColor: UIColor
     let secondaryDimmedUIColor: UIColor
 
@@ -25,16 +28,20 @@ struct ReaderParagraphStyleContext {
         self.bodyFont = appearance.pairedBodyUIFont(size: fontSize)
         self.italicFont = appearance.pairedBodyUIFont(size: fontSize, italic: true)
         if appearance.fontFamily.isLatinScript {
-            self.cjkBodyFont = appearance.chineseBodyUIFont(size: fontSize, opticalScale: 0.92)
-            self.cjkTranslationFont = appearance.chineseBodyUIFont(size: fontSize, opticalScale: 0.90)
+            self.cjkBodyFont = appearance.chineseBodyUIFont(size: fontSize, opticalScale: 0.95)
+            self.cjkTranslationFont = appearance.chineseBodyUIFont(size: fontSize, opticalScale: 0.95)
         } else {
             self.cjkBodyFont = nil
             self.cjkTranslationFont = nil
         }
         let primary = appearance.theme.primaryTextColor(for: systemColorScheme)
+        let translation = appearance.theme.translationTextColor(for: systemColorScheme)
         let secondary = appearance.theme.secondaryTextColor(for: systemColorScheme)
         self.primaryUIColor = UIColor(primary)
         self.primaryDimmedUIColor = UIColor(primary.opacity(0.36))
+        self.translationUIColor = UIColor(translation)
+        self.translationDimmedUIColor = UIColor(translation.opacity(0.36))
+        self.translationAccentBarUIColor = UIColor(secondary.opacity(0.30))
         self.secondaryUIColor = UIColor(secondary)
         self.secondaryDimmedUIColor = UIColor(secondary.opacity(0.36))
     }
@@ -199,7 +206,7 @@ struct ReaderContentBlockView: View {
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 1.5)
-                            .fill(Color.accentColor.opacity(0.45))
+                            .fill(theme.secondaryTextColor(for: systemColorScheme).opacity(0.30))
                             .frame(width: 2)
                     }
                     .padding(.leading, bilingualLeadingPadding)
@@ -271,7 +278,8 @@ struct ReaderContentBlockView: View {
             makeTextKit2Paragraph(
                 text: translatedText,
                 font: resolvedFont,
-                useSecondaryColor: true,
+                useSecondaryColor: false,
+                useTranslationColor: true,
                 richSpans: [],
                 track: .translation,
                 viewLanguage: targetLanguage.rawValue,
@@ -279,13 +287,13 @@ struct ReaderContentBlockView: View {
             )
         } else {
             Text(bilingualTranslationAttributedString(translatedText))
-                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                .foregroundStyle(theme.translationTextColor(for: systemColorScheme))
                 .lineSpacing(appearance.opticalChineseLineSpacing)
                 .fixedSize(horizontal: false, vertical: true)
         }
         #else
         Text(bilingualTranslationAttributedString(translatedText))
-            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+            .foregroundStyle(theme.translationTextColor(for: systemColorScheme))
             .lineSpacing(appearance.opticalChineseLineSpacing)
             .fixedSize(horizontal: false, vertical: true)
         #endif
@@ -297,7 +305,9 @@ struct ReaderContentBlockView: View {
     ) -> AttributedString {
         var attr = AttributedString(text)
         if isAudioPlayingBlock, let audioTickState, audioTickState.matches(text: text, track: track) {
-            let primary = theme.primaryTextColor(for: systemColorScheme)
+            let primary = (track == .translation && languageMode == .bilingual)
+                ? theme.translationTextColor(for: systemColorScheme)
+                : theme.primaryTextColor(for: systemColorScheme)
             let spokenRange = audioTickState.activeSpokenRange
             let wordRange = audioTickState.activeWordRange
                 ?? SpokenTextProgress(text: text).wordRange(forSpokenRange: spokenRange)
@@ -532,6 +542,7 @@ struct ReaderContentBlockView: View {
         text: String,
         font: UIFont,
         useSecondaryColor: Bool,
+        useTranslationColor: Bool = false,
         richSpans: [RichSpan] = [],
         track: HighlightTrack,
         viewLanguage: String,
@@ -544,29 +555,18 @@ struct ReaderContentBlockView: View {
             if let ctx = paragraphStyleContext {
                 return isTranslationScale ? ctx.cjkTranslationFont : ctx.cjkBodyFont
             }
-            return appearance.chineseBodyUIFont(
-                size: fontSize,
-                opticalScale: isTranslationScale ? 0.90 : 0.92
-            )
+            return appearance.chineseBodyUIFont(size: fontSize, opticalScale: 0.95)
         }()
-        let primaryUIColor: UIColor = {
-            if let ctx = paragraphStyleContext {
-                return useSecondaryColor ? ctx.secondaryUIColor : ctx.primaryUIColor
-            }
-            let textColor = useSecondaryColor
-                ? theme.secondaryTextColor(for: systemColorScheme)
-                : theme.primaryTextColor(for: systemColorScheme)
-            return UIColor(textColor)
-        }()
-        let dimmedUIColor: UIColor = {
-            if let ctx = paragraphStyleContext {
-                return useSecondaryColor ? ctx.secondaryDimmedUIColor : ctx.primaryDimmedUIColor
-            }
-            let textColor = useSecondaryColor
-                ? theme.secondaryTextColor(for: systemColorScheme)
-                : theme.primaryTextColor(for: systemColorScheme)
-            return UIColor(textColor.opacity(0.36))
-        }()
+        let primaryUIColor: UIColor = if let ctx = paragraphStyleContext {
+            useTranslationColor ? ctx.translationUIColor : (useSecondaryColor ? ctx.secondaryUIColor : ctx.primaryUIColor)
+        } else {
+            UIColor(useTranslationColor ? theme.translationTextColor(for: systemColorScheme) : (useSecondaryColor ? theme.secondaryTextColor(for: systemColorScheme) : theme.primaryTextColor(for: systemColorScheme)))
+        }
+        let dimmedUIColor: UIColor = if let ctx = paragraphStyleContext {
+            useTranslationColor ? ctx.translationDimmedUIColor : (useSecondaryColor ? ctx.secondaryDimmedUIColor : ctx.primaryDimmedUIColor)
+        } else {
+            UIColor((useTranslationColor ? theme.translationTextColor(for: systemColorScheme) : (useSecondaryColor ? theme.secondaryTextColor(for: systemColorScheme) : theme.primaryTextColor(for: systemColorScheme))).opacity(0.36))
+        }
         let userLineSpacing = CGFloat(appearance.lineSpacing)
         let trackAnnotations = paragraphAnnotations.isEmpty
             ? []

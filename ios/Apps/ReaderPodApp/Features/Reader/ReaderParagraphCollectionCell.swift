@@ -413,7 +413,7 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
             let (secView, secCoord, secBar) = ensureSecondaryTrackViews()
             secView.isHidden = false
             secBar.isHidden = false
-            secBar.backgroundColor = UIColor(Color.accentColor.opacity(0.45))
+            secBar.backgroundColor = config.styleContext.translationAccentBarUIColor
 
             let secondaryCJKFont = Self.resolveCJKFont(
                 for: translatedText,
@@ -437,8 +437,8 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
                 font: primaryFont,
                 cjkFont: secondaryCJKFont,
                 lineSpacing: CGFloat(config.appearance.lineSpacing),
-                primaryColor: config.styleContext.secondaryUIColor,
-                dimmedColor: config.styleContext.secondaryDimmedUIColor,
+                primaryColor: config.styleContext.translationUIColor,
+                dimmedColor: config.styleContext.translationDimmedUIColor,
                 locatorID: block.locatorID,
                 track: .translation,
                 viewLanguage: config.targetLanguage.rawValue,
@@ -484,7 +484,7 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
                 font: primaryFont,
                 cjkFont: secondaryCJKFont,
                 lineSpacing: CGFloat(config.appearance.lineSpacing),
-                primaryColor: config.styleContext.secondaryUIColor,
+                primaryColor: config.styleContext.translationUIColor,
                 paragraphRole: role,
                 richSpans: [],
                 width: secondaryWidth
@@ -958,7 +958,7 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
                 font: primaryFont,
                 cjkFont: secondaryCJKFont,
                 lineSpacing: lineSpacing,
-                primaryColor: styleContext.secondaryUIColor,
+                primaryColor: styleContext.translationUIColor,
                 paragraphRole: role,
                 richSpans: [],
                 width: secondaryWidth
