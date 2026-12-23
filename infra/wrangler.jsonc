@@ -33,7 +33,7 @@
     "READERPOD_NEWSLETTER_DOMAIN": "mail.getreaderpod.app",
     "REVENUECAT_DJANGO_MEMBERSHIP_ENABLED": "true",
     "PRO_MANUAL_FEED_REFRESH_ENABLED": "true",
-    "WEB_MEMBERSHIP_LISTED": "false",
+    "WEB_MEMBERSHIP_LISTED": "true",
     "RSSHUB_BASE_URL": ""
   },
   "containers": [
