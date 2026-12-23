@@ -9,7 +9,9 @@
  *   (`env.ASSETS`) with defense-in-depth security headers.
  */
 
-import { BILLING_PREVIEW_PATH, sandboxCheckout } from './billing-preview';
+import { billingCheckout } from './billing-checkout';
+import { BILLING_PATHS } from './checkout-contract';
+export { CheckoutSlot } from './checkout-slot';
 
 export interface WorkerAssetFetcher {
   fetch(request: Request): Promise<Response>;
@@ -22,7 +24,13 @@ export interface WorkerEnv {
   RC_SANDBOX_CHECKOUT_CLERK_SUBJECTS?: string;
   STRIPE_SANDBOX_RESTRICTED_KEY?: string;
   STRIPE_SANDBOX_PRICE_CATALOG?: string;
-  STRIPE_SANDBOX_CHECKOUT_TAX_MODE?: "stripe_tax" | "managed_payments";
+  STRIPE_LIVE_MANAGED_CHECKOUT_ENABLED?: string;
+  STRIPE_LIVE_RESTRICTED_KEY?: string;
+  STRIPE_LIVE_PRICE_CATALOG?: string;
+  BILLING_CHECKOUT_SLOTS?: {
+    idFromName(name: string): unknown;
+    get(id: unknown): WorkerAssetFetcher;
+  };
 }
 
 const SPA_SECURITY_HEADERS: Record<string, string> = {
@@ -70,7 +78,8 @@ export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
 
-    if (url.pathname === BILLING_PREVIEW_PATH) return sandboxCheckout(request, env);
+    if (url.pathname === BILLING_PATHS.sandbox) return billingCheckout(request, env, "sandbox");
+    if (url.pathname === BILLING_PATHS.live) return billingCheckout(request, env, "live");
 
     // Same-origin Service Binding proxy for all ReaderPod API routes (zero CORS)
     if (url.pathname === '/v1' || url.pathname.startsWith('/v1/')) {

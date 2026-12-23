@@ -58,7 +58,8 @@ export async function handlePloySiteProxy(
   request: Request,
   ployOriginRaw?: string,
   fetchImpl: typeof fetch = fetch,
-  seoPages: readonly SeoPageEntry[] = ALL_SEO_PAGES
+  seoPages: readonly SeoPageEntry[] = ALL_SEO_PAGES,
+  webCheckoutListed = false
 ): Promise<Response> {
   const incomingUrl = new URL(request.url);
   const publicRead = request.method === "GET" || request.method === "HEAD";
@@ -98,8 +99,14 @@ export async function handlePloySiteProxy(
       return Response.redirect(incomingUrl.href, 308);
     }
   }
+  if (incomingUrl.origin === PUBLIC_SITE_ORIGIN && normalizedPath === "/membership") {
+    const headers = { "Cache-Control": "no-store" };
+    return publicRead && webCheckoutListed
+      ? new Response(null, { status: 302, headers: { ...headers, Location: "https://app.getreaderpod.app/membership" } })
+      : new Response(null, { status: 404, headers });
+  }
   if (publicRead && isVersionedLegalPage) {
-    const page = handlePublicSiteRoute(normalizedPath);
+    const page = handlePublicSiteRoute(normalizedPath, webCheckoutListed);
     if (page) {
       return toHeadIfNeeded(request.method, page);
     }

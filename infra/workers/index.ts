@@ -400,6 +400,7 @@ export interface Env
   GOOGLE_DISCOVERY_ENGINE_PROJECT_ID?: string;
   GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN?: string;
   GOOGLE_RANKING_API_KEY?: string;
+  WEB_MEMBERSHIP_LISTED?: "true" | "false";
   PLOY_SITE_ORIGIN?: string;
 }
 
@@ -7642,7 +7643,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       );
     }
     if (!isBackendReservedPath(url.pathname)) {
-      return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
+      return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN, undefined, undefined,
+        env.WEB_MEMBERSHIP_LISTED === "true");
     }
 
     // RFC 9728 Protected Resource Metadata for OAuth 2.1 MCP discovery (public, unauthenticated)
@@ -9039,6 +9041,17 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           error_code: "membership_unavailable",
           message: "Membership could not be verified. Try again shortly.",
         }, { status: 503 });
+      }
+      // Billing needs the exact admitted account and provider environment from
+      // this read, not separately decoded bearer claims or a legacy DB snapshot.
+      if (request.method === "GET" && endpointPath === "/v1/sync/entitlements/me" &&
+          request.headers.get("X-ReaderPod-Billing-Admission") === "v1") {
+        return Response.json({
+          subject: productSubject,
+          environment: revenueCatPurchaseEnvironment(env),
+          tier: membership.tier,
+          status: membership.status,
+        }, { headers: { "Cache-Control": "private, no-store" } });
       }
       return forwardWithTimeoutResponse(buildContainerForwardRequest(request, {
         verifiedApiUserId: productSubject,

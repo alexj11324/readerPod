@@ -22,6 +22,8 @@
   "vars": {
     "PUBLIC_APP_ORIGIN": "https://readerpod-web-staging.orvilo-preview.workers.dev"
   },
+  "durable_objects": { "bindings": [{ "name": "BILLING_CHECKOUT_SLOTS", "class_name": "CheckoutSlot" }] },
+  "migrations": [{ "tag": "checkout-slot-v1", "new_sqlite_classes": ["CheckoutSlot"] }],
   "observability": {
     "enabled": false
   },

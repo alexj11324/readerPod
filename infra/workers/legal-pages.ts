@@ -103,7 +103,10 @@ function renderPage(
   });
 }
 
-export function handlePublicSiteRoute(pathname: string): Response | null {
+export function handlePublicSiteRoute(pathname: string, webCheckoutListed = false): Response | null {
+  const webMembershipLink = webCheckoutListed
+    ? '<p><a href="/membership">See website plans in your ReaderPod account</a></p>'
+    : '';
   const normalizedPath = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
 
   if (normalizedPath === "/" || normalizedPath === "") {
@@ -136,7 +139,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Privacy Policy",
       "Legal",
       "Privacy Policy",
-      `<p class="muted">Last updated: <time datetime="2026-12-22">December 22, 2026</time></p>
+      `<p class="muted">Last updated: <time datetime="2026-12-23">December 23, 2026</time></p>
        <p>ReaderPod respects your privacy. We do not sell your personal data, and we do not track you across third-party apps or websites.</p>
        <h2>1. Account &amp; Authentication (Clerk)</h2>
        <ul>
@@ -147,7 +150,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <ul>
          <li><strong>Library &amp; Reading State:</strong> Articles, forwarded newsletters, highlights, notes, annotations, followed feeds, and reading preferences you explicitly save to your private library.</li>
          <li><strong>Private Content Isolation:</strong> Your private library items, authorized page captures, forwarded newsletters, highlights, notes, and uploaded files are isolated to your account and are never published to public discovery feeds or shared with other users.</li>
-         <li><strong>Subscriptions &amp; Entitlements (Apple StoreKit &amp; RevenueCat):</strong> Purchase history, subscription status for ReaderPod Plus and ReaderPod Pro, and Offer Code redemptions are verified via Apple StoreKit and RevenueCat to unlock and sync your entitlements across devices. Payment processing is handled exclusively by Apple; ReaderPod never receives your payment card details.</li>
+         <li><strong>Subscriptions &amp; Entitlements (Apple StoreKit &amp; RevenueCat):</strong> Purchase history and subscription status for ReaderPod Plus and ReaderPod Pro are used to verify access. Apple App Store purchases and Offer Codes are processed by Apple and verified via Apple StoreKit and RevenueCat. Where website checkout is available, Stripe processes billing through Link and RevenueCat checks the purchase status to make membership available on the correct ReaderPod account. We send the account identifier to Stripe to link the purchase; Stripe collects checkout, contact and billing details directly. ReaderPod never receives payment card details.</li>
        </ul>
        <h2>3. ReaderPod Web App &amp; Browser Extension (Limited Use Disclosure)</h2>
        <ul>
@@ -169,7 +172,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        </ul>
        <h2>7. In-App Account Deletion &amp; Data Export</h2>
        <ul>
-         <li><strong>In-App Account Deletion:</strong> You can delete your ReaderPod account directly inside the app via <strong>Settings → Account → Delete Account</strong>. Account deletion removes your Clerk authentication identity, revokes connected browser extension sessions, and purges your private library data, highlights, notes, and saved private translations from ReaderPod servers and your device. Deletion is fail-closed: the app reports honestly when it cannot confirm end-to-end account deletion rather than claiming completion, so you can retry or contact us for help. Deleting your ReaderPod account does not automatically cancel an active Apple App Store subscription (manage or cancel in iOS Settings → Apple Account → Subscriptions).</li>
+         <li><strong>In-App Account Deletion:</strong> You can delete your ReaderPod account directly inside the app via <strong>Settings → Account → Delete Account</strong>. Account deletion removes your Clerk authentication identity, revokes connected browser extension sessions, and purges your private library data, highlights, notes, and saved private translations from ReaderPod servers and your device. Deletion is fail-closed: the app reports honestly when it cannot confirm end-to-end account deletion rather than claiming completion, so you can retry or contact us for help. Deleting your ReaderPod account does not cancel subscriptions. Cancel an App Store subscription in iOS Settings → Apple Account → Subscriptions, or a website subscription in <a href="https://app.link.com/">Link order management</a>.</li>
          <li><strong>Data Export &amp; Privacy Requests:</strong> You can request a portable copy of your library, highlights, notes, and followed feeds (or use on-device Markdown/JSON export when enabled in <strong>Settings → Account</strong>). For any privacy, export, or deletion request, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</li>
        </ul>`,
       "Learn what data ReaderPod collects, how it uses your information, and how to export your data or delete your account."
@@ -182,30 +185,34 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Terms of Service",
       "Legal",
       "Terms of Service",
-      `<p class="muted">Last updated: <time datetime="2026-12-22">December 22, 2026</time></p>
+      `<p class="muted">Last updated: <time datetime="2026-12-23">December 23, 2026</time></p>
        <h2>1. Use of ReaderPod</h2>
        <p>ReaderPod is a native iOS &amp; iPadOS personal reading, bilingual translation, <strong>Folio</strong> AI reading assistant, and AI narration library complemented by the first-party ReaderPod Web App (<code>app.getreaderpod.app</code>) and the ReaderPod Browser Extension for Chromium browsers (Chrome, Brave, Edge, and Arc). You are responsible for ensuring you have the right to save, import, highlight, translate, and process any content you bring into ReaderPod, and you agree not to use ReaderPod or its browser extension to bypass publisher paywalls or unlawfully redistribute copyrighted material. Authorized page snapshots captured from your signed-in browser session are strictly private to your personal library.</p>
        <h2>2. Folio AI &amp; Bilingual Translation</h2>
        <p><strong>Folio</strong> is ReaderPod&rsquo;s built-in AI reading assistant for article summaries and passage-grounded Q&amp;A. Outputs from Folio and bilingual translation are provided for personal reading comprehension and may occasionally contain inaccuracies; always refer to the original source for authoritative information.</p>
        <h2>3. Subscription Plans &amp; Pricing</h2>
-       <p>ReaderPod offers a Free plan and two optional auto-renewing subscription plans billed through the Apple App Store (USD base pricing; regional pricing displayed at checkout in the App Store governs):</p>
+       <p>ReaderPod offers a Free plan and two optional auto-renewing plans. The USD prices below are App Store base prices; the App Store shows your actual price. Where website checkout is available, the website shows current Stripe prices and the final checkout total is displayed by Link.</p>
        <ul>
          <li><strong>Free ($0):</strong> Queue, offline reader mode, highlights &amp; tags, up to 50 RSS feeds &amp; Following in Feeds (6h/12h cloud sync), bilingual translation for up to 15 unique articles/month (re-opening an already-translated article never double-counts), 30 <strong>Folio</strong> AI queries/month, and MCP (OAuth) access up to 5 requests/day. AI voice narration, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free.</li>
          <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited Standard AI voices (Edge Neural), Discover editorial picks, up to 500 RSS feeds &amp; Following in Feeds (1h/2h cloud sync), newsletter forwarding &amp; Gmail sync, bilingual translation for up to 150 unique articles/month, 200 <strong>Folio</strong> AI queries/month, unlimited MCP (OAuth) access, highlights &amp; annotations, and podcast &amp; YouTube transcripts.</li>
          <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in <strong>ReaderPod Plus</strong>, plus up to 2,000 RSS feeds &amp; Following in Feeds (1h/2h cloud sync), bilingual translation for up to 500 unique articles/month, 600 <strong>Folio</strong> AI queries/month, and 5 hours/month (300 minutes) of <strong>Frontier AI voices</strong> for lifelike narration (automatically falling back to unlimited Standard AI voices once exhausted).</li>
        </ul>
        <h2>4. Complimentary 7-Day Trial</h2>
-       <p>Eligible new accounts receive a silent <strong>7-day complimentary trial</strong> automatically activated on sign-in. No payment card is required, and the trial automatically stops after 7 days with <strong>no automatic charge</strong>. Paid billing starts only if you explicitly subscribe to ReaderPod Plus or ReaderPod Pro via the Apple App Store.</p>
+       <p>Eligible new accounts receive a silent <strong>7-day complimentary trial</strong> automatically activated on sign-in. No payment card is required, and the trial automatically stops after 7 days with <strong>no automatic charge</strong>. Paid billing starts only if you explicitly subscribe to ReaderPod Plus or ReaderPod Pro, through the Apple App Store or website checkout where available.</p>
        <h2>5. Apple App Store Auto-Renewal, Cancellation &amp; Offer Codes</h2>
        <ul>
-         <li><strong>Auto-Renewal:</strong> Paid ReaderPod Plus and ReaderPod Pro subscriptions are billed through your Apple Account via the App Store and automatically renew unless canceled at least 24 hours before the end of the current billing period. Your Apple Account is charged for renewal within 24 hours prior to the end of the current period.</li>
+         <li><strong>Auto-Renewal:</strong> ReaderPod Plus and ReaderPod Pro subscriptions purchased in the iOS app are billed through your Apple Account via the App Store and automatically renew unless canceled at least 24 hours before the end of the current billing period. Your Apple Account is charged for renewal within 24 hours prior to the end of the current period.</li>
          <li><strong>Manage or Cancel:</strong> Manage, switch between Plus and Pro, or cancel anytime in iOS <strong>Settings → Apple Account → Subscriptions</strong> (or in-app via <strong>Settings → Subscription → Manage Subscription</strong>). Deleting your ReaderPod account does not cancel an active Apple App Store subscription.</li>
          <li><strong>Offer Codes:</strong> Eligible Apple App Store Offer Codes may be redeemed in-app via <strong>Settings → Subscription → Redeem Offer Code</strong> (or <strong>Redeem Code</strong> on the upgrade screen) or in the App Store. Promotional discounts or free periods follow the offer terms shown by Apple at redemption and renew at the standard subscription rate unless canceled at least 24 hours before the promotional period ends.</li>
          <li><strong>Refunds:</strong> App Store billing and refund requests are handled directly by Apple at <a href="https://reportaproblem.apple.com">reportaproblem.apple.com</a>.</li>
        </ul>
-       <h2>6. Account Deletion &amp; Contact</h2>
+       <h2>6. Website Subscriptions</h2>
+       <p>Where website checkout is available, Stripe sells website subscriptions through Link as merchant of record. The checkout shows the chosen billing interval, currency, price and any applicable tax. Stripe collects and remits applicable sales tax, VAT and GST in supported jurisdictions.</p>
+       <p>Website subscriptions renew automatically for the selected interval unless canceled before renewal in <a href="https://app.link.com/">Link order management</a>. Link emails receipts and invoices. For payment issues or to request a refund, use <a href="https://support.link.com/topics/sold-through-link">Link support</a>. For ReaderPod access and other product help, contact <a href="mailto:support@getreaderpod.app">support@getreaderpod.app</a>. Deleting a ReaderPod account does not cancel a website subscription.</p>
+       ${webMembershipLink}
+       <h2>7. Account Deletion &amp; Contact</h2>
        <p>You may delete your account anytime in the app via <strong>Settings → Account → Delete Account</strong>. Legal inquiries: <a href="mailto:legal@getreaderpod.app">legal@getreaderpod.app</a>.</p>`,
-      "Read the ReaderPod terms for saving content, using AI features, and managing an App Store subscription."
+      "Read the ReaderPod terms for saving content, using AI features, and managing App Store or website subscriptions."
     );
   }
 
@@ -232,14 +239,16 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <ul>
          <li><strong>Plans &amp; 7-Day Trial:</strong> New accounts receive a silent 7-day complimentary trial on sign-in that automatically stops with no charge. Free ($0) includes Queue, offline reader, highlights, up to 50 RSS feeds &amp; Following (6h/12h cloud sync), 15 translated articles/month, 30 <strong>Folio</strong> AI queries/month, and MCP (OAuth) access (5/day). Subscribe anytime to <strong>ReaderPod Plus</strong> ($9.99/month or $83.99/year — adding unlimited Standard AI voices, Discover editorial picks, newsletter forwarding &amp; Gmail sync, up to 500 RSS feeds, 150 translated articles/month, 200 Folio queries/month, and unlimited MCP) or <strong>ReaderPod Pro</strong> ($19.99/month or $143.99/year — adding up to 2,000 RSS feeds, 500 translated articles/month, 600 Folio queries/month, and 5 hours/month of Frontier AI voices with automatic fallback to unlimited Standard AI voices).</li>
          <li><strong>Redeem an Offer Code:</strong> Open <strong>Settings → Subscription → Redeem Offer Code</strong> (or tap <strong>Redeem Code</strong> on the upgrade screen) to redeem an Apple App Store Offer Code and immediately activate your Plus or Pro tier.</li>
-         <li><strong>Restore or Manage Subscription:</strong> Tap <strong>Settings → Subscription → Restore Purchases</strong> to re-sync entitlements, or manage and cancel anytime in iOS <strong>Settings → Apple Account → Subscriptions</strong>.</li>
+         <li><strong>Restore or Manage an App Store Subscription:</strong> Tap <strong>Settings → Subscription → Restore Purchases</strong> to re-sync entitlements, or manage and cancel anytime in iOS <strong>Settings → Apple Account → Subscriptions</strong>.</li>
+         <li><strong>Manage a Website Subscription:</strong> Sign in to <a href="https://app.link.com/">Link</a> with the email used at checkout to manage a website purchase, cancel renewal or update the payment method. Link emails invoices and receipts. <a href="https://support.link.com/topics/sold-through-link">Link support</a> handles payment and refund requests; ReaderPod can help with account access.</li>
        </ul>
+       ${webMembershipLink}
        <h2>How do I export my data or manage connections?</h2>
        <p>You can sync highlights with <strong>Readwise</strong> or connect AI assistants to your library via <strong>MCP (OAuth)</strong> (5 requests/day on Free; unlimited on Plus and Pro) under <strong>Settings → Connections</strong>. To request a portable copy of your saved library, highlights, notes, and followed feeds, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>. When on-device <strong>Export Data</strong> is enabled in <strong>Settings → Account</strong>, exports are generated directly on your device in Markdown or JSON via the iOS Share Sheet.</p>
        <h2>How do I turn off usage analytics or delete my account?</h2>
        <ul>
          <li><strong>Usage Analytics Opt-Out:</strong> Turn off PostHog product analytics anytime in the app&rsquo;s <strong>Settings</strong> via the <strong>Share Usage Analytics</strong> toggle.</li>
-         <li><strong>Delete Account:</strong> Open <strong>Settings → Account → Delete Account</strong> to permanently delete your ReaderPod account and private library data. Remember to cancel any active Apple App Store subscription separately in iOS <strong>Settings → Apple Account → Subscriptions</strong>. If you cannot access the app or deletion cannot be confirmed in-app, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a> from your account email for assistance.</li>
+         <li><strong>Delete Account:</strong> Open <strong>Settings → Account → Delete Account</strong> to permanently delete your ReaderPod account and private library data. Cancel subscriptions separately through <strong>Settings → Apple Account → Subscriptions</strong> for Apple, or through <a href="https://app.link.com/">Link</a> for website subscriptions. If you cannot access the app or deletion cannot be confirmed in-app, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a> from your account email for assistance.</li>
        </ul>`,
       "Get help saving articles, forwarding newsletters, using ReaderPod on iPhone and iPad, or managing your subscription."
     );

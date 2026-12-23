@@ -1,0 +1,199 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import worker, { CheckoutSlot, type WorkerEnv } from '../../worker';
+import { BILLING_ORIGINS, BILLING_PATHS, stripePlans, type BillingMode } from '../../checkout-contract';
+
+const subject = 'user_QAFixtureAccount';
+const catalog = Object.fromEntries(stripePlans.map((plan, index) => [plan, 'price_Fixture00000' + index]));
+const request = (mode: BillingMode = 'sandbox', opts: { method?: string; origin?: string; plan?: string; suffix?: string } = {}) => new Request(
+  BILLING_ORIGINS[mode] + BILLING_PATHS[mode] + (opts.suffix ?? ''), {
+    method: opts.method ?? 'POST',
+    headers: {
+      Authorization: 'Bearer fixture.signed.token',
+      Origin: opts.origin ?? BILLING_ORIGINS[mode],
+      'X-ReaderPod-Checkout-Plan': opts.plan ?? 'pro-monthly',
+      'X-ReaderPod-Membership': 'forged',
+    },
+  },
+);
+function fixtures(mode: BillingMode = 'sandbox', changes: Record<string, unknown> = {}) {
+  const live = mode === 'live';
+  const store = new Map<string, unknown>();
+  const state = { storage: {
+    async get<T>(key: string) { return store.get(key) as T | undefined; },
+    async put<T>(key: string, value: T) { store.set(key, value); },
+    async delete(key: string) { return store.delete(key); },
+  } };
+  const api = vi.fn(async () => Response.json({
+    subject, environment: live ? 'production' : 'sandbox', tier: 'free', status: 'expired', ...changes,
+  }));
+  const env: WorkerEnv = {
+    ASSETS: { fetch: vi.fn() }, API_GATEWAY: { fetch: api },
+    PUBLIC_APP_ORIGIN: BILLING_ORIGINS[mode], RC_SANDBOX_CHECKOUT_CLERK_SUBJECTS: subject,
+    ...(live ? {
+      STRIPE_LIVE_MANAGED_CHECKOUT_ENABLED: 'true',
+      STRIPE_LIVE_RESTRICTED_KEY: 'rk_live_fixture',
+      STRIPE_LIVE_PRICE_CATALOG: JSON.stringify(catalog),
+    } : {
+      STRIPE_SANDBOX_RESTRICTED_KEY: 'rk_test_fixture',
+      STRIPE_SANDBOX_PRICE_CATALOG: JSON.stringify(catalog),
+    }),
+  };
+  let slot = new CheckoutSlot(state, env);
+  const slotName = vi.fn((name: string) => name);
+  env.BILLING_CHECKOUT_SLOTS = { idFromName: slotName, get: () => slot };
+  return { env, api, slotName, resetInMemory: () => { slot = new CheckoutSlot(state, env); } };
+}
+function stripe(mode: BillingMode = 'sandbox', changes: Record<string, unknown> = {}) {
+  let currentSession: Record<string, unknown> = {};
+  let currentSubscription: Record<string, unknown> = {};
+  const live = mode === 'live';
+  let num = 0;
+  const creates: RequestInit[] = [];
+  const api = vi.fn(async (input: string, init: RequestInit) => {
+    const url = new URL(input);
+    expect(url.origin).toBe('https://api.stripe.com');
+    expect(new Headers(init.headers).get('Authorization')).toBe(live ? 'Bearer rk_live_fixture' : 'Bearer rk_test_fixture');
+    const resource = url.pathname.split('/').at(-1)!;
+    const created = 'cs_' + (live ? 'live' : 'test') + '_fixture' + (num + 1);
+    const session = {
+      id: created, url: 'https://checkout.stripe.com/g/pay/' + created + '#StripeHostedData',
+      livemode: live, mode: 'subscription', status: 'open', automatic_tax: { enabled: false },
+      managed_payments: { enabled: true }, metadata: { readerpod_app_user_id: subject }, ...changes,
+    };
+    if (resource.startsWith('price_')) {
+      return Response.json({
+        id: resource, livemode: live, active: true, type: 'recurring', currency: 'usd',
+        unit_amount: 1000 + Object.values(catalog).indexOf(resource),
+        recurring: { interval: /[13]$/.test(resource) ? 'year' : 'month', interval_count: 1, usage_type: 'licensed' },
+      });
+    }
+    if (resource === 'sessions') {
+      creates.push(init);
+      num += 1;
+      currentSession = session;
+      return Response.json(currentSession);
+    }
+    if (resource.startsWith('cs_')) return Response.json(currentSession);
+    if (resource.startsWith('sub_')) return Response.json(currentSubscription);
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal('fetch', api);
+  return {
+    api, creates,
+    session: (patch: Record<string, unknown>) => { currentSession = { ...currentSession, ...patch }; },
+    subscription: (patch: Record<string, unknown>) => {
+      currentSubscription = { id: 'sub_fixture', livemode: live, metadata: { readerpod_app_user_id: subject }, ...patch };
+    },
+  };
+}
+afterEach(() => vi.unstubAllGlobals());
+
+describe('ReaderPod billing worker and durable checkout slot', () => {
+  it('exposes only provider amounts and creates a confirmed Managed session bound to the Gateway subject', async () => {
+    const { env, api, slotName } = fixtures();
+    const provider = stripe();
+    const catalogView = await worker.fetch(request('sandbox', { method: 'GET' }), env);
+    expect(await catalogView.json()).toEqual({
+      tier: 'free', status: 'expired',
+      plans: stripePlans.map((plan, index) => ({ plan, amount: 1000 + index, currency: 'usd' })),
+    });
+    const result = await worker.fetch(request(), env);
+    expect(result.status).toBe(200);
+    expect(result.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(result.headers.get('Referrer-Policy')).toBe('no-referrer');
+    expect(await result.json()).toEqual({
+      id: 'cs_test_fixture1', url: 'https://checkout.stripe.com/g/pay/cs_test_fixture1#StripeHostedData',
+    });
+    const auth = (api.mock.calls as unknown as [Request][])[0][0].headers;
+    expect(auth.get('X-ReaderPod-Billing-Admission')).toBe('v1');
+    expect(auth.get('X-ReaderPod-Membership')).toBeNull();
+    expect(slotName).toHaveBeenCalledWith(subject);
+    expect(provider.creates).toHaveLength(1);
+    const options = provider.creates[0];
+    const form = options.body as URLSearchParams;
+    expect(form.get('managed_payments[enabled]')).toBe('true');
+    expect(form.has('automatic_tax[enabled]')).toBe(false);
+    expect(form.get('line_items[0][price]')).toBe(catalog['pro-monthly']);
+    expect(form.has('line_items[0][price_data]')).toBe(false);
+    expect(form.get('metadata[readerpod_app_user_id]')).toBe(subject);
+    expect(form.get('subscription_data[metadata][readerpod_app_user_id]')).toBe(subject);
+    expect(form.get('success_url')).toBe(BILLING_ORIGINS.sandbox + '/membership?result=submitted');
+    expect(new Headers(options.headers).get('Idempotency-Key')).toContain(subject);
+  });
+
+  it('does not open publicly by default, uses only its own environment key, and uses the exact live route when activated', async () => {
+    const { env } = fixtures('live');
+    const provider = stripe('live');
+    expect((await worker.fetch(request('live'), { ...env, STRIPE_LIVE_MANAGED_CHECKOUT_ENABLED: 'false' })).status).toBe(404);
+    expect((await worker.fetch(request('sandbox'), env)).status).toBe(404);
+    expect((await worker.fetch(request('live'), { ...env, STRIPE_LIVE_RESTRICTED_KEY: 'rk_test_fixture' })).status).toBe(503);
+    expect(provider.api).not.toHaveBeenCalled();
+    const result = await worker.fetch(request('live'), env);
+    expect(result.status).toBe(200);
+    expect((await result.json()).id).toBe('cs_live_fixture1');
+  });
+
+  it('fails before Stripe for cross-origin, foreign/legacy authority, an active Apple account and untrusted prices', async () => {
+    const { env } = fixtures();
+    const provider = stripe();
+    expect((await worker.fetch(request('sandbox', { origin: BILLING_ORIGINS.live }), env)).status).toBe(403);
+    expect((await worker.fetch(request('sandbox', { plan: 'price_Untrusted' }), env)).status).toBe(400);
+    expect((await worker.fetch(request('sandbox', { suffix: '?result=submitted' }), env)).status).toBe(403);
+    for (const [change, status] of [
+      [{ environment: 'production' }, 503],
+      [{ subject: undefined }, 503],
+      [{ subject: 'user_AnotherFixture' }, 403],
+      [{ tier: 'plus', status: 'grace_period' }, 409],
+    ] as const) {
+      expect((await worker.fetch(request(), fixtures('sandbox', change).env)).status).toBe(status);
+    }
+    const unsigned = new Request(request(), { headers: { Origin: BILLING_ORIGINS.sandbox, 'X-ReaderPod-Checkout-Plan': 'plus-monthly' } });
+    expect((await worker.fetch(unsigned, env)).status).toBe(401);
+    expect(provider.api).not.toHaveBeenCalled();
+  });
+
+  it('never redirects or falls back for unconfirmed Managed Payments, cross-account, mode-mismatched and unsafe Stripe responses', async () => {
+    for (const patch of [
+      { managed_payments: undefined }, { managed_payments: { enabled: false } },
+      { automatic_tax: { enabled: true } }, { livemode: true }, { metadata: { readerpod_app_user_id: 'user_Different' } },
+      { status: 'complete' }, { url: 'https://checkout.stripe.com/g/pay/cs_test_other' },
+      { url: 'https://checkout.stripe.com.evil.example/g/pay/cs_test_fixture1' },
+    ]) {
+      const { env } = fixtures();
+      const provider = stripe('sandbox', patch);
+      expect((await worker.fetch(request(), env)).status).toBe(503);
+      expect(provider.creates).toHaveLength(1);
+    }
+  });
+
+  it('reopens one cross-tab checkout, blocks overlapping or pending sessions, and permits retry only after provider-terminal state', async () => {
+    const { env, resetInMemory } = fixtures();
+    const provider = stripe();
+    const [one, two] = await Promise.all([worker.fetch(request(), env), worker.fetch(request(), env)]);
+    expect(await one.json()).toEqual(await two.json());
+    expect(provider.creates).toHaveLength(1);
+    resetInMemory();
+    expect((await worker.fetch(request('sandbox', { plan: 'plus-monthly' }), env)).status).toBe(409);
+    expect(provider.creates).toHaveLength(1);
+    provider.session({ status: 'complete', subscription: 'sub_fixture', payment_status: 'unpaid' });
+    provider.subscription({ status: 'incomplete' });
+    expect((await worker.fetch(request(), env)).status).toBe(409);
+    provider.subscription({ status: 'active' });
+    expect((await worker.fetch(request(), env)).status).toBe(409);
+    provider.subscription({ status: 'canceled' });
+    expect((await worker.fetch(request(), env)).status).toBe(200);
+    expect(provider.creates).toHaveLength(2);
+  });
+
+  it('does not mint a different provider key after a lost create response and process restart', async () => {
+    const { env, resetInMemory } = fixtures();
+    const first = stripe('sandbox', { managed_payments: { enabled: false } });
+    expect((await worker.fetch(request(), env)).status).toBe(503);
+    resetInMemory();
+    const second = stripe();
+    expect((await worker.fetch(request(), env)).status).toBe(200);
+    const key = (init: RequestInit) => new Headers(init.headers).get('Idempotency-Key');
+    expect(key(second.creates[0])).toBe(key(first.creates[0]));
+    expect(String(second.creates[0].body)).toBe(String(first.creates[0].body));
+  });
+});

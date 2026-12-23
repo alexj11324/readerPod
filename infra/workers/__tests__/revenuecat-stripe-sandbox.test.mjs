@@ -33,3 +33,23 @@ test("an unrelated Stripe sandbox purchase does not remove a verified Apple memb
   };
   assert.equal((await read("production", [fixture({ access: false }), apple])).tier, "pro");
 });
+
+test("production Stripe lifecycle follows only provider access and does not replace independently paid Apple access", async () => {
+  const stripe = {
+    environment: "production", store: "stripe", gives_access: true, status: "active",
+    product_id: "prod_web_pro", entitlements: { items: [{ lookup_key: "pro" }] },
+    current_period_ends_at: Date.parse("2099-01-01T00:00:00Z"),
+  };
+  const apple = {
+    environment: "production", store: "app_store", gives_access: true, status: "active",
+    entitlements: { items: [{ lookup_key: "plus" }] },
+  };
+  assert.equal((await read("production", [{ ...stripe, status: "incomplete", gives_access: false }])).tier, "free");
+  assert.equal((await read("production", [stripe, apple])).tier, "pro");
+  const renewed = { ...stripe, current_period_ends_at: Date.parse("2099-02-01T00:00:00Z") };
+  assert.equal((await read("production", [renewed])).expires_at, "2099-02-01T00:00:00.000Z");
+  const ended = { ...stripe, gives_access: false, status: "expired" };
+  assert.equal((await read("production", [ended, apple])).tier, "plus");
+  assert.equal((await read("production", [ended])).tier, "free");
+  assert.equal((await read("sandbox", [stripe])).tier, "free");
+});

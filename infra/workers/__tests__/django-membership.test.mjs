@@ -64,11 +64,12 @@ test("Django pay-gated requests use RevenueCat for the admitted owner and purcha
     return provider(target);
   };
 
-  function request(path, { method = "GET", signed = true, bindings = env } = {}) {
+  function request(path, { method = "GET", signed = true, bindings = env, admission = false } = {}) {
     return worker.fetch(new Request("https://readerpod.invalid" + path, {
       method,
       headers: {
         ...(signed ? auth : {}),
+        ...(admission ? { "X-ReaderPod-Billing-Admission": "v1" } : {}),
         [DJANGO_MEMBERSHIP_HEADER]: JSON.stringify({ tier: "pro" }),
         X_ReaderPod_Membership: JSON.stringify({ tier: "pro" }),
         "X-Is-Sandbox": "true",
@@ -105,6 +106,15 @@ test("Django pay-gated requests use RevenueCat for the admitted owner and purcha
   const sandbox = { ...env, REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT: "sandbox" };
   assert.equal((await (await request(self, { bindings: sandbox })).json()).tier, "pro");
   assert.equal(calls.at(-1), "sandbox");
+
+  const beforeBilling = forwarded.length;
+  assert.equal((await request(self, { admission: true, signed: false })).status, 401);
+  const admission = await request(self, { admission: true });
+  assert.equal(admission.headers.get("Cache-Control"), "private, no-store");
+  assert.deepEqual(await admission.json(), { subject, environment: "production", tier: "plus", status: "active" });
+  const sandboxAdmission = await request(self, { admission: true, bindings: sandbox });
+  assert.deepEqual(await sandboxAdmission.json(), { subject, environment: "sandbox", tier: "pro", status: "active" });
+  assert.equal(forwarded.length, beforeBilling);
 
   // Store offers and accepted billing grace use RevenueCat's actual access verdict.
   provider = () => page([subscription({ status: "trialing" })]);
