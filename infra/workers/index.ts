@@ -828,13 +828,14 @@ async function checkExistingMcpOwner(
       "X-Worker-Secret": workerSecret,
       "X-ReaderPod-Api-User-Id": oauthUserId,
     });
+    let reply: Response | null = null;
     try {
       const check = new Request(new URL(OWNER_SESSION_PATH, request.url), {
         headers,
         redirect: "manual",
         signal,
       });
-      const reply = await fetchPairedDiscoverBackend(env, check);
+      reply = await fetchPairedDiscoverBackend(env, check);
       if (reply?.status === 401 || reply?.status === 403) {
         invalidateProductAdmissionCache(oauthUserId);
         return "denied";
@@ -845,6 +846,8 @@ async function checkExistingMcpOwner(
       }
     } catch {
       // Unavailable authority is not an anonymous product fallback.
+    } finally {
+      await reply?.body?.cancel().catch(() => {});
     }
     return "unavailable";
   };

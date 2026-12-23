@@ -1937,6 +1937,7 @@ async function fetchClerkJwksKeys(
       headers: { Accept: "application/json" },
     });
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
       return { keys: [], fromCache: false, missRefreshed: bypassCache };
     }
     const data = (await resp.json()) as { keys?: unknown };
@@ -2059,8 +2060,9 @@ export async function verifyClerkJWT(
 
   // RFC 7519 audience parsing & Spec 009 fail-closed MCP audience isolation:
   // - When `requiredAudience` is supplied (only by /v1/mcp), exact match is required.
-  // - Otherwise (all non-MCP routes by default), reject any token scoped exclusively to the
-  //   canonical MCP resource URI so MCP OAuth tokens can never access non-MCP product APIs.
+  // - Otherwise (all non-MCP routes by default), reject any token whose `aud` includes the
+  //   canonical MCP resource URI (after trim + trailing-slash normalization) so single- or
+  //   multi-audience MCP OAuth tokens can never access non-MCP product APIs.
   let audiences: string[] = [];
   let rawAud: string | string[] | undefined;
   if (payload.aud !== undefined) {
@@ -2090,7 +2092,7 @@ export async function verifyClerkJWT(
     }
   } else {
     const canonicalMcpResource = resolveCanonicalMcpResourceUrl(env);
-    if (audiences.length > 0 && audiences.every((entry) => entry === canonicalMcpResource)) {
+    if (audiences.some((entry) => entry.trim().replace(/\/+$/, "") === canonicalMcpResource)) {
       return { ok: false, reason: "mcp_audience_not_allowed" };
     }
   }
@@ -2271,7 +2273,7 @@ export async function handleIntegrationsRoute(
   const url = new URL(request.url);
   let path: string;
   try {
-    path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
+    path = decodeURIComponent(url.pathname).replace(/\/{2,}/g, "/").replace(/\/+$/, "");
   } catch {
     return jsonResponse({ ok: false, code: "INVALID_PATH", message: "Invalid request path." }, 400);
   }

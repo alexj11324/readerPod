@@ -11,7 +11,7 @@ import worker, {
   verifyOptionalEdgeAuth,
 } from "../index.ts";
 import { handleFolioMemoryRoute } from "../folio-memory.ts";
-import { handleForwardingInbox, sha256Hex, verifyClerkJWT } from "../integrations.ts";
+import { handleForwardingInbox, handleIntegrationsRoute, sha256Hex, verifyClerkJWT } from "../integrations.ts";
 import {
   buildMcpResourceMetadataUrl,
   buildMcpWwwAuthenticateHeader,
@@ -426,6 +426,22 @@ describe("Spec 009: MCP OAuth 2.1, RFC 9728 Metadata, Audience Isolation & PAT/C
     });
 
     const capturedDjangoCalls = [];
+    const cancelledBodies = [];
+    const makeTrackedErrorResponse = (status, label) => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(JSON.stringify({ detail: label })));
+          controller.close();
+        },
+        cancel() {
+          cancelledBodies.push({ status, label });
+        },
+      });
+      return new Response(stream, {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
     let admissionMode = "normal";
     setContainerFetchForTests(async (req) => {
       const url = new URL(req.url);
@@ -441,10 +457,13 @@ describe("Spec 009: MCP OAuth 2.1, RFC 9728 Metadata, Audience Isolation & PAT/C
         if (admissionMode === "unavailable") {
           throw new Error("Django container unreachable");
         }
+        if (admissionMode === "error_500") {
+          return makeTrackedErrorResponse(500, "internal_error");
+        }
         if (req.headers.get("X-ReaderPod-Api-User-Id") === "user_active_owner") {
           return makeOwnerReceiptResponse();
         }
-        return new Response(null, { status: 401 });
+        return makeTrackedErrorResponse(401, "unauthorized_owner");
       }
       if (url.pathname === "/v1/library/items") {
         return Response.json({ items: [], next_cursor: null });
@@ -458,7 +477,7 @@ describe("Spec 009: MCP OAuth 2.1, RFC 9728 Metadata, Audience Isolation & PAT/C
       WORKER_SHARED_SECRET: WORKER_SECRET,
     };
 
-    // 1. Unprovisioned / erased owner -> 401 with RFC 9728 WWW-Authenticate
+    // 1. Unprovisioned / erased owner -> 401 with RFC 9728 WWW-Authenticate AND upstream body stream cancelled
     const unprovResp = await worker.fetch(
       new Request("https://getreaderpod.app/v1/mcp", {
         method: "POST",
@@ -474,8 +493,30 @@ describe("Spec 009: MCP OAuth 2.1, RFC 9728 Metadata, Audience Isolation & PAT/C
     assert.equal(capturedDjangoCalls[0].authorization, null, "Admission check MUST NOT forward OAuth Authorization header");
     assert.equal(capturedDjangoCalls[0].workerSecret, WORKER_SECRET);
     assert.equal(capturedDjangoCalls[0].apiUserId, "user_unprovisioned_owner");
+    assert.deepEqual(cancelledBodies, [{ status: 401, label: "unauthorized_owner" }], "401 admission body stream must be cancelled");
 
-    // 2. Django unreachable during admission -> 503 fail-closed
+    // 2a. Django 500 error during admission -> 503 fail-closed AND upstream body stream cancelled
+    admissionMode = "error_500";
+    const err500Resp = await worker.fetch(
+      new Request("https://getreaderpod.app/v1/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${activeToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 20, method: "initialize", params: {} }),
+      }),
+      env,
+      {}
+    );
+    assert.equal(err500Resp.status, 503);
+    assert.deepEqual(
+      cancelledBodies,
+      [
+        { status: 401, label: "unauthorized_owner" },
+        { status: 500, label: "internal_error" },
+      ],
+      "500 admission body stream must be cancelled"
+    );
+
+    // 2b. Django unreachable during admission -> 503 fail-closed
     admissionMode = "unavailable";
     const outageResp = await worker.fetch(
       new Request("https://getreaderpod.app/v1/mcp", {
@@ -564,6 +605,27 @@ describe("Spec 009: MCP OAuth 2.1, RFC 9728 Metadata, Audience Isolation & PAT/C
       aud: [DEFAULT_MCP_RESOURCE_URL],
       exp: nowSec + 300,
     });
+    const mcpMultiAudJwt = await key.sign({
+      sub: "user_mcp_isolated",
+      sid: "sess_even_if_present",
+      iss: CLERK_ISSUER,
+      aud: [DEFAULT_MCP_RESOURCE_URL, "https://other.example/resource"],
+      exp: nowSec + 300,
+    });
+    const mcpTrailingSlashAudJwt = await key.sign({
+      sub: "user_mcp_isolated",
+      sid: "sess_even_if_present",
+      iss: CLERK_ISSUER,
+      aud: `${DEFAULT_MCP_RESOURCE_URL}/`,
+      exp: nowSec + 300,
+    });
+    const mcpMultiTrailingSlashAudJwt = await key.sign({
+      sub: "user_mcp_isolated",
+      sid: "sess_even_if_present",
+      iss: CLERK_ISSUER,
+      aud: ["https://other.example/resource", `${DEFAULT_MCP_RESOURCE_URL}///`],
+      exp: nowSec + 300,
+    });
 
     const env = {
       CLERK_ISSUER,
@@ -573,11 +635,73 @@ describe("Spec 009: MCP OAuth 2.1, RFC 9728 Metadata, Audience Isolation & PAT/C
       CONTENT_BUCKET: createTrackedBucket(),
     };
 
-    // Direct verifyClerkJWT default rejection
-    for (const tok of [mcpOnlyJwt, mcpArrayOnlyJwt]) {
+    // Direct verifyClerkJWT default rejection (single, array, multi-audience, and trailing-slash variants)
+    const isolatedTokens = [
+      ["single", mcpOnlyJwt],
+      ["single_array", mcpArrayOnlyJwt],
+      ["multi_audience_array", mcpMultiAudJwt],
+      ["trailing_slash", mcpTrailingSlashAudJwt],
+      ["multi_audience_trailing_slash", mcpMultiTrailingSlashAudJwt],
+    ];
+    for (const [label, tok] of isolatedTokens) {
       const res = await verifyClerkJWT(tok, env);
-      assert.equal(res.ok, false);
-      assert.equal(res.reason, "mcp_audience_not_allowed");
+      assert.equal(res.ok, false, `verifyClerkJWT must reject ${label} MCP token by default`);
+      assert.equal(res.reason, "mcp_audience_not_allowed", label);
+    }
+
+    // Verify multi-audience & trailing-slash MCP tokens also fail closed across all non-MCP call sites
+    for (const [label, tok] of [
+      ["multi_audience_array", mcpMultiAudJwt],
+      ["trailing_slash", mcpTrailingSlashAudJwt],
+    ]) {
+      const nonMcpChecks = [
+        worker.fetch(
+          new Request("https://getreaderpod.app/v1/library/items", {
+            headers: { Authorization: `Bearer ${tok}` },
+          }),
+          env,
+          {}
+        ),
+        worker.fetch(
+          new Request("https://getreaderpod.app/v1/users/session/initialize", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+            body: "{}",
+          }),
+          env,
+          {}
+        ),
+        handleForwardingInbox(
+          new Request("https://getreaderpod.app/v1/integrations/forwarding/inbox", {
+            headers: { Authorization: `Bearer ${tok}` },
+          }),
+          env,
+          { fetchBackend: async () => Response.json({ ok: true }) }
+        ),
+        handleFolioMemoryRoute(
+          new Request("https://getreaderpod.app/v1/folio/memory", {
+            headers: { Authorization: `Bearer ${tok}` },
+          }),
+          env
+        ),
+        worker.fetch(
+          new Request("https://getreaderpod.app/v1/discover/reading-events", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              item_url: "https://example.com/essay",
+              event_type: "valid_read",
+              dwell_seconds: 45,
+            }),
+          }),
+          env,
+          {}
+        ),
+      ];
+      const replies = await Promise.all(nonMcpChecks);
+      for (const reply of replies) {
+        assert.equal(reply?.status, 401, `${label} MCP token must be rejected with 401 on non-MCP route`);
+      }
     }
 
     // 1. verifyOptionalEdgeAuth + GET /v1/library/items
@@ -787,6 +911,47 @@ describe("Spec 009: MCP OAuth 2.1, RFC 9728 Metadata, Audience Isolation & PAT/C
     assert.equal(retiredLibBody.code, "CLI_API_RETIRED");
     assert.equal(retiredLibBody.error_code, "CLI_API_RETIRED");
 
+    // Duplicate-slash, trailing-slash, and percent-encoded variants MUST NOT bypass retirement (0 R2/Django I/O)
+    const normalizedVariants = [
+      ["GET", "//v1/library", 410, "CLI_API_RETIRED"],
+      ["GET", "/v1/library/", 410, "CLI_API_RETIRED"],
+      ["GET", "/v1/integrations/tokens/", 404, "API_TOKENS_RETIRED"],
+      ["POST", "/v1/integrations/tokens/", 410, "API_TOKENS_RETIRED"],
+      ["GET", "/v1/integrations/%74okens", 404, "API_TOKENS_RETIRED"],
+      ["POST", "/v1/integrations/%74okens", 410, "API_TOKENS_RETIRED"],
+      ["DELETE", "/v1/integrations/%74okens/tok_1", 410, "API_TOKENS_RETIRED"],
+      ["GET", "//v1//integrations//tokens", 404, "API_TOKENS_RETIRED"],
+    ];
+    for (const [method, variantPath, expectedStatus, expectedCode] of normalizedVariants) {
+      const unauthVar = await worker.fetch(
+        new Request(`https://getreaderpod.app${variantPath}`, { method }),
+        env,
+        {}
+      );
+      assert.equal(unauthVar.status, 401, `unauth ${method} ${variantPath} must 401`);
+
+      const authVar = await worker.fetch(
+        new Request(`https://getreaderpod.app${variantPath}`, { method, headers: sessionHeaders }),
+        env,
+        {}
+      );
+      assert.equal(authVar.status, expectedStatus, `authed ${method} ${variantPath} must return ${expectedStatus}`);
+      assert.equal((await authVar.json()).code, expectedCode);
+    }
+
+    // Direct handleIntegrationsRoute also normalizes duplicate slashes cleanly
+    const directDupUnauth = await handleIntegrationsRoute(
+      new Request("https://getreaderpod.app//v1/integrations/tokens", { method: "GET" }),
+      env
+    );
+    assert.equal(directDupUnauth?.status, 401);
+    const directDupAuthed = await handleIntegrationsRoute(
+      new Request("https://getreaderpod.app//v1/integrations/tokens", { method: "GET", headers: sessionHeaders }),
+      env
+    );
+    assert.equal(directDupAuthed?.status, 404);
+    assert.equal((await directDupAuthed?.json())?.code, "API_TOKENS_RETIRED");
+
     // Zero R2 and zero Django calls across all retired endpoints!
     assert.equal(trackedBucket.ops.get.length, 0);
     assert.equal(trackedBucket.ops.put.length, 0);
@@ -801,6 +966,38 @@ describe("Spec 009: MCP OAuth 2.1, RFC 9728 Metadata, Audience Isolation & PAT/C
     );
     assert.equal(activeLib.status, 200);
     assert.equal((await activeLib.json()).items.length, 1);
+  });
+
+  it("cancels unconsumed non-200 JWKS response body streams cleanly in workerd", async (t) => {
+    resetClerkJwksCacheForTests();
+    setClerkJwtVerifierForTests(null);
+    const key = await generateRs256Key("kid_jwks_cancel");
+    const nowSec = Math.floor(Date.now() / 1000);
+    const token = await key.sign({
+      sub: "user_jwks_cancel",
+      iss: CLERK_ISSUER,
+      aud: DEFAULT_MCP_RESOURCE_URL,
+      exp: nowSec + 300,
+    });
+
+    let jwksBodyCancelled = false;
+    t.mock.method(globalThis, "fetch", async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("upstream jwks error"));
+          controller.close();
+        },
+        cancel() {
+          jwksBodyCancelled = true;
+        },
+      });
+      return new Response(stream, { status: 502 });
+    });
+    t.after(() => resetClerkJwksCacheForTests());
+
+    const result = await verifyMcpOAuthJwt(token, { CLERK_ISSUER, CLERK_JWKS_URL });
+    assert.equal(result.ok, false);
+    assert.equal(jwksBodyCancelled, true, "Non-200 JWKS response body must be cancelled");
   });
 
   it("enforces zero retired PAT symbols or copy leftovers in production Edge Worker source files", () => {
