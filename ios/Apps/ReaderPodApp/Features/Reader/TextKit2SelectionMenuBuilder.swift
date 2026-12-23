@@ -680,6 +680,7 @@ extension TextKit2ParagraphView {
             case "code", "inline_code":
                 let monoSize = max(12, baseFont.pointSize * 0.88)
                 let monoFont = UIFont.monospacedSystemFont(ofSize: monoSize, weight: .regular)
+                attributed.removeAttribute(.kern, range: range)
                 attributed.addAttributes(
                     [
                         .font: monoFont,
@@ -937,6 +938,93 @@ extension TextKit2ParagraphView {
             )
             coordinator.lastActiveWordRange = nil
         }
+    }
+
+    static func resolvedCJKOpticalParameters(
+        text: String,
+        font: UIFont,
+        cjkFont: UIFont?,
+        paragraphRole: ReaderParagraphRole,
+        isNarrationCaption: Bool
+    ) -> (emSize: Double, boundaryKern: Double, ideographTracking: Double) {
+        let effectiveRole: ReaderParagraphRole = isNarrationCaption ? .narrationCaption : paragraphRole
+        guard effectiveRole != .code,
+              text.unicodeScalars.contains(where: CJKOpticalKerning.isCJKIdeographScalar) else {
+            return (0, 0, 0)
+        }
+        let emSize = Double(cjkFont?.pointSize ?? font.pointSize)
+        let boundary = CJKOpticalKerning.boundaryKern(forFontSize: emSize)
+        let allowsTracking: Bool = switch effectiveRole {
+        case .prose, .blockquote, .listItem:
+            ReaderTypographyMetrics.isCJKDominant(text)
+        case .heading, .caption, .narrationCaption, .code:
+            false
+        }
+        let tracking = allowsTracking ? CJKOpticalKerning.ideographTracking(forFontSize: emSize) : 0.0
+        return (emSize, boundary, tracking)
+    }
+
+    func applyCJKOpticalKerning(to attributed: NSMutableAttributedString) {
+        let cjkOptical = Self.resolvedCJKOpticalParameters(
+            text: text, font: font, cjkFont: cjkFont,
+            paragraphRole: paragraphRole, isNarrationCaption: isNarrationCaption
+        )
+        guard cjkOptical.boundaryKern > 0 || cjkOptical.ideographTracking > 0 else { return }
+        let adjustments = CJKOpticalKerning.proseAdjustments(
+            in: text,
+            fontSize: cjkOptical.emSize,
+            includeIdeographTracking: cjkOptical.ideographTracking > 0
+        )
+        for adjustment in adjustments {
+            let range = NSRange(location: adjustment.utf16Location, length: adjustment.utf16Length)
+            if range.location >= 0 && range.location + range.length <= attributed.length {
+                attributed.addAttribute(.kern, value: CGFloat(adjustment.kern), range: range)
+            }
+        }
+    }
+
+    @MainActor
+    static func makeFallbackMetricsKey(for attributed: NSAttributedString) -> TextKit2LayoutMetricsKey {
+        let primaryFont = (attributed.length > 0 ? attributed.attribute(.font, at: 0, effectiveRange: nil) as? UIFont : nil)
+            ?? UIFont.systemFont(ofSize: 17)
+        let style = (attributed.length > 0 ? attributed.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle : nil)
+        var secondaryFont: UIFont?
+        var minPositiveKern: CGFloat = 0
+        var maxPositiveKern: CGFloat = 0
+        if attributed.length > 0 {
+            let fullRange = NSRange(location: 0, length: attributed.length)
+            attributed.enumerateAttribute(.font, in: fullRange, options: []) { value, _, stop in
+                if let candidate = value as? UIFont, candidate.fontName != primaryFont.fontName { secondaryFont = candidate; stop.pointee = true }
+            }
+            attributed.enumerateAttribute(.kern, in: fullRange, options: []) { value, _, _ in
+                let k: CGFloat
+                if let cg = value as? CGFloat {
+                    k = cg
+                } else if let dbl = value as? Double {
+                    k = CGFloat(dbl)
+                } else {
+                    return
+                }
+                guard k.isFinite, k > 0 else { return }
+                if minPositiveKern == 0 || k < minPositiveKern { minPositiveKern = k }
+                if k > maxPositiveKern { maxPositiveKern = k }
+            }
+        }
+        return TextKit2LayoutMetricsKey(
+            text: attributed.string, fontName: primaryFont.fontName, fontSizeTenths: safeMetricInt(primaryFont.pointSize, scale: 10),
+            cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: primaryFont), cjkFontName: secondaryFont?.fontName,
+            cjkFontSizeTenths: secondaryFont.map { safeMetricInt($0.pointSize, scale: 10) } ?? 0,
+            lineSpacingTenths: safeMetricInt(style?.lineSpacing ?? 0, scale: 10),
+            targetLineHeightTenths: safeMetricInt(style?.minimumLineHeight ?? 0, scale: 10),
+            minimumLineHeightTenths: safeMetricInt(style?.minimumLineHeight ?? 0, scale: 10),
+            maximumLineHeightTenths: safeMetricInt(style?.maximumLineHeight ?? 0, scale: 10),
+            alignmentRawValue: (style?.alignment ?? .natural).rawValue,
+            lineBreakStrategyRawValue: (style?.lineBreakStrategy ?? []).rawValue,
+            cjkPunctuationCompression: ReaderFontCache.shared.isCJKPunctuationCompressed(for: primaryFont),
+            cjkTrackingHundredths: safeMetricInt(minPositiveKern, scale: 100),
+            cjkOpticalKernHundredths: safeMetricInt(maxPositiveKern, scale: 100),
+            richSpans: []
+        )
     }
 }
 #endif

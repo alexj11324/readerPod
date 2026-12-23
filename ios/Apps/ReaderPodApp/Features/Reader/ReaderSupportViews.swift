@@ -300,17 +300,17 @@ struct EmbeddedTweetCardView: View {
             }
 
             if showBilingual, let translatedText, !translatedText.isEmpty, translatedText != payload.text {
-                let secondaryColor = theme.secondaryTextColor(for: systemColorScheme)
-                Text(spokenTweetText(translatedText, track: .translation, baseColor: secondaryColor))
+                let translationColor = theme.translationTextColor(for: systemColorScheme)
+                Text(spokenTweetText(translatedText, track: .translation, baseColor: translationColor))
                     .font(.subheadline)
-                    .foregroundStyle(secondaryColor)
+                    .foregroundStyle(translationColor)
                     .lineSpacing(4)
                     .lineLimit(canCollapse && !isExpanded ? 10 : nil)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) {
                         RoundedRectangle(cornerRadius: 1.5)
-                            .fill(Color.accentColor.opacity(0.45))
+                            .fill(theme.secondaryTextColor(for: systemColorScheme).opacity(0.30))
                             .frame(width: 2)
                     }
             }
