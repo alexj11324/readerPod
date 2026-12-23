@@ -2094,3 +2094,167 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
         )
     }
 }
+
+@Suite("Reader Toolbar Translation & Whole-Family Isolation Contract", .serialized)
+@MainActor
+struct ReaderToolbarTranslateIsolationTests {
+
+    private static func resolveRepoFile(relativePath: String) -> URL? {
+        var seeds: [URL] = [
+            Bundle.main.bundleURL,
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        ]
+        for envKey in [
+            "XCTestBundlePath",
+            "XCTestConfigurationFilePath",
+            "DYLD_FRAMEWORK_PATH",
+            "__XPC_DYLD_FRAMEWORK_PATH",
+            "DYLD_LIBRARY_PATH",
+            "READERPOD_WORKTREE_ROOT",
+            "GITHUB_WORKSPACE",
+            "SRCROOT",
+            "PROJECT_DIR"
+        ] {
+            if let rawValue = ProcessInfo.processInfo.environment[envKey], !rawValue.isEmpty {
+                for segment in rawValue.split(separator: ":").map(String.init) where !segment.isEmpty {
+                    seeds.append(URL(fileURLWithPath: segment))
+                }
+            }
+        }
+        let rawFile = #filePath
+        if !rawFile.hasPrefix("/^") {
+            seeds.append(URL(fileURLWithPath: rawFile))
+        }
+        for seed in seeds {
+            var cursor = seed
+            for _ in 0..<10 {
+                let candidate = cursor.appendingPathComponent(relativePath)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+                let parent = cursor.deletingLastPathComponent()
+                if parent.path == cursor.path { break }
+                cursor = parent
+            }
+        }
+        return nil
+    }
+
+    private func loadAppSource(_ relativePath: String) throws -> String {
+        let fileURL = try #require(
+            Self.resolveRepoFile(relativePath: "ios/Apps/ReaderPodApp/\(relativePath)"),
+            "Unable to locate ios/Apps/ReaderPodApp/\(relativePath)"
+        )
+        return try String(contentsOf: fileURL, encoding: .utf8)
+    }
+
+    @Test("ArticleReaderView isolates every trailing action in an independent ToolbarItem with stable identity and zero ToolbarItemGroup")
+    func articleReaderToolbarIsolatesConditionalActions() throws {
+        let source = try loadAppSource("Features/Reader/ArticleReaderView.swift")
+        let toolbarAnchor = try #require(source.range(of: "private func applyReaderPresentationModifiers"))
+        let toolbarEnd = try #require(source.range(of: ".navigationDestination(isPresented: $isShowingAuthorDetail)"))
+        let toolbarBlock = String(source[toolbarAnchor.lowerBound..<toolbarEnd.lowerBound])
+
+        #expect(!toolbarBlock.contains("ToolbarItemGroup"), "ArticleReaderView must not pack conditional actions or Menu(primaryAction:) into a shared ToolbarItemGroup")
+        #expect(toolbarBlock.contains(".id(\"reader.toolbar.translate\")"))
+        #expect(toolbarBlock.contains(".id(\"reader.toolbar.bookmark\")"))
+        #expect(toolbarBlock.contains(".id(\"reader.toolbar.listen\")"))
+        #expect(toolbarBlock.contains(".id(\"reader.toolbar.more\")"))
+    }
+
+    @Test("ReaderTranslateToolbarButton renders an unconditional Menu with Label and reader.toolbar.translate identifier")
+    func translateToolbarButtonHasUnconditionalBodyAndStableIdentifier() throws {
+        let source = try loadAppSource("Features/Reader/ReaderTranslateToolbarButton.swift")
+        let structAnchor = try #require(source.range(of: "public struct ReaderTranslateToolbarButton: View"))
+        let pillAnchor = try #require(source.range(of: "public struct ReaderHeaderTranslatePill: View"))
+        let buttonSource = String(source[structAnchor.lowerBound..<pillAnchor.lowerBound])
+
+        #expect(!buttonSource.contains("if preferences.shouldOfferTranslation("), "ReaderTranslateToolbarButton.body must not wrap Menu in a nested conditional")
+        #expect(buttonSource.contains(".accessibilityIdentifier(\"reader.toolbar.translate\")"))
+        #expect(buttonSource.contains(".labelStyle(.iconOnly)"))
+        #expect(buttonSource.contains("public let targetLanguage: SupportedLanguage"))
+    }
+
+    @Test("Sibling toolbars (AddSourcesView & NotebookView) never mix conditional branches inside ToolbarItemGroup")
+    func siblingToolbarsIsolateConditionalActions() throws {
+        let addSources = try loadAppSource("Features/Subscriptions/AddSourcesView.swift")
+        let notebook = try loadAppSource("SharedUI/NotebookView.swift")
+        let bookmarkSource = try loadAppSource("Features/Reader/ArticleReaderView+BodyCompleteness.swift")
+
+        #expect(!addSources.contains("ToolbarItemGroup(placement: .topBarTrailing)"))
+        #expect(addSources.contains(".id(\"addSources.routeBuilder.menu\")"))
+        #expect(addSources.contains(".id(\"add_sources.language_picker\")"))
+
+        #expect(!notebook.contains("ToolbarItemGroup(placement: .topBarTrailing)"))
+        #expect(notebook.contains(".id(\"notebook.toolbar.dailyReview\")"))
+        #expect(notebook.contains(".id(\"notebook.toolbar.more\")"))
+
+        #expect(bookmarkSource.contains(".accessibilityIdentifier(\"reader.toolbar.bookmark\")"))
+    }
+
+    @Test("Toggling article language mode never emits bannerMessage or undoSnapshot dark toasts for unsaved or saved articles")
+    func saveArticleLanguageModeHasZeroToastSideEffects() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-translate-toast-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.bannerMessage = nil
+        store.undoSnapshot = nil
+
+        let blocks = (0..<6).map { idx in
+            ContentBlock(
+                locatorID: "blk_\(idx)",
+                position: idx,
+                blockType: "paragraph",
+                plainText: "English essay paragraph \(idx) exploring careful systems design and reader ergonomics."
+            )
+        }
+        let unsavedItem = LibraryItemViewModel(
+            id: "preview-toast-check",
+            articleID: "art-toast-check",
+            sourceType: .web,
+            canonicalURL: "https://example.com/toast-check",
+            sourceDomain: "example.com",
+            title: "Systems Design Essay",
+            authors: ["Author"],
+            summary: "Summary",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 5,
+            publishedAt: Date(),
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .full
+        )
+
+        #expect(!store.isItemSavedInQueue(unsavedItem))
+        store.saveArticleLanguageMode(.bilingual, targetLanguage: .zhHans, for: unsavedItem)
+        #expect(store.bannerMessage == nil)
+        #expect(store.undoSnapshot == nil)
+        #expect(!store.isItemSavedInQueue(unsavedItem), "Translating an unsaved article must never auto-bookmark it to Queue")
+
+        let savedItem = store.savePreviewItemToQueue(unsavedItem, suppressBanner: true)
+        #expect(store.isItemSavedInQueue(savedItem))
+        store.saveArticleLanguageMode(.fullTranslation, targetLanguage: .zhHans, for: savedItem)
+        #expect(store.bannerMessage == nil)
+        #expect(store.undoSnapshot == nil)
+    }
+}

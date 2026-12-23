@@ -1339,6 +1339,144 @@ struct InFlightLoadingToast: View {
   });
 });
 
+// 12c. Rule 74: NO_CONDITIONAL_TOOLBAR_ITEM_GROUP
+runCase("gate-c:no-conditional-toolbar-item-group", "Rule 74 blocks conditional branches & Menu(primaryAction:) inside ToolbarItemGroup and allows independent ToolbarItems", () => {
+  // Negative 1: Conditional `if` inside ToolbarItemGroup
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/BadConditionalToolbarGroupView.swift",
+      `import SwiftUI
+
+struct BadConditionalToolbarGroupView: View {
+    let showSave: Bool
+
+    var body: some View {
+        Text("Probe")
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if showSave {
+                        Button("Save") {}
+                    }
+                    Button("More") {}
+                }
+            }
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected conditional if inside ToolbarItemGroup to fail");
+    assert.match(res.output, /NO_CONDITIONAL_TOOLBAR_ITEM_GROUP/);
+  });
+
+  // Negative 2: Menu(..., primaryAction:) inside ToolbarItemGroup
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/BadPrimaryActionMenuGroupView.swift",
+      `import SwiftUI
+
+struct BadPrimaryActionMenuGroupView: View {
+    var body: some View {
+        Text("Probe")
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Button("Option") {}
+                    } label: {
+                        Label("Translate", systemImage: "translate")
+                    } primaryAction: {
+                    }
+                    Button("Save") {}
+                }
+            }
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected Menu(primaryAction:) inside ToolbarItemGroup to fail");
+    assert.match(res.output, /NO_CONDITIONAL_TOOLBAR_ITEM_GROUP/);
+  });
+
+  // Positive 1: Independent conditional ToolbarItems + Menu(primaryAction:) in its own ToolbarItem
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/GoodIsolatedToolbarItemsView.swift",
+      `import SwiftUI
+
+struct GoodIsolatedToolbarItemsView: View {
+    let showTranslate: Bool
+    let showSave: Bool
+
+    var body: some View {
+        Text("Probe")
+            .toolbar {
+                if showTranslate {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button("Bilingual") {}
+                        } label: {
+                            Label("Translate", systemImage: "translate")
+                        } primaryAction: {
+                        }
+                        .id("probe.translate")
+                    }
+                }
+                if showSave {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Save") {}
+                            .id("probe.save")
+                    }
+                }
+            }
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.equal(res.status, 0, `Expected isolated ToolbarItems to pass:\n${res.output}`);
+  });
+
+  // Positive 2: Static ToolbarItemGroup with conditional item inside nested Menu content (valid)
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/GoodStaticToolbarGroupView.swift",
+      `import SwiftUI
+
+struct GoodStaticToolbarGroupView: View {
+    let isFiltered: Bool
+
+    var body: some View {
+        Text("Probe")
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                    } label: {
+                        Label("Following", systemImage: "person.2")
+                    }
+                    Menu {
+                        if isFiltered {
+                            Button("Clear Filters") {}
+                        }
+                        Button("Select") {}
+                    } label: {
+                        Label("More", systemImage: "ellipsis")
+                    }
+                }
+            }
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.equal(res.status, 0, `Expected static ToolbarItemGroup with nested Menu conditional to pass:\n${res.output}`);
+  });
+});
+
 // 13. Unified Rule Registry Schema & 100% Parity Check
 runCase("gate-c:registry-schema-and-parity", "code-architecture-rule-registry.json has 100% parity with ios-architecture-guard.sh, .swiftlint.yml, & supply-chain guard", () => {
   const registryPath = path.join(REPO_ROOT, "docs", "governance", "code-architecture-rule-registry.json");
