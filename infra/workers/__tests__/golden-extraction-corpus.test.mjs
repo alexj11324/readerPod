@@ -1411,14 +1411,42 @@ describe("Per-Article Factual Paywall Hardening & $0 Direct-Fetch False-Positive
       assert.equal(res.fallback_reason, "paywall_jsonld_declared", label);
     }
 
-    // ~290-word metered preview with explicit .paywall-banner + multi-word teaser phrase fails closed even at >220w
-    const meteredPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
-      <article><h1>Paid Feature</h1>${makeParagraphs(12)}</article>
-      <div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>
+    // ~290-word metered preview with explicit .paywall-banner or multi-word publisher paywall CTA fails closed even at >220w
+    for (const [label, gateHtml] of [
+      ["Atlantic banner", '<div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>'],
+      ["Unlock banner", '<div class="paywall-banner"><p>Unlock this full article.</p></div>'],
+      ["Subscribers only banner", '<div class="paywall-banner"><p>Subscribers only.</p></div>'],
+      ["Atlantic full article banner", '<div class="paywall-banner"><p>Subscribe to The Atlantic to read the full article.</p></div>'],
+      ["NYT 5-word banner", '<div class="paywall-banner"><p>Subscribe to The New York Times to continue reading.</p></div>'],
+      ["NYT CSS-module gate", '<div class="metered-gate"><p>Subscribe to The New York Times to continue reading.</p></div>'],
+      ["Globe & Mail CSS-module gate", '<div class="metered-gate"><p>Subscribe to The Globe and Mail to continue reading.</p></div>'],
+      ["SCMP CSS-module gate", '<div class="metered-gate"><p>Subscribe to South China Morning Post to continue reading.</p></div>'],
+    ]) {
+      const meteredPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
+        <article><h1>Paid Feature</h1>${makeParagraphs(12)}</article>
+        ${gateHtml}
+      </body></html>`;
+      await assert.rejects(extractArticleFromHtml(meteredPreviewHtml, url, true), /restricted_article/, label);
+      const nonPublicRes = await extractArticleFromHtml(meteredPreviewHtml, url, false);
+      assert.equal(nonPublicRes.access_state, "paywall_preview", label);
+      assert.equal(nonPublicRes.fallback_reason, "paywall_teaser_detected", label);
+    }
+
+    // Benign footer newsletter copy stays public_full in both modes
+    const freeNewsletterHtml = `<!doctype html><html><head><title>Free Essay</title></head><body>
+      <article><h1>Free Essay</h1>${makeParagraphs(14)}</article>
+      <footer><p>Subscribe to our free weekly newsletter for curated reading recommendations.</p></footer>
     </body></html>`;
-    await assert.rejects(extractArticleFromHtml(meteredPreviewHtml, url, true), /restricted_article/);
-    const nonPublicRes = await extractArticleFromHtml(meteredPreviewHtml, url, false);
-    assert.equal(nonPublicRes.access_state, "paywall_preview");
-    assert.equal(nonPublicRes.fallback_reason, "paywall_teaser_detected");
+    assert.equal((await extractArticleFromHtml(freeNewsletterHtml, url, true)).access_state, "public_full");
+    assert.equal((await extractArticleFromHtml(freeNewsletterHtml, url, false)).access_state, "public_full");
+
+    // Multi-segment /section/world/economy canonical is rejected in recoveryAccess
+    const badSectionCanonicalHtml = `<!doctype html><html><head><title>Economy Report</title>
+      <link rel="canonical" href="https://www.example.com/section/world/economy">
+    </head><body><article><h1>Economy Report</h1>${makeParagraphs(14)}</article></body></html>`;
+    assert.equal(
+      recoveryAccess(badSectionCanonicalHtml, "https://www.example.com/2026/05/world-economy-report").state,
+      "blocked",
+    );
   });
 });

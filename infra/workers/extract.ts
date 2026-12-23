@@ -4469,10 +4469,10 @@ export function detectInterstitialOrRedirectShell(
 export const PUBLIC_PAYWALL_BANNER_SELECTOR = '.paywall, .paywall-banner, [data-paywall="true"]';
 
 export const PUBLIC_PAYWALL_PHRASE_RE =
-  /\b(?:subscribe|sign in|register|log in)(?:\s+\S+){0,4}\s+to\s+(?:continue|keep|finish)\s+(?:reading|read)\b|\bsubscribers?\s+only\b|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b|\b(?:sign in|log in|register)(?:\s+\S+){0,4}\s+to\s+(?:continue|keep|finish|read)\b/i;
+  /\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)|\bsubscribers?\s+only\b|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b|\b(?:sign in|log in|register)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:continue|keep|finish|read)\b/i;
 
 const PAYWALL_TEASER_REGEX =
-  /\b(?:subscribe|sign in|register|log in)(?:\s+\S+){0,4}\s+to\s+(?:continue|keep|finish)\s+reading\b/i;
+  /\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)/i;
 
 export function classifyExtractedAccessState(params: {
   blocks: ExtractedBlock[];
@@ -4540,11 +4540,14 @@ export function classifyExtractedAccessState(params: {
   const visibleTextLower = (params.visibleBodyText || "").toLowerCase();
   const hasVisiblePaywallTeaser =
     PAYWALL_TEASER_MARKERS.some((m) => visibleTextLower.includes(m)) ||
-    PAYWALL_TEASER_REGEX.test(visibleTextLower);
-  const hasExplicitPaywallWall = Boolean(params.hasPaywallDomBanner) && hasVisiblePaywallTeaser;
+    PUBLIC_PAYWALL_PHRASE_RE.test(visibleTextLower);
+  const hasExplicitActionGate =
+    PAYWALL_TEASER_REGEX.test(visibleTextLower) || PAYWALL_TEASER_REGEX.test(combinedProseLower);
+  const hasExplicitPaywallWall =
+    (Boolean(params.hasPaywallDomBanner) && hasVisiblePaywallTeaser) || hasExplicitActionGate;
   const hasTeaserMarker =
     PAYWALL_TEASER_MARKERS.some((m) => combinedProseLower.includes(m)) ||
-    PAYWALL_TEASER_REGEX.test(combinedProseLower) ||
+    PUBLIC_PAYWALL_PHRASE_RE.test(combinedProseLower) ||
     hasExplicitPaywallWall ||
     (extractedWords < 220 && (Boolean(params.hasPaywallDomBanner) || hasVisiblePaywallTeaser));
   if ((hasExplicitPaywallWall && !params.isAuthorizedPrivate) || (hasTeaserMarker && (isPaidMeta || extractedWords < 220))) {

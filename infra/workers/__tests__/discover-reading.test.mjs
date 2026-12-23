@@ -377,24 +377,40 @@ test("inspectRecoveryOrigin preserves distinct non-recoverable and recoverable f
 test("blind-review regression guards: metered paywall banner (>220w), WebPage/mainEntity JSON-LD, path continuity, and SSRF cover URLs", async () => {
   const { inspectPublicHtml, isSamePublisherArticleUrl, validProofCoverUrl } = await import("../discover-reading.ts");
 
-  // Finding 1 (#41): ~290-word metered preview with .paywall-banner and multi-word teaser phrase MUST fail closed.
+  // Finding 1 (#41/#47): ~290-word metered previews (both .paywall-banner and CSS-module containers, 5-7 word publisher names) MUST fail closed.
   const atlanticUrl = "https://www.theatlantic.com/ideas/archive/2026/12/paid-feature/123456/";
   const previewParagraphs = Array.from({ length: 12 }, (_, i) =>
     `<p>Preview paragraph ${i} analyzes long-term macroeconomic trends, public policy institutions, and industrial investment patterns across North America and Europe.</p>`
   ).join("");
-  const atlanticPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
-    <article><h1>Paid Feature</h1>${previewParagraphs}</article>
-    <div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>
-  </body></html>`;
-  const previewRes = await inspectPublicHtml(atlanticUrl, atlanticPreviewHtml, false);
-  assert.equal(previewRes.reason, "paywall_preview");
+  for (const [label, gateHtml] of [
+    ["Atlantic banner", '<div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>'],
+    ["Atlantic read full", '<div class="metered-gate"><p>Subscribe to The Atlantic to read the full article.</p></div>'],
+    ["NYT CSS-module gate", '<div class="metered-gate"><p>Subscribe to The New York Times to continue reading.</p></div>'],
+    ["Globe and Mail gate", '<div class="metered-gate"><p>Subscribe to The Globe and Mail to continue reading.</p></div>'],
+    ["SCMP gate", '<div class="metered-gate"><p>Subscribe to South China Morning Post to continue reading.</p></div>'],
+  ]) {
+    const previewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
+      <article><h1>Paid Feature</h1>${previewParagraphs}</article>
+      ${gateHtml}
+    </body></html>`;
+    assert.equal((await inspectPublicHtml(atlanticUrl, previewHtml, false)).reason, "paywall_preview", label);
+  }
 
   // Benign free article with a newsletter footer stays public_full.
   const freeNewsletterFooterHtml = `<!doctype html><html><head><title>Open Essay</title></head><body>
     <article><h1>Open Essay</h1>${body}</article>
-    <footer><p>Subscribe to our weekly newsletter for curated reading recommendations.</p></footer>
+    <footer><p>Subscribe to our free weekly newsletter for curated reading recommendations.</p></footer>
   </body></html>`;
   assert.equal((await inspectPublicHtml(url, freeNewsletterFooterHtml, false)).reason, "public_full");
+
+  // Finding 2 (#47): multi-segment /section/... canonicals fail closed in inspectPublicHtml.
+  const sectionCanonicalHtml = `<!doctype html><html><head><title>World Economy</title>
+    <link rel="canonical" href="https://www.example.com/section/world/economy">
+  </head><body><article><h1>World Economy</h1>${body}</article></body></html>`;
+  assert.equal(
+    (await inspectPublicHtml("https://www.example.com/2026/05/world-economy-report", sectionCanonicalHtml, false)).reason,
+    "access_denied",
+  );
 
   // Finding 2 (#41): WebPage, @graph WebPage+NewsArticle, and WebPage->mainEntity JSON-LD paid flags fail closed.
   for (const [label, jsonLd] of [
@@ -413,7 +429,7 @@ test("blind-review regression guards: metered paywall banner (>220w), WebPage/ma
     assert.equal((await inspectPublicHtml(url, htmlDoc, false)).reason, "declared_paid", label);
   }
 
-  // Finding 3 (#41): isSamePublisherArticleUrl rejects subscription/register/paywall/section/unrelated-article paths.
+  // Finding 3 (#41) & Finding 2 (#47): isSamePublisherArticleUrl rejects subscription/register/paywall/section/subsection/1-segment-collapse/unrelated-article paths while preserving NPR dated /sections/... articles.
   const nytUrl = "https://www.nytimes.com/2026/12/23/world/climate-report.html";
   for (const badTarget of [
     "https://www.nytimes.com/subscription",
@@ -424,10 +440,39 @@ test("blind-review regression guards: metered paywall banner (>220w), WebPage/ma
     "https://www.nytimes.com/checkout",
     "https://www.nytimes.com/join",
     "https://www.nytimes.com/section/world",
+    "https://www.nytimes.com/section/business/economy",
     "https://www.nytimes.com/2026/12/23/world/completely-different-story.html",
   ]) {
     assert.equal(isSamePublisherArticleUrl(badTarget, nytUrl), false, badTarget);
   }
+  assert.equal(
+    isSamePublisherArticleUrl(
+      "https://www.nytimes.com/section/business/economy",
+      "https://www.nytimes.com/2026/05/01/business/economy-tariffs-report.html",
+    ),
+    false,
+  );
+  assert.equal(
+    isSamePublisherArticleUrl(
+      "https://www.economist.com/markets",
+      "https://www.economist.com/finance-and-economics/2026/05/01/global-markets-turmoil",
+    ),
+    false,
+  );
+  assert.equal(
+    isSamePublisherArticleUrl(
+      "https://www.theguardian.com/climate",
+      "https://www.theguardian.com/environment/2026/may/01/climate-policy-shift",
+    ),
+    false,
+  );
+  assert.equal(
+    isSamePublisherArticleUrl(
+      "https://www.npr.org/sections/health-shots/2026/05/01/123456789/vaccine-trial-results-updated",
+      "https://www.npr.org/sections/health-shots/2026/05/01/123456789/vaccine-trial-results",
+    ),
+    true,
+  );
 
   // Finding 4 (#41): validProofCoverUrl enforces SSRF validation (blocks loopback/metadata/private hosts, non-HTTPS, and Photon-unwrapped internal hosts).
   for (const unsafeCover of [

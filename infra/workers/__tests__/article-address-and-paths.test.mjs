@@ -170,6 +170,28 @@ test("articleRedirect allows verified host-alias and single same-host canonical 
     ),
     null,
   );
+
+  // Finding 2 (#47): multi-segment /section/... subsections and 1-segment section collapses are rejected,
+  // while dated/numeric collection article paths (NPR /sections/<name>/20YY/MM/DD/<id>/<slug>) remain valid.
+  const nytBiz = new URL("https://www.nytimes.com/2026/05/01/business/economy-tariffs-report.html");
+  for (const badSection of [
+    "https://www.nytimes.com/section/business/economy",
+    "https://www.nytimes.com/sections/business/economy",
+    "https://www.nytimes.com/topic/business/economy",
+    "https://www.nytimes.com/category/business/economy",
+    "https://www.nytimes.com/economy",
+  ]) {
+    assert.equal(articleRedirect(nytBiz, nytBiz, 301, badSection, "nytimes.com"), null, badSection);
+  }
+  const econStory = new URL("https://www.economist.com/finance-and-economics/2026/05/01/global-markets-turmoil");
+  assert.equal(articleRedirect(econStory, econStory, 301, "https://www.economist.com/markets", "economist.com"), null);
+  const guardianStory = new URL("https://www.theguardian.com/environment/2026/may/01/climate-policy-shift");
+  assert.equal(articleRedirect(guardianStory, guardianStory, 301, "https://www.theguardian.com/climate", "theguardian.com"), null);
+
+  // Preserve NPR dated/numeric /sections/<name>/20YY/MM/DD/<id>/<slug> canonical redirect
+  const nprStory = new URL("https://www.npr.org/sections/health-shots/2026/05/01/123456789/vaccine-trial-results");
+  const nprUpdated = "https://www.npr.org/sections/health-shots/2026/05/01/123456789/vaccine-trial-results-updated";
+  assert.equal(articleRedirect(nprStory, nprStory, 301, nprUpdated, "npr.org")?.href, nprUpdated);
 });
 
 test("reviewedArticle covers verified open and major outlets while excluding owner-paywall and restricted paths", () => {

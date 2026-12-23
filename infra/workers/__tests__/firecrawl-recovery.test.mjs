@@ -650,7 +650,7 @@ test("Firecrawl recovery accepts verified host-alias meta.url redirects and reje
   assert.equal(saved.canonical_url, bbcUkUrl);
   assert.equal(saved.extractor_provider, "firecrawl");
 
-  // Cross-domain, subscription/paywall, section, and unrelated-article redirects must fail closed with provider_failed.
+  // Cross-domain, subscription/paywall, section/subsection, and unrelated-article redirects must fail closed with provider_failed.
   for (const badTarget of [
     "https://other.example.com/news/articles/c123456",
     "https://www.bbc.com/subscribe",
@@ -658,6 +658,7 @@ test("Firecrawl recovery accepts verified host-alias meta.url redirects and reje
     "https://www.bbc.com/register",
     "https://www.bbc.com/paywall",
     "https://www.bbc.com/section/world",
+    "https://www.bbc.com/section/world/europe",
     "https://www.bbc.com/news/articles/c999999",
   ]) {
     f.store.delete(readingKey(bbcUkUrl));
@@ -670,42 +671,60 @@ test("Firecrawl recovery accepts verified host-alias meta.url redirects and reje
   }
 });
 
-test("Firecrawl recovery fails closed (still_restricted) on ~290w metered paywall banner preview", async t => {
+test("Firecrawl recovery fails closed (still_restricted) on ~290w metered paywall previews including CSS-module 5-word publisher gates", async t => {
   const { recoverScheduledArticle } = await import("../firecrawl-recovery.ts");
-  const f = setup(t);
-  const atlanticUrl = "https://www.theatlantic.com/ideas/archive/2026/12/paid-feature/123456/";
-  const atlanticEvidence = {
-    content_kind: "article", domain: "theatlantic.com", evidence_level: "metadata_only",
-    source: "The Atlantic", title: f.item.title,
-  };
-  const atlanticItem = {
-    ...f.item,
-    canonical_url: atlanticUrl,
-    source_domain: "theatlantic.com",
-    source_slug: "the-atlantic",
-    source_name: "The Atlantic",
-    jev_evidence_hash: createHash("sha256").update(JSON.stringify(atlanticEvidence)).digest("hex"),
-  };
-  f.env.DISCOVER_AUTOMATIC_READING = "true";
-  f.env.FIRECRAWL_DAILY_ENABLED = "true";
-  const meteredPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
-    <article><h1>Paid Feature</h1>${Array.from({ length: 12 }, (_, i) =>
-      `<p>Preview paragraph ${i} examines historical institutional shifts, fiscal constraints, and global energy markets across major democracies.</p>`).join("")}</article>
-    <div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>
-  </body></html>`;
+  for (const [label, articleUrl, sourceDomain, sourceSlug, sourceName, gateHtml] of [
+    [
+      "Atlantic banner",
+      "https://www.theatlantic.com/ideas/archive/2026/12/paid-feature/123456/",
+      "theatlantic.com",
+      "the-atlantic",
+      "The Atlantic",
+      '<div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>',
+    ],
+    [
+      "NYT CSS-module gate",
+      "https://www.nytimes.com/2026/12/23/business/economy-tariffs-report.html",
+      "nytimes.com",
+      "nytimes",
+      "The New York Times",
+      '<div class="metered-gate"><p>Subscribe to The New York Times to continue reading.</p></div>',
+    ],
+  ]) await t.test(label, async sub => {
+    const f = setup(sub);
+    const evidence = {
+      content_kind: "article", domain: sourceDomain, evidence_level: "metadata_only",
+      source: sourceName, title: f.item.title,
+    };
+    const item = {
+      ...f.item,
+      canonical_url: articleUrl,
+      source_domain: sourceDomain,
+      source_slug: sourceSlug,
+      source_name: sourceName,
+      jev_evidence_hash: createHash("sha256").update(JSON.stringify(evidence)).digest("hex"),
+    };
+    f.env.DISCOVER_AUTOMATIC_READING = "true";
+    f.env.FIRECRAWL_DAILY_ENABLED = "true";
+    const meteredPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
+      <article><h1>Paid Feature</h1>${Array.from({ length: 12 }, (_, i) =>
+        `<p>Preview paragraph ${i} examines historical institutional shifts, fiscal constraints, and global energy markets across major democracies.</p>`).join("")}</article>
+      ${gateHtml}
+    </body></html>`;
 
-  t.mock.method(globalThis, "fetch", async (target, init) => {
-    if (String(target).startsWith("https://www.theatlantic.com/")) {
-      return new Response(null, { status: 403 });
-    }
-    if (init.method === "GET") return usage(10);
-    return Response.json({
-      success: true,
-      data: { rawHtml: meteredPreviewHtml, metadata: { statusCode: 200, sourceURL: atlanticUrl, url: atlanticUrl } },
+    sub.mock.method(globalThis, "fetch", async (target, init) => {
+      if (String(target).startsWith(`https://www.${sourceDomain}/`)) {
+        return new Response(null, { status: 403 });
+      }
+      if (init.method === "GET") return usage(10);
+      return Response.json({
+        success: true,
+        data: { rawHtml: meteredPreviewHtml, metadata: { statusCode: 200, sourceURL: articleUrl, url: articleUrl } },
+      });
     });
-  });
 
-  const outcome = await recoverScheduledArticle(f.env, day, { item: atlanticItem, stillEligible: async () => true });
-  assert.equal(outcome, "still_restricted");
-  assert.equal(f.store.has(readingKey(atlanticUrl)), false);
+    const outcome = await recoverScheduledArticle(f.env, day, { item, stillEligible: async () => true });
+    assert.equal(outcome, "still_restricted", label);
+    assert.equal(f.store.has(readingKey(articleUrl)), false, label);
+  });
 });

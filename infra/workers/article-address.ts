@@ -37,8 +37,12 @@ const UNSAFE_PERCENT_ENCODING_RE = /%(?![0-9a-f]{2})|%25|%2f|%5c|%00|%2e|%0[0-9a
 const DISALLOWED_ARTICLE_PATH_RE =
   /[?#\\]|\/\/|\/(?:account|auth|admin|api|checkout|join|login|members?|paywall|preview|pricing|private|register|signin|sign-in|subscribe|subscriptions?|unlock|wp-admin)(?:\/|$)/i;
 const NON_ARTICLE_EXT_RE = /\.(?:pdf|xml|rss|atom|json|zip|mp[34]|mov|jpg|jpeg|gif|png|webp)$/i;
-const NON_ARTICLE_SECTION_PATH_RE =
-  /^\/(?:section|sections|topic|topics|category|categories|tag|tags|author|authors|columnist|newsletter|newsletters|podcast|podcasts|video|videos|about|contact|search|help|faq|terms|privacy|home|latest|trending|popular|archive)(?:\/[^/]+)?\/?$/i;
+const ALWAYS_SECTION_PREFIX_RE =
+  /^\/(?:section|about|contact|search|help|faq|terms|privacy|home|latest|trending|popular)(?:\/|$)/i;
+const INDEX_COLLECTION_PREFIX_RE =
+  /^\/(?:sections|topic|topics|category|categories|tag|tags|author|authors|columnist|newsletter|newsletters|podcast|podcasts|video|videos|archive)(?:\/|$)/i;
+const DATED_OR_NUMERIC_ARTICLE_RE =
+  /\/(?:19|20)\d\d\/(?:\d{1,2}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\/|\/(?:19|20)\d\d-\d\d-\d\d\/|\/(?:a-|article)?\d{5,}(?:\/|$|\.)/i;
 const GENERIC_PATH_TOKENS = new Set([
   "index", "article", "articles", "story", "stories", "news", "post", "posts",
   "world", "business", "tech", "technology", "science", "politics", "opinion",
@@ -90,7 +94,13 @@ function significantSlugTokens(slug: string): string[] {
 export function isNonArticleSectionPath(pathname: string): boolean {
   const trimmed = pathname.replace(/\/+$/, "");
   if (!trimmed || trimmed === "/") return true;
-  return NON_ARTICLE_SECTION_PATH_RE.test(trimmed);
+  if (ALWAYS_SECTION_PREFIX_RE.test(trimmed)) return true;
+  if (INDEX_COLLECTION_PREFIX_RE.test(trimmed)) {
+    // Preserve dated or numeric-ID article URLs nested under a collection prefix
+    // (e.g. NPR /sections/health-shots/2026/05/01/123456789/story-slug).
+    return !DATED_OR_NUMERIC_ARTICLE_RE.test(trimmed);
+  }
+  return false;
 }
 
 // Verify that a canonical URL or redirect target on the same publisher refers to
@@ -115,22 +125,28 @@ export function hasSameArticlePathContinuity(candidatePathname: string, targetPa
 
   const candLast = stripArticleExt(candSegs[candSegs.length - 1]);
   const targLast = stripArticleExt(targSegs[targSegs.length - 1]);
+  const candTokens = significantSlugTokens(candLast);
+  const targTokens = significantSlugTokens(targLast);
+
+  // Never collapse a multi-segment article path onto a 1-segment top-level section
+  // (e.g. /markets, /climate) unless the 1-segment slug is an exact multi-word article slug.
+  if (targSegs.length >= 2 && candSegs.length === 1) {
+    return candLast === targLast && candLast.includes("-") && candTokens.length >= 2;
+  }
+
   if (candLast && candLast === targLast && candLast.length >= 4 && !GENERIC_PATH_TOKENS.has(candLast)) {
     return true;
   }
 
-  const candTokens = significantSlugTokens(candLast);
-  const targTokens = significantSlugTokens(targLast);
   if (candTokens.length >= 2 && targTokens.length >= 2) {
     const targSet = new Set(targTokens);
     const overlap = candTokens.filter((tok) => targSet.has(tok)).length;
     const minLen = Math.min(candTokens.length, targTokens.length);
     if (overlap >= 2 && overlap / minLen >= 0.5) return true;
   }
-  if (
-    (targTokens.length === 1 && targTokens[0].length >= 6 && candTokens.includes(targTokens[0])) ||
-    (candTokens.length === 1 && candTokens[0].length >= 6 && targTokens.includes(candTokens[0]))
-  ) {
+  // Allow a distinctive single-word article slug (e.g. /essays/observatories) to expand
+  // to a richer canonical slug (/essays/observatories-canonical), never the reverse collapse.
+  if (targTokens.length === 1 && targTokens[0].length >= 6 && candTokens.includes(targTokens[0])) {
     return true;
   }
   return false;
