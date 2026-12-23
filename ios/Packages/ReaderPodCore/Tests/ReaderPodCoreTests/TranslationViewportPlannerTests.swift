@@ -345,4 +345,29 @@ struct TranslationOrderedRevealBufferTests {
         // Draining again is idempotent (already consumed)
         #expect(buffer.drainBufferedTranslations(matchingAllowedLocators: allowed).isEmpty)
     }
+
+    @Test("Teardown drainAllBufferedTranslations preserves every buffered block across gaps and ahead-of-frontier batches in top-down order")
+    func teardownDrainAllBufferedTranslationsPreservesEveryBlock() {
+        var buffer = TranslationOrderedRevealBuffer(batches: [
+            ["p0", "p1", "p2", "p3"],
+            ["p4", "p5", "p6", "p7"],
+            ["p8", "p9"]
+        ])
+
+        // p0 revealed immediately; p2 buffered behind missing p1; Batch 1 (p4..p7) and Batch 2 (p9) buffered ahead of frontier.
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "p0", text: "T0").map(\.locatorID) == ["p0"])
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "p2", text: "T2").isEmpty)
+        for idx in 4...7 {
+            #expect(buffer.receiveBlock(batchIndex: 1, locatorID: "p\(idx)", text: "T\(idx)").isEmpty)
+        }
+        #expect(buffer.receiveBlock(batchIndex: 2, locatorID: "p9", text: "T9").isEmpty)
+
+        let drained = buffer.drainAllBufferedTranslations()
+        #expect(drained.map(\.locatorID) == ["p2", "p4", "p5", "p6", "p7", "p9"])
+        #expect(drained.map(\.text) == ["T2", "T4", "T5", "T6", "T7", "T9"])
+        #expect(buffer.frontierBatchIndex == 3)
+
+        // Idempotent on second call
+        #expect(buffer.drainAllBufferedTranslations().isEmpty)
+    }
 }

@@ -1609,8 +1609,8 @@ public final class LiveTranslationCache {
 
         private func writePendingNow() {
             guard let buckets = pendingBuckets else { return }
+            let targetGeneration = max(writtenGeneration, latestScheduledGeneration)
             pendingBuckets = nil
-            writtenGeneration = max(writtenGeneration, latestScheduledGeneration)
             lastWriteWasOffMainThread = (pthread_main_np() == 0)
             do {
                 try FileManager.default.createDirectory(
@@ -1621,8 +1621,12 @@ public final class LiveTranslationCache {
                     DiskTranslationEnvelope(schemaVersion: 1, articles: buckets)
                 )
                 try data.write(to: fileURL, options: .atomic)
+                writtenGeneration = targetGeneration
                 writeCount += 1
             } catch {
+                if pendingBuckets == nil {
+                    pendingBuckets = buckets
+                }
                 LiveTranslationCache.logger.error(
                     "Failed to save LiveTranslationCache disk cache: \(error.localizedDescription, privacy: .public)"
                 )
@@ -1652,6 +1656,7 @@ public final class LiveTranslationCache {
 
     private struct EdgeTranslationRequestDTO: Encodable, Sendable {
         let target_lang: String
+        let article_id: String
         let article_title: String
         let article_context: String
         let blocks: [EdgeBlockInputDTO]
@@ -1956,8 +1961,52 @@ public final class LiveTranslationCache {
         }
     }
 
+    private static func targetLanguage(fromFlightKey flightKey: String) -> SupportedLanguage? {
+        guard let separatorRange = flightKey.range(of: "::") else { return nil }
+        return SupportedLanguage(rawValue: String(flightKey[..<separatorRange.lowerBound]))
+    }
+
+    /// Commits already-received buffered translations during cancellation/teardown so ahead-of-frontier
+    /// batches that completed before exit are preserved locally and persisted to disk.
+    private func commitPersistedPairsOnTeardown(
+        _ pairs: [(String, String)],
+        targetLanguage: SupportedLanguage,
+        flightKey: String
+    ) -> Bool {
+        guard !pairs.isEmpty else { return false }
+        var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
+        var didAdd = false
+        var touchedKeys: [String] = []
+        touchedKeys.reserveCapacity(pairs.count)
+        for (locatorID, rawText) in pairs {
+            let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+            let hadStreaming = streamingTranslations.removeValue(forKey: key) != nil
+            if hadStreaming {
+                streamingKeysByFlightKey[flightKey]?.remove(key)
+            }
+            if translations[key] != rawText {
+                translations[key] = rawText
+                didAdd = true
+                touchedKeys.append(key)
+            } else if hadStreaming {
+                touchedKeys.append(key)
+            }
+            bucket.blocks[key] = rawText
+        }
+        bucket.lastAccessedAt = Date()
+        articleBuckets[flightKey] = bucket
+        for key in touchedKeys {
+            syncSlot(forKey: key)
+        }
+        if didAdd {
+            hasDirtyPersistence = true
+        }
+        return didAdd
+    }
+
     /// Immediately cancels any in-flight or queued translation work for this article so turning off
-    /// translation halts network batches and clears spinners on Frame 0.
+    /// translation halts network batches and clears spinners on Frame 0, while preserving and flushing
+    /// every already-translated block (including buffered ahead-of-frontier batches) to local disk.
     public func cancelArticleTranslation(articleID: String, targetLanguage: SupportedLanguage? = nil) {
         let matchingKeys: [String]
         if let targetLanguage {
@@ -1965,14 +2014,29 @@ public final class LiveTranslationCache {
         } else {
             let suffix = "::\(articleID)"
             let allKeys = Set(activeTasksByFlightKey.keys)
+                .union(activeCycleByFlightKey.keys)
                 .union(pendingRequestByFlightKey.keys)
                 .union(inFlightArticleKeys)
                 .union(failedArticleKeys)
                 .union(streamingKeysByFlightKey.keys)
             matchingKeys = allKeys.filter { $0.hasSuffix(suffix) }
         }
+        var didCommitBuffered = false
         for key in matchingKeys {
-            activeCycleByFlightKey.removeValue(forKey: key)?.cycleTask?.cancel()
+            if let cycle = activeCycleByFlightKey.removeValue(forKey: key) {
+                if let resolvedLanguage = Self.targetLanguage(fromFlightKey: key) {
+                    let bufferedPairs = cycle.revealBuffer.drainAllBufferedTranslations()
+                    if !bufferedPairs.isEmpty,
+                       commitPersistedPairsOnTeardown(
+                           bufferedPairs.map { ($0.locatorID, $0.text) },
+                           targetLanguage: resolvedLanguage,
+                           flightKey: key
+                       ) {
+                        didCommitBuffered = true
+                    }
+                }
+                cycle.cycleTask?.cancel()
+            }
             activeTasksByFlightKey.removeValue(forKey: key)?.cancel()
             activeTaskTokensByFlightKey.removeValue(forKey: key)
             activeRequestByFlightKey.removeValue(forKey: key)
@@ -1984,6 +2048,10 @@ public final class LiveTranslationCache {
                 failedArticleKeys.remove(key)
             }
             clearStreamingKeys(for: key)
+        }
+        if didCommitBuffered || hasDirtyPersistence {
+            pruneBucketsIfNeeded()
+            scheduleFlushPendingPersistence()
         }
     }
 
@@ -2481,12 +2549,10 @@ public final class LiveTranslationCache {
     }
 
     private func buildArticleContext(articleID: String, blocks: [ContentBlock]) -> String {
-        if let cachedMarkdown = ArticleDocumentProjectionCache.shared.cachedMarkdown(for: articleID) {
-            let trimmed = cachedMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return String(trimmed.prefix(Self.maxArticleContextChars))
-            }
-        }
+        _ = articleID
+        // Derive article context deterministically from the ordered translatable blocks rather than
+        // transient in-memory Markdown caches so initial batches, later scrolled batches, and cold
+        // re-entry sessions always send an identical context fingerprint.
         var chunks: [String] = []
         var totalChars = 0
         for block in blocks where Self.isTranslatableBlock(block) {
@@ -2537,6 +2603,7 @@ public final class LiveTranslationCache {
         )
         let payload = EdgeTranslationRequestDTO(
             target_lang: targetLangCode,
+            article_id: config.articleID,
             article_title: config.articleTitle,
             article_context: config.articleContext,
             blocks: batch
@@ -2606,6 +2673,7 @@ public final class LiveTranslationCache {
         )
         let payload = EdgeTranslationRequestDTO(
             target_lang: targetLangCode,
+            article_id: config.articleID,
             article_title: config.articleTitle,
             article_context: config.articleContext,
             blocks: batch
