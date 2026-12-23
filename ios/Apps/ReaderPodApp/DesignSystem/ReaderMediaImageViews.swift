@@ -130,6 +130,8 @@ public struct NaturalFitRemoteImage: View {
             retryID: retryNonce,
             maxPixelSize: RemoteImageCache.defaultMaxPixelSize,
             telemetrySurface: .articleInline,
+            revealSurfaceColor: surfaceColor,
+            revealCornerRadius: cornerRadius,
             onOutcome: { outcome in
                 if outcome.image == nil {
                     lastFailureCategory = outcome.detailedErrorCategory
@@ -224,13 +226,19 @@ public struct NaturalFitRemoteImage: View {
     }
 }
 
-private struct DelayedInlineImageProgress: View {
+struct DelayedInlineImageProgress: View {
+    var tint: Color? = nil
     @State private var isVisible = false
 
     var body: some View {
         Group {
             if isVisible {
-                ProgressView()
+                if let tint {
+                    ProgressView()
+                        .tint(tint)
+                } else {
+                    ProgressView()
+                }
             }
         }
         .task {
