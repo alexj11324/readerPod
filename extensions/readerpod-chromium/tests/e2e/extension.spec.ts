@@ -59,7 +59,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     // 1. Signed-Out Popup + Pure OAuth 2.0 + PKCE (S256) Handoff
     // -------------------------------------------------------------------------
     const signInPopup = await context.newPage();
-    await signInPopup.setViewportSize({ width: 368, height: 320 });
+    await signInPopup.setViewportSize({ width: 340, height: 260 });
     await signInPopup.goto(`chrome-extension://${extensionId}/popup.html`);
 
     await expect(signInPopup.getByTestId('popup-signed-out')).toBeVisible();
@@ -135,14 +135,24 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
 
     // Open Popup targeting the live article tab -> triggers instant auto-save!
     const savedPopup = await context.newPage();
-    await savedPopup.setViewportSize({ width: 368, height: 640 });
+    await savedPopup.setViewportSize({ width: 340, height: 480 });
     await savedPopup.goto(
       `chrome-extension://${extensionId}/popup.html?targetTabId=${articleTabId}`,
     );
 
     await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
     await expect(savedPopup.getByTestId('save-status-banner')).toHaveText(/Saved to Queue/);
-    await expect(savedPopup.getByTestId('connected-email')).toHaveText('alex@getreaderpod.app');
+
+    // Compact single-surface regression guard: default collapsed height must stay <= 300px
+    const compactBox = await savedPopup.getByTestId('popup-saved').boundingBox();
+    expect(compactBox).not.toBeNull();
+    expect(compactBox!.height).toBeLessThanOrEqual(300);
+
+    // Progressive disclosure: empty Tag/Note inputs stay collapsed until clicked
+    await expect(savedPopup.getByTestId('expand-tags-btn')).toBeVisible();
+    await expect(savedPopup.getByTestId('expand-note-btn')).toBeVisible();
+    await expect(savedPopup.getByTestId('tag-input')).toBeHidden();
+    await expect(savedPopup.getByTestId('note-textarea')).toBeHidden();
 
     // Verify URL normalization stripped tracking params and Idempotency-Key was sent
     expect(mockServer.importCalls.length).toBeGreaterThanOrEqual(1);
@@ -151,20 +161,22 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     expect(firstImport.body.capture_mode).toBe('url_only');
     expect(firstImport.idempotencyKey).toMatch(/^ext_/);
 
-    // Verify "Open in ReaderPod" link points to /item/<library_item_id>
+    // Verify "Open" link points to /item/<library_item_id>
     const openLinkHref = await savedPopup
       .getByTestId('open-in-readerpod-link')
       .getAttribute('href');
     expect(openLinkHref).toMatch(new RegExp(`^${mockServer.baseUrl}/item/22222222-`));
 
-    // Add tags & save note inline — must use PATCH /items/:id (NOT POST /imports!)
+    // Expand progressive-disclosure tags & note editors — must use PATCH /items/:id (NOT POST /imports!)
     const importCountBeforeMetaEdits = mockServer.importCalls.length;
+    await savedPopup.getByTestId('expand-tags-btn').click();
     await savedPopup.getByTestId('tag-input').fill('craft');
     await savedPopup.getByTestId('tag-input').press('Enter');
     await savedPopup.getByTestId('tag-input').fill('reading');
     await savedPopup.getByTestId('tag-input').press('Enter');
     await expect(savedPopup.getByTestId('tag-chip')).toHaveCount(2);
 
+    await savedPopup.getByTestId('expand-note-btn').click();
     await savedPopup
       .getByTestId('note-textarea')
       .fill('Essential reading on zero-DOM-mutation highlighting.');
@@ -173,7 +185,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     expect(mockServer.importCalls.length).toBe(importCountBeforeMetaEdits);
     expect(mockServer.itemPatchCalls.length).toBeGreaterThanOrEqual(3);
 
-    // Trigger explicit "Save page content" (authorized_dom)
+    // Trigger explicit "Save full page" (authorized_dom)
     const liveDomBeforeCapture = await articlePage.evaluate(
       () => document.getElementById('essay-article')?.innerHTML ?? '',
     );
@@ -199,13 +211,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     );
     expect(liveDomAfterCapture).toBe(liveDomBeforeCapture);
 
-    // Enable Auto-restore highlights on revisit & Highlighter Mode on this tab
-    await savedPopup.getByTestId('auto-restore-toggle').click();
-    await expect(savedPopup.getByTestId('auto-restore-toggle')).toHaveAttribute(
-      'aria-checked',
-      'true',
-    );
-
+    // Enable Highlighter Mode directly on the single-line main strip
     await savedPopup.getByTestId('highlighter-mode-toggle').click();
     await expect(savedPopup.getByTestId('highlighter-mode-toggle')).toHaveAttribute(
       'aria-checked',
@@ -213,6 +219,20 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     );
 
     await saveScreenshotIfConfigured(savedPopup.locator('body'), 'ext-popup-saved.png');
+
+    // Open Preferences sub-view -> verify connected email, enable Auto-restore highlights, then return
+    await savedPopup.getByTestId('popup-settings-btn').click();
+    await expect(savedPopup.getByTestId('popup-settings-view')).toBeVisible();
+    await expect(savedPopup.getByTestId('connected-email')).toHaveText('alex@getreaderpod.app');
+
+    await savedPopup.getByTestId('auto-restore-toggle').click();
+    await expect(savedPopup.getByTestId('auto-restore-toggle')).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+
+    await savedPopup.getByTestId('popup-settings-back-btn').click();
+    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
 
     // Regression: removing tags all the way down to [] and clearing note to "" on a
     // Zone C authorized_dom item MUST use PATCH /items/:id, never re-trigger POST /imports,
@@ -237,12 +257,15 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
 
     // Re-open popup to verify empty tags [] & empty note "" persist across lookup
     const clearedRevisitPopup = await context.newPage();
-    await clearedRevisitPopup.setViewportSize({ width: 368, height: 640 });
+    await clearedRevisitPopup.setViewportSize({ width: 340, height: 420 });
     await clearedRevisitPopup.goto(
       `chrome-extension://${extensionId}/popup.html?targetTabId=${articleTabId}`,
     );
     await expect(clearedRevisitPopup.getByTestId('save-status-banner')).toHaveText(/Saved privately/);
     await expect(clearedRevisitPopup.getByTestId('tag-chip')).toHaveCount(0);
+    await expect(clearedRevisitPopup.getByTestId('expand-tags-btn')).toBeVisible();
+    await expect(clearedRevisitPopup.getByTestId('expand-note-btn')).toBeVisible();
+    await clearedRevisitPopup.getByTestId('expand-note-btn').click();
     await expect(clearedRevisitPopup.getByTestId('note-textarea')).toHaveValue('');
     await clearedRevisitPopup.close();
     await savedPopup.close();
@@ -403,7 +426,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     // Verify restricted URL guard renders friendly UI without crashing
     // (opening popup directly without targetTabId inspects its own chrome-extension:// tab URL!)
     const restrictedPopup = await context.newPage();
-    await restrictedPopup.setViewportSize({ width: 368, height: 320 });
+    await restrictedPopup.setViewportSize({ width: 340, height: 240 });
     await restrictedPopup.goto(`chrome-extension://${extensionId}/popup.html`);
     await expect(restrictedPopup.getByTestId('popup-restricted-url')).toBeVisible();
 
