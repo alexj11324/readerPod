@@ -5,12 +5,16 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  classifyExtractedAccessState,
   evaluatePaywallPolicy,
   extractArticleFromHtml,
   extractOriginMetadataFromHtml,
   fetchOriginMetadata,
   handleWebExtract,
+  PublicArticleShortfall,
+  recoveryAccess,
 } from "../extract.ts";
+import { runSyntheticCanary } from "../canary.ts";
 import { buildSectionItems, isVideoOnlyUrl } from "../discover.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -276,8 +280,8 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
 
     assert.equal(data.title, "Elizabeth Warren Is Back and Ready to Take On Trump and Corporate America");
     assert.deepEqual(data.authors, ["Shane Goldmacher"]);
-    assert.equal(data.is_paywall_allowlisted, true);
-    assert.equal(data.paywall_policy, "allowlisted");
+    assert.equal(data.is_paywall_allowlisted, false);
+    assert.equal(data.paywall_policy, "open_web");
     assert.ok(data.hero_image_url, "Expected non-null hero_image_url (cover_image_url)");
 
     const coverBlocks = data.blocks.filter((b) => b.block_type === "cover");
@@ -366,7 +370,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       assert.equal(response.status, 200);
       const data = await response.json();
       assert.equal(data.extractor_provider, "exa_contents");
-      assert.equal(data.is_paywall_allowlisted, true);
+      assert.equal(data.is_paywall_allowlisted, false);
       assert.equal(data.blocks.filter((b) => b.block_type === "cover").length, 1, "Markdown fallback must promote hero_image_url to cover block");
       assert.equal(data.blocks.filter((b) => b.block_type === "image").length, 1, "Inline markdown image must be preserved");
       assert.equal(data.quality_signals.has_cover_image, true);
@@ -530,16 +534,22 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.ok(data.quality_signals.word_count >= 120);
   });
 
-  it("Fixture 4 (Non-allowlisted paywalled publishers wsj.com & ft.com): returns allowlist_handoff with zero Exa/Firecrawl/Apify calls", async () => {
+  it("Fixture 4 (Factual paywall & owner hold wsj.com & ft.com): enforces factual paywall handoff and Discover owner hold with zero Exa/Firecrawl/Apify calls", async () => {
     const originalFetch = globalThis.fetch;
     const calledUrls = [];
 
     globalThis.fetch = async (input) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       calledUrls.push(target);
-      if (target.includes("wsj.com") || target.includes("ft.com")) {
+      if (target.includes("wsj.com")) {
+        return new Response("Unauthorized", {
+          status: 401,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (target.includes("ft.com")) {
         return new Response(
-          `<!doctype html><html><head><meta property="og:title" content="Markets React to Rate Decision"><meta property="og:description" content="Global bond yields shifted after central bankers signaled a longer pause."></head><body></body></html>`,
+          `<!doctype html><html><head><title>Markets React to Rate Decision</title><script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script></head><body><article><h1>Markets React to Rate Decision</h1><p>Global bond yields shifted after central bankers signaled a longer pause.</p></article></body></html>`,
           { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
         );
       }
@@ -552,26 +562,43 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
         "https://www.ft.com/content/12345678-sample-article",
       ]) {
         const policy = evaluatePaywallPolicy(paywalledUrl);
-        assert.equal(policy.paywallPolicy, "allowlist_handoff");
+        assert.equal(policy.paywallPolicy, "open_web");
         assert.equal(policy.isPaywallAllowlisted, false);
 
+        // Discover context enforces owner-held paywall list with 404 NO_PUBLIC_BODY and zero fetches
+        const discoverResp = await handleWebExtract(
+          makeExtractRequest({ url: paywalledUrl, context: "discover" }),
+          {
+            EXA_API_KEY: "should-never-be-called",
+            FIRECRAWL_API_KEY: "should-never-be-called",
+            APIFY_API_TOKEN: "should-never-be-called",
+            ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+          }
+        );
+        assert.equal(discoverResp.status, 404);
+        assert.equal((await discoverResp.json()).code, "NO_PUBLIC_BODY");
+
+        // User-initiated extract enforces factual HTTP 401/402 & JSON-LD isAccessibleForFree:false with zero paid escalation
         const response = await handleWebExtract(makeExtractRequest({ url: paywalledUrl }), {
           EXA_API_KEY: "should-never-be-called",
           FIRECRAWL_API_KEY: "should-never-be-called",
           APIFY_API_TOKEN: "should-never-be-called",
+          ALLOW_PAID_EXTRACTION_FALLBACK: "true",
         });
         assert.equal(response.status, 200);
         const data = await response.json();
-        assert.equal(data.paywall_policy, "allowlist_handoff");
+        assert.equal(data.paywall_policy, "open_web");
         assert.equal(data.is_paywall_allowlisted, false);
-        assert.equal(data.extractor_provider, "paywall_allowlist_policy");
-        assert.deepEqual(data.blocks, []);
+        assert.ok(
+          data.access_state === "paywall_preview" || data.access_state === "paywall_direct",
+          `Expected factual paywall state for ${paywalledUrl}, got ${data.access_state}`
+        );
       }
 
       assert.equal(
         calledUrls.some((u) => u.includes("exa.ai") || u.includes("firecrawl.dev") || u.includes("apify.com")),
         false,
-        `Paid fallback providers must NEVER be called for non-allowlisted paywalls. Called: ${calledUrls.join(", ")}`
+        `Paid fallback providers must NEVER be called for factual paywalls. Called: ${calledUrls.join(", ")}`
       );
     } finally {
       globalThis.fetch = originalFetch;
@@ -766,7 +793,7 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.ok(data.blocks.filter((b) => b.block_type === "paragraph").length >= 3);
   });
 
-  it("Fixture 13 (Paywalled preview - Bloomberg): triggers allowlist_handoff with preview metadata", async () => {
+  it("Fixture 13 (Paywalled preview - Bloomberg): detects factual paywall_preview without domain denylist", async () => {
     const html = loadFixture("paywalled-preview.html");
     const url = "https://www.bloomberg.com/news/articles/2026-05-01/sovereign-ai-cloud-race";
     const originalFetch = globalThis.fetch;
@@ -781,9 +808,10 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       const response = await handleWebExtract(makeExtractRequest({ url }), {});
       assert.equal(response.status, 200);
       const data = await response.json();
-      assert.equal(data.paywall_policy, "allowlist_handoff");
+      assert.equal(data.paywall_policy, "open_web");
       assert.equal(data.is_paywall_allowlisted, false);
       assert.equal(data.access_state, "paywall_preview");
+      assert.equal(data.fallback_reason, "paywall_teaser_detected");
       assert.equal(data.title, "Inside the Sovereign AI Cloud Race");
     } finally {
       globalThis.fetch = originalFetch;
@@ -1161,4 +1189,522 @@ it("Datawrapper editorial tables become safe links rather than iframe text", asy
   assert.ok(result.markdown_body.indexOf("Before the table") < result.markdown_body.indexOf("/Example/2/"));
   assert.ok(result.markdown_body.indexOf("/Example/2/") < result.markdown_body.indexOf("After the table"));
   assert.ok(result.markdown_body.includes("https://publisher.example/methodology"));
+});
+
+describe("Per-Article Factual Paywall Hardening & $0 Direct-Fetch False-Positive Fixes", () => {
+  const makeParagraphs = (count) =>
+    Array.from(
+      { length: count },
+      (_, i) =>
+        `<p>Paragraph ${i + 1} examines urban transit infrastructure, energy policy, and regional rail engineering across coastal metropolitan corridors with verifiable empirical evidence and historical context.</p>`
+    ).join("\n");
+
+  it("unconditionally classifies primary-article JSON-LD isAccessibleForFree=false as paywall_preview (except authorized private capture)", async () => {
+    const longHtml = `<!doctype html><html><head>
+      <title>Deep Subscriber Essay</title>
+      <script type="application/ld+json">{"@context":"https://schema.org","@type":"NewsArticle","isAccessibleForFree":false}</script>
+    </head><body><article><h1>Deep Subscriber Essay</h1>${makeParagraphs(25)}</article></body></html>`;
+
+    // Unauthenticated extraction MUST fail closed even with 600+ words and no teaser phrases
+    const publicRes = await extractArticleFromHtml(longHtml, "https://subscriber-journal.example.org/essay");
+    assert.equal(publicRes.access_state, "paywall_preview");
+    assert.equal(publicRes.fallback_reason, "paywall_jsonld_declared");
+
+    // Authorized private capture (Zone C) succeeds
+    const privateRes = await extractArticleFromHtml(longHtml, "https://subscriber-journal.example.org/essay", false, true);
+    assert.equal(privateRes.access_state, "public_full");
+
+    // Direct classifyExtractedAccessState unit check
+    const directDenied = classifyExtractedAccessState({
+      blocks: publicRes.blocks,
+      effectiveUrl: "https://subscriber-journal.example.org/essay",
+      qualitySignals: publicRes.quality_signals,
+      isAccessibleForFree: false,
+    });
+    assert.deepEqual(directDenied, {
+      accessState: "paywall_preview",
+      fallbackReason: "paywall_jsonld_declared",
+    });
+  });
+
+  it("ignores <script> __NEXT_DATA__ and hidden elements when checking visible login/paywall prose (MUBI false positive)", async () => {
+    const url = "https://mubi.com/en/notebook/posts/cinema-architecture-essay";
+    const html = `<!doctype html><html><head><title>Cinema and Architecture</title></head><body>
+      <script id="__NEXT_DATA__" type="application/json">{"props":{"i18n":{"authentication_required":"Please log in to continue","paywall":"Subscribe to continue reading"}}}</script>
+      <div hidden>Sign in to continue reading this article</div>
+      <div aria-hidden="true">Register to finish reading</div>
+      <article><h1>Cinema and Architecture</h1>${makeParagraphs(16)}</article>
+    </body></html>`;
+
+    assert.notEqual(recoveryAccess(html, url).state, "blocked");
+    const extracted = await extractArticleFromHtml(html, url, true);
+    assert.equal(extracted.access_state, "public_full");
+    assert.ok(extracted.quality_signals.word_count >= 300);
+  });
+
+  it("allows navbar/modal password forms alongside full article prose while still blocking real login walls (Quanta/HKFP/Paris Review)", () => {
+    const url = "https://www.quantamagazine.org/how-prime-numbers-behave-20261223/";
+    const navbarLoginHtml = `<!doctype html><html><head><title>Prime Numbers</title></head><body>
+      <header><nav><form action="/login"><input type="email"><input type="password"></form></nav></header>
+      <div class="account-modal"><form action="/signin"><input type="password"></form></div>
+      <article><h1>Prime Numbers</h1>${makeParagraphs(16)}</article>
+    </body></html>`;
+    assert.notEqual(recoveryAccess(navbarLoginHtml, url).state, "blocked");
+
+    // Real login wall inside <article> MUST stay blocked
+    const inArticleWallHtml = `<!doctype html><html><head><title>Subscriber Story</title></head><body>
+      <article><h1>Subscriber Story</h1><form action="/login"><input type="password"></form>${makeParagraphs(16)}</article>
+    </body></html>`;
+    assert.equal(recoveryAccess(inArticleWallHtml, url).state, "blocked");
+
+    // Real login wall with absent/short article prose (< 200 words) MUST stay blocked
+    const shortWallHtml = `<!doctype html><html><head><title>Login Wall</title></head><body>
+      <div class="login-gate"><form action="/login"><input type="password"></form></div>
+      <article><h1>Login Wall</h1><p>Only a short thirty word preview before members must log in.</p></article>
+    </body></html>`;
+    assert.equal(recoveryAccess(shortWallHtml, url).state, "blocked");
+  });
+
+  it("scopes isAccessibleForFree=false to primary Article JSON-LD (fixes The Intercept hasPart .emailwall while keeping article-level paywalls blocked)", async () => {
+    const url = "https://theintercept.com/2026/12/23/public-investigation/";
+    const interceptStyleHtml = `<!doctype html><html><head>
+      <title>Public Investigation</title>
+      <script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "NewsArticle",
+            headline: "Public Investigation",
+            hasPart: [{ "@type": "WebPageElement", isAccessibleForFree: false, cssSelector: ".emailwall" }],
+          },
+          { "@type": "WebPageElement", isAccessibleForFree: false, cssSelector: ".newsletter-popup" },
+        ],
+      })}</script>
+    </head><body><article><h1>Public Investigation</h1>${makeParagraphs(18)}</article></body></html>`;
+
+    assert.notEqual(recoveryAccess(interceptStyleHtml, url).state, "marked");
+    const freeRes = await extractArticleFromHtml(interceptStyleHtml, url, true);
+    assert.equal(freeRes.access_state, "public_full");
+
+    // Genuine article-level paywall (e.g. NYBooks / Foreign Affairs / LRB / NatGeo) MUST remain strictly blocked
+    const articlePaidHtml = `<!doctype html><html><head>
+      <title>Subscriber Only Review</title>
+      <script type="application/ld+json">${JSON.stringify({
+        "@context": "https://schema.org",
+        "@graph": [
+          { "@type": "WebPage", isAccessibleForFree: true },
+          { "@type": "NewsArticle", isAccessibleForFree: false, headline: "Subscriber Only Review" },
+        ],
+      })}</script>
+    </head><body><article><h1>Subscriber Only Review</h1>${makeParagraphs(18)}</article></body></html>`;
+
+    assert.equal(recoveryAccess(articlePaidHtml, url).state, "marked");
+    await assert.rejects(extractArticleFromHtml(articlePaidHtml, url, true), /restricted_article/);
+    const nonPublicRes = await extractArticleFromHtml(articlePaidHtml, url, false);
+    assert.equal(nonPublicRes.access_state, "paywall_preview");
+    assert.equal(nonPublicRes.fallback_reason, "paywall_jsonld_declared");
+  });
+
+  it("accepts valid same-publisher canonicals in recoveryAccess while rejecting cross-site, homepage, and login canonicals (Mongabay)", () => {
+    const pageUrl = "https://news.mongabay.com/short-article/2026/12/amazon-biodiversity";
+    const makeHtml = (canonical) =>
+      `<!doctype html><html><head><title>Amazon Biodiversity</title><link rel="canonical" href="${canonical}"></head><body><article><h1>Amazon Biodiversity</h1>${makeParagraphs(14)}</article></body></html>`;
+
+    assert.notEqual(
+      recoveryAccess(makeHtml("https://news.mongabay.com/short-article/amazon-biodiversity/"), pageUrl).state,
+      "blocked"
+    );
+    assert.notEqual(
+      recoveryAccess(makeHtml("https://edition.cnn.com/2026/12/23/world/story"), "https://www.cnn.com/2026/12/23/world/story").state,
+      "blocked"
+    );
+    for (const badCanonical of [
+      "https://external.example.org/short-article/amazon-biodiversity/",
+      "https://news.mongabay.com/",
+      "https://news.mongabay.com/login",
+      "https://news.mongabay.com/short-article/amazon-biodiversity?token=secret",
+      "http://news.mongabay.com/short-article/amazon-biodiversity/",
+    ]) {
+      assert.equal(recoveryAccess(makeHtml(badCanonical), pageUrl).state, "blocked", badCanonical);
+    }
+  });
+
+  it("uses 0.75 wordCount ratio for >=500w free essays and emits PublicArticleShortfall without requiring explicit isAccessibleForFree=true (Balkan Insight)", async () => {
+    const url = "https://balkaninsight.com/2026/12/23/regional-analysis/";
+    // ~550 words extracted against declaredWordCount=700 (~78.6% >= 75%) with omitted isAccessibleForFree -> passes!
+    const html78 = `<!doctype html><html><head>
+      <title>Regional Analysis</title>
+      <script type="application/ld+json">{"@type":"NewsArticle","wordCount":700}</script>
+    </head><body><article><h1>Regional Analysis</h1>${makeParagraphs(24)}</article></body></html>`;
+    const okRes = await extractArticleFromHtml(html78, url, true);
+    assert.equal(okRes.access_state, "public_full");
+    assert.ok(okRes.quality_signals.word_count >= 500);
+
+    // ~550 words against declaredWordCount=1100 (~50% < 75%) with omitted isAccessibleForFree -> PublicArticleShortfall!
+    const html50 = `<!doctype html><html><head>
+      <title>Regional Analysis</title>
+      <script type="application/ld+json">{"@type":"NewsArticle","wordCount":1100}</script>
+    </head><body><article><h1>Regional Analysis</h1>${makeParagraphs(24)}</article></body></html>`;
+    await assert.rejects(
+      extractArticleFromHtml(html50, url, true),
+      (err) => err instanceof PublicArticleShortfall && err.expectedWords === 1100
+    );
+
+    // 30% teaser (~300w of 1000w) still rejected
+    const html30 = `<!doctype html><html><head>
+      <title>Regional Analysis</title>
+      <script type="application/ld+json">{"@type":"NewsArticle","wordCount":1000}</script>
+    </head><body><article><h1>Regional Analysis</h1>${makeParagraphs(12)}</article></body></html>`;
+    await assert.rejects(extractArticleFromHtml(html30, url, true), /incomplete_article/);
+  });
+
+  it("canary paywall check passes on factual 401/403 paywall handoff and fails if full article leaks", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (init?.method === "HEAD") {
+        return new Response(null, { status: 200 });
+      }
+      if (target.includes("wsj.com")) {
+        return new Response("DataDome Challenge", { status: 401, headers: { "Content-Type": "text/html" } });
+      }
+      if (target.includes("paulgraham.com") || target.includes("theguardian.com")) {
+        return new Response(
+          `<!doctype html><html><head><title>Open Essay</title><meta property="og:image" content="https://cdn.example.org/cover.jpg"></head><body><article><h1>Open Essay</h1>${makeParagraphs(26)}</article></body></html>`,
+          { status: 200, headers: { "Content-Type": "text/html" } }
+        );
+      }
+      return new Response(null, { status: 404 });
+    };
+    try {
+      const report = await runSyntheticCanary({});
+      const paywallCheck = report.checks.find((c) => c.id === "non_allowlisted_paywall");
+      assert.ok(paywallCheck, "Expected paywall canary check");
+      assert.equal(paywallCheck.passed, true, paywallCheck.failure_reason);
+      assert.equal(paywallCheck.http_status, 200);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("fails closed on WebPage/CreativeWork/mainEntity JSON-LD isAccessibleForFree=false and >220w metered paywall banners", async () => {
+    const url = "https://www.theatlantic.com/ideas/archive/2026/12/paid-feature/123456/";
+    for (const [label, jsonLd] of [
+      ["WebPage paid", { "@type": "WebPage", isAccessibleForFree: false }],
+      ["CreativeWork paid", { "@type": "CreativeWork", isAccessibleForFree: false }],
+      [
+        "@graph WebPage paid + NewsArticle",
+        { "@graph": [{ "@type": "WebPage", isAccessibleForFree: false }, { "@type": "NewsArticle", headline: "Story" }] },
+      ],
+      [
+        "WebPage mainEntity NewsArticle paid",
+        { "@type": "WebPage", mainEntity: { "@type": "NewsArticle", isAccessibleForFree: false } },
+      ],
+    ]) {
+      const paidHtml = `<!doctype html><html><head><title>Paid Story</title>
+        <script type="application/ld+json">${JSON.stringify(jsonLd)}</script>
+      </head><body><article><h1>Paid Story</h1>${makeParagraphs(18)}</article></body></html>`;
+      assert.equal(recoveryAccess(paidHtml, url).state, "marked", label);
+      await assert.rejects(extractArticleFromHtml(paidHtml, url, true), /restricted_article/, label);
+      const res = await extractArticleFromHtml(paidHtml, url, false);
+      assert.equal(res.access_state, "paywall_preview", label);
+      assert.equal(res.fallback_reason, "paywall_jsonld_declared", label);
+    }
+
+    // ~290-word metered preview with explicit .paywall-banner or multi-word publisher paywall CTA fails closed even at >220w
+    for (const [label, gateHtml] of [
+      ["Atlantic banner", '<div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>'],
+      ["Unlock banner", '<div class="paywall-banner"><p>Unlock this full article.</p></div>'],
+      ["Subscribers only banner", '<div class="paywall-banner"><p>Subscribers only.</p></div>'],
+      ["Atlantic full article banner", '<div class="paywall-banner"><p>Subscribe to The Atlantic to read the full article.</p></div>'],
+      ["NYT 5-word banner", '<div class="paywall-banner"><p>Subscribe to The New York Times to continue reading.</p></div>'],
+      ["NYT CSS-module gate", '<div class="metered-gate"><p>Subscribe to The New York Times to continue reading.</p></div>'],
+      ["Globe & Mail CSS-module gate", '<div class="metered-gate"><p>Subscribe to The Globe and Mail to continue reading.</p></div>'],
+      ["SCMP CSS-module gate", '<div class="metered-gate"><p>Subscribe to South China Morning Post to continue reading.</p></div>'],
+      ["Unlock without banner", '<div class="meter-gate-xyz"><p>Unlock this full article.</p></div>'],
+      ["Subscribers only without banner", '<div class="meter-gate-xyz"><p>Subscribers only.</p></div>'],
+      ["Sign in to continue without banner", '<div class="meter-gate-xyz"><p>Sign in to continue.</p></div>'],
+      ["Log in to read without banner", '<div class="meter-gate-xyz"><p>Log in to read.</p></div>'],
+      ["Register to read without banner", '<div class="meter-gate-xyz"><p>Register to read.</p></div>'],
+    ]) {
+      const meteredPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
+        <article><h1>Paid Feature</h1>${makeParagraphs(12)}</article>
+        ${gateHtml}
+      </body></html>`;
+      await assert.rejects(extractArticleFromHtml(meteredPreviewHtml, url, true), /restricted_article/, label);
+      const nonPublicRes = await extractArticleFromHtml(meteredPreviewHtml, url, false);
+      assert.equal(nonPublicRes.access_state, "paywall_preview", label);
+      assert.equal(nonPublicRes.fallback_reason, "paywall_teaser_detected", label);
+    }
+
+    // Benign footer newsletter copy stays public_full in both modes
+    const freeNewsletterHtml = `<!doctype html><html><head><title>Free Essay</title></head><body>
+      <article><h1>Free Essay</h1>${makeParagraphs(14)}</article>
+      <footer><p>Subscribe to our free weekly newsletter for curated reading recommendations.</p></footer>
+    </body></html>`;
+    assert.equal((await extractArticleFromHtml(freeNewsletterHtml, url, true)).access_state, "public_full");
+    assert.equal((await extractArticleFromHtml(freeNewsletterHtml, url, false)).access_state, "public_full");
+
+    // Multi-segment /section/world/economy canonical is rejected in recoveryAccess
+    const badSectionCanonicalHtml = `<!doctype html><html><head><title>Economy Report</title>
+      <link rel="canonical" href="https://www.example.com/section/world/economy">
+    </head><body><article><h1>Economy Report</h1>${makeParagraphs(14)}</article></body></html>`;
+    assert.equal(
+      recoveryAccess(badSectionCanonicalHtml, "https://www.example.com/2026/05/world-economy-report").state,
+      "blocked",
+    );
+  });
+
+  it("preserves Zone C authorized captures and fails closed on microdata/meta paid declarations & visible paywall banners (#55)", async () => {
+    const url = "https://www.nytimes.com/2026/12/23/business/subscriber-feature.html";
+
+    // Zone C (>220w) carrying JSON-LD isAccessibleForFree:false + "Already a subscriber? Manage your account." MUST NOT demote
+    const zoneCLongHtml = `<!doctype html><html><head><title>Subscriber Feature</title>
+      <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>
+    </head><body><article><h1>Subscriber Feature</h1>${makeParagraphs(14)}<p>Already a subscriber? Manage your account.</p></article></body></html>`;
+    const zoneCLong = await extractArticleFromHtml(zoneCLongHtml, url, false, true);
+    assert.equal(zoneCLong.access_state, "public_full");
+
+    // Zone C (<220w) subscriber brief with residual .paywall-banner MUST NOT demote to paywall_preview
+    const zoneCBriefHtml = `<!doctype html><html><head><title>Subscriber Brief</title></head><body>
+      <article><h1>Subscriber Brief</h1>${makeParagraphs(4)}</article>
+      <div class="paywall-banner"><p>Subscribe to continue.</p></div>
+    </body></html>`;
+    const zoneCBrief = await extractArticleFromHtml(zoneCBriefHtml, url, false, true);
+    assert.notEqual(zoneCBrief.access_state, "paywall_preview");
+
+    // Schema.org Microdata itemprop="isAccessibleForFree" content="false" on >220w unauthenticated page fails closed
+    const microdataPaidHtml = `<!doctype html><html><head><title>Microdata Paid</title>
+      <meta itemprop="isAccessibleForFree" content="false">
+    </head><body><article><h1>Microdata Paid</h1>${makeParagraphs(14)}</article></body></html>`;
+    await assert.rejects(extractArticleFromHtml(microdataPaidHtml, url, true, false), /restricted_article/);
+    const microdataUnauth = await extractArticleFromHtml(microdataPaidHtml, url, false, false);
+    assert.equal(microdataUnauth.access_state, "paywall_preview");
+    assert.equal(microdataUnauth.fallback_reason, "paywall_jsonld_declared");
+    assert.equal((await extractArticleFromHtml(microdataPaidHtml, url, false, true)).access_state, "public_full");
+
+    // Explicit paid access/tier meta tags on >220w unauthenticated page fail closed without teaser copy
+    for (const [label, metaTag] of [
+      ["article:access=subscriber", '<meta name="article:access" content="subscriber">'],
+      ["article:access=paid", '<meta name="article:access" content="paid">'],
+      ["article:content_tier=locked", '<meta property="article:content_tier" content="locked">'],
+    ]) {
+      const metaPaidHtml = `<!doctype html><html><head><title>Meta Paid</title>${metaTag}</head>
+        <body><article><h1>Meta Paid</h1>${makeParagraphs(14)}</article></body></html>`;
+      await assert.rejects(extractArticleFromHtml(metaPaidHtml, url, true, false), /restricted_article/, label);
+      const res = await extractArticleFromHtml(metaPaidHtml, url, false, false);
+      assert.equal(res.access_state, "paywall_preview", label);
+      assert.equal(res.fallback_reason, "publisher_paid_metadata", label);
+      assert.equal((await extractArticleFromHtml(metaPaidHtml, url, false, true)).access_state, "public_full", label);
+    }
+
+    // Visible .paywall-banner with "Subscribe to continue." (no "reading") fails closed on >220w; hidden template stays public_full
+    const bannerOnlyHtml = `<!doctype html><html><head><title>Banner Only</title></head><body>
+      <article><h1>Banner Only</h1>${makeParagraphs(14)}</article>
+      <div class="paywall-banner"><p>Subscribe to continue.</p></div>
+    </body></html>`;
+    const bannerRes = await extractArticleFromHtml(bannerOnlyHtml, url, false, false);
+    assert.equal(bannerRes.access_state, "paywall_preview");
+    assert.equal(bannerRes.fallback_reason, "paywall_teaser_detected");
+
+    const hiddenBannerHtml = `<!doctype html><html><head><title>Hidden Template</title></head><body>
+      <article><h1>Hidden Template</h1>${makeParagraphs(14)}</article>
+      <template><div class="paywall-banner"><p>Subscribe to continue reading.</p></div></template>
+    </body></html>`;
+    assert.equal((await extractArticleFromHtml(hiddenBannerHtml, url, false, false)).access_state, "public_full");
+  });
+
+  it("preserves factual paywall_preview across Firecrawl/Browser/Exa fallback waterfall and classifies fallback markdown teasers (#59)", async () => {
+    const originalFetch = globalThis.fetch;
+    const targetUrl = "https://www.bloomberg.com/news/articles/2026-12-23/markets-paywall-test";
+    const localFirecrawlUrl = "http://firecrawl.internal:3002";
+    const browserRunUrl = "https://browser-run.internal/render";
+    const makeTrackingBucket = () => {
+      const puts = [];
+      return {
+        puts,
+        bucket: {
+          async get() {
+            return null;
+          },
+          async put(key, value) {
+            puts.push({ key, value });
+          },
+        },
+      };
+    };
+
+    try {
+      // (a) Stage 1 HTTP 403 -> Firecrawl Local returns paywall HTML + longer teaser markdown.
+      // MUST return paywall_preview from HTML without falling through to markdown or Stage 2b/3 or R2 caching.
+      let browserCalls = 0;
+      let exaCalls = 0;
+      const bucketA = makeTrackingBucket();
+      globalThis.fetch = async (input) => {
+        const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (reqUrl === targetUrl) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        if (reqUrl === `${localFirecrawlUrl}/v2/scrape`) {
+          return Response.json({
+            success: true,
+            data: {
+              html: `<!doctype html><html><head><title>Markets Paywall</title>
+                <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>
+              </head><body><article><h1>Markets Paywall</h1><p>Short opening teaser paragraph about global bond yields.</p></article>
+                <div class="paywall-banner"><p>Subscribe to Bloomberg to continue reading.</p></div>
+              </body></html>`,
+              markdown: [
+                "# Markets Paywall",
+                "",
+                "Short opening teaser paragraph about global bond yields and liquidity shifts across major financial hubs.",
+                "",
+                "Additional teaser summary text that is slightly longer than the HTML excerpt so markdown would win on char count if not stopped.",
+                "",
+                "Institutional investors are watching central bank announcements carefully across Frankfurt, London, and Tokyo.",
+              ].join("\n"),
+              metadata: {
+                title: "Markets Paywall",
+                sourceURL: targetUrl,
+              },
+            },
+          });
+        }
+        if (reqUrl === browserRunUrl) {
+          browserCalls += 1;
+          return new Response("<html><body>should not be called</body></html>", { status: 200 });
+        }
+        if (reqUrl === "https://api.exa.ai/contents") {
+          exaCalls += 1;
+          return Response.json({ results: [] });
+        }
+        throw new Error(`Unexpected fetch URL in (a): ${reqUrl}`);
+      };
+
+      const respA = await handleWebExtract(makeExtractRequest({ url: targetUrl }), {
+        FIRECRAWL_LOCAL_URL: localFirecrawlUrl,
+        CF_BROWSER_RUN_URL: browserRunUrl,
+        EXA_API_KEY: "test-exa-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+        CONTENT_BUCKET: bucketA.bucket,
+      });
+      assert.equal(respA.status, 200);
+      const dataA = await respA.json();
+      assert.equal(dataA.access_state, "paywall_preview");
+      assert.equal(dataA.extractor_provider, "firecrawl_local");
+      assert.equal(browserCalls, 0, "Stage 2b Browser Run must not run after Firecrawl Local paywall_preview");
+      assert.equal(exaCalls, 0, "Stage 3 Exa must not run after Firecrawl Local paywall_preview");
+      assert.equal(
+        bucketA.puts.filter((p) => p.key.startsWith("cache/extract/")).length,
+        0,
+        "paywall_preview must never be written to public extract R2 cache"
+      );
+
+      // (b) Stage 1 HTTP 403 -> Stage 2b CF Browser Run returns thin paywall_preview HTML ->
+      // Stage 3 Exa (with ALLOW_PAID_EXTRACTION_FALLBACK=true) MUST NOT be called or overwrite paywall_preview.
+      exaCalls = 0;
+      const bucketB = makeTrackingBucket();
+      globalThis.fetch = async (input) => {
+        const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (reqUrl === targetUrl) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        if (reqUrl === browserRunUrl) {
+          return new Response(
+            `<!doctype html><html><head><title>Locked Feature</title>
+              <script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>
+            </head><body><article><h1>Locked Feature</h1><p>Brief subscriber preview lead paragraph.</p></article></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (reqUrl === "https://api.exa.ai/contents") {
+          exaCalls += 1;
+          return Response.json({
+            results: [
+              {
+                url: targetUrl,
+                title: "Locked Feature",
+                text: "Paragraph one of cached Exa text.\n\nParagraph two of cached Exa text.\n\nParagraph three of cached Exa text that would overwrite paywall_preview if Stage 3 ran.",
+              },
+            ],
+          });
+        }
+        throw new Error(`Unexpected fetch URL in (b): ${reqUrl}`);
+      };
+
+      const respB = await handleWebExtract(makeExtractRequest({ url: targetUrl }), {
+        CF_BROWSER_RUN_URL: browserRunUrl,
+        EXA_API_KEY: "test-exa-key",
+        ALLOW_PAID_EXTRACTION_FALLBACK: "true",
+        CONTENT_BUCKET: bucketB.bucket,
+      });
+      assert.equal(respB.status, 200);
+      const dataB = await respB.json();
+      assert.equal(dataB.access_state, "paywall_preview");
+      assert.equal(dataB.fallback_reason, "paywall_jsonld_declared");
+      assert.equal(dataB.extractor_provider, "cf_browser_run");
+      assert.equal(exaCalls, 0, "Stage 3 Exa must halt once Stage 2b returns paywall_preview");
+      assert.equal(bucketB.puts.filter((p) => p.key.startsWith("cache/extract/")).length, 0);
+
+      // (c) Stage 1 HTTP 403 -> Fallback markdown-only paywall teaser MUST classify as paywall_preview
+      const bucketC = makeTrackingBucket();
+      globalThis.fetch = async (input) => {
+        const reqUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (reqUrl === targetUrl) {
+          return new Response("Forbidden", { status: 403 });
+        }
+        if (reqUrl === `${localFirecrawlUrl}/v2/scrape`) {
+          return Response.json({
+            success: true,
+            data: {
+              markdown: [
+                "# Paid Story",
+                "",
+                "Macroeconomic shifts across global trade corridors are reshaping sovereign debt issuance and long-term industrial investment.",
+                "",
+                "Policymakers in Europe and Asia face difficult trade-offs between fiscal restraint and supply-chain resilience over the coming decade.",
+                "",
+                "Subscribe to The New York Times to continue reading.",
+              ].join("\n"),
+              metadata: {
+                title: "Paid Story",
+                sourceURL: targetUrl,
+              },
+            },
+          });
+        }
+        throw new Error(`Unexpected fetch URL in (c): ${reqUrl}`);
+      };
+
+      const respC = await handleWebExtract(makeExtractRequest({ url: targetUrl }), {
+        FIRECRAWL_LOCAL_URL: localFirecrawlUrl,
+        CONTENT_BUCKET: bucketC.bucket,
+      });
+      assert.equal(respC.status, 200);
+      const dataC = await respC.json();
+      assert.equal(dataC.access_state, "paywall_preview");
+      assert.equal(dataC.fallback_reason, "paywall_teaser_detected");
+      assert.equal(dataC.extractor_provider, "firecrawl_local");
+      assert.equal(bucketC.puts.filter((p) => p.key.startsWith("cache/extract/")).length, 0);
+
+      // (d) Inert <template> microdata/meta tags stay public_full; padded content=" false " fails closed (#63)
+      const templateMetaHtml = `<!doctype html><html><head><title>Inert Template Meta</title></head><body>
+        <article><h1>Inert Template Meta</h1>${makeParagraphs(14)}</article>
+        <template>
+          <meta itemprop="isAccessibleForFree" content="false">
+          <meta name="article:access" content="paid">
+        </template>
+      </body></html>`;
+      assert.equal((await extractArticleFromHtml(templateMetaHtml, targetUrl, false, false)).access_state, "public_full");
+      assert.equal((await extractArticleFromHtml(templateMetaHtml, targetUrl, true, false)).access_state, "public_full");
+
+      const paddedMicrodataHtml = `<!doctype html><html><head><title>Padded Microdata</title>
+        <meta itemprop="isAccessibleForFree" content=" false ">
+      </head><body><article><h1>Padded Microdata</h1>${makeParagraphs(14)}</article></body></html>`;
+      await assert.rejects(extractArticleFromHtml(paddedMicrodataHtml, targetUrl, true, false), /restricted_article/);
+      assert.equal((await extractArticleFromHtml(paddedMicrodataHtml, targetUrl, false, false)).access_state, "paywall_preview");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

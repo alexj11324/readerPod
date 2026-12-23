@@ -1,16 +1,24 @@
+import { hostMatchesPublisher } from "./article-address";
 import { isIndexedDomain } from "./publication-index";
 import type { DiscoverSourceDef } from "./discover";
 
 export const PUBLISHER_FEED_AUDIT = "publisher_rss_2026-12-12";
 
-function publisher(slug: string, name: string, domain: string, feedUrl: string, topics: string[]): DiscoverSourceDef {
+function publisher(
+  slug: string,
+  name: string,
+  domain: string,
+  feedUrl: string,
+  topics: string[],
+  options?: { isActive?: boolean },
+): DiscoverSourceDef {
   return {
     slug, name, domain, feedUrl, topics,
     kind: "publisher",
-    isActive: true,
+    isActive: options?.isActive ?? true,
     adapter: "rss",
     sourceCategory: "traditional_media",
-    qualityWeight: 0.87,
+    qualityWeight: 0.90,
     typicalReadMinutes: 5,
     dailyCandidateBudget: 10,
     validationProvenance: PUBLISHER_FEED_AUDIT,
@@ -26,7 +34,7 @@ export const PUBLISHER_FEEDS: readonly DiscoverSourceDef[] = [
   publisher("inc-magazine", "Inc.", "inc.com", "https://www.inc.com/rss/", ["business", "startups"]),
   publisher("marketwatch", "MarketWatch", "marketwatch.com", "https://feeds.content.dowjones.io/public/rss/mw_topstories", ["business", "economics"]),
   publisher("techcrunch", "TechCrunch", "techcrunch.com", "https://techcrunch.com/feed/", ["tech", "startups"]),
-  publisher("venturebeat", "VentureBeat", "venturebeat.com", "https://venturebeat.com/feed/", ["tech"]),
+  publisher("venturebeat", "VentureBeat", "venturebeat.com", "https://venturebeat.com/feed/", ["tech"], { isActive: false }),
   publisher("scientific-american", "Scientific American", "scientificamerican.com", "https://www.scientificamerican.com/platform/syndication/rss/", ["science"]),
   publisher("new-scientist", "New Scientist", "newscientist.com", "https://www.newscientist.com/feed/home/", ["science"]),
   publisher("washington-post-business", "The Washington Post Business", "washingtonpost.com", "https://feeds.washingtonpost.com/rss/business", ["business"]),
@@ -48,13 +56,22 @@ export const PUBLISHER_FEEDS: readonly DiscoverSourceDef[] = [
   publisher("wsj-technology", "The Wall Street Journal Technology", "wsj.com", "https://feeds.content.dowjones.io/public/rss/RSSWSJD", ["tech"]),
   publisher("wsj-world", "The Wall Street Journal World", "wsj.com", "https://feeds.content.dowjones.io/public/rss/RSSWorldNews", ["world"]),
   publisher("wsj-markets", "The Wall Street Journal Markets", "wsj.com", "https://feeds.content.dowjones.io/public/rss/RSSMarketsMain", ["economics", "business"]),
+  // Live-200 verified major outlets promoted from catalog_seed.py
+  publisher("the-economist", "The Economist", "economist.com", "https://www.economist.com/finance-and-economics/rss.xml", ["economics", "business"]),
+  publisher("the-information", "The Information", "theinformation.com", "https://www.theinformation.com/feed", ["business", "tech", "startups"]),
+  publisher("bloomberg-markets", "Bloomberg Markets", "bloomberg.com", "https://feeds.bloomberg.com/markets/news.rss", ["business", "economics"]),
+  publisher("nature", "Nature", "nature.com", "https://www.nature.com/nature.rss", ["science"]),
+  publisher("ars-technica", "Ars Technica", "arstechnica.com", "https://feeds.arstechnica.com/arstechnica/index", ["tech", "science"]),
+  publisher("the-verge", "The Verge", "theverge.com", "https://www.theverge.com/rss/index.xml", ["tech", "culture"]),
+  publisher("stat-news", "STAT News", "statnews.com", "https://www.statnews.com/feed/", ["science", "business"]),
+  publisher("smithsonian", "Smithsonian Magazine", "smithsonianmag.com", "https://www.smithsonianmag.com/rss/latest_articles/", ["science", "culture"]),
 ];
 
 export function acceptPublisherEntry(
   url: string, domain: string, published: string | null, now: string, retainHistory = false,
 ): boolean {
   const host = new URL(url).hostname;
-  if (host !== domain && !host.endsWith("." + domain)) return false;
+  if (!hostMatchesPublisher(host, domain)) return false;
   // Nikkei's RDF carries links and titles without dates. Keep those dates unknown.
   if (!published) return domain === "asia.nikkei.com";
   const age = Date.parse(now) - Date.parse(published);

@@ -27,7 +27,7 @@ function page(n=12, free=true, claim=500) {
     `<p>Observation ${i} describes the relationship between science and art. During the Renaissance many people studied how light changed with distance, time and the seasons.</p>`).join("");
   return `<!doctype html><html><head><title>Observatories</title><script type="application/ld+json">${ld}</script></head><body><article><h1>Observatories</h1>${paragraphs}</article></body></html>`;
 }
-function assessed(summary = "", depth = 2.6, standalone = 0.9) {
+function assessed(summary = "", depth = 2.6, standalone = 0.9, substantive = 0.9) {
   const title = "How observatories changed science";
   const evidence = {
     content_kind: "article", domain: "aeon.co", evidence_level: summary ? "excerpt" : "metadata_only",
@@ -38,7 +38,7 @@ function assessed(summary = "", depth = 2.6, standalone = 0.9) {
     is_standalone_reading: { type:"noul", noul:standalone },
     is_promotional_dominant: { type:"noul", noul:0.05 },
     is_seo_filler_or_repetitive: { type:"noul", noul:0.05 },
-    has_substantive_information: { type:"noul", noul:0.9 },
+    has_substantive_information: { type:"noul", noul:substantive },
     fits_canonical_topic: { type:"noul", noul:0.9 },
     primary_topic: { type:"choice", choice:"science" },
     timeliness_type: { type:"choice", choice:"evergreen_deep" },
@@ -60,7 +60,7 @@ function setup(t) {
   const put = (key, value, options) => {
     if (options?.onlyIf?.etagDoesNotMatch === "*" && store.has(key)) return null;
     if (options?.onlyIf?.etagMatches && store.get(key)?.etag !== options.onlyIf.etagMatches) return null;
-    const obj = { etag: String(++version), uploaded:new Date(), json:async()=>JSON.parse(value), value };
+    const obj = { etag: String(++version), uploaded:new Date(), customMetadata: options?.customMetadata, json:async()=>JSON.parse(value), value };
     store.set(key,obj);
     return obj;
   };
@@ -121,7 +121,7 @@ test("a plan ranks only missing high scores within the shared limit and has no b
   const cached={...high,canonical_url:url+"-cached"};
   const cooling={...high,canonical_url:url+"-cooling"};
   const old={...high,canonical_url:url+"-old",jev_intel_version:"old"};
-  const lower={...assessed("",0.5),canonical_url:url+"-low"};
+  const lower={...assessed("",0.2,0.65,0.5),canonical_url:url+"-low"};
   f.catalog([f.item,lower,old,cooling,high,high,cached]);
   f.env.CONTENT_BUCKET.list=async()=>({objects:[{key:readingKey(cached.canonical_url),uploaded:new Date()}],truncated:false});
   f.env.IMPORT_QUEUE={sendBatch:()=>assert.fail("planning never dispatches"),send:()=>assert.fail("planning never dispatches")};
@@ -228,7 +228,8 @@ test("ordinary access errors, invalid provider responses and uncertainty never s
     ["redirect",()=>full(page(22),url+"?key=private")],
     ["publisher refusal",()=>full(page(22),url,403)],
     ["rendered paywall",()=>full(page(22,false))],
-    ["lost declaration",()=>full(page(22,null))],
+    ["paywall teaser",()=>full(page(22,null).replace("<article>",'<article class="paywall">'))],
+    ["login redirect",()=>full(page(22),"https://aeon.co/login")],
     ["shorter claim",()=>full(page(13,true,300))],
   ]) await t.test(name,async sub=>{
     const f=setup(sub); f.scrape=failure;
@@ -287,9 +288,9 @@ test("deny private/unknown, suppressed, expired, withdrawn, blocked, challenge a
   await f.run();
   assert.equal(f.origins.length,0);
   delete f.env.EXTRACTION_DOMAIN_BLOCKLIST;
-  for(const status of [401,403,429]){ f.deny=status; await f.run(); }
+  for(const status of [401,402,404,410,451]){ f.deny=status; await f.run(); }
   f.deny=0;
-  for(const html of [page(12,false).replace("Observatories","Sign in"),page(12,null),page(3),
+  for(const html of [page(12,false).replace("Observatories","Sign in"),page(12,false),page(3,null,100),
       page(12).replace("<article>",'<article class="paywall">')]){
     f.html=html; await f.run();
   }
@@ -306,9 +307,10 @@ test("only a reproducible high Jev decision can use a credit, even for an operat
   const sample = assessed(description);
   assert.equal(await qualifiesForRecovery(sample),true);
   assert.equal(await qualifiesForRecovery(f.item),true);
-  assert.equal(await qualifiesForRecovery(assessed("",1.2,0.7)),false);
+  assert.equal(await qualifiesForRecovery(assessed("",1.2,0.65)),true);
+  assert.equal(await qualifiesForRecovery(assessed("",0.2,0.65,0.5)),false);
   for (const entry of [
-    assessed("",0.8), assessed("",3,0.68), {...sample, summary:description+" Correction."},
+    assessed("",0.2,0.65,0.5), assessed("",3,0.64), {...sample, summary:description+" Correction."},
     {...sample, title:"A different story"}, {...sample, jev_assessed:false},
     {...sample, jev_evidence_hash:null}, {...sample, jev_intel_version:"obsolete"},
     {...sample, jev_assessed_at:"2000-01-01T00:00:00Z"}, {...sample, jev_assessed_at:"not-a-date"},
@@ -328,16 +330,28 @@ test("only a reproducible high Jev decision can use a credit, even for an operat
 });
 
 test("high-value subscription labels get an ordinary anonymous original-URL check, never a publication grant",async t=>{
-  for (const [name,origin,reply,reason] of [
-    ["still marked",page(12,false),page(22,false),"still_restricted"],
-    ["conflicting origin",page(12,false),page(22),"access_conflict"],
-    ["metered label",page(12,null).replace("</head>",'<meta name="article:access" content="metered"></head>'),page(22),"access_conflict"],
-    ["unrelated free video",page(12,false),page(22).replace('"Article"','"VideoObject"'),"failed_verification"],
-    ["other article",page(12,false),page(22).replace('"Article"','"Article","url":"https://aeon.co/essays/other"'),"failed_verification"],
-    ["login",page(12,false),page(22).replace("<article>",'<form><input type="password"></form><article>'),"failed_verification"],
+  // Genuine declared_paid / metered articles stop before Firecrawl with 0 paid calls.
+  for (const [name,origin] of [
+    ["declared paid",page(12,false)],
+    ["metered label",page(12,null).replace("</head>",'<meta name="article:access" content="metered"></head>')],
   ]) await t.test(name,async sub=>{
     const f=setup(sub);
     f.html=origin;
+    await f.run();
+    assert.equal(f.calls.length,0);
+    assert.equal(f.store.has(readingKey(url)),false);
+    assert.ok(f.store.has(prefix+day+"/outcomes/not_recoverable/"+digest));
+  });
+
+  // Recoverable origins that render paywall/login/short text in Firecrawl never publish or leak content.
+  for (const [name,reply,reason] of [
+    ["still marked",page(22,false),"still_restricted"],
+    ["paywall markup",page(22,null).replace("<article>",'<article class="paywall">'),"still_restricted"],
+    ["login form",page(22,null).replace("<h1>",'<form><input type="password"></form><h1>'),"still_restricted"],
+    ["short excerpt",page(3,null,100),"failed_verification"],
+  ]) await t.test(name,async sub=>{
+    const f=setup(sub);
+    f.deny=403;
     f.scrape=()=>full(reply);
     await f.run();
     const posts=f.calls.filter(c=>c.init.method==="POST");
@@ -357,10 +371,10 @@ test("high-value subscription labels get an ordinary anonymous original-URL chec
 test("the same original can become public but a shorter rendered claim cannot relax its declared length",async t=>{
   for(const expected of [true,false]) await t.test(String(expected),async sub=>{
     const f=setup(sub);
-    f.html=page(12,false,expected?500:1200);
-    f.scrape=()=>{f.html=page(12,true,500);return full(page(22))};
+    f.html=page(12,true,expected?500:1200);
+    f.scrape=()=>full(page(22,null,500));
     await f.run();
-    assert.equal(f.origins.length,2);
+    assert.equal(f.origins.length,1);
     assert.equal(f.store.has(readingKey(url)),expected);
     if (expected) assert.equal((await f.store.get(readingKey(url)).json()).extractor_provider,"firecrawl");
   });
@@ -368,7 +382,7 @@ test("the same original can become public but a shorter rendered claim cannot re
 
 test("a failed anonymous check cannot charge again across midnight and stops before balance lookups",async t=>{
   const f=setup(t);
-  f.html=page(12,false);
+  f.deny=403;
   f.scrape=()=>full(page(22,false));
   await f.run();
   f.store.delete(prefix+day+"/reservations.json");
@@ -394,10 +408,10 @@ test("login forms, short paid notes and unrelated labels stop before Firecrawl",
 
 test("a new shorter declaration cannot justify publishing the second direct response",async t=>{
   const f=setup(t);
-  f.html=page(12,false,1200);
-  f.scrape=()=>{f.html=page(22,true,500);return full(f.html)};
+  f.html=page(12,true,1200);
+  f.scrape=()=>full(page(22,true,500));
   await f.run();
-  assert.equal(f.origins.length,2);
+  assert.equal(f.origins.length,1);
   assert.equal(f.store.has(readingKey(url)),false);
 });
 
@@ -546,4 +560,171 @@ test("operator recovery reuses the same enrollment gate, not a prior approval: "
   await f.run();
   assert.equal(f.calls.length,0);
   assert.equal(f.origins.length,0);
+});
+
+test("recoverable 403/520/bot_challenge/js_shell origins recover via Firecrawl without explicit isAccessibleForFree:true", async t => {
+  const plainPublicHtml = `<!doctype html><html><head><title>Observatories</title>
+    <meta property="og:image" content="https://images.aeon.co/hero-1200x630.jpg">
+    <script type="application/ld+json">{"@type":"Article","datePublished":"2026-12-20T12:00:00Z"}</script>
+    </head><body><article><h1>Observatories</h1>${Array.from({length:22},(_,i)=>
+      `<p>Observation ${i} describes the relationship between science and art. During the Renaissance many people studied how light changed with distance, time and the seasons.</p>`).join("")}</article></body></html>`;
+  for (const [label, configure] of [
+    ["http_403", (f) => { f.deny = 403; }],
+    ["http_520", (f) => { f.deny = 520; }],
+    ["http_429", (f) => { f.deny = 429; }],
+    ["bot_challenge", (f) => { f.html = "<html><head><title>Just a moment...</title></head><body>Checking your browser before accessing. Verify you are human.</body></html>"; }],
+    ["js_shell", (f) => { f.html = `<html><head><title>App</title><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></head><body><div id="__next"></div><script>${"x".repeat(25_000)}</script></body></html>`; }],
+    ["incomplete_html", (f) => { f.html = "<html><body><article><p>Truncated response"; }],
+  ]) await t.test(label, async sub => {
+    const f = setup(sub);
+    configure(f);
+    f.scrape = () => full(plainPublicHtml, "https://aeon.co/essays/observatories-canonical/");
+    await f.run();
+    assert.equal(f.calls.filter(c => c.init.method === "POST").length, 1);
+    const savedObj = f.store.get(readingKey(url));
+    assert.ok(savedObj, `${label} should recover and save`);
+    const article = await savedObj.json();
+    assert.equal(article.extractor_provider, "firecrawl");
+    assert.equal(article.access_state, "public_full");
+    assert.equal(article.canonical_url, url);
+    assert.equal(savedObj.customMetadata?.hero_image_url, "https://images.aeon.co/hero-1200x630.jpg");
+    assert.equal(savedObj.customMetadata?.published_at, "2026-12-20T12:00:00.000Z");
+    assert.ok(f.store.has(prefix + day + "/outcomes/saved/" + digest));
+  });
+});
+
+test("owner-paywall domains stop with policy and zero origin or Firecrawl calls", async t => {
+  const f = setup(t);
+  const wsjUrl = "https://www.wsj.com/world/market-brief";
+  const wsjDigest = readingKey(wsjUrl).slice(READING_PREFIX.length);
+  const wsjItem = {
+    ...f.item,
+    canonical_url: wsjUrl,
+    source_domain: "wsj.com",
+    source_slug: "wsj",
+    daily_feed_key: createHash("sha256").update(JSON.stringify(["https://www.wsj.com/feed.rss", "wsj.com", "rss"])).digest("hex"),
+  };
+  f.catalog([wsjItem]);
+  await f.run({ kind: "public_article_recovery", day, digest: wsjDigest });
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.origins.length, 0);
+});
+
+test("Firecrawl recovery accepts verified host-alias meta.url redirects and rejects cross-domain or subscribe redirects", async t => {
+  const { recoverScheduledArticle } = await import("../firecrawl-recovery.ts");
+  const f = setup(t);
+  const bbcUkUrl = "https://www.bbc.co.uk/news/articles/c123456";
+  const bbcComUrl = "https://www.bbc.com/news/articles/c123456";
+  const bbcEvidence = {
+    content_kind: "article", domain: "bbc.co.uk", evidence_level: "metadata_only",
+    source: "BBC News", title: f.item.title,
+  };
+  const bbcItem = {
+    ...f.item,
+    canonical_url: bbcUkUrl,
+    source_domain: "bbc.co.uk",
+    source_slug: "bbc-news",
+    source_name: "BBC News",
+    jev_evidence_hash: createHash("sha256").update(JSON.stringify(bbcEvidence)).digest("hex"),
+  };
+  f.env.DISCOVER_AUTOMATIC_READING = "true";
+  f.env.FIRECRAWL_DAILY_ENABLED = "true";
+  const plainPublic = `<!doctype html><html><head><title>World News</title><link rel="canonical" href="${bbcComUrl}"></head><body><article><h1>World News</h1>${Array.from({ length: 22 }, (_, i) =>
+    `<p>Dispatch ${i} describes independent reporting from international bureaus covering climate science, public policy and economic research across multiple regions.</p>`).join("")}</article></body></html>`;
+
+  let redirectTarget = bbcComUrl;
+  t.mock.method(globalThis, "fetch", async (target, init) => {
+    if (String(target).startsWith("https://www.bbc.co.uk/")) {
+      return new Response(null, { status: 403 });
+    }
+    if (init.method === "GET") return usage(10);
+    return Response.json({
+      success: true,
+      data: { rawHtml: plainPublic, metadata: { statusCode: 200, sourceURL: bbcUkUrl, url: redirectTarget } },
+    });
+  });
+
+  const okOutcome = await recoverScheduledArticle(f.env, day, { item: bbcItem, stillEligible: async () => true });
+  assert.equal(okOutcome, "saved");
+  const saved = await f.store.get(readingKey(bbcUkUrl)).json();
+  assert.equal(saved.canonical_url, bbcUkUrl);
+  assert.equal(saved.extractor_provider, "firecrawl");
+
+  // Cross-domain, subscription/paywall, section/subsection, and unrelated-article redirects must fail closed with provider_failed.
+  for (const badTarget of [
+    "https://other.example.com/news/articles/c123456",
+    "https://www.bbc.com/subscribe",
+    "https://www.bbc.com/subscription",
+    "https://www.bbc.com/register",
+    "https://www.bbc.com/paywall",
+    "https://www.bbc.com/section/world",
+    "https://www.bbc.com/section/world/europe",
+    "https://www.bbc.com/news/articles/c999999",
+  ]) {
+    f.store.delete(readingKey(bbcUkUrl));
+    f.store.delete(prefix + "recent/" + readingKey(bbcUkUrl).slice(READING_PREFIX.length));
+    f.store.delete(prefix + day + "/reservations.json");
+    redirectTarget = badTarget;
+    const outcome = await recoverScheduledArticle(f.env, day, { item: bbcItem, stillEligible: async () => true });
+    assert.equal(outcome, "provider_failed", badTarget);
+    assert.equal(f.store.has(readingKey(bbcUkUrl)), false);
+  }
+});
+
+test("Firecrawl recovery fails closed (still_restricted) on ~290w metered paywall previews including CSS-module 5-word publisher gates", async t => {
+  const { recoverScheduledArticle } = await import("../firecrawl-recovery.ts");
+  for (const [label, articleUrl, sourceDomain, sourceSlug, sourceName, gateHtml] of [
+    [
+      "Atlantic banner",
+      "https://www.theatlantic.com/ideas/archive/2026/12/paid-feature/123456/",
+      "theatlantic.com",
+      "the-atlantic",
+      "The Atlantic",
+      '<div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>',
+    ],
+    [
+      "NYT CSS-module gate",
+      "https://www.nytimes.com/2026/12/23/business/economy-tariffs-report.html",
+      "nytimes.com",
+      "nytimes",
+      "The New York Times",
+      '<div class="metered-gate"><p>Subscribe to The New York Times to continue reading.</p></div>',
+    ],
+  ]) await t.test(label, async sub => {
+    const f = setup(sub);
+    const evidence = {
+      content_kind: "article", domain: sourceDomain, evidence_level: "metadata_only",
+      source: sourceName, title: f.item.title,
+    };
+    const item = {
+      ...f.item,
+      canonical_url: articleUrl,
+      source_domain: sourceDomain,
+      source_slug: sourceSlug,
+      source_name: sourceName,
+      jev_evidence_hash: createHash("sha256").update(JSON.stringify(evidence)).digest("hex"),
+    };
+    f.env.DISCOVER_AUTOMATIC_READING = "true";
+    f.env.FIRECRAWL_DAILY_ENABLED = "true";
+    const meteredPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
+      <article><h1>Paid Feature</h1>${Array.from({ length: 12 }, (_, i) =>
+        `<p>Preview paragraph ${i} examines historical institutional shifts, fiscal constraints, and global energy markets across major democracies.</p>`).join("")}</article>
+      ${gateHtml}
+    </body></html>`;
+
+    sub.mock.method(globalThis, "fetch", async (target, init) => {
+      if (String(target).startsWith(`https://www.${sourceDomain}/`)) {
+        return new Response(null, { status: 403 });
+      }
+      if (init.method === "GET") return usage(10);
+      return Response.json({
+        success: true,
+        data: { rawHtml: meteredPreviewHtml, metadata: { statusCode: 200, sourceURL: articleUrl, url: articleUrl } },
+      });
+    });
+
+    const outcome = await recoverScheduledArticle(f.env, day, { item, stillEligible: async () => true });
+    assert.equal(outcome, "still_restricted", label);
+    assert.equal(f.store.has(readingKey(articleUrl)), false, label);
+  });
 });

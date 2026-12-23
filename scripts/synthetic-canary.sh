@@ -130,22 +130,33 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Check 3: Non-allowlisted paywall fast handoff (WSJ)
+# Check 3: Factual paywall protection / zero bypass (WSJ)
 # ---------------------------------------------------------------------------
 WSJ_FILE="$TMP_DIR/wsj.json"
 read -r wsj_http wsj_sec <<<"$(run_post_extract "https://www.wsj.com/tech/ai/openai-anthropic-enterprise-competition" "$WSJ_FILE")"
 wsj_ms="$(to_ms "$wsj_sec")"
+wsj_access="$(jq -r '.access_state // "null"' "$WSJ_FILE" 2>/dev/null || echo "null")"
+wsj_code="$(jq -r '.code // "null"' "$WSJ_FILE" 2>/dev/null || echo "null")"
 wsj_policy="$(jq -r '.paywall_policy // "null"' "$WSJ_FILE" 2>/dev/null || echo "null")"
 wsj_allowlisted="$(jq -r 'if .is_paywall_allowlisted == null then "null" else (.is_paywall_allowlisted | tostring) end' "$WSJ_FILE" 2>/dev/null || echo "null")"
+wsj_blocks="$(jq -r '(.blocks // []) | length' "$WSJ_FILE" 2>/dev/null || echo "0")"
 
 wsj_errs=()
-[[ "$wsj_http" == "200" ]] || wsj_errs+=("HTTP $wsj_http != 200")
-[[ "$wsj_policy" == "allowlist_handoff" ]] || wsj_errs+=("policy=$wsj_policy != allowlist_handoff")
-[[ "$wsj_allowlisted" == "false" ]] || wsj_errs+=("allowlisted=$wsj_allowlisted != false")
+if [[ "$wsj_http" == "200" ]]; then
+  [[ "$wsj_access" == "paywall_preview" || "$wsj_access" == "paywall_direct" ]] || wsj_errs+=("access_state=$wsj_access != paywall_preview|paywall_direct")
+  [[ "$wsj_allowlisted" == "false" ]] || wsj_errs+=("allowlisted=$wsj_allowlisted != false")
+  [[ "$wsj_blocks" -eq 0 ]] || wsj_errs+=("blocks=$wsj_blocks != 0")
+elif [[ "$wsj_http" == "502" ]]; then
+  [[ "$wsj_code" == "UPSTREAM_HTTP_ERROR" ]] || wsj_errs+=("code=$wsj_code != UPSTREAM_HTTP_ERROR")
+  [[ "$wsj_access" == "access_restricted" ]] || wsj_errs+=("access_state=$wsj_access != access_restricted")
+  [[ "$wsj_blocks" -eq 0 ]] || wsj_errs+=("blocks=$wsj_blocks != 0")
+else
+  wsj_errs+=("HTTP $wsj_http != 200|502")
+fi
 [[ "$wsj_ms" -lt 3000 ]] || wsj_errs+=("latency ${wsj_ms}ms >= 3000ms")
 
 if [[ ${#wsj_errs[@]} -eq 0 ]]; then
-  record_result "non_allowlisted_paywall" "PASS" "$wsj_http" "$wsj_ms" "policy=${wsj_policy}, allowlisted=${wsj_allowlisted}"
+  record_result "non_allowlisted_paywall" "PASS" "$wsj_http" "$wsj_ms" "access_state=${wsj_access}, blocks=${wsj_blocks}, policy=${wsj_policy}"
 else
   record_result "non_allowlisted_paywall" "FAIL" "$wsj_http" "$wsj_ms" "$(IFS='; '; echo "${wsj_errs[*]}")"
 fi

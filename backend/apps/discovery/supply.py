@@ -883,22 +883,18 @@ def _upsert_v2_candidate(
     ):
         return None, False
 
-    # RSS is metadata. No generic personal allowlist is a public full-body grant.
-    if policy.is_known_paywalled:
-        access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
-        rights_state = CatalogItem.RightsState.METADATA_ONLY
-        rights_basis = "public_rss_metadata_only"
-    elif candidate.content_kind == CatalogItem.ContentKind.PODCAST_EPISODE:
+    # RSS is metadata. Never stamp PAYWALL_PREVIEW from domain alone before factual extraction.
+    if candidate.content_kind == CatalogItem.ContentKind.PODCAST_EPISODE:
         access_state = CanonicalArticle.AccessState.PUBLIC_FULL
         rights_state = CatalogItem.RightsState.METADATA_ONLY
         rights_basis = "official_podcast_metadata_passthrough"
-    else:
+    elif source.display_scope == DiscoverySource.DisplayScope.PUBLIC_FULL_AUTHORIZED:
         access_state = CanonicalArticle.AccessState.PUBLIC_FULL
-        rights_state = (
-            CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL
-            if source.display_scope == DiscoverySource.DisplayScope.PUBLIC_FULL_AUTHORIZED
-            else CatalogItem.RightsState.METADATA_ONLY
-        )
+        rights_state = CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL
+        rights_basis = "public_feed"
+    else:
+        access_state = CanonicalArticle.AccessState.METADATA_ONLY
+        rights_state = CatalogItem.RightsState.METADATA_ONLY
         rights_basis = "public_feed"
 
     # Episode GUID / X identity dedup before URL lookup

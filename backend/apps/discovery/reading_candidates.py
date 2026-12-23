@@ -24,7 +24,12 @@ from apps.discovery.models import (
     CatalogItem,
     DiscoverySource,
 )
-from apps.discovery.public_metadata import public_host, publisher_domain
+from apps.discovery.public_metadata import (
+    canonical_publisher_domain,
+    first_party_host_matches,
+    public_host,
+    publisher_domain,
+)
 from apps.discovery.registry import (
     SUBSTACK_RSS_LAYER,
     is_substack_host,
@@ -33,7 +38,6 @@ from apps.discovery.registry import (
     substack_identity_domains,
 )
 from apps.extraction.security import (
-    KNOWN_PAYWALLED_DOMAINS,
     get_extraction_blocklist_domains,
 )
 from apps.library.models import CanonicalArticle
@@ -127,17 +131,20 @@ def _domain_suffixes(domains: Iterable[str]) -> set[str]:
 
 
 def _is_excluded_domain(domain: str, excluded: set[str]) -> bool:
-    """Check exact or parent-domain membership in O(domain labels) instead of O(len(excluded))."""
+    """Check exact, parent-domain, or verified-alias membership in O(domain labels)."""
     if not excluded:
         return False
-    candidate = domain
-    while candidate:
-        if candidate in excluded:
-            return True
-        dot = candidate.find(".")
-        if dot < 0:
-            return False
-        candidate = candidate[dot + 1 :]
+    canonical = canonical_publisher_domain(domain)
+    candidates = [domain] if not canonical or canonical == domain else [domain, canonical]
+    for root in candidates:
+        candidate = root
+        while candidate:
+            if candidate in excluded:
+                return True
+            dot = candidate.find(".")
+            if dot < 0:
+                break
+            candidate = candidate[dot + 1 :]
     return False
 
 
@@ -201,7 +208,8 @@ def _candidate(
     if not domain:
         return None
     # Source names may be publisher aliases or author registry labels. The active
-    # provenance UUID and the catalog, source and article hosts must all agree.
+    # provenance UUID and the catalog, source and article hosts must all agree
+    # via exact host, verified first-party alias, or safe non-shared subdomain.
     for key in ("source_domain", "source__site_domain", "article__source_domain"):
         raw_domain = row[key]
         if domain_cache is not None:
@@ -211,7 +219,7 @@ def _candidate(
                 domain_cache[raw_domain] = resolved
         else:
             resolved = publisher_domain(raw_domain)
-        if domain != resolved:
+        if not resolved or not first_party_host_matches(domain, resolved):
             return None
     feed_url = row["source__feed_url"]
     if substack_cache is not None:
@@ -267,10 +275,15 @@ def _public_reading_rows(
     full_reading: bool = False,
 ) -> tuple[QuerySet[CatalogItem], set[str]]:
     """All lanes and shadow inventory must start from the same public safeguards."""
-    excluded = set(get_extraction_blocklist_domains(payload.exclude_domains)) | metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS
-    if not metadata:
-        # Existing body gates and the mixed-version Worker remain fail closed.
-        excluded |= KNOWN_PAYWALLED_DOMAINS
+    base_excluded = (
+        set(get_extraction_blocklist_domains(payload.exclude_domains))
+        | metadata_policy.DISCOVER_OWNER_PAYWALL_DOMAINS
+    )
+    excluded = set(base_excluded)
+    for host in base_excluded:
+        canonical = canonical_publisher_domain(host)
+        if canonical:
+            excluded.add(canonical)
     manual = ArticleDecision.objects.filter(catalog_item_id=OuterRef("pk"), manually_overridden=True)
     substack_rss = AuthorArticle.objects.filter(
         catalog_item_id=OuterRef("pk"), acquisition_layer=SUBSTACK_RSS_LAYER
@@ -522,9 +535,13 @@ def _public_page(
     next_cursor = str(page[limit - 1]["id"]) if len(page) > limit else ""
     page = page[:limit]
     if page:
-        excluded.update(
-            _rolling_publications({normalize_domain(row["source_domain"]) for row in page})
-        )
+        candidate_domains = {
+            d
+            for row in page
+            for d in (normalize_domain(row["source_domain"]), public_host(row["canonical_url"]))
+            if d
+        }
+        excluded.update(_rolling_publications(candidate_domains))
     domain_cache: dict[str, str] = {}
     substack_cache: dict[str, bool] = {}
     return ReadingCandidatePage.model_construct(

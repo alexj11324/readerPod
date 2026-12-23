@@ -23,6 +23,6 @@ export async function qualifiesForPublication(item: DiscoverCatalogArticle): Pro
 }
 
 export async function qualifiesForRecovery(item: DiscoverCatalogArticle): Promise<boolean> {
-  return (item.jev_standalone_prob ?? 0) >= 0.70 &&
-    (item.jev_composite_score ?? 0) >= 0.75 && await qualifiesForPublication(item);
+  return (item.jev_standalone_prob ?? 0) >= 0.65 &&
+    (item.jev_composite_score ?? 0) >= 0.62 && await qualifiesForPublication(item);
 }

@@ -1,11 +1,12 @@
-"""Extraction domain policy: Known Paywalled Publishers, Paywall Allowlist, and Admin Blocklist.
+"""Extraction domain policy: Admin Blocklist and legacy paywall policy contract.
 
-Implements ADR 0004 (Paywall Allowlist Policy):
-- Open/free sites proceed through normal lawful extraction (`Readability -> Exa -> Firecrawl -> Apify`).
-- Curated known paywalled publishers (`KNOWN_PAYWALLED_DOMAINS`) are NOT scraped unless explicitly
-  present in `PAYWALL_ALLOWLIST_DOMAINS` (configurable via env var, defaulting to `nytimes.com`).
-- Non-allowlisted paywalled publishers short-circuit cleanly to `paywall_handoff` without invoking
-  managed scraping providers (Firecrawl, Exa Contents, Apify).
+Per AGENTS.md §2 & ADR-0301:
+- Discover editorial domain exclusions are owned solely by `discover_owner_paywall.json`.
+- Legacy domain-level shadow paywall denylists (`KNOWN_PAYWALLED_DOMAINS` /
+  `DEFAULT_PAYWALL_ALLOWLIST_DOMAINS`) are retired (empty) while preserving exported symbols,
+  types, and wire labels (`paywall_policy` / `is_paywall_allowlisted`) for D6 compatibility.
+- Paywall compliance is enforced per-article via factual HTTP status (401/402/403), primary
+  Article JSON-LD `isAccessibleForFree: false`, and paywall teaser detection.
 - Explicit admin blocklist overrides (`EXTRACTION_DOMAIN_BLOCKLIST` / legacy `EXTRACTION_BLOCKLIST_EXTRA`)
   remain supported and take highest precedence (`DOMAIN_BLOCKLISTED`).
 """
@@ -18,33 +19,12 @@ from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlsplit
 
-KNOWN_PAYWALLED_DOMAINS: frozenset[str] = frozenset(
-    {
-        "wsj.com",
-        "washingtonpost.com",
-        "ft.com",
-        "economist.com",
-        "bloomberg.com",
-        "barrons.com",
-        "theathletic.com",
-        "theinformation.com",
-        "newyorker.com",
-        "theatlantic.com",
-        "wired.com",
-        "hbr.org",
-        "stratechery.com",
-        "nytimes.com",
-        "scmp.com",
-        "nikkei.com",
-        "caixin.com",
-    }
-)
+KNOWN_PAYWALLED_DOMAINS: frozenset[str] = frozenset()
 
-DEFAULT_PAYWALL_ALLOWLIST_DOMAINS: frozenset[str] = frozenset({"nytimes.com"})
-PAYWALL_ALLOWLIST_DOMAINS: tuple[str, ...] = ("nytimes.com",)
+DEFAULT_PAYWALL_ALLOWLIST_DOMAINS: frozenset[str] = frozenset()
+PAYWALL_ALLOWLIST_DOMAINS: tuple[str, ...] = ()
 
-# Explicit admin blocklist is empty by default; paywalled publishers are governed by
-# KNOWN_PAYWALLED_DOMAINS + PAYWALL_ALLOWLIST_DOMAINS unless explicitly blocklisted via env.
+# Explicit admin blocklist is empty by default; domains are blocklisted only via env overrides.
 DEFAULT_EXTRACTION_BLOCKLIST_DOMAINS: frozenset[str] = frozenset()
 
 PUBLISHER_DISPLAY_NAMES: dict[str, str] = {
@@ -146,7 +126,7 @@ def get_extraction_blocklist_domains(extra_domains: Iterable[str] | None = None)
 
 
 def get_paywall_allowlist_domains(allowlist_override: Iterable[str] | None = None) -> frozenset[str]:
-    """Return active paywall allowlist domains (defaults to ``nytimes.com``)."""
+    """Return active paywall allowlist domains (empty by default)."""
     if allowlist_override is not None:
         return frozenset(
             normalized

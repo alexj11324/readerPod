@@ -30,7 +30,7 @@ import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
 export { canonicalizeUrl } from "./article-identity";
 import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, type CanonicalFeedDocument } from "./feed-parser";
 import { publisherCaptureReceipt, sourceSettlementReceipt, type SourceSettlement } from "./discover-source-settlement";
-import { publisherHost, resetRssOnlyCacheForTests, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
+import { publisherHost, resetRssOnlyCacheForTests, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel, verifiedRssOnlyOrigins } from "./rss-only";
 import {
   BROWSER_USER_AGENT,
   decodeHtmlEntities,
@@ -126,6 +126,7 @@ import {
 } from "./jev";
 import { sha256Hex } from "./r2-cache";
 import {
+  canonicalDiscoverPublisherHost,
   discoverExposureIdentity, discoverExposureKey, discoverExposurePublisher, finalDiscoverRecommendations,
   liveRecommendationKeys, readDiscoverRecommendationGate, type DiscoverRecommendations,
 } from "./discover-exposure";
@@ -455,6 +456,17 @@ function requiredDiscoverSourceFloor(source: DiscoverSourceDef): number {
   return source.adapter === "xworkmind_ranking" ? resolveDiscoverSourceItemBudget(source) : 1;
 }
 
+function isRssOnlyDiscoverSource(
+  source: Pick<DiscoverSourceDef, "domain" | "feedUrl" | "sourceCategory">,
+  learned?: ReadonlySet<string>,
+): boolean {
+  return (
+    source.sourceCategory === "substack" ||
+    (Boolean(source.domain) && rssOnly(source.domain, learned)) ||
+    (Boolean(source.feedUrl) && rssOnly(source.feedUrl, learned))
+  );
+}
+
 /**
  * Deterministically scale per-source ceilings into the Issue #11 global raw-candidate ceiling.
  * Largest remainder allocation preserves the configured relative source weights without letting
@@ -463,15 +475,25 @@ function requiredDiscoverSourceFloor(source: DiscoverSourceDef): number {
 export function allocateDiscoverSourceCandidateBudgets(
   sources: readonly DiscoverSourceDef[],
   totalBudget: number = DISCOVER_CONTRACT.dailyCandidateMax,
-  rotation = 0
+  rotation = 0,
+  options?: { excludeRssOnly?: boolean; rssOnlyHosts?: ReadonlySet<string> },
 ): Map<string, number> {
-  const requested = sources.map((source) => ({
+  const allocations = new Map<string, number>();
+  const eligibleSources = options?.excludeRssOnly
+    ? sources.filter((source) => {
+        if (isRssOnlyDiscoverSource(source, options.rssOnlyHosts)) {
+          allocations.set(source.slug, 0);
+          return false;
+        }
+        return true;
+      })
+    : sources;
+  const requested = eligibleSources.map((source) => ({
     slug: source.slug,
     requested: resolveDiscoverSourceItemBudget(source),
     floor: requiredDiscoverSourceFloor(source),
   }));
   const requestedTotal = requested.reduce((sum, entry) => sum + entry.requested, 0);
-  const allocations = new Map<string, number>();
   if (requestedTotal <= totalBudget || requestedTotal === 0) {
     for (const entry of requested) allocations.set(entry.slug, entry.requested);
     return allocations;
@@ -610,6 +632,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://aeon.co/feed.rss",
     topics: ["philosophy", "culture", "science"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.98,
     typicalReadMinutes: 14,
   },
@@ -620,6 +643,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://psyche.co/feed.rss",
     topics: ["psychology", "philosophy", "culture"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.92,
     typicalReadMinutes: 7,
   },
@@ -630,6 +654,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.quantamagazine.org/feed/",
     topics: ["science", "ai", "math"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.99,
     typicalReadMinutes: 11,
   },
@@ -640,6 +665,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://worksinprogress.co/rss.xml",
     topics: ["economics", "science", "history"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.97,
     typicalReadMinutes: 16,
   },
@@ -650,6 +676,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.theguardian.com/news/series/the-long-read/rss",
     topics: ["culture", "society", "economics"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.96,
     typicalReadMinutes: 18,
   },
@@ -808,6 +835,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.noemamag.com/feed/",
     topics: ["philosophy", "society", "ai"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.95,
     typicalReadMinutes: 13,
   },
@@ -818,6 +846,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.technologyreview.com/feed/",
     topics: ["ai", "tech", "science"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.94,
     typicalReadMinutes: 6,
   },
@@ -839,6 +868,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.asimov.press/feed",
     topics: ["science", "engineering", "history"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.94,
     typicalReadMinutes: 15,
   },
@@ -1027,6 +1057,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://nautil.us/feed/",
     topics: ["science", "philosophy", "culture"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.91,
     typicalReadMinutes: 10,
   },
@@ -1037,6 +1068,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://asteriskmag.com/feed",
     topics: ["science", "economics", "society"],
     kind: "publisher",
+    sourceCategory: "traditional_media",
     qualityWeight: 0.93,
     typicalReadMinutes: 13,
   },
@@ -1378,7 +1410,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.89,
     typicalReadMinutes: 8,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1408,7 +1440,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.89,
     typicalReadMinutes: 8,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1423,7 +1455,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.89,
     typicalReadMinutes: 8,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1468,7 +1500,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.89,
     typicalReadMinutes: 8,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1481,7 +1513,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["tech", "ai", "engineering"],
     defaultAuthor: "Cory Doctorow",
     kind: "author",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -1497,7 +1529,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["tech", "ai", "engineering"],
     defaultAuthor: "John Gruber",
     kind: "author",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -1513,7 +1545,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["tech", "ai", "engineering"],
     defaultAuthor: "Brian Krebs",
     kind: "author",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -1529,7 +1561,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["tech", "ai", "engineering"],
     defaultAuthor: "Bruce Schneier",
     kind: "author",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -1544,7 +1576,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.eff.org/rss/updates.xml",
     topics: ["tech", "ai", "engineering"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1559,7 +1591,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://themarkup.org/feeds/rss.xml",
     topics: ["tech", "ai", "engineering"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1574,10 +1606,10 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.latent.space/feed",
     topics: ["tech", "ai", "engineering"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 7,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1589,7 +1621,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://citizenlab.ca/feed/",
     topics: ["tech", "ai", "engineering"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 7,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1607,7 +1639,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.84,
     typicalReadMinutes: 7,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1622,7 +1654,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     qualityWeight: 0.84,
     typicalReadMinutes: 7,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1634,7 +1666,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.carbonbrief.org/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1649,7 +1681,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://e360.yale.edu/feed.xml",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1664,7 +1696,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://yaleclimateconnections.org/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1679,7 +1711,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.nasa.gov/rss/dyn/breaking_news.rss",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1694,7 +1726,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://thenarwhal.ca/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1709,7 +1741,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://news.mongabay.com/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1724,7 +1756,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://undark.org/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1739,10 +1771,10 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.centauri-dreams.org/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1754,7 +1786,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.cleanenergywire.org/rss.xml",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1769,7 +1801,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://knowablemagazine.org/rss",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1784,7 +1816,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://dialogue.earth/en/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1799,7 +1831,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.science.org/rss/news_current.xml",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1814,7 +1846,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.universetoday.com/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1829,7 +1861,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://grist.org/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1844,10 +1876,10 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://volts.wtf/feed",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.92,
+    qualityWeight: 0.89,
     typicalReadMinutes: 9,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -1859,7 +1891,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.propublica.org/feeds/propublica/main",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1874,7 +1906,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.bellingcat.com/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1889,7 +1921,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.themarshallproject.org/rss/recent.rss",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1904,7 +1936,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://restofworld.org/feed/latest/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1919,7 +1951,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.justsecurity.org/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1934,7 +1966,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://balkaninsight.com/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1949,7 +1981,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://theconversation.com/global/articles.atom",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1964,7 +1996,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://ecfr.eu/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1979,7 +2011,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.thebulwark.com/feed",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1994,7 +2026,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.codastory.com/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2009,7 +2041,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://theintercept.com/feed/?rss",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2024,7 +2056,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.thenewhumanitarian.org/rss.xml",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2039,7 +2071,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.opendemocracy.net/rss/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2054,7 +2086,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://globalvoices.org/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2069,7 +2101,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.democracynow.org/democracynow.rss",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2085,7 +2117,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["world", "politics", "society"],
     defaultAuthor: "Matt Yglesias",
     kind: "newsletter",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2100,7 +2132,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.aspistrategist.org.au/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2115,7 +2147,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://responsiblestatecraft.org/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2130,7 +2162,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.dropsitenews.com/feed",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2145,7 +2177,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.foreignaffairs.com/rss.xml",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.88,
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2161,7 +2193,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["classic-longform", "culture", "philosophy"],
     defaultAuthor: "Maria Popova",
     kind: "author",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2176,10 +2208,10 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://pudding.cool/rss.xml",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
-    sourceCategory: "traditional_media",
+    sourceCategory: "independent_blog",
     isActive: true,
     dailyCandidateBudget: 10,
     validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
@@ -2191,7 +2223,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://publicdomainreview.org/rss.xml",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2207,7 +2239,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["classic-longform", "culture", "philosophy"],
     defaultAuthor: "Adam Mastroianni",
     kind: "newsletter",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2223,7 +2255,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["classic-longform", "culture", "philosophy"],
     defaultAuthor: "Ted Gioia",
     kind: "newsletter",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2238,7 +2270,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://africasacountry.com/feed",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2253,7 +2285,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.guernicamag.com/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2269,7 +2301,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["classic-longform", "culture", "philosophy"],
     defaultAuthor: "Noah Smith",
     kind: "author",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2285,7 +2317,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["classic-longform", "culture", "philosophy"],
     defaultAuthor: "Byrne Hobart",
     kind: "newsletter",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2301,7 +2333,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["classic-longform", "culture", "philosophy"],
     defaultAuthor: "Adam Tooze",
     kind: "author",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2316,7 +2348,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://thebrowser.com/free/rss/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2332,7 +2364,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["classic-longform", "culture", "philosophy"],
     defaultAuthor: "L. M. Sacasas",
     kind: "newsletter",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2347,7 +2379,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://theamericanscholar.org/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2362,7 +2394,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.vittlesmagazine.com/feed",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2377,7 +2409,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.eurozine.com/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2392,7 +2424,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.madamasr.com/en/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2408,7 +2440,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["classic-longform", "culture", "philosophy"],
     defaultAuthor: "Bill Bishop",
     kind: "newsletter",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -2423,7 +2455,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://harpers.org/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2438,7 +2470,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.palladiummag.com/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2453,7 +2485,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://thepointmag.com/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.89,
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2684,6 +2716,60 @@ export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDire
   source.domain === "wired.com"
     ? { ...source, advisoryNote: "WIRED availability varies by article; some links require a subscription." }
     : source);
+
+const KNOWN_HTTPS_FIRST_PARTY_PUBLISHERS: ReadonlySet<string> = new Set(
+  CURATED_DISCOVER_SOURCES.flatMap((source) => {
+    if (
+      (source.isLinkAggregator && source.adapter !== "publication_index") ||
+      source.sourceCategory === "substack" ||
+      !source.feedUrl.trim().toLowerCase().startsWith("https://")
+    ) {
+      return [];
+    }
+    const bare = source.domain.trim().toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+    const canonical = canonicalDiscoverPublisherHost(bare);
+    return [bare, canonical].filter(Boolean);
+  }),
+);
+
+/**
+ * Upgrade first-party cleartext `http://` links to `https://` at feed intake when the source's
+ * own feed is HTTPS or the destination belongs to a known HTTPS-capable first-party publisher.
+ * Leaves `publicArticleUrl()` strictly HTTPS-only and never blindly upgrades unknown hosts.
+ */
+export function upgradeFirstPartyHttpLink(
+  rawLink: string,
+  source: Pick<DiscoverSourceDef, "domain" | "feedUrl" | "isLinkAggregator">,
+): string {
+  if (!rawLink || !/^http:\/\//i.test(rawLink.trim())) return rawLink;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawLink.trim());
+  } catch {
+    return rawLink;
+  }
+  if (parsed.protocol !== "http:" || parsed.port || parsed.username || parsed.password) {
+    return rawLink;
+  }
+  const linkHost = parsed.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  if (!linkHost || !linkHost.includes(".")) return rawLink;
+  const canonicalLinkHost = canonicalDiscoverPublisherHost(linkHost);
+  const sourceDomain = source.domain.trim().toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  const canonicalSourceDomain = sourceDomain ? canonicalDiscoverPublisherHost(sourceDomain) : "";
+  const matchesOwnHttpsFeed =
+    !source.isLinkAggregator &&
+    source.feedUrl.trim().toLowerCase().startsWith("https://") &&
+    Boolean(sourceDomain) &&
+    (linkHost === sourceDomain ||
+      linkHost.endsWith("." + sourceDomain) ||
+      (Boolean(canonicalSourceDomain) && canonicalLinkHost === canonicalSourceDomain));
+  const matchesKnownHttpsPublisher =
+    KNOWN_HTTPS_FIRST_PARTY_PUBLISHERS.has(linkHost) ||
+    KNOWN_HTTPS_FIRST_PARTY_PUBLISHERS.has(canonicalLinkHost);
+  if (!matchesOwnHttpsFeed && !matchesKnownHttpsPublisher) return rawLink;
+  parsed.protocol = "https:";
+  return parsed.toString();
+}
 
 
 const STOPWORDS = new Set([
@@ -3681,7 +3767,8 @@ function feedArticles(
       }
     }
 
-    const canonicalUrl = canonicalizeUrl(rawLink);
+    const normalizedRawLink = upgradeFirstPartyHttpLink(rawLink, source);
+    const canonicalUrl = canonicalizeUrl(normalizedRawLink);
     if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
     if (source.validationProvenance === PUBLISHER_FEED_AUDIT &&
         !acceptPublisherEntry(canonicalUrl, source.domain, entry.published_at, nowIso, retainHistory)) continue;
@@ -3743,7 +3830,7 @@ function feedArticles(
     results.push({
       id: stableArticleId(canonicalUrl),
       canonical_url: canonicalUrl,
-      ...(rawLink === canonicalUrl + "/" && firstPartyArticle(canonicalUrl, source.domain)
+      ...(normalizedRawLink === canonicalUrl + "/" && firstPartyArticle(canonicalUrl, source.domain)
         ? { feed_trailing_slash: true } : {}),
       title,
       summary,
@@ -3958,7 +4045,7 @@ function buildCuratedLinkItem(
   nowIso: string
 ): DiscoverCatalogArticle | null {
   if (!story.url || !story.title) return null;
-  const canonical = canonicalizeUrl(story.url);
+  const canonical = canonicalizeUrl(upgradeFirstPartyHttpLink(story.url, source));
   if (!canonical) return null;
   let domain = source.domain;
   try {
@@ -4264,7 +4351,9 @@ async function fetchSingleFeed(
     // Trust channel identity even if every entry is filtered out. Never
     // promote a third-party URL found in the body to a platform record.
     const feedOnlyChannel = substackChannel(channel?.generator, source.feedUrl, finalUrl);
-    const origins = feedOnlyChannel && !source.isLinkAggregator ? [source.domain, publisherHost(finalUrl)] : [];
+    const origins = feedOnlyChannel && !source.isLinkAggregator
+      ? verifiedRssOnlyOrigins(source.domain, source.feedUrl, finalUrl, channel?.generator)
+      : [];
     // Learn channel authority from the head before staging any next page.
     // Native, configured, and previously verified RSS-only feeds stay head-only.
     const advertised = channel?.next_page_url;
@@ -4395,8 +4484,13 @@ export function mergeDiscoverSourceDirectories(
       qualityWeight: fallback?.qualityWeight ?? row.quality_weight ?? 0.85,
       typicalReadMinutes: fallback?.typicalReadMinutes ?? row.typical_read_minutes ?? 10,
       adapter: discoverDirectoryAdapter(row.adapter || fallback?.adapter),
-      sourceCategory: fallback?.sourceCategory === "substack" || rssOnly(row.domain) || rssOnly(row.feed_url)
-        ? "substack" : discoverDirectoryCategory(row.source_category) || fallback?.sourceCategory,
+      sourceCategory:
+        fallback?.sourceCategory === "substack" ||
+        discoverDirectoryCategory(row.source_category) === "substack" ||
+        rssOnly(row.domain) ||
+        rssOnly(row.feed_url)
+          ? "substack"
+          : fallback?.sourceCategory || discoverDirectoryCategory(row.source_category),
       // PostgreSQL lifecycle can pause or retire a source, but it must not reactivate an embedded
       // source that failed validation. Reactivating a blocked fallback requires refreshing the
       // validated source contract, not merely mirroring an Edge-created database row.
@@ -4914,11 +5008,30 @@ export async function refreshDiscoverCatalog(
       }
     }
 
-    const sourceBudgetAllocations = allocateDiscoverSourceCandidateBudgets(activeSources, DISCOVER_CONTRACT.dailyCandidateMax, Math.floor(Date.parse(runDateUtc) / 86400_000) || 0);
-    const budgetedActiveSources = activeSources.map((source) => ({
-      ...source,
-      dailyCandidateBudget: sourceBudgetAllocations.get(source.slug) ?? resolveDiscoverSourceItemBudget(source),
-    }));
+    const declarations = directorySources
+      .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
+      .map(s => s.domain);
+    const feedOnlyBase = durableCapture ? await rssOnlyOrigins(env.CONTENT_BUCKET, declarations) :
+      operatorCapture ? await rssOnlyOrigins(operatorCapture.bucket) : undefined;
+    const budgetRotation = Math.floor(Date.parse(runDateUtc) / 86400_000) || 0;
+    const sourceBudgetAllocations = completeOrdinaryCapture
+      ? allocateDiscoverSourceCandidateBudgets(activeSources, DISCOVER_CONTRACT.dailyCandidateMax, budgetRotation, {
+          excludeRssOnly: true,
+          rssOnlyHosts: feedOnlyBase,
+        })
+      : allocateDiscoverSourceCandidateBudgets(activeSources, DISCOVER_CONTRACT.dailyCandidateMax, budgetRotation);
+    const budgetedActiveSources = activeSources.map((source) => {
+      const allocated = sourceBudgetAllocations.get(source.slug);
+      // Preserve bounded RSS metadata capture for rss-only sources without diluting article budgets.
+      const captureBudget =
+        completeOrdinaryCapture && isRssOnlyDiscoverSource(source, feedOnlyBase)
+          ? Math.min(10, resolveDiscoverSourceItemBudget(source))
+          : (allocated ?? resolveDiscoverSourceItemBudget(source));
+      return {
+        ...source,
+        dailyCandidateBudget: captureBudget,
+      };
+    });
     const sourcesByDomain = new Map<string, typeof budgetedActiveSources>();
     for (const source of budgetedActiveSources) {
       if (!source.dailyCandidateBudget && !(completeOrdinaryCapture && supportsDurableCapture(source))) continue;
@@ -4933,11 +5046,6 @@ export async function refreshDiscoverCatalog(
       sourcesByDomain.set(domain, group);
     }
     const domainGroups = Array.from(sourcesByDomain.values());
-    const declarations = directorySources
-      .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
-      .map(s => s.domain);
-    const feedOnlyBase = durableCapture ? await rssOnlyOrigins(env.CONTENT_BUCKET, declarations) :
-      operatorCapture ? await rssOnlyOrigins(operatorCapture.bucket) : undefined;
     const captureScope = durableCapture ? readingDigest(JSON.stringify(activeSources.map(
       source => sourceStateDigest(source)
     ).sort())) : "";
@@ -5435,10 +5543,18 @@ export async function refreshDiscoverCatalog(
       }
     }
 
+    const isJevEligibleArticle = (it: DiscoverCatalogArticle): boolean =>
+      it.content_kind === "article" &&
+      !settledArticle(it) &&
+      !rssOnlyItem(it, feedOnly) &&
+      !discoverOwnerPaywallHeld(it.source_domain, ownerPaywallPolicy) &&
+      !discoverOwnerPaywallUrl(it.canonical_url, ownerPaywallPolicy) &&
+      !isBlocklistedDomain(it.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) &&
+      publicArticleUrl(it.canonical_url);
+
     // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
-    // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call
-    // (~75 requests in waves of 8 for a 750-item cold catalog, ~$0.026 total; daily incremental syncs only
-    // audit newly discovered URLs thanks to R2 `jev_assessed` + `jev_intel_version` persistence).
+    // Audits publishable unassessed articles only (excluding rss-only, non-articles, paywall-held,
+    // blocklisted, and non-publicArticleUrl rows) so daily Jev slots are never wasted.
     const jevRouteMode = resolveJevTransport(env).mode;
     let jevEnrichedCount = 0;
     let jevBatchRequestCount = 0;
@@ -5455,7 +5571,7 @@ export async function refreshDiscoverCatalog(
       const emptyTopics = new Set<string>();
       const needsAssessment = new Set<DiscoverCatalogArticle>();
       for (const it of items) {
-        if (settledArticle(it)) continue;
+        if (!isJevEligibleArticle(it)) continue;
         if (!it.jev_assessed || it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
             it.jev_triage_action === "unassessed" || !it.jev_timeliness_type ||
             (scheduled && (!isRecentAssessment(it) || !await matchesCatalogJevEvidence(it, it)))) {
@@ -5463,19 +5579,71 @@ export async function refreshDiscoverCatalog(
           needsAssessment.add(it);
         }
       }
-      const unassessedAll = [...needsAssessment]
-        // Prioritize highest-visibility illustrated candidates in wave 1 so top Discover slots are
-        // always audited first even if an external outage or monthly budget cap stops a later wave.
-        .sort((a, b) => {
-          if (scheduled) {
-            const priority = (x: DiscoverCatalogArticle) => Number(x.content_kind === "article" &&
-              (reviewedArticle(x.canonical_url) || firstPartyArticle(x.canonical_url, x.source_domain)));
-            const priorityDiff = priority(b) - priority(a);
-            if (priorityDiff) return priorityDiff;
+      const activeSourceBySlug = new Map<string, DiscoverSourceDef>();
+      const activeDirectDomains = new Set<string>();
+      const activeDirectCanonicalPublishers = new Set<string>();
+      for (const src of activeSources) {
+        activeSourceBySlug.set(src.slug, src);
+        if (
+          (!src.isLinkAggregator || src.adapter === "publication_index") &&
+          !isRssOnlyDiscoverSource(src, feedOnly)
+        ) {
+          const bare = src.domain.trim().toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+          if (bare) {
+            activeDirectDomains.add(bare);
+            activeDirectCanonicalPublishers.add(canonicalDiscoverPublisherHost(bare));
           }
-          const coverDiff =
-            (hasQualifiedDiscoverCover(b) ? 1 : 0) - (hasQualifiedDiscoverCover(a) ? 1 : 0);
-          if (coverDiff !== 0) return coverDiff;
+        }
+      }
+      const isPublishEligibleForJev = (x: DiscoverCatalogArticle): boolean => {
+        if (!isJevEligibleArticle(x)) return false;
+        if (reviewedArticle(x.canonical_url)) return true;
+        const src = activeSourceBySlug.get(x.source_slug);
+        const itemHost = publisherHost(x.canonical_url);
+        const itemCanonicalPub = itemHost ? canonicalDiscoverPublisherHost(itemHost) : "";
+        if (src && (!src.isLinkAggregator || src.adapter === "publication_index")) {
+          if (firstPartyArticle(x.canonical_url, src.domain)) return true;
+          const srcCanonicalPub = canonicalDiscoverPublisherHost(src.domain);
+          return Boolean(itemCanonicalPub && srcCanonicalPub && itemCanonicalPub === srcCanonicalPub);
+        }
+        if (src?.isLinkAggregator) {
+          // Never let overwritten item.source_domain spoof first-party ownership for link aggregators.
+          return Boolean(
+            (itemHost && activeDirectDomains.has(itemHost)) ||
+            (itemCanonicalPub && activeDirectCanonicalPublishers.has(itemCanonicalPub)),
+          );
+        }
+        return firstPartyArticle(x.canonical_url, x.source_domain);
+      };
+      const FRESH_JEV_WINDOW_MS = 7 * 86400_000;
+      const isFreshJevItem = (x: DiscoverCatalogArticle): boolean => {
+        if (x.published_at) {
+          const pubMs = Date.parse(x.published_at);
+          if (!Number.isFinite(pubMs)) return false;
+          const ageMs = nowMsForPriority - pubMs;
+          return ageMs >= -3600_000 && ageMs <= FRESH_JEV_WINDOW_MS;
+        }
+        if (x.acquisition_lane === "archive") return false;
+        const observedMs = Date.parse(x.curation_at || x.discovered_at || "");
+        if (!Number.isFinite(observedMs)) return false;
+        const ageMs = nowMsForPriority - observedMs;
+        return ageMs >= -3600_000 && ageMs <= FRESH_JEV_WINDOW_MS;
+      };
+      const jevPriorityTier = (x: DiscoverCatalogArticle): number => {
+        const eligible = isPublishEligibleForJev(x);
+        const recent = isFreshJevItem(x);
+        if (eligible && recent) return 3;
+        if (eligible) return 2;
+        if (recent) return 1;
+        return 0;
+      };
+      const unassessedAll = [...needsAssessment]
+        // Prioritize publish-eligible fresh articles ahead of archive/unreviewed items.
+        // Do NOT hard-sort by coverDiff (which starves RSS newsrooms without thumbnails);
+        // keep soft mediaBonus solely inside scoreArticleHybrid.
+        .sort((a, b) => {
+          const tierDiff = jevPriorityTier(b) - jevPriorityTier(a);
+          if (tierDiff !== 0) return tierDiff;
           return (
             scoreArticleHybrid(b, nowMsForPriority, emptyTopics, null, 14) -
             scoreArticleHybrid(a, nowMsForPriority, emptyTopics, null, 14)
@@ -5484,8 +5652,9 @@ export async function refreshDiscoverCatalog(
 
       if (unassessedAll.length > 0) {
         // Review is paced; it neither truncates captured work nor closes a
-        // feed validator. Preserve fair-share source priority within fresh work
-        // and interleave it with oldest-first durable backlog.
+        // feed validator. Preserve fair-share source priority within fresh work,
+        // preserve priority tiers inside backfill, and allocate >= 75% of daily
+        // slots to fresh (<= 7d) publishable articles (3:1 interleave).
         let reviewOrder = unassessedAll;
         if (durableCapture) {
           const confirmedIds = new Set(priorReview?.rows.map(assessmentIdentity));
@@ -5500,26 +5669,62 @@ export async function refreshDiscoverCatalog(
             const old = priorByUrl.get(item.canonical_url);
             (old && !old.jev_assessed && old.daily_feed_key === item.daily_feed_key ? backfill : fresh).push(item);
           }
-          const shares = new Map(sourceBudgetAllocations);
-          const fairFresh: DiscoverCatalogArticle[] = [];
-          const overflowFresh: DiscoverCatalogArticle[] = [];
-          for (const item of fresh) {
-            const remaining = shares.get(item.source_slug) ?? 0;
-            if (remaining > 0) {
-              shares.set(item.source_slug, remaining - 1);
-              fairFresh.push(item);
-            } else {
-              overflowFresh.push(item);
+          const articleReviewSources = activeSources.filter((source) =>
+            !isRssOnlyDiscoverSource(source, feedOnly) &&
+            source.adapter !== "xworkmind_ranking" &&
+            source.adapter !== "apple_podcasts_episodes" &&
+            source.sourceCategory !== "x_articles" &&
+            source.sourceCategory !== "podcast_episodes"
+          );
+          const shares = allocateDiscoverSourceCandidateBudgets(
+            articleReviewSources,
+            DISCOVER_CONTRACT.dailyCandidateMax,
+            budgetRotation,
+          );
+          const applyFairShare = (bucketItems: DiscoverCatalogArticle[]): DiscoverCatalogArticle[] => {
+            const fair: DiscoverCatalogArticle[] = [];
+            const overflow: DiscoverCatalogArticle[] = [];
+            for (const item of bucketItems) {
+              const remaining = shares.get(item.source_slug) ?? 0;
+              if (remaining > 0) {
+                shares.set(item.source_slug, remaining - 1);
+                fair.push(item);
+              } else {
+                overflow.push(item);
+              }
             }
-          }
-          const orderedFresh = fairFresh.concat(overflowFresh);
+            return fair.concat(overflow);
+          };
+          const freshPrimary = applyFairShare(fresh.filter((item) => jevPriorityTier(item) === 3));
+          const freshSecondary = applyFairShare(fresh.filter((item) => jevPriorityTier(item) < 3));
           const admittedAt = (row: DiscoverCatalogArticle) => Date.parse(priorByUrl.get(row.canonical_url)?.discovered_at || "") || 0;
-          backfill.sort((a, b) => admittedAt(a) - admittedAt(b));
-          reviewOrder = [...alreadyConfirmed];
-          for (let i = 0; i < Math.max(backfill.length, orderedFresh.length); i++) {
-            if (orderedFresh[i]) reviewOrder.push(orderedFresh[i]);
-            if (backfill[i]) reviewOrder.push(backfill[i]);
-          }
+          backfill.sort((a, b) => {
+            const tierDiff = jevPriorityTier(b) - jevPriorityTier(a);
+            if (tierDiff !== 0) return tierDiff;
+            return admittedAt(a) - admittedAt(b);
+          });
+          const backfillPrimary = backfill.filter((item) => jevPriorityTier(item) === 3);
+          const backfillSecondary = backfill.filter((item) => jevPriorityTier(item) < 3);
+          const interleave3To1 = (
+            high: readonly DiscoverCatalogArticle[],
+            low: readonly DiscoverCatalogArticle[],
+          ): DiscoverCatalogArticle[] => {
+            const out: DiscoverCatalogArticle[] = [];
+            let hi = 0;
+            let lo = 0;
+            while (hi < high.length || lo < low.length) {
+              for (let k = 0; k < 3 && hi < high.length; k += 1) {
+                out.push(high[hi++]);
+              }
+              if (lo < low.length) {
+                out.push(low[lo++]);
+              }
+            }
+            return out;
+          };
+          const primaryStream = interleave3To1(freshPrimary, backfillPrimary);
+          const secondaryStream = interleave3To1(freshSecondary, backfillSecondary);
+          reviewOrder = [...alreadyConfirmed, ...interleave3To1(primaryStream, secondaryStream)];
         }
         const boundedCandidates = reviewOrder.slice(0, DISCOVER_CONTRACT.dailyCandidateMax);
         if (canAssess && captureBucket && !checkpoint) {
@@ -5737,7 +5942,7 @@ export async function refreshDiscoverCatalog(
       daily_candidate_count: candidateBudget.candidateCount,
       ...(checkpoint ? { capture_checkpoint_id: checkpoint.value.id } : {}),
       ...(durableCapture ? { feed_review_pending: items.filter(item =>
-        item.content_kind === "article" && !settledArticle(item) && !item.jev_assessed && !rssOnlyItem(item, feedOnly)).length } : {}),
+        isJevEligibleArticle(item) && !item.jev_assessed).length } : {}),
       daily_candidate_within_target_band: candidateBudget.withinTargetBand,
       xworkmind_item_count: xworkmindItemCount,
       podcast_item_count: podcastItemCount,
@@ -6433,7 +6638,8 @@ function scoreArticleHybridDetailed(
     : 0;
 
   // Apply qualified cover bonus once, BEFORE multiplicative fatigue decay.
-  const mediaBonus = hasQualifiedDiscoverCover(item) ? 0.08 : 0;
+  // Keep cover bonus modest (0.025) so missing RSS thumbnails never outweigh +0.25 Jev quality.
+  const mediaBonus = hasQualifiedDiscoverCover(item) ? 0.025 : 0;
   const isJevVerified =
     item.jev_assessed === true &&
     typeof item.jev_composite_score === "number" &&
@@ -7304,8 +7510,7 @@ function passesInMemoryReadingEligibility(
 }
 
 function fallbackExposureHost(fallbackDomain: string): string {
-  const host = fallbackDomain.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
-  return host === "reuters.com" || host.endsWith(".reuters.com") ? "reuters.com" : host;
+  return canonicalDiscoverPublisherHost(fallbackDomain);
 }
 
 function canonicalExposurePublisher(
@@ -7328,7 +7533,7 @@ function recommendationWindowCap(
 ): (item: DiscoverCatalogArticle) => number {
   const topPct = policy?.concentration_limits.top_publisher_ceiling_pct ?? 10;
   const normalPct = policy?.concentration_limits.normal_publisher_ceiling_pct ?? 5;
-  const topSet = policy ? new Set(policy.publisher_tiers.top_publishers.map((d) => d.toLowerCase())) : null;
+  const topSet = policy ? new Set(policy.publisher_tiers.top_publishers.map((d) => canonicalDiscoverPublisherHost(d))) : null;
   return (item: DiscoverCatalogArticle) => {
     const meta = editionIndex?.itemMeta.get(item);
     if (meta) {
@@ -7387,7 +7592,7 @@ export function getOrBuildEditionIndex(
   const recommendationGate = readDiscoverRecommendationGate(snapshot, policy);
   const topPct = policy.concentration_limits.top_publisher_ceiling_pct;
   const normalPct = policy.concentration_limits.normal_publisher_ceiling_pct;
-  const topSet = new Set(policy.publisher_tiers.top_publishers.map((d) => d.toLowerCase()));
+  const topSet = new Set(policy.publisher_tiers.top_publishers.map((d) => canonicalDiscoverPublisherHost(d)));
 
   const baseDenials = new Set<string>();
   const itemMeta = new Map<DiscoverCatalogArticle, EditionItemMeta>();
@@ -7823,7 +8028,70 @@ export async function handleDiscoverFeed(
   // Legacy deployments with no publication gate and a single cohort may
   // still admit Django's own, independently read-filtered archive recall.
   let scoped = !!loadProjection && (scanToken !== null || initialMore || env.DISCOVER_PUBLIC_READING === "true");
-  let homeItems = scoped ? top.map(row => row.item) : recommendationItems;
+  const HOME_SLICED_SECTIONS: readonly DiscoverSectionSlug[] = ["deep_reads", "five_min_reads", "rising"];
+  const HOME_PRIMARY_TOP_BASE = 48;
+  const HOME_PER_SECTION_SLICE = 16;
+  const buildBalancedHomeCohort = (
+    fullRankedHome: SectionEntries,
+    pool: DiscoverCatalogArticle[],
+    applyFatigue: boolean,
+  ): { topEntries: SectionEntries; cohortItems: DiscoverCatalogArticle[] } => {
+    if (scanToken !== null || previousImpression !== null || !scoped || fullRankedHome.length <= MAX_REFRESH_WINDOW) {
+      const slice = loadProjection ? fullRankedHome.slice(start, start + MAX_REFRESH_WINDOW) : fullRankedHome;
+      return {
+        topEntries: slice,
+        cohortItems: scoped ? slice.map(row => row.item) : pool,
+      };
+    }
+    const primaryCount = Math.min(HOME_PRIMARY_TOP_BASE, fullRankedHome.length);
+    const primaryTop = fullRankedHome.slice(0, primaryCount);
+    const seen = new Set<string>();
+    for (const row of primaryTop) {
+      const key = editionIndex.itemMeta.get(row.item)?.canonicalKey ?? canonicalizeUrl(row.item.canonical_url);
+      if (key) seen.add(key);
+    }
+    const sectionExtras: DiscoverCatalogArticle[] = [];
+    const maxSectionExtras = Math.max(0, MAX_REFRESH_WINDOW - primaryTop.length);
+    for (const sectionSlug of HOME_SLICED_SECTIONS) {
+      if (sectionExtras.length >= maxSectionExtras) break;
+      const sectionEntries = diversifyRankedHome(
+        buildSectionItems(sectionSlug, pool, {
+          nowMs: rankTime,
+          preferredTopics,
+          profile,
+          preFiltered: true,
+          applyExposureFatigue: applyFatigue,
+          editionIndex,
+        }),
+      );
+      let added = 0;
+      for (const row of sectionEntries) {
+        if (added >= HOME_PER_SECTION_SLICE || sectionExtras.length >= maxSectionExtras) break;
+        const key = editionIndex.itemMeta.get(row.item)?.canonicalKey ?? canonicalizeUrl(row.item.canonical_url);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        sectionExtras.push(row.item);
+        added += 1;
+      }
+    }
+    const topFill: SectionEntries = [];
+    const remainingSlots = Math.max(0, MAX_REFRESH_WINDOW - primaryTop.length - sectionExtras.length);
+    for (let idx = primaryCount; idx < fullRankedHome.length && topFill.length < remainingSlots; idx += 1) {
+      const row = fullRankedHome[idx];
+      const key = editionIndex.itemMeta.get(row.item)?.canonicalKey ?? canonicalizeUrl(row.item.canonical_url);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      topFill.push(row);
+    }
+    const topEntries = primaryTop.concat(topFill);
+    return {
+      topEntries,
+      cohortItems: [...topEntries.map(row => row.item), ...sectionExtras],
+    };
+  };
+  const initialCohort = buildBalancedHomeCohort(rankedHome, recommendationItems, candidateExposureFatigue);
+  top = initialCohort.topEntries;
+  let homeItems = initialCohort.cohortItems;
 
   const fullInventoryFits = canCheckTogether(readableItems) &&
     (!loadProjection || readableItems.length <= MAX_REFRESH_WINDOW);
@@ -7888,8 +8156,11 @@ export async function handleDiscoverFeed(
     }
   }
 
-  let shortlist = loadProjection ? top.filter(row => row.item.content_kind !== "podcast_episode")
-    .map(row => canonicalizeUrl(row.item.canonical_url)!) : [];
+  let shortlist = loadProjection
+    ? (scoped ? homeItems : top.map(row => row.item))
+        .filter(item => item.content_kind !== "podcast_episode")
+        .map(item => canonicalizeUrl(item.canonical_url)!)
+    : [];
   const unresolved = new Set<string>();
   const initialAuthorityInput = windowProof ? authorityItems.filter(windowProof.eligible) : authorityItems;
   // Run Django projection and servingAuthority in parallel to cut hot-path latency waterfall.
@@ -7918,19 +8189,21 @@ export async function handleDiscoverFeed(
       editionIndex,
     });
     rankedHome = diversifyRankedHome(rawRankedHome);
-    top = loadProjection ? rankedHome.slice(0, MAX_REFRESH_WINDOW) : rankedHome;
-    initialEnd = top.length;
+    initialEnd = Math.min(MAX_REFRESH_WINDOW, rankedHome.length);
     initialMore = initialEnd < rankedHome.length;
     scoped = !!loadProjection && (initialMore || env.DISCOVER_PUBLIC_READING === "true");
-    homeItems = (scoped ? top.map(row => row.item) : recommendationItems).filter(item => {
+    const nextCohort = buildBalancedHomeCohort(rankedHome, recommendationItems, false);
+    top = nextCohort.topEntries;
+    homeItems = nextCohort.cohortItems.filter(item => {
       const key = canonicalizeUrl(item.canonical_url);
       return !key || !proofDenied.has(key);
     });
     authorityItems = recommendationKeys && fullInventoryFits ? readableItems : homeItems;
     checkWholeWindow = canCheckTogether(authorityItems);
     const nextShortlist = loadProjection
-      ? top.filter(row => row.item.content_kind !== "podcast_episode")
-          .map(row => canonicalizeUrl(row.item.canonical_url)!)
+      ? (scoped ? nextCohort.cohortItems : top.map(row => row.item))
+          .filter(item => item.content_kind !== "podcast_episode")
+          .map(item => canonicalizeUrl(item.canonical_url)!)
       : [];
     const needsRevalidation = nextShortlist.some(urlKey => !previousShortlistSet.has(urlKey));
     if (needsRevalidation) {
@@ -8033,7 +8306,15 @@ export async function handleDiscoverFeed(
   if (needsBackfill) {
     backfillAttempted = true;
     const backfillEnd = Math.min(rankedHome.length, Math.min(192, initialEnd + MAX_REFRESH_WINDOW));
-    const backfillEntries = rankedHome.slice(initialEnd, backfillEnd);
+    const alreadyCheckedKeys = new Set(
+      authorityItems
+        .map(item => editionIndex.itemMeta.get(item)?.canonicalKey ?? canonicalizeUrl(item.canonical_url))
+        .filter((key): key is string => Boolean(key)),
+    );
+    const backfillEntries = rankedHome.slice(initialEnd, backfillEnd).filter(row => {
+      const key = editionIndex.itemMeta.get(row.item)?.canonicalKey ?? canonicalizeUrl(row.item.canonical_url);
+      return key !== null && !alreadyCheckedKeys.has(key);
+    });
     let backfillItems = backfillEntries.map(row => row.item);
     let backfillProofResult: Awaited<ReturnType<typeof prepareBoundedReadingFilter>> | null = null;
     if (useBoundedHead && backfillItems.length > 0) {
@@ -8496,7 +8777,7 @@ export async function handleDiscoverFeed(
       topAlternates = retry.topAlternates;
     }
   } else {
-    const checked = recommendationKeys ? authorityItems : top.map(x => x.item);
+    const checked = authorityItems;
     const checkedAt = Date.now();
     const wholeProofPass = (card: Parameters<ReadingFilter>[0]) =>
       proofChecks.length === 0

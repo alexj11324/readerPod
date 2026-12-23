@@ -116,8 +116,20 @@ export function buildDiscoverSourceAccessRegistry(
     const indexed = source.validationProvenance === INDEX_AUDIT;
     // Unlike runtime enrollment, audit history never upgrades an unvalidated
     // endpoint just because it shares a roster or publisher with a proven one.
-    const checks = new Set(["techcrunch", "time-magazine", "al-jazeera", "new-republic",
-      "guardian-technology", "index-cnbc", "index-national-geographic"]);
+    const checks = new Set([
+      // Live-200 validated PUBLISHER_FEEDS (excluding HTTP 429 venturebeat and owner-held domains):
+      "fortune", "forbes-innovation", "business-insider", "fast-company", "inc-magazine",
+      "marketwatch", "techcrunch", "scientific-american", "new-scientist",
+      "project-syndicate", "axios", "time-magazine", "al-jazeera", "nikkei-asia",
+      "scmp-news", "the-hindu-world", "nymag-intelligencer", "vanity-fair",
+      "new-republic", "new-statesman", "bloomberg-tech", "bloomberg-economics",
+      "guardian-technology", "the-economist", "the-information", "bloomberg-markets",
+      "nature", "ars-technica", "the-verge", "stat-news", "smithsonian",
+      // Live-200 validated PUBLICATION_INDEXES:
+      "index-reuters", "index-ap", "index-cnbc", "index-barrons", "index-cnn",
+      "index-foreign-policy", "index-politico", "index-national-geographic",
+      "index-caixin-global", "index-la-times", "index-globe-mail",
+    ]);
     const independentValidated = source.validationProvenance === INDEPENDENT_BLOGS_PROVENANCE;
     const validated = ((indexed || publisherAudit) && checks.has(source.slug)) ||
       VALIDATED_2026_12_10.has(source.slug) ||

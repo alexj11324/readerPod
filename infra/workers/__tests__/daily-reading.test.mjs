@@ -202,19 +202,20 @@ test("the regular cron performs selection, free verification, paid recovery and 
   assert.equal(r.selected,8);
   assert.equal(r.free.saved,3);
   assert.equal(r.free.http_403,1);
+  assert.equal(r.free.declared_paid,2);
   assert.equal(r.qualified_gaps,3);
-  assert.deepEqual(r.recovery,{saved:2,still_restricted:1});
+  assert.deepEqual(r.recovery,{saved:3});
   assert.equal(r.reserved,3);
   assert.equal(r.history_reserved,1);
   assert.equal((await f.read("discover/acquisition/v1/progress.json")).cursors.priority,older.id);
   assert.equal(f.posts.length,3);
   assert.ok(f.posts.at(-1).endsWith("/render-older"));
   const served=await f.read(PUBLISHED_READING_KEY);
-  assert.deepEqual(served.items.map(x=>x.canonical_url.split("/").at(-1)).sort(),["free","history","render","render-older","today"]);
+  assert.deepEqual(served.items.map(x=>x.canonical_url.split("/").at(-1)).sort(),["blocked","free","history","render","render-older","today"]);
   assert.equal(served.items.find(x=>x.id===older.id).published_at,older.published_at);
   const rising=buildSectionItems("rising",served.items,{nowMs:Date.now(),preferredTopics:new Set(),profile:null});
   assert.ok(rising.every(x=>x.item.published_at===now));
-  assert.equal(rising.length,3);
+  assert.equal(rising.length,4);
   const before=f.calls.length;
   const valid=await readingFilter(f.env);
   for(const row of [...served.items,...f.items]){
@@ -2114,7 +2115,7 @@ test("historical picks must still have the same active catalog identity at execu
 
 for(const step of ["redirect", "reservation", "confirm", "normal"])
 test("every distinct outgoing acquisition rechecks the same enrollment: "+step,async t=>{
-  const f=await setup(t,[step==="confirm"?"marked":step==="reservation"?"render":"free"]);
+  const f=await setup(t,[step==="confirm"||step==="reservation"?"render":"free"]);
   if(step==="redirect" || step==="normal"){
     f.origin=url=>{
       if(!url.endsWith("/")){
@@ -2671,6 +2672,7 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
   const f=await setup(t,["control"]);
   f.items[0].jev_triage_action="suppress_from_discover";
   await f.save();
+  f.env.EXTRACTION_DOMAIN_BLOCKLIST="blocked.example.org";
   const host="www.economist.com";
   const catalogSourceID=randomUUID();
   const item=article("metadata-policy",{
@@ -2679,7 +2681,22 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
     // The Django wire format uses source_id; fromRow maps it to catalog_source_id.
     source_id:catalogSourceID,published_at:aged(320),
   });
-  f.history.priority.push(item);
+  const ownerHeld=article("owner-held-policy",{
+    canonical_url:"https://www.wsj.com/articles/synthetic-owner-held",
+    source_domain:"wsj.com",source_name:"Owner held fixture",
+    source_id:randomUUID(),published_at:aged(320),
+  });
+  const adminBlocked=article("admin-blocked-policy",{
+    canonical_url:"https://blocked.example.org/articles/synthetic-admin-blocked",
+    source_domain:"blocked.example.org",source_name:"Admin blocklisted fixture",
+    source_id:randomUUID(),published_at:aged(320),
+  });
+  f.history.priority.push(item,ownerHeld,adminBlocked);
+  f.syntheticOrigins=new Set([host]);
+  f.origin=url=>{
+    assert.equal(url,item.canonical_url);
+    return new Response(html(false),{headers:{"content-type":"text/html"}});
+  };
   let persisted=0;
   f.feedback=data=>{
     assert.equal(data.items.length,1);
@@ -2691,16 +2708,18 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
   };
   await f.execute({kind:"discover_cycle",day});
   const sel=await f.read(base+"selection.json");
-  assert.equal(sel.items.length,0);
-  assert.deepEqual(sel.metadataDecisions.map(i=>[i.id,i.catalog_source_id,i.canonical_url]),
+  // Owner-paywall (wsj.com) and admin-blocklisted domains are excluded before selection
+  // and cannot dispatch body jobs; non-owner-held economist.com passes metadata & factual checks.
+  assert.deepEqual(sel.items.map(i=>[i.id,i.catalog_source_id,i.canonical_url]),
     [[item.id,catalogSourceID,item.canonical_url]]);
-  assert.equal(persisted,1);
   assert.equal(f.assessments.length,2);
-  assert.equal(f.tasks.length,0);
-  assert.equal(f.calls.length,0);
+  await f.drain();
+  assert.equal(persisted,1);
+  assert.deepEqual(f.calls,[item.canonical_url]);
   assert.equal(f.posts.length,0);
   const completed=await f.read(base+"complete.json");
-  assert.equal(completed.selected,0);
+  assert.equal(completed.selected,1);
+  assert.equal(completed.free.declared_paid,1);
   assert.equal(completed.published.articles,0);
 });
 
@@ -5254,4 +5273,124 @@ test("first publication blocks pending metadata and forced reclassification on a
     attempts:1, ack(){acknowledged++}, retry(){assert.fail("no retry for a published article");} }],f.env);
   assert.equal(acknowledged, 1);
   assert.deepEqual(f.calls, []);
+});
+
+test("chooseRecovery routes lawful WAF/bot/JS failures to Firecrawl and skips paid, 401/402/404 and short briefs", async t => {
+  const f = await setup(t, [
+    "waf-403", "cdn-520", "challenge", "spa-shell", "paid-ld", "http-401", "http-402", "http-404", "short-brief",
+  ]);
+  const plainPublic = `<!doctype html><html><head><title>Observatories</title></head><body><article><h1>Observatories</h1>${Array.from({ length: 22 }, (_, i) =>
+    `<p>Observation ${i} describes the relationship between science and art. During the Renaissance many people studied how light changed with distance, time and the seasons.</p>`).join("")}</article></body></html>`;
+  f.origin = (target) => {
+    if (target.endsWith("/waf-403")) return new Response(null, { status: 403 });
+    if (target.endsWith("/cdn-520")) return new Response(null, { status: 520 });
+    if (target.endsWith("/challenge")) {
+      return new Response("<html><head><title>Just a moment...</title></head><body>Enable JavaScript and cookies</body></html>", {
+        status: 403, headers: { "content-type": "text/html" },
+      });
+    }
+    if (target.endsWith("/spa-shell")) {
+      return new Response(`<html><head><title>App</title><script src="/a.js"></script><script src="/b.js"></script><script src="/c.js"></script></head><body><div id="__next"></div><script>${"x".repeat(25_000)}</script></body></html>`, {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    if (target.endsWith("/paid-ld")) return new Response(html(false, 12), { headers: { "content-type": "text/html" } });
+    if (target.endsWith("/http-401")) return new Response(null, { status: 401 });
+    if (target.endsWith("/http-402")) return new Response(null, { status: 402 });
+    if (target.endsWith("/http-404")) return new Response(null, { status: 404 });
+    if (target.endsWith("/short-brief")) {
+      return new Response("<html><head><title>Brief</title></head><body><article><h1>Brief</h1><p>A complete short news brief summarizing today's filing in forty words.</p></article></body></html>", {
+        headers: { "content-type": "text/html" },
+      });
+    }
+    return new Response(plainPublic, { headers: { "content-type": "text/html" } });
+  };
+  f.scrape = (target) => Response.json({
+    success: true,
+    data: { metadata: { sourceURL: target, url: target, statusCode: 200 }, rawHtml: plainPublic },
+  });
+  await f.start();
+  await f.drain();
+  const r = await f.read(base + "complete.json");
+  assert.equal(r.free.http_403, 1);
+  assert.equal(r.free.http_520, 1);
+  assert.equal(r.free.bot_challenge, 1);
+  assert.equal(r.free.js_shell, 1);
+  assert.equal(r.free.declared_paid, 1);
+  assert.equal(r.free.http_401, 1);
+  assert.equal(r.free.http_402, 1);
+  assert.equal(r.free.http_404, 1);
+  assert.equal(r.free.short_article, 1);
+  assert.equal(r.qualified_gaps, 4);
+  assert.deepEqual(r.recovery, { saved: 4 });
+  assert.deepEqual(
+    f.posts.map(u => u.split("/").at(-1)).sort(),
+    ["cdn-520", "challenge", "spa-shell", "waf-403"],
+  );
+  const served = await f.read(PUBLISHED_READING_KEY);
+  assert.deepEqual(
+    served.items.map(x => x.canonical_url.split("/").at(-1)).sort(),
+    ["cdn-520", "challenge", "spa-shell", "waf-403"],
+  );
+});
+
+test("R2 proof metadata persists validated hero_image_url and published_at and hydrates newly published items", async t => {
+  const f = await setup(t, ["free-hydrate", "keep-existing", "recovered-hydrate", "reject-bad-meta"]);
+  f.items[0].cover_image_url = null;
+  f.items[0].published_at = null;
+  f.items[1].cover_image_url = "https://cdn.example.org/existing-cover.jpg";
+  f.items[1].published_at = "2026-12-10T08:00:00.000Z";
+  f.items[2].cover_image_url = null;
+  f.items[2].published_at = null;
+  f.items[3].cover_image_url = null;
+  f.items[3].published_at = null;
+  await f.save();
+
+  const makePage = (headMeta) => `<!doctype html><html><head><title>Observatories</title>${headMeta}</head><body><article><h1>Observatories</h1>${Array.from({ length: 22 }, (_, i) =>
+    `<p>Observation ${i} describes the relationship between science and art. During the Renaissance many people studied how light changed with distance, time and the seasons.</p>`).join("")}</article></body></html>`;
+
+  const freeDoc = makePage(
+    '<meta property="og:image" content="https://images.example.org/lead-1200x630.jpg">' +
+    '<script type="application/ld+json">{"@type":"Article","datePublished":"2026-12-19T14:30:00Z"}</script>'
+  );
+  const badMetaDoc = makePage(
+    '<meta property="og:image" content="https://images.example.org/favicon.ico">' +
+    '<script type="application/ld+json">{"@type":"Article","datePublished":"2099-01-01T00:00:00Z"}</script>'
+  );
+  const recoveredDoc = makePage(
+    '<meta property="og:image" content="https://images.example.org/recovered-hero-1200x630.jpg">' +
+    '<script type="application/ld+json">{"@type":"Article","datePublished":"2026-12-21T09:15:00Z"}</script>'
+  );
+
+  f.origin = (target) => {
+    if (target.endsWith("/recovered-hydrate")) return new Response(null, { status: 403 });
+    if (target.endsWith("/reject-bad-meta")) return new Response(badMetaDoc, { headers: { "content-type": "text/html" } });
+    return new Response(freeDoc, { headers: { "content-type": "text/html" } });
+  };
+  f.scrape = (target) => Response.json({
+    success: true,
+    data: { metadata: { sourceURL: target, url: target, statusCode: 200 }, rawHtml: recoveredDoc },
+  });
+
+  await f.start();
+  await f.drain();
+
+  const freeProof = f.bucket.store.get(readingKey(f.items[0].canonical_url));
+  assert.equal(freeProof.customMetadata.hero_image_url, "https://images.example.org/lead-1200x630.jpg");
+  assert.equal(freeProof.customMetadata.published_at, "2026-12-19T14:30:00.000Z");
+
+  const badProof = f.bucket.store.get(readingKey(f.items[3].canonical_url));
+  assert.equal(badProof.customMetadata.hero_image_url, undefined);
+  assert.equal(badProof.customMetadata.published_at, undefined);
+
+  const served = await f.read(PUBLISHED_READING_KEY);
+  const bySlug = (slug) => served.items.find(x => x.canonical_url.endsWith("/" + slug));
+  assert.equal(bySlug("free-hydrate").cover_image_url, "https://images.example.org/lead-1200x630.jpg");
+  assert.equal(bySlug("free-hydrate").published_at, "2026-12-19T14:30:00.000Z");
+  assert.equal(bySlug("keep-existing").cover_image_url, "https://cdn.example.org/existing-cover.jpg");
+  assert.equal(bySlug("keep-existing").published_at, "2026-12-10T08:00:00.000Z");
+  assert.equal(bySlug("recovered-hydrate").cover_image_url, "https://images.example.org/recovered-hero-1200x630.jpg");
+  assert.equal(bySlug("recovered-hydrate").published_at, "2026-12-21T09:15:00.000Z");
+  assert.equal(bySlug("reject-bad-meta").cover_image_url, null);
+  assert.equal(bySlug("reject-bad-meta").published_at, null);
 });

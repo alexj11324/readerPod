@@ -595,6 +595,16 @@ export async function enqueueDiscoverUserSignal(
   }
 }
 
+export function resolveDiscoverSourceCategory(
+  source: Pick<DiscoverSourceDef, "domain" | "feedUrl" | "sourceCategory" | "kind" | "isLinkAggregator">,
+  facts?: ReadonlySet<string>,
+): string {
+  if (rssOnly(source.domain, facts) || rssOnly(source.feedUrl, facts)) return "substack";
+  if (source.sourceCategory) return source.sourceCategory;
+  if (source.kind === "publisher" && !source.isLinkAggregator) return "traditional_media";
+  return "independent_blog";
+}
+
 function sourcePayload(source: DiscoverSourceDef, facts: ReadonlySet<string>): Record<string, unknown> {
   return {
     slug: source.slug,
@@ -602,7 +612,7 @@ function sourcePayload(source: DiscoverSourceDef, facts: ReadonlySet<string>): R
     domain: source.domain,
     feed_url: source.feedUrl,
     adapter: source.adapter || "rss",
-    source_category: rssOnly(source.domain, facts) ? "substack" : source.sourceCategory || "independent_blog",
+    source_category: resolveDiscoverSourceCategory(source, facts),
     topics: source.topics || [],
     daily_candidate_budget: source.dailyCandidateBudget || 35,
   };

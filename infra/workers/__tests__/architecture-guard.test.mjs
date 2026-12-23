@@ -23,13 +23,13 @@ function readText(relPath) {
 }
 
 function extractPythonStringSet(source, constantName) {
-  const re = new RegExp(`${constantName}[^=]*=\\s*frozenset\\(\\s*\\{([\\s\\S]*?)\\}\\s*\\)`);
+  const re = new RegExp(`${constantName}[^=]*=\\s*frozenset\\(\\s*(?:\\{([\\s\\S]*?)\\})?\\s*\\)`);
   const match = re.exec(source);
   assert.ok(match, `Could not locate ${constantName} in Python policy`);
   const items = [];
   const strRe = /"([^"]+)"/g;
   let m;
-  while ((m = strRe.exec(match[1])) !== null) {
+  while ((m = strRe.exec(match[1] || "")) !== null) {
     items.push(m[1]);
   }
   return items.sort();
@@ -134,6 +134,16 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
 
     assert.deepEqual(
       [...KNOWN_PAYWALLED_DOMAINS].sort(),
+      [],
+      "Legacy shadow KNOWN_PAYWALLED_DOMAINS must stay empty (sole Discover exclusion authority is discover_owner_paywall.json)"
+    );
+    assert.deepEqual(
+      [...DEFAULT_PAYWALL_ALLOWLIST_DOMAINS].sort(),
+      [],
+      "Legacy DEFAULT_PAYWALL_ALLOWLIST_DOMAINS must stay empty"
+    );
+    assert.deepEqual(
+      [...KNOWN_PAYWALLED_DOMAINS].sort(),
       pyKnownPaywalled,
       "KNOWN_PAYWALLED_DOMAINS drifted between infra/workers/extract.ts and backend/apps/extraction/policy.py"
     );
@@ -141,6 +151,13 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       [...DEFAULT_PAYWALL_ALLOWLIST_DOMAINS].sort(),
       pyDefaultAllowlist,
       "DEFAULT_PAYWALL_ALLOWLIST_DOMAINS drifted between infra/workers/extract.ts and backend/apps/extraction/policy.py"
+    );
+    const ownerProjection = JSON.parse(readText("backend/apps/discovery/discover_owner_paywall.json"));
+    assert.equal(ownerProjection.version, 1);
+    assert.ok(Array.isArray(ownerProjection.domains) && ownerProjection.domains.length > 0);
+    assert.ok(
+      readText("infra/workers/discover-owner-paywall.ts").includes("discover_owner_paywall.json"),
+      "Worker owner paywall must project directly from backend/apps/discovery/discover_owner_paywall.json"
     );
   });
 

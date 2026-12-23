@@ -60,8 +60,8 @@ from apps.discovery.public_metadata import (
     adapter_for_source,
     directory_feed_key,
     feed_identity_key,
+    first_party_host_matches,
     public_host,
-    publisher_domain,
 )
 from apps.discovery.reading_candidates import (
     ReadingCandidatePage,
@@ -1044,7 +1044,12 @@ def _refresh_existing_topics(
     """Return the accepted row, False for a blocked row, None for a new URL."""
     if source is not None and (not source.is_active or source.is_withdrawn):
         return False
-    if reading_refresh and (not item.source_domain or public_host(item.canonical_url) != item.source_domain):
+    url_host = public_host(item.canonical_url) if reading_refresh else ""
+    if reading_refresh and (
+        not item.source_domain
+        or not url_host
+        or not first_party_host_matches(url_host, item.source_domain)
+    ):
         return False
     _, url_hash = canonicalize_url(assert_safe_public_url(item.canonical_url))
     # Check before the general upsert, which can also fill missing summaries,
@@ -1066,8 +1071,9 @@ def _refresh_existing_topics(
         )
         if (
             not existing or item.source_slug != f"catalog-{existing.source_id}"
-            or item.source_domain != publisher_domain(existing.source_domain)
-            or item.source_domain != publisher_domain(existing.source.site_domain)
+            or not first_party_host_matches(url_host, existing.source_domain)
+            or not first_party_host_matches(url_host, existing.source.site_domain)
+            or not first_party_host_matches(item.source_domain, existing.source.site_domain)
             or (item.title, item.summary) != reading_text(existing.title, existing.summary)
         ):
             return False

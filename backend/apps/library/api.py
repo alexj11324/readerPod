@@ -1543,7 +1543,7 @@ def _check_reextract_eligibility(item: LibraryItem, article: CanonicalArticle) -
 
     policy = evaluate_extraction_policy(article.canonical_url)
     if (
-        not policy.should_scrape
+        policy.is_blocklisted
         or discover_owner_paywall_held(article.canonical_url)
         or discover_owner_paywall_held(article.source_domain)
     ):
@@ -1660,7 +1660,7 @@ def reextract_library_item(
                 ),
             )
         resolved_policy = evaluate_extraction_policy(safe_preextracted_url)
-        if not resolved_policy.should_scrape or discover_owner_paywall_held(safe_preextracted_url):
+        if resolved_policy.is_blocklisted or discover_owner_paywall_held(safe_preextracted_url):
             return Status(
                 422,
                 ErrorResponseSchema(

@@ -10,8 +10,11 @@ import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverEnv } fro
 import { qualifiesForRecovery } from "./reading-policy";
 import { activeReadingSources } from "./reading-catalog";
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
-import { inspectPublicHtml, inspectRecoveryOrigin, reviewedReadingItem } from "./discover-reading";
-import { evaluatePaywallPolicy, type WebExtractResponse } from "./extract";
+import {
+  inspectPublicHtml, inspectRecoveryOrigin, isReadingPolicyBlocked, isRecoverableOriginReason,
+  isSamePublisherArticleUrl, readingProofMetadata, reviewedReadingItem,
+} from "./discover-reading";
+import type { WebExtractResponse } from "./extract";
 import { JEV_ARTICLE_INTEL_VERSION } from "./jev";
 import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle, isArchive, recentlyVerified, validPublicText, readingDigest, storedArticleDigests } from "./public-reading";
 import { readBoundedHtml } from "./url-resolver";
@@ -132,7 +135,7 @@ async function previewRecovery(env: RecoveryEnv, bucket: R2Bucket, day: string) 
     if (seen.has(key)) continue;
     seen.add(key);
     if (settled.has(readingDigest(item.canonical_url)) || fresh.has(key)) { cached++; continue; }
-    if (!active(item, true) || evaluatePaywallPolicy(item.canonical_url, env).decision !== "open") { sourceExcluded++; continue; }
+    if (!active(item, true) || isReadingPolicyBlocked(item.canonical_url, env)) { sourceExcluded++; continue; }
     if (item.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION) { priorVersion++; continue; }
     if (await qualifiesForRecovery(item)) {
       ranked.push({ digest: key.slice(READING_PREFIX.length), score: item.jev_composite_score! });
@@ -191,7 +194,7 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
   if (!item) return "not_eligible";
   if (!await qualifiesForRecovery(item)) return "jev_ineligible";
   const url = item.canonical_url;
-  if (evaluatePaywallPolicy(url, env).decision !== "open") return "policy";
+  if (isReadingPolicyBlocked(url, env)) return "policy";
   const active = async () => scheduled ? scheduled.stillEligible() : (await activeReadingSources(env))?.(item, true);
   const unchanged = async () => scheduled ? day === today() :
     (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.etag === snapshot.etag;
@@ -204,7 +207,7 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
     const saved = await bucket.put(key, JSON.stringify(article), {
       onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
       httpMetadata: { contentType: "application/json" },
-      customMetadata: { words: String(article.quality_signals?.word_count ?? 0) },
+      customMetadata: readingProofMetadata(article),
     });
     return saved ? "saved" : "changed";
   };
@@ -215,7 +218,7 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
   };
   const origin = await inspectRecoveryOrigin(url, env, { ...publisher, stage: "recovery" });
   if (origin.reason === "public_full") return publish(origin.article);
-  if (origin.reason === "stop") return "not_recoverable";
+  if (origin.reason === "stop" || !isRecoverableOriginReason(origin.reason)) return "not_recoverable";
   const previous = await bucket.get(PREFIX + "recent/" + digest);
   if (previous && (!previous.etag || Date.now() - previous.uploaded.getTime() < WEEK)) return "cooldown";
 
@@ -271,25 +274,22 @@ async function recover(env: RecoveryEnv, bucket: R2Bucket, routes: Route[], day:
     if (exhausted && attempts === 1) continue;
     const data = payload?.data;
     const meta = data?.metadata;
+    const resolvedMetaUrl = typeof meta?.url === "string" ? meta.url : "";
+    const safeMetaUrl = resolvedMetaUrl === url || resolvedMetaUrl === url + "/" ||
+      (isSamePublisherArticleUrl(resolvedMetaUrl, url) && !isReadingPolicyBlocked(resolvedMetaUrl, env));
     if (!success || meta?.statusCode !== 200 || meta.sourceURL !== url ||
-        (meta.url !== url && meta.url !== url + "/") || typeof data?.rawHtml !== "string") return "provider_failed";
-    const rendered = await inspectPublicHtml(url, data.rawHtml, true).catch(() => null);
+        !safeMetaUrl || typeof data?.rawHtml !== "string") return "provider_failed";
+    const rendered = await inspectPublicHtml(resolvedMetaUrl || url, data.rawHtml, false).catch(() => null);
     const article = rendered?.article;
-    if (!article) return rendered?.reason === "declared_paid" ? "still_restricted" : "failed_verification";
-    let expectedWords = origin.expectedWords;
-    if (origin.reason === "marked") {
-      // Provider HTML alone can never override a contrary publisher declaration.
-      if (!await beforeOutbound()) return "changed";
-      const confirmation = await inspectRecoveryOrigin(url, env, { ...publisher, stage: "confirm" });
-      if (confirmation.reason === "public_full") {
-        return (confirmation.article.quality_signals?.word_count ?? 0) >= expectedWords * 0.85
-          ? publish(confirmation.article) : "failed_verification";
-      }
-      if (confirmation.reason !== "shortfall") return "access_conflict";
-      expectedWords = Math.max(expectedWords, confirmation.expectedWords);
+    if (!article) {
+      return rendered?.reason === "declared_paid" || rendered?.reason === "paywall_preview"
+        ? "still_restricted" : "failed_verification";
     }
-    if ((article.quality_signals?.word_count ?? 0) >= expectedWords * 0.85) {
-      return publish({ ...article, extractor_provider: "firecrawl" });
+    const words = article.quality_signals?.word_count ?? 0;
+    const expectedWords = origin.expectedWords ?? 0;
+    const minExpected = words >= 500 ? expectedWords * 0.75 : expectedWords * 0.85;
+    if (expectedWords === 0 || words >= minExpected) {
+      return publish({ ...article, canonical_url: url, extractor_provider: "firecrawl" });
     }
     return "failed_verification";
   }

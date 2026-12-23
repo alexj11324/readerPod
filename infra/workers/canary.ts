@@ -49,6 +49,9 @@ export const CANARY_TARGETS = {
 } as const;
 
 interface ExtractCanaryPayload {
+  code?: string | null;
+  access_state?: string | null;
+  fallback_reason?: string | null;
   title?: string | null;
   word_count?: number | null;
   paywall_policy?: string | null;
@@ -221,16 +224,26 @@ async function runPaywallCheck(
     const resp = await handleWebExtract(req, env, ctx);
     const latencyMs = Date.now() - startedAt;
     const payload = (await resp.json().catch(() => ({}))) as ExtractCanaryPayload;
+    const accessState = payload.access_state ?? null;
     const paywallPolicy = payload.paywall_policy ?? null;
     const isAllowlisted = payload.is_paywall_allowlisted;
+    const blockCount = Array.isArray(payload.blocks) ? payload.blocks.length : 0;
 
     const failures: string[] = [];
-    if (resp.status !== 200) failures.push(`HTTP ${resp.status} != 200`);
-    if (paywallPolicy !== "allowlist_handoff") {
-      failures.push(`paywall_policy=${String(paywallPolicy)} != allowlist_handoff`);
-    }
-    if (isAllowlisted !== false) {
-      failures.push(`is_paywall_allowlisted=${String(isAllowlisted)} != false`);
+    const isFactualPaywallHandoff =
+      resp.status === 200 &&
+      (accessState === "paywall_preview" || accessState === "paywall_direct") &&
+      isAllowlisted === false &&
+      blockCount === 0;
+    const isFactualUpstreamDenial =
+      resp.status === 502 &&
+      payload.code === "UPSTREAM_HTTP_ERROR" &&
+      accessState === "access_restricted" &&
+      blockCount === 0;
+    if (!isFactualPaywallHandoff && !isFactualUpstreamDenial) {
+      failures.push(
+        `expected factual paywall handoff or access_restricted (got HTTP ${resp.status}, access_state=${String(accessState)}, blocks=${blockCount}, policy=${String(paywallPolicy)})`
+      );
     }
     if (latencyMs >= PAYWALL_MAX_LATENCY_MS) {
       failures.push(`latency ${latencyMs}ms >= ${PAYWALL_MAX_LATENCY_MS}ms`);
@@ -238,18 +251,18 @@ async function runPaywallCheck(
 
     return {
       id: "non_allowlisted_paywall",
-      label: "Non-allowlisted paywall fast handoff",
+      label: "Factual paywall handoff (zero bypass)",
       target,
       passed: failures.length === 0,
       http_status: resp.status,
       latency_ms: latencyMs,
-      details: `policy=${String(paywallPolicy)} allowlisted=${String(isAllowlisted)}`,
+      details: `access_state=${String(accessState)} blocks=${blockCount} policy=${String(paywallPolicy)}`,
       ...(failures.length > 0 ? { failure_reason: failures.join("; ") } : {}),
     };
   } catch (err) {
     return {
       id: "non_allowlisted_paywall",
-      label: "Non-allowlisted paywall fast handoff",
+      label: "Factual paywall handoff (zero bypass)",
       target,
       passed: false,
       http_status: 0,

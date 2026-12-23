@@ -91,6 +91,28 @@ PAYWALL_TEXT_MARKERS = (
     "subscribe now to keep reading",
 )
 
+# Mirrors Edge Worker `PUBLIC_PAYWALL_PHRASE_RE` in infra/workers/extract.ts
+PUBLIC_PAYWALL_PHRASE_RE = re.compile(
+    r"\b(?:subscribe|sign in|register|log in)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+"
+    r"(?:(?:continue|keep|finish)\s+(?:reading|read)|read\s+(?:the\s+)?(?:full|rest|entire)\b)"
+    r"|\bsubscribers?\s+only\b"
+    r"|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b"
+    r"|\b(?:sign in|log in|register)(?:\s+[^\s.,;!?]+){0,7}\s+to\s+(?:continue|keep|finish|read)\b",
+    re.IGNORECASE,
+)
+_PAYWALL_DOM_BANNER_SELECTOR = '.paywall, .paywall-banner, [data-paywall="true"]'
+_PAID_ACCESS_META_NAMES = (
+    "article.access",
+    "article:access",
+    "lp.article:access",
+    "article:content_tier",
+    "article.content_tier",
+)
+_PAID_ACCESS_META_VALUE_RE = re.compile(
+    r"(?:^|[^a-z])(?:paid|subscriber|subscribers|premium|metered|locked)(?:$|[^a-z])",
+    re.IGNORECASE,
+)
+
 COOKIE_OR_JS_WALL_MARKERS = (
     "please enable javascript",
     "enable javascript and cookies",
@@ -980,6 +1002,9 @@ class ParsedDocument:
     raw_text_lower: str
     jsonld_accessible_for_free: bool | None = None
     duration_seconds: int | None = None
+    has_paywall_dom_banner: bool = False
+    visible_text_lower: str = ""
+    has_paid_access_meta: bool = False
 
 
 def clean_wechat_html(raw_html: str) -> str:
@@ -1033,7 +1058,10 @@ def parse_markdown_to_blocks(markdown_text: str) -> list[ContentBlock]:
 class SemanticHTMLParser:
     """Defuddle-style semantic HTML parser producing deterministic ContentBlocks."""
 
-    REMOVE_TAGS = ("script", "style", "noscript", "iframe", "svg", "canvas", "nav", "footer", "aside", "form", "button")
+    REMOVE_TAGS = (
+        "script", "style", "noscript", "template", "iframe", "svg", "canvas",
+        "nav", "footer", "aside", "form", "button",
+    )
     REMOVE_ROLES = frozenset({"tooltip", "dialog", "menu", "menubar", "navigation", "complementary", "contentinfo"})
     _HIDDEN_STYLE_RE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", re.IGNORECASE)
     _CSS_SIZE_VAR_RE = re.compile(r"(?:^|;)\s*--size\s*:\s*(\d+(?:\.\d+)?)px", re.IGNORECASE)
@@ -1116,31 +1144,90 @@ class SemanticHTMLParser:
     _TINY_THUMBNAIL_URL_RE = re.compile(r"(?:^|[/?&_-])(?:thumbnail|crop)/!?(\d+)x(\d+)", re.IGNORECASE)
     _TITLE_SITE_SEPARATORS = (" - ", " | ", " — ", " – ", " · ", " :: ")
 
+    _PRIMARY_ARTICLE_JSONLD_TYPE_RE = re.compile(
+        r"^(?:https?://schema\.org/)?(?:[a-z]*Article|BlogPosting|WebPage|CreativeWork)$",
+        re.IGNORECASE,
+    )
+
     def _extract_jsonld_info(self, soup: BeautifulSoup) -> tuple[bool | None, int | None]:
-        accessible_for_free: bool | None = None
+        saw_article_node = False
+        article_accessible_for_free: bool | None = None
+        fallback_typeless_accessible: bool | None = None
         duration_seconds: int | None = None
+        visited: set[int] = set()
+
+        def _parse_flag(val: Any) -> bool | None:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                lower = val.strip().lower()
+                if lower == "false":
+                    return False
+                if lower == "true":
+                    return True
+            return None
+
+        def _is_primary_article(raw_type: Any) -> bool:
+            types = raw_type if isinstance(raw_type, list) else [raw_type]
+            return any(
+                isinstance(t, str) and bool(self._PRIMARY_ARTICLE_JSONLD_TYPE_RE.match(t.strip()))
+                for t in types
+            )
+
+        def _visit(node: Any, depth: int = 0) -> None:
+            nonlocal saw_article_node, article_accessible_for_free, fallback_typeless_accessible, duration_seconds
+            if depth > 8:
+                return
+            if isinstance(node, list):
+                for item in node:
+                    _visit(item, depth + 1)
+                return
+            if not isinstance(node, dict):
+                return
+            node_id = id(node)
+            if node_id in visited:
+                return
+            visited.add(node_id)
+            graph = node.get("@graph")
+            if isinstance(graph, (list, dict)):
+                _visit(graph, depth + 1)
+            main_entity = node.get("mainEntity")
+            if isinstance(main_entity, (list, dict)):
+                _visit(main_entity, depth + 1)
+            main_entity_of_page = node.get("mainEntityOfPage")
+            if isinstance(main_entity_of_page, (list, dict)):
+                _visit(main_entity_of_page, depth + 1)
+
+            is_article = _is_primary_article(node.get("@type"))
+            if is_article:
+                saw_article_node = True
+
+            if "isAccessibleForFree" in node:
+                flag = _parse_flag(node["isAccessibleForFree"])
+                if flag is not None:
+                    if is_article:
+                        if flag is False or article_accessible_for_free is None:
+                            article_accessible_for_free = flag
+                    elif "@type" not in node:
+                        if flag is False or fallback_typeless_accessible is None:
+                            fallback_typeless_accessible = flag
+
+            if "duration" in node and isinstance(node["duration"], str):
+                m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", node["duration"])
+                if m:
+                    hours = int(m.group(1) or 0)
+                    mins = int(m.group(2) or 0)
+                    secs = int(m.group(3) or 0)
+                    duration_seconds = hours * 3600 + mins * 60 + secs
+
         for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
             try:
                 data = json.loads(script.string or "")
             except (ValueError, TypeError):
                 continue
-            items = data if isinstance(data, list) else [data]
-            for entry in items:
-                if not isinstance(entry, dict):
-                    continue
-                if "isAccessibleForFree" in entry:
-                    val = entry["isAccessibleForFree"]
-                    if isinstance(val, bool):
-                        accessible_for_free = val
-                    elif isinstance(val, str):
-                        accessible_for_free = val.lower() == "true"
-                if "duration" in entry and isinstance(entry["duration"], str):
-                    m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", entry["duration"])
-                    if m:
-                        hours = int(m.group(1) or 0)
-                        mins = int(m.group(2) or 0)
-                        secs = int(m.group(3) or 0)
-                        duration_seconds = hours * 3600 + mins * 60 + secs
+            _visit(data)
+
+        accessible_for_free = article_accessible_for_free if saw_article_node else fallback_typeless_accessible
         return accessible_for_free, duration_seconds
 
     def _extract_meta(self, soup: BeautifulSoup, metadata: dict[str, Any]) -> tuple[str, list[str], str | None, str | None]:
@@ -1616,6 +1703,52 @@ class SemanticHTMLParser:
         if not raw_text_lower and markdown:
             raw_text_lower = re.sub(r"\s+", " ", markdown).lower()
 
+        # Visible DOM paywall banner, Schema.org Microdata paid declaration, explicit paid
+        # access/tier meta tags, and visible body text (excluding script/style/noscript/template
+        # before Microdata/meta scanning, then hidden elements before banner/visible-text scanning)
+        # mirroring Edge Worker `extractArticleFromHtml` / `inspectPublicHtml`.
+        soup_for_paywall = BeautifulSoup(html or "", "html.parser")
+        for non_live_node in soup_for_paywall.select("script, style, noscript, template"):
+            non_live_node.decompose()
+
+        has_microdata_paid = False
+        for md_node in soup_for_paywall.find_all(
+            attrs={
+                "itemprop": lambda v: isinstance(v, str) and v.strip().lower() == "isaccessibleforfree",
+                "content": lambda v: isinstance(v, str) and v.strip().lower() == "false",
+            }
+        ):
+            in_excluded_widget = False
+            for ancestor in (md_node, *md_node.parents):
+                a_itemprop = ancestor.get("itemprop") if hasattr(ancestor, "get") else None
+                a_classes = ancestor.get("class") if hasattr(ancestor, "get") else None
+                if (isinstance(a_itemprop, str) and a_itemprop.lower() == "haspart") or (
+                    isinstance(a_classes, list) and "emailwall" in a_classes
+                ):
+                    in_excluded_widget = True
+                    break
+            if not in_excluded_widget:
+                has_microdata_paid = True
+                break
+        if has_microdata_paid:
+            jsonld_free = False
+
+        has_paid_access_meta = False
+        for meta_tag in soup_for_paywall.find_all("meta"):
+            meta_key = (meta_tag.get("name") or meta_tag.get("property") or "").strip().lower()
+            if meta_key in _PAID_ACCESS_META_NAMES:
+                meta_val = str(meta_tag.get("content") or "").strip()
+                if meta_val and _PAID_ACCESS_META_VALUE_RE.search(meta_val):
+                    has_paid_access_meta = True
+                    break
+
+        for hidden_node in soup_for_paywall.select('[hidden], [aria-hidden="true"]'):
+            hidden_node.decompose()
+        has_paywall_dom_banner = bool(soup_for_paywall.select_one(_PAYWALL_DOM_BANNER_SELECTOR))
+        visible_text_lower = re.sub(r"\s+", " ", soup_for_paywall.get_text(" ", strip=True)).lower()
+        if not visible_text_lower and markdown:
+            visible_text_lower = re.sub(r"\s+", " ", markdown).lower()
+
         for tag_name in self.REMOVE_TAGS:
             for node in soup.find_all(tag_name):
                 node.decompose()
@@ -1808,6 +1941,9 @@ class SemanticHTMLParser:
             raw_text_lower=raw_text_lower,
             jsonld_accessible_for_free=jsonld_free,
             duration_seconds=duration_seconds,
+            has_paywall_dom_banner=has_paywall_dom_banner,
+            visible_text_lower=visible_text_lower,
+            has_paid_access_meta=has_paid_access_meta,
         )
 
 
@@ -1824,8 +1960,8 @@ def classify_access_state(
     transcript: ResolvedTranscript | None = None,
 ) -> tuple[str, str | None]:
     """Classify extraction outcome into explicit access_state + fallback_reason."""
-    if fetched.status_code in {401, 403}:
-        return "paywall_preview", "paywall_401_403"
+    if fetched.status_code in {401, 402, 403}:
+        return "paywall_preview", "paywall_402" if fetched.status_code == 402 else "paywall_401_403"
     if fetched.status_code >= 300:
         return "fetch_failed", f"http_{fetched.status_code}"
 
@@ -1867,12 +2003,30 @@ def classify_access_state(
     ):
         return "fetch_failed", "apple_news_interstitial"
 
-    # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full)
-    has_paywall_marker = any(marker in combined_text for marker in PAYWALL_TEXT_MARKERS)
-    if has_paywall_marker and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False):
+    # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full;
+    # mirrors Edge Worker `classifyExtractedAccessState` while preserving Zone C authorized captures).
+    extracted_prose_lower = " ".join(
+        b.plain_text for b in parsed.blocks if b.block_type not in {"image", "cover", "divider"}
+    ).lower()
+    visible_text_lower = parsed.visible_text_lower if parsed.visible_text_lower else combined_text
+    paywall_scan_text = " ".join(part for part in (visible_text_lower, extracted_prose_lower) if part)
+    has_paywall_marker = any(marker in paywall_scan_text for marker in PAYWALL_TEXT_MARKERS)
+    has_explicit_paywall_phrase = bool(PUBLIC_PAYWALL_PHRASE_RE.search(paywall_scan_text))
+    has_explicit_paywall_wall = parsed.has_paywall_dom_banner or has_explicit_paywall_phrase
+    if (
+        not fetched.authorized
+        and (has_paywall_marker or parsed.has_paywall_dom_banner or has_explicit_paywall_phrase)
+        and (parsed.word_count < 180 or parsed.jsonld_accessible_for_free is False)
+    ):
         return "paywall_preview", "http200_incomplete"
-    if parsed.jsonld_accessible_for_free is False and parsed.word_count < 120:
-        return "paywall_preview", "http200_incomplete"
+    if parsed.jsonld_accessible_for_free is False and not fetched.authorized:
+        if parsed.word_count < 120:
+            return "paywall_preview", "http200_incomplete"
+        return "paywall_preview", "paywall_jsonld_declared"
+    if parsed.has_paid_access_meta and not fetched.authorized:
+        return "paywall_preview", "publisher_paid_metadata"
+    if not fetched.authorized and has_explicit_paywall_wall:
+        return "paywall_preview", "paywall_teaser_detected"
 
     # Detect HTTP 200 cookie-wall / JS-placeholder / bot-challenge pages
     has_cookie_or_js_wall = any(marker in combined_text for marker in COOKIE_OR_JS_WALL_MARKERS)
@@ -2059,7 +2213,7 @@ class ContentExtractionService:
         source_type = detect_source_type(canonical_url)
         domain = (urlsplit(canonical_url).hostname or "").lower()
 
-        # ADR 0004: Extraction Domain Policy (Admin Blocklist & Paywall Allowlist) — short-circuit BEFORE any HTTP fetch
+        # Admin Extraction Blocklist — short-circuit BEFORE any HTTP fetch
         policy = evaluate_extraction_policy(domain)
         if policy.decision == "blocklisted":
             return ExtractedContent(
@@ -2075,26 +2229,6 @@ class ContentExtractionService:
                 blocks=[],
                 word_count=0,
                 provider_used="domain_blocklist",
-                latency_ms=0,
-                cost_units=0.0,
-                paywall_policy=policy.paywall_policy,
-                is_paywall_allowlisted=False,
-            )
-
-        if policy.decision == "paywall_handoff" and authorized_html is None:
-            return ExtractedContent(
-                canonical_url=canonical_url,
-                source_type=source_type,
-                source_domain=domain,
-                title=canonical_url,
-                authors=[],
-                published_at=None,
-                detected_language="und",
-                access_state="paywall_preview",
-                fallback_reason="paywall_allowlist_handoff",
-                blocks=[],
-                word_count=0,
-                provider_used="paywall_allowlist_policy",
                 latency_ms=0,
                 cost_units=0.0,
                 paywall_policy=policy.paywall_policy,
@@ -2187,12 +2321,26 @@ class ContentExtractionService:
                 escalation_chain.append(self.firecrawl_provider)
 
             for fallback_provider in escalation_chain:
-                if access_state in {"public_full", "authorized_full"}:
+                if access_state in {"public_full", "authorized_full", "paywall_preview", "paywall_direct"}:
                     break
                 if fetched.provider_used == fallback_provider.provider_name:
                     continue
                 escalated_fetched = fallback_provider.fetch(fetched.canonical_url)
-                if escalated_fetched.status_code in {401, 403}:
+                if escalated_fetched.status_code in {401, 402, 403}:
+                    is_provider_error = escalated_fetched.error_category in {
+                        "provider_http_error",
+                        "provider_auth_error",
+                    }
+                    if not is_provider_error and (
+                        access_state == "fetch_failed" or escalated_fetched.status_code in {401, 402}
+                    ):
+                        paywall_reason = (
+                            "paywall_402" if escalated_fetched.status_code == 402 else "paywall_401_403"
+                        )
+                        if access_state == "fetch_failed":
+                            fetched = escalated_fetched
+                            parsed = self._parse_response(escalated_fetched, source_type)
+                        access_state, fallback_reason = "paywall_preview", paywall_reason
                     break
                 escalated_parsed = self._parse_response(escalated_fetched, source_type)
                 esc_state, esc_reason = classify_access_state(
@@ -2201,6 +2349,12 @@ class ContentExtractionService:
                     source_type=source_type,
                     transcript=None,
                 )
+                # Constitution IV: immediately lock factual paywall regardless of word count and halt escalation.
+                if esc_state in {"paywall_preview", "paywall_direct"}:
+                    fetched = escalated_fetched
+                    parsed = escalated_parsed
+                    access_state, fallback_reason = esc_state, esc_reason
+                    break
                 if esc_state in {"public_full", "authorized_full"} or escalated_parsed.word_count > parsed.word_count:
                     fetched = escalated_fetched
                     parsed = escalated_parsed

@@ -1735,21 +1735,7 @@ def import_from_browser_extension(
 
     if not persisted_from_edge and not deduplicated_url_only:
         has_stored = article_has_stored_content(article)
-        if not has_stored and policy.decision == "paywall_handoff":
-            article.access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
-            article.fallback_reason = "paywall_allowlist_handoff"
-            article.save(update_fields=["access_state", "fallback_reason", "updated_at"])
-            finish_unreadable_web_import(
-                item,
-                job,
-                (
-                    LibraryItem.ImportStatus.FALLBACK,
-                    ImportJob.Status.FALLBACK,
-                    "paywall_allowlist_handoff",
-                ),
-                provider=capture_mode,
-            )
-        elif has_stored or extraction_service is not None or not os.environ.get("PYTEST_CURRENT_TEST"):
+        if has_stored or extraction_service is not None or not os.environ.get("PYTEST_CURRENT_TEST"):
             try:
                 mark_import_job_extracted(
                     article=article,
