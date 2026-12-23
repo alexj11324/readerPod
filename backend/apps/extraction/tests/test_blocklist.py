@@ -285,6 +285,35 @@ def test_extraction_service_enforces_unconditional_jsonld_paid_flag_and_ignores_
     assert free_res.access_state == "public_full"
     assert free_res.word_count > 150
 
+    # Finding 2 (#41): WebPage, CreativeWork, @graph WebPage+NewsArticle, and WebPage->mainEntity paid flags fail closed
+    for label, jsonld_payload in (
+        ("WebPage", '{"@context":"https://schema.org","@type":"WebPage","isAccessibleForFree":false}'),
+        ("CreativeWork", '{"@context":"https://schema.org","@type":"CreativeWork","isAccessibleForFree":false}'),
+        (
+            "@graph WebPage+NewsArticle",
+            '{"@context":"https://schema.org","@graph":[{"@type":"WebPage","isAccessibleForFree":false},{"@type":"NewsArticle","headline":"Subscriber Story"}]}',
+        ),
+        (
+            "WebPage->mainEntity",
+            '{"@context":"https://schema.org","@type":"WebPage","mainEntity":{"@type":"NewsArticle","isAccessibleForFree":false}}',
+        ),
+    ):
+        variant_html = (
+            '<!doctype html><html lang="en"><head><title>Subscriber Story</title>'
+            f'<script type="application/ld+json">{jsonld_payload}</script>'
+            f"</head><body><article><h1>Subscriber Story</h1>{long_paragraphs}</article></body></html>"
+        )
+        variant_fc = _FailIfCalledFirecrawl()
+        variant_service = ContentExtractionService(
+            primary_fetcher=_FixedResponseFetcher(status_code=200, html=variant_html),
+            firecrawl_provider=variant_fc,
+            allow_paid_fallback=True,
+        )
+        variant_res = variant_service.extract("https://www.theatlantic.com/ideas/archive/2026/12/paid-feature/123456/")
+        assert variant_res.access_state == "paywall_preview", label
+        assert variant_res.fallback_reason == "paywall_jsonld_declared", label
+        assert variant_fc.calls == [], label
+
 
 def test_extraction_service_allows_major_media_and_open_sites(monkeypatch):
     monkeypatch.delenv("PAYWALL_ALLOWLIST_DOMAINS", raising=False)

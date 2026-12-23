@@ -4,10 +4,22 @@ import { BROWSER_USER_AGENT, isLowResOrRejectedCoverUrl, normalizeCoverImageUrl 
 import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
 import { discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import {
-  countEffectiveWords, extractArticleFromHtml, isBlocklistedDomain, type WebExtractResponse,
+  countEffectiveWords,
+  extractArticleFromHtml,
+  isBlocklistedDomain,
+  PUBLIC_PAYWALL_BANNER_SELECTOR,
+  PUBLIC_PAYWALL_PHRASE_RE,
+  type WebExtractResponse,
 } from "./extract";
 import { extractFigureCaptionsFromDom } from "./markdown-content";
-import { articleRedirect, canonicalPublisherHost, publicArticleUrl, publisherAddress } from "./article-address";
+import {
+  articleRedirect,
+  canonicalPublisherHost,
+  hasSameArticlePathContinuity,
+  publicArticleUrl,
+  publisherAddress,
+} from "./article-address";
+import { validateSafePublicHttpUrl } from "./url-safety";
 import { readBoundedHtml } from "./url-resolver";
 import { READING_PREFIX, storedArticleDigests, readingDigest, readingKey, reviewedArticle, firstPartyArticle, validPublicText } from "./public-reading";
 
@@ -46,7 +58,14 @@ export function isSamePublisherArticleUrl(candidateUrl: string, targetUrl: strin
   if (!publicArticleUrl(candidateUrl)) return false;
   const candidateHost = canonicalPublisherHost(candidateUrl);
   const targetHost = canonicalPublisherHost(targetUrl);
-  return Boolean(candidateHost) && candidateHost === targetHost;
+  if (!candidateHost || candidateHost !== targetHost) return false;
+  try {
+    const candidatePath = new URL(candidateUrl).pathname;
+    const targetPath = new URL(targetUrl).pathname;
+    return hasSameArticlePathContinuity(candidatePath, targetPath);
+  } catch {
+    return false;
+  }
 }
 
 export function isReadingPolicyBlocked(url: string, env: DiscoverEnv): boolean {
@@ -84,16 +103,21 @@ const MAX_PROOF_PUBLISHED_AT_LENGTH = 40;
 const ISO_DATE_PREFIX_RE = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 
 export function validProofCoverUrl(rawUrl: string | null | undefined): string | null {
-  const normalized = normalizeCoverImageUrl(rawUrl);
-  if (!normalized || normalized.length > MAX_PROOF_COVER_URL_LENGTH) return null;
-  if (isLowResOrRejectedCoverUrl(normalized, null, null)) return null;
-  try {
-    const parsed = new URL(normalized);
-    if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
-    return normalized;
-  } catch {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || !trimmed.toLowerCase().startsWith("https://")) return null;
+  const rawSafe = validateSafePublicHttpUrl(trimmed);
+  if (!rawSafe.ok || rawSafe.url.protocol !== "https:" || rawSafe.url.username || rawSafe.url.password) {
     return null;
   }
+  const normalized = normalizeCoverImageUrl(trimmed);
+  if (!normalized || normalized.length > MAX_PROOF_COVER_URL_LENGTH) return null;
+  if (isLowResOrRejectedCoverUrl(normalized, null, null)) return null;
+  const safe = validateSafePublicHttpUrl(normalized);
+  if (!safe.ok) return null;
+  const parsed = safe.url;
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return null;
+  return parsed.href;
 }
 
 export function validProofPublishedAt(raw: string | null | undefined): string | null {
@@ -186,8 +210,6 @@ const NON_PRIMARY_JSONLD_TYPE_RE =
 const LOGIN_TITLE_RE = /^(?:sign in|log in|login|subscribe)(?:\s|$)/i;
 const PAID_ACCESS_RE = /(?:^|[^a-z])(?:premium|subscribers?|metered|paid)(?:$|[^a-z])/i;
 const PREVIEW_TEMPLATE_RE = /(?:^|[^a-z])preview(?:$|[^a-z])/i;
-const VISIBLE_PAYWALL_PHRASE_RE =
-  /(?:subscribe|sign in|register|log in) to (?:continue|keep|finish) reading|subscribers? only|unlock (?:the|this) (?:full )?article|(?:sign in|log in|register) to (?:continue|keep|finish|read)/i;
 const JS_WALL_PHRASE_RE =
   /(?:please enable javascript|enable javascript and cookies|javascript is required|please turn javascript on|browser does not support javascript)/i;
 
@@ -232,49 +254,67 @@ function inspectPrimaryArticleJsonLd(doc: Document, pageUrl: string, canonicalUr
   let declaredFree = false;
   let declaredWordCount = 0;
 
-  const visitPrimaryNode = (node: unknown): void => {
-    if (!node) return;
+  const visited = new Set<object>();
+  const pagePath = (() => {
+    try { return new URL(pageUrl).pathname.replace(/\/$/, ""); } catch { return ""; }
+  })();
+  const pageHost = canonicalPublisherHost(pageUrl);
+
+  const nodeUrlMatches = (obj: Record<string, unknown>): boolean => {
+    const pageRef = obj.mainEntityOfPage;
+    const pageId = pageRef && typeof pageRef === "object" ? (pageRef as Record<string, unknown>)["@id"] : pageRef;
+    const urlLinks = [obj.url, pageId, obj["@id"]].filter(
+      (value): value is string => typeof value === "string" && value.trim().length > 0
+    );
+    if (urlLinks.length === 0) return true;
+    return urlLinks.some((link) => {
+      const normalized = normalizeUrlForComparison(link, pageUrl);
+      if (!normalized) return false;
+      if (allowedUrls.has(normalized)) return true;
+      try {
+        const parsedLink = new URL(normalized);
+        return canonicalPublisherHost(parsedLink.hostname) === pageHost &&
+          parsedLink.pathname.replace(/\/$/, "") === pagePath;
+      } catch {
+        return false;
+      }
+    });
+  };
+
+  const visitPrimaryNode = (node: unknown, depth = 0): void => {
+    if (!node || depth > 8) return;
     if (Array.isArray(node)) {
-      for (const item of node) visitPrimaryNode(item);
+      for (const item of node) visitPrimaryNode(item, depth + 1);
       return;
     }
     if (typeof node !== "object") return;
+    if (visited.has(node)) return;
+    visited.add(node);
     const obj = node as Record<string, unknown>;
-    if (Array.isArray(obj["@graph"])) {
-      visitPrimaryNode(obj["@graph"]);
+    if (obj["@graph"]) {
+      visitPrimaryNode(obj["@graph"], depth + 1);
+    }
+
+    const matchesCurrentPage = nodeUrlMatches(obj);
+    if (matchesCurrentPage) {
+      if (obj.mainEntity && typeof obj.mainEntity === "object") {
+        visitPrimaryNode(obj.mainEntity, depth + 1);
+      }
+      if (obj.mainEntityOfPage && typeof obj.mainEntityOfPage === "object") {
+        visitPrimaryNode(obj.mainEntityOfPage, depth + 1);
+      }
     }
 
     const rawTypes = obj["@type"] == null ? [] : (Array.isArray(obj["@type"]) ? obj["@type"] : [obj["@type"]]);
     const types = rawTypes.filter((value): value is string => typeof value === "string");
     if (types.length > 0) {
-      if (types.every((t) => NON_PRIMARY_JSONLD_TYPE_RE.test(t))) return;
-      if (!types.some((t) => ARTICLE_JSONLD_TYPE_RE.test(t))) return;
+      if (types.every((t) => NON_PRIMARY_JSONLD_TYPE_RE.test(t.trim()))) return;
+      if (!types.some((t) => ARTICLE_JSONLD_TYPE_RE.test(t.trim()))) return;
     } else if (obj.isAccessibleForFree === undefined && obj.wordCount === undefined) {
       return;
     }
 
-    const pageRef = obj.mainEntityOfPage;
-    const pageId = pageRef && typeof pageRef === "object" ? (pageRef as Record<string, unknown>)["@id"] : pageRef;
-    const urlLinks = [obj.url, pageId, obj["@id"]].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
-    if (urlLinks.length > 0) {
-      const pagePath = (() => {
-        try { return new URL(pageUrl).pathname.replace(/\/$/, ""); } catch { return ""; }
-      })();
-      const pageHost = canonicalPublisherHost(pageUrl);
-      const anyMatches = urlLinks.some((link) => {
-        const normalized = normalizeUrlForComparison(link, pageUrl);
-        if (!normalized) return false;
-        if (allowedUrls.has(normalized)) return true;
-        try {
-          const parsedLink = new URL(normalized);
-          return canonicalPublisherHost(parsedLink.hostname) === pageHost &&
-            parsedLink.pathname.replace(/\/$/, "") === pagePath;
-        } catch {
-          return false;
-        }
-      });
-      if (!anyMatches) return;
-    }
+    if (!matchesCurrentPage) return;
 
     if (obj.wordCount !== undefined && obj.wordCount !== null) {
       const parsedCount =
@@ -501,7 +541,9 @@ export async function inspectPublicHtml(url: string, html: string, requireFreeDe
   const h1Text = doc.querySelector("h1")?.textContent?.trim() || "";
   const scriptCount = doc.querySelectorAll("script").length;
   const hasSpaRoot = Boolean(doc.querySelector('#__next, #root, #app, [data-reactroot], script#__NEXT_DATA__'));
-  const hasDomPaywallMarker = Boolean(doc.querySelector('.paywall, [data-paywall="true"]'));
+  const hasDomPaywallMarker = Array.from(doc.querySelectorAll(PUBLIC_PAYWALL_BANNER_SELECTOR)).some(
+    (el) => !el.closest('script, style, noscript, template, [hidden], [aria-hidden="true"]')
+  );
   const passwordInputs = Array.from(doc.querySelectorAll('form input[type="password"]'));
   const hasArticlePasswordForm = passwordInputs.some(
     (input) => Boolean(input.closest("article, main")) && !input.closest('header, nav, footer, [hidden], [aria-hidden="true"]')
@@ -525,7 +567,7 @@ export async function inspectPublicHtml(url: string, html: string, requireFreeDe
     LOGIN_TITLE_RE.test(docTitle) ||
     LOGIN_TITLE_RE.test(h1Text) ||
     hasArticlePasswordForm ||
-    VISIBLE_PAYWALL_PHRASE_RE.test(visibleBodyText)
+    PUBLIC_PAYWALL_PHRASE_RE.test(visibleBodyText)
   ) {
     return { reason: "paywall_preview" };
   }

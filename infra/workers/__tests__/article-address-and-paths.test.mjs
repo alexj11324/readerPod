@@ -121,7 +121,7 @@ test("articleRedirect allows verified host-alias and single same-host canonical 
     null,
   );
 
-  // Reject unsafe redirects: cross-domain, HTTP, protocol-relative, homepage, login/subscribe, 302, arbitrary subdomain
+  // Reject unsafe redirects: cross-domain, HTTP, protocol-relative, homepage, login/subscribe/subscription/register/paywall/section, 302, arbitrary subdomain
   for (const [location, status] of [
     ["https://evil.example/2026/12/23/canonical-slug/", 301],
     ["http://www.themarginalian.org/2026/12/23/canonical-slug/", 301],
@@ -130,12 +130,46 @@ test("articleRedirect allows verified host-alias and single same-host canonical 
     ["/", 301],
     ["https://www.themarginalian.org/login", 301],
     ["https://www.themarginalian.org/subscribe/plans", 301],
+    ["https://www.themarginalian.org/subscription", 301],
+    ["https://www.themarginalian.org/register", 301],
+    ["https://www.themarginalian.org/paywall", 301],
+    ["https://www.themarginalian.org/section/books", 301],
     ["https://www.themarginalian.org/2026/12/23/canonical-slug/?token=abc", 301],
     ["https://www.themarginalian.org/2026/12/23/canonical-slug/", 302],
     ["https://other.themarginalian.org/2026/12/23/old-slug", 301],
   ]) {
     assert.equal(articleRedirect(margOld, margOld, status, location, "themarginalian.org"), null, `${status} ${location}`);
   }
+
+  // Finding 3 (#41): subscription/register/paywall/pricing/checkout/join paths and unrelated-article redirects are blocked.
+  const nytArticle = new URL("https://www.nytimes.com/2026/12/23/world/climate-report.html");
+  for (const badPath of [
+    "https://www.nytimes.com/subscription",
+    "https://www.nytimes.com/subscription/all-access",
+    "https://www.nytimes.com/subscriptions",
+    "https://www.nytimes.com/register",
+    "https://www.nytimes.com/paywall",
+    "https://www.nytimes.com/pricing",
+    "https://www.nytimes.com/checkout",
+    "https://www.nytimes.com/join",
+  ]) {
+    assert.equal(publicArticleUrl(badPath), false, badPath);
+    assert.equal(articleRedirect(nytArticle, nytArticle, 301, badPath, "nytimes.com"), null, badPath);
+  }
+  assert.equal(
+    articleRedirect(nytArticle, nytArticle, 301, "https://www.nytimes.com/section/world", "nytimes.com"),
+    null,
+  );
+  assert.equal(
+    articleRedirect(
+      nytArticle,
+      nytArticle,
+      301,
+      "https://www.nytimes.com/2026/12/23/world/completely-different-story.html",
+      "nytimes.com",
+    ),
+    null,
+  );
 });
 
 test("reviewedArticle covers verified open and major outlets while excluding owner-paywall and restricted paths", () => {

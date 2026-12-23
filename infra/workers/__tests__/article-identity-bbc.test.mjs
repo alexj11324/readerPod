@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { canonicalizeUrl, directoryFeedKey, feedEntryIdentity } from "../article-identity.ts";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 const uk = "https://www.bbc.co.uk/news/articles/cfixture01";
 const global = "https://www.bbc.com/news/articles/cfixture01";
@@ -92,4 +97,29 @@ test("canonicalizeUrl strips DW maca, social tracking params, and share/gift tok
     canonicalizeUrl("https://www.dw.com/en/story/a-123?maca=en-rss&edition=intl"),
     "https://www.dw.com/en/story/a-123?edition=intl",
   );
+});
+
+test("gift-token and attribution tracking params stay synced between TS article-identity.ts and Python security.py", () => {
+  const pySrc = fs.readFileSync(
+    path.join(REPO_ROOT, "backend/apps/extraction/security.py"),
+    "utf8",
+  );
+  const block = /TRACKING_PARAMS\s*=\s*\{([\s\S]*?)\}/.exec(pySrc);
+  assert.ok(block, "Could not locate TRACKING_PARAMS in backend/apps/extraction/security.py");
+  const pyParams = new Set([...block[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+  for (const required of [
+    "maca",
+    "smid",
+    "ocid",
+    "taid",
+    "link_source",
+    "pk_campaign",
+    "pk_kwd",
+    "unlocked_article_code",
+    "accesstoken",
+    "view_token",
+    "gift_code",
+  ]) {
+    assert.ok(pyParams.has(required), `Missing ${required} in Python security.py TRACKING_PARAMS`);
+  }
 });

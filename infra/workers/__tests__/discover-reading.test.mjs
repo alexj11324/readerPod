@@ -373,3 +373,75 @@ test("inspectRecoveryOrigin preserves distinct non-recoverable and recoverable f
   const paidRes = page('<script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>');
   assert.deepEqual(await checkWith(paidRes), { reason: "stop", detail: "declared_paid" });
 });
+
+test("blind-review regression guards: metered paywall banner (>220w), WebPage/mainEntity JSON-LD, path continuity, and SSRF cover URLs", async () => {
+  const { inspectPublicHtml, isSamePublisherArticleUrl, validProofCoverUrl } = await import("../discover-reading.ts");
+
+  // Finding 1 (#41): ~290-word metered preview with .paywall-banner and multi-word teaser phrase MUST fail closed.
+  const atlanticUrl = "https://www.theatlantic.com/ideas/archive/2026/12/paid-feature/123456/";
+  const previewParagraphs = Array.from({ length: 12 }, (_, i) =>
+    `<p>Preview paragraph ${i} analyzes long-term macroeconomic trends, public policy institutions, and industrial investment patterns across North America and Europe.</p>`
+  ).join("");
+  const atlanticPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
+    <article><h1>Paid Feature</h1>${previewParagraphs}</article>
+    <div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>
+  </body></html>`;
+  const previewRes = await inspectPublicHtml(atlanticUrl, atlanticPreviewHtml, false);
+  assert.equal(previewRes.reason, "paywall_preview");
+
+  // Benign free article with a newsletter footer stays public_full.
+  const freeNewsletterFooterHtml = `<!doctype html><html><head><title>Open Essay</title></head><body>
+    <article><h1>Open Essay</h1>${body}</article>
+    <footer><p>Subscribe to our weekly newsletter for curated reading recommendations.</p></footer>
+  </body></html>`;
+  assert.equal((await inspectPublicHtml(url, freeNewsletterFooterHtml, false)).reason, "public_full");
+
+  // Finding 2 (#41): WebPage, @graph WebPage+NewsArticle, and WebPage->mainEntity JSON-LD paid flags fail closed.
+  for (const [label, jsonLd] of [
+    ["WebPage", { "@type": "WebPage", isAccessibleForFree: false }],
+    ["CreativeWork", { "@type": "CreativeWork", isAccessibleForFree: false }],
+    [
+      "@graph WebPage+NewsArticle",
+      { "@graph": [{ "@type": "WebPage", isAccessibleForFree: false }, { "@type": "NewsArticle", headline: "Story" }] },
+    ],
+    [
+      "WebPage->mainEntity",
+      { "@type": "WebPage", mainEntity: { "@type": "NewsArticle", isAccessibleForFree: false } },
+    ],
+  ]) {
+    const htmlDoc = await page(`<script type="application/ld+json">${JSON.stringify(jsonLd)}</script>`).text();
+    assert.equal((await inspectPublicHtml(url, htmlDoc, false)).reason, "declared_paid", label);
+  }
+
+  // Finding 3 (#41): isSamePublisherArticleUrl rejects subscription/register/paywall/section/unrelated-article paths.
+  const nytUrl = "https://www.nytimes.com/2026/12/23/world/climate-report.html";
+  for (const badTarget of [
+    "https://www.nytimes.com/subscription",
+    "https://www.nytimes.com/subscription/all-access",
+    "https://www.nytimes.com/register",
+    "https://www.nytimes.com/paywall",
+    "https://www.nytimes.com/pricing",
+    "https://www.nytimes.com/checkout",
+    "https://www.nytimes.com/join",
+    "https://www.nytimes.com/section/world",
+    "https://www.nytimes.com/2026/12/23/world/completely-different-story.html",
+  ]) {
+    assert.equal(isSamePublisherArticleUrl(badTarget, nytUrl), false, badTarget);
+  }
+
+  // Finding 4 (#41): validProofCoverUrl enforces SSRF validation (blocks loopback/metadata/private hosts, non-HTTPS, and Photon-unwrapped internal hosts).
+  for (const unsafeCover of [
+    "https://127.0.0.1/secret.jpg",
+    "https://169.254.169.254/latest/meta-data",
+    "https://localhost/cover.png",
+    "https://10.0.0.1/internal.jpg",
+    "https://[::1]/cover.jpg",
+    "https://i0.wp.com/secret.internal/cover.jpg",
+    "https://i0.wp.com/host.local/cover.jpg",
+    "https://user:pass@cdn.example.org/cover.jpg",
+    "http://cdn.example.org/insecure.jpg",
+  ]) {
+    assert.equal(validProofCoverUrl(unsafeCover), null, unsafeCover);
+  }
+  assert.equal(validProofCoverUrl("https://cdn.example.org/images/editorial-hero.jpg"), "https://cdn.example.org/images/editorial-hero.jpg");
+});

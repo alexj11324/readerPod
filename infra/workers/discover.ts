@@ -30,7 +30,7 @@ import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
 export { canonicalizeUrl } from "./article-identity";
 import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, type CanonicalFeedDocument } from "./feed-parser";
 import { publisherCaptureReceipt, sourceSettlementReceipt, type SourceSettlement } from "./discover-source-settlement";
-import { publisherHost, resetRssOnlyCacheForTests, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
+import { publisherHost, resetRssOnlyCacheForTests, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel, verifiedRssOnlyOrigins } from "./rss-only";
 import {
   BROWSER_USER_AGENT,
   decodeHtmlEntities,
@@ -4351,7 +4351,9 @@ async function fetchSingleFeed(
     // Trust channel identity even if every entry is filtered out. Never
     // promote a third-party URL found in the body to a platform record.
     const feedOnlyChannel = substackChannel(channel?.generator, source.feedUrl, finalUrl);
-    const origins = feedOnlyChannel && !source.isLinkAggregator ? [source.domain, publisherHost(finalUrl)] : [];
+    const origins = feedOnlyChannel && !source.isLinkAggregator
+      ? verifiedRssOnlyOrigins(source.domain, source.feedUrl, finalUrl, channel?.generator)
+      : [];
     // Learn channel authority from the head before staging any next page.
     // Native, configured, and previously verified RSS-only feeds stay head-only.
     const advertised = channel?.next_page_url;

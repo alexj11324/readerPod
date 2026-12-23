@@ -25,6 +25,7 @@ const ALIASES: Readonly<Record<string, string>> = {
   "amp.cnn.com": "cnn.com",
   "m.medium.com": "medium.com",
   "twitter.com": "x.com",
+  "vitalik.eth.limo": "vitalik.ca",
 };
 const SHARED_HOSTING_ROOTS = new Set([
   "substack.com", "medium.com", "github.io", "wordpress.com", "blogspot.com",

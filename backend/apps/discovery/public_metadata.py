@@ -49,6 +49,10 @@ _UNSAFE_PERCENT_RE = re.compile(
     r"%(?![0-9a-f]{2})|%25|%2f|%5c|%00|%2e|%0[0-9a-f]|%1[0-9a-f]|%7f",
     re.IGNORECASE,
 )
+_DISALLOWED_PUBLIC_PATH_RE = re.compile(
+    r"//|/(?:account|auth|admin|api|checkout|join|login|members?|paywall|preview|pricing|private|register|signin|sign-in|subscribe|subscriptions?|unlock|wp-admin)(?:/|$)",
+    re.IGNORECASE,
+)
 
 
 def _is_bare_public_suffix(host: str) -> bool:
@@ -59,17 +63,20 @@ def _is_bare_public_suffix(host: str) -> bool:
 
 
 def _has_safe_public_path_encoding(path: str) -> bool:
-    if "%" not in path:
-        return True
-    if _UNSAFE_PERCENT_RE.search(path):
-        return False
-    try:
-        decoded = unquote(path, errors="strict")
-    except UnicodeDecodeError:
-        return False
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch in ("?", "#", "\\") for ch in decoded):
-        return False
-    if "/." in decoded and _remove_dot_segments(decoded) != decoded:
+    if "%" in path:
+        if _UNSAFE_PERCENT_RE.search(path):
+            return False
+        try:
+            decoded = unquote(path, errors="strict")
+        except UnicodeDecodeError:
+            return False
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch in ("?", "#", "\\") for ch in decoded):
+            return False
+        if "/." in decoded and _remove_dot_segments(decoded) != decoded:
+            return False
+        if _DISALLOWED_PUBLIC_PATH_RE.search(decoded):
+            return False
+    if _DISALLOWED_PUBLIC_PATH_RE.search(path):
         return False
     return True
 

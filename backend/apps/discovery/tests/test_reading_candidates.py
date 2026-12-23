@@ -925,6 +925,16 @@ def test_host_aliases_safe_subdomains_and_utf8_percent_encoding_in_reading_candi
         "https://www.dw.com/en/bad%00/a-123",
         "https://www.dw.com/en/bad%252f/a-123",
         "https://www.dw.com/en/bad%C3/a-123",
+        "https://www.dw.com/%61pi/secret/a-123",
+        "https://www.science.org/%6cogin/article",
+        "https://www.nytimes.com/subscription",
+        "https://www.nytimes.com/subscription/all-access",
+        "https://www.nytimes.com/subscriptions",
+        "https://www.nytimes.com/register",
+        "https://www.nytimes.com/paywall",
+        "https://www.nytimes.com/pricing",
+        "https://www.nytimes.com/checkout",
+        "https://www.nytimes.com/join",
     ):
         assert public_host(bad_pct) == "", bad_pct
 

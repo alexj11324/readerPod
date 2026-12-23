@@ -1,5 +1,6 @@
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import { readingKey, readingDigest, reviewedArticle, publicArticleUrl, firstPartyArticle, matchesReadingBody, validPublicText, publishedReading, usesPublishedReadingCatalog } from "./public-reading";
+import { hasSameArticlePathContinuity } from "./article-address";
 import { publisherHost } from "./rss-only";
 import { canonicalizeUrl } from "./article-identity";
 import "./dom-parser-shim";
@@ -2417,7 +2418,9 @@ function extractJsonLdMetadata(
   const isPrimaryArticleType = (rawType: unknown): boolean => {
     const types = Array.isArray(rawType) ? rawType : [rawType];
     return types.some(
-      (t) => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?(?:[a-z]*Article|BlogPosting)$/i.test(t)
+      (t) =>
+        typeof t === "string" &&
+        /^(?:https?:\/\/schema\.org\/)?(?:[a-z]*Article|BlogPosting|WebPage|CreativeWork)$/i.test(t.trim())
     );
   };
 
@@ -2435,21 +2438,30 @@ function extractJsonLdMetadata(
   let articleAccessibleForFree: boolean | null = null;
   let fallbackTypelessAccessibleForFree: boolean | null = null;
   let articleWordCount: number | null = null;
+  const visitedNodes = new Set<object>();
 
-  const visitNode = (node: unknown): void => {
-    if (!node) return;
+  const visitNode = (node: unknown, depth = 0): void => {
+    if (!node || depth > 8) return;
     if (Array.isArray(node)) {
-      for (const item of node) visitNode(item);
+      for (const item of node) visitNode(item, depth + 1);
       return;
     }
     if (typeof node !== "object") return;
+    if (visitedNodes.has(node)) return;
+    visitedNodes.add(node);
     const obj = node as Record<string, unknown>;
     inspectNode?.(obj);
-    if (Array.isArray(obj["@graph"])) {
-      visitNode(obj["@graph"]);
+    if (obj["@graph"]) {
+      visitNode(obj["@graph"], depth + 1);
+    }
+    if (obj.mainEntity && typeof obj.mainEntity === "object") {
+      visitNode(obj.mainEntity, depth + 1);
+    }
+    if (obj.mainEntityOfPage && typeof obj.mainEntityOfPage === "object") {
+      visitNode(obj.mainEntityOfPage, depth + 1);
     }
     if (obj.video && typeof obj.video === "object") {
-      visitNode(obj.video);
+      visitNode(obj.video, depth + 1);
     }
     if (isVideoObjectType(obj["@type"]) && !result.videoObject) {
       const embedUrl = typeof obj.embedUrl === "string" ? resolveHttpUrl(obj.embedUrl, baseUrl) : null;
@@ -3683,6 +3695,13 @@ function matchesCanonicalUrl(raw: unknown, pageUrl: string): boolean {
   if (!resolved) return false;
   if (resolved.replace(/\/$/, "") === pageUrl.replace(/\/$/, "")) return true;
   if (!publicArticleUrl(resolved)) return false;
+  try {
+    const resolvedPath = new URL(resolved).pathname;
+    const pagePath = new URL(pageUrl).pathname;
+    if (!hasSameArticlePathContinuity(resolvedPath, pagePath)) return false;
+  } catch {
+    return false;
+  }
   const canonHost = publisherHost(resolved);
   const pageHost = publisherHost(pageUrl);
   if (!canonHost || !pageHost) return false;
@@ -3742,13 +3761,19 @@ export function recoveryAccess(rawHtml: string, url: string) {
   let unbound = false;
   extractJsonLdMetadata(doc, url, node => {
     const types = Array.isArray(node["@type"]) ? node["@type"] : [node["@type"]];
-    if (!types.some(t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?(?:[a-z]*Article|BlogPosting)$/i.test(t))) return;
-    articleCount++;
+    const isStrictArticle = types.some(
+      t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?(?:[a-z]*Article|BlogPosting)$/i.test(t.trim())
+    );
+    const isPrimaryPage = types.some(
+      t => typeof t === "string" && /^(?:https?:\/\/schema\.org\/)?(?:WebPage|CreativeWork)$/i.test(t.trim())
+    );
+    if (!isStrictArticle && !isPrimaryPage) return;
+    if (isStrictArticle) articleCount++;
     const page = node.mainEntityOfPage;
     const pageId = page && typeof page === "object" ? (page as Record<string, unknown>)["@id"] : page;
     const links = [node.url, pageId, node["@id"]].filter(v => v != null);
     if (!links.every(matchesNodeLink)) return;
-    if (!links.length) unbound = true;
+    if (isStrictArticle && !links.length) unbound = true;
     const words = typeof node.wordCount === "string" ? Number(node.wordCount.replace(/,/g, "")) : node.wordCount;
     if (typeof words === "number" && Number.isSafeInteger(words) && words > 0) expectedWords = Math.max(expectedWords, words);
     const flag = node.isAccessibleForFree;
@@ -3840,14 +3865,14 @@ export async function extractArticleFromHtml(
   const articleAccessMeta = getMetaContent(origDoc, ["article.access", "article:access"])?.toLowerCase() ?? null;
   const articleTemplateMeta = getMetaContent(origDoc, ["article.template", "article:template"])?.toLowerCase() ?? null;
   const visibleOrigBodyText = extractVisibleElementText(origDoc.body);
-  const hasPaywallDomBanner = Boolean(
-    origDoc.querySelector('.paywall, .paywall-banner, [data-paywall="true"], [itemprop="isAccessibleForFree" i][content="false" i]')
+  const hasVisiblePaywallDomBanner = Array.from(origDoc.querySelectorAll(PUBLIC_PAYWALL_BANNER_SELECTOR)).some(
+    (el) => !el.closest('script, style, noscript, template, [hidden], [aria-hidden="true"]')
   );
+  const hasPaywallDomBanner =
+    hasVisiblePaywallDomBanner ||
+    Boolean(origDoc.querySelector('[itemprop="isAccessibleForFree" i][content="false" i]'));
   const publicOnlyDomPaywallSignal = publicOnly
-    ? Boolean(
-        hasPaywallDomBanner ||
-        /(?:subscribe|sign in|register|log in)(?:\s+\S+){0,4}\s+to\s+(?:continue|keep|finish)\s+reading|subscribers? only|unlock (?:the|this) (?:full )?article/i.test(visibleOrigBodyText)
-      )
+    ? Boolean(hasPaywallDomBanner || PUBLIC_PAYWALL_PHRASE_RE.test(visibleOrigBodyText))
     : false;
   const authorContext: PublicationAuthorContext = {
     siteName: siteName || null,
@@ -4441,6 +4466,11 @@ export function detectInterstitialOrRedirectShell(
   return { isInterstitial: false, reason: null };
 }
 
+export const PUBLIC_PAYWALL_BANNER_SELECTOR = '.paywall, .paywall-banner, [data-paywall="true"]';
+
+export const PUBLIC_PAYWALL_PHRASE_RE =
+  /\b(?:subscribe|sign in|register|log in)(?:\s+\S+){0,4}\s+to\s+(?:continue|keep|finish)\s+(?:reading|read)\b|\bsubscribers?\s+only\b|\bunlock\s+(?:the|this)\s+(?:full\s+)?article\b|\b(?:sign in|log in|register)(?:\s+\S+){0,4}\s+to\s+(?:continue|keep|finish|read)\b/i;
+
 const PAYWALL_TEASER_REGEX =
   /\b(?:subscribe|sign in|register|log in)(?:\s+\S+){0,4}\s+to\s+(?:continue|keep|finish)\s+reading\b/i;
 
@@ -4508,14 +4538,16 @@ export function classifyExtractedAccessState(params: {
     .join(" ")
     .toLowerCase();
   const visibleTextLower = (params.visibleBodyText || "").toLowerCase();
+  const hasVisiblePaywallTeaser =
+    PAYWALL_TEASER_MARKERS.some((m) => visibleTextLower.includes(m)) ||
+    PAYWALL_TEASER_REGEX.test(visibleTextLower);
+  const hasExplicitPaywallWall = Boolean(params.hasPaywallDomBanner) && hasVisiblePaywallTeaser;
   const hasTeaserMarker =
     PAYWALL_TEASER_MARKERS.some((m) => combinedProseLower.includes(m)) ||
     PAYWALL_TEASER_REGEX.test(combinedProseLower) ||
-    (extractedWords < 220 &&
-      (Boolean(params.hasPaywallDomBanner) ||
-        PAYWALL_TEASER_MARKERS.some((m) => visibleTextLower.includes(m)) ||
-        PAYWALL_TEASER_REGEX.test(visibleTextLower)));
-  if (hasTeaserMarker && (isPaidMeta || extractedWords < 220)) {
+    hasExplicitPaywallWall ||
+    (extractedWords < 220 && (Boolean(params.hasPaywallDomBanner) || hasVisiblePaywallTeaser));
+  if ((hasExplicitPaywallWall && !params.isAuthorizedPrivate) || (hasTeaserMarker && (isPaidMeta || extractedWords < 220))) {
     return {
       accessState: "paywall_preview",
       fallbackReason: "paywall_teaser_detected",

@@ -1,5 +1,6 @@
 import hashlib
 import ipaddress
+import re
 import socket
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -29,7 +30,56 @@ TRACKING_PARAMS = {
     "s",
     "si",
     "spm",
+    # Verified feed/share attribution parameters (parity with infra/workers/article-identity.ts)
+    "maca",
+    "smid",
+    "ocid",
+    "taid",
+    "link_source",
+    "pk_campaign",
+    "pk_kwd",
+    # Share/gift tokens stripped so aggregator/shared links canonicalize to clean public URLs
+    # (never forward gift tokens to bypass paywalls).
+    "unlocked_article_code",
+    "accesstoken",
+    "view_token",
+    "gift_code",
 }
+
+_BBC_HOST_RE = re.compile(r"^(?:www\.)?bbc\.(?:co\.uk|com)$", re.IGNORECASE)
+_BBC_ARTICLE_PATH_RE = re.compile(
+    r"^/(?:news|weather|sport|business|innovation|culture|arts|travel|earth|future|worklife)"
+    r"(?:/[a-z0-9-]+)*/(?:articles?|resources)/[a-z0-9][a-z0-9-]*$"
+    r"|^/(?:news|sport)/[a-z][a-z0-9-]*-\d{6,}$",
+    re.IGNORECASE,
+)
+_BBC_PREVIEW_PATH_RE = re.compile(r"/preview(?:/|$)", re.IGNORECASE)
+
+
+def _is_bbc_news_rss_attribution(
+    scheme: str,
+    host: str,
+    port: str,
+    username: str | None,
+    password: str | None,
+    path: str,
+    raw_query_pairs: list[tuple[str, str]],
+) -> bool:
+    """Mirror infra/workers/article-identity.ts isBbcNewsRssAttribution."""
+    if (
+        scheme != "https"
+        or port
+        or username
+        or password
+        or not _BBC_HOST_RE.match(host)
+        or _BBC_PREVIEW_PATH_RE.search(path)
+        or not _BBC_ARTICLE_PATH_RE.match(path)
+    ):
+        return False
+    if len(raw_query_pairs) != 2:
+        return False
+    params = dict(raw_query_pairs)
+    return params.get("at_medium") == "RSS" and params.get("at_campaign") == "rss"
 
 
 class UnsafeURLError(ValueError):
@@ -99,11 +149,17 @@ def canonicalize_url(raw_url: str) -> tuple[str, str]:
     if path != "/" and path.endswith("/"):
         path = path.rstrip("/")
 
-    filtered_query = [
-        (k, v)
-        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
-        if not (k.lower().startswith("utm_") or k.lower() in TRACKING_PARAMS)
-    ]
+    raw_query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    if _is_bbc_news_rss_attribution(
+        scheme, host, port, parsed.username, parsed.password, path, raw_query_pairs
+    ):
+        filtered_query: list[tuple[str, str]] = []
+    else:
+        filtered_query = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+            if not (k.lower().startswith("utm_") or k.lower() in TRACKING_PARAMS)
+        ]
     filtered_query.sort()
     query = urlencode(filtered_query, doseq=True)
 

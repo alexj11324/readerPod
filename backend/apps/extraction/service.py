@@ -1117,7 +1117,7 @@ class SemanticHTMLParser:
     _TITLE_SITE_SEPARATORS = (" - ", " | ", " — ", " – ", " · ", " :: ")
 
     _PRIMARY_ARTICLE_JSONLD_TYPE_RE = re.compile(
-        r"^(?:https?://schema\.org/)?(?:[a-z]*Article|BlogPosting)$",
+        r"^(?:https?://schema\.org/)?(?:[a-z]*Article|BlogPosting|WebPage|CreativeWork)$",
         re.IGNORECASE,
     )
 
@@ -1126,6 +1126,7 @@ class SemanticHTMLParser:
         article_accessible_for_free: bool | None = None
         fallback_typeless_accessible: bool | None = None
         duration_seconds: int | None = None
+        visited: set[int] = set()
 
         def _parse_flag(val: Any) -> bool | None:
             if isinstance(val, bool):
@@ -1145,17 +1146,29 @@ class SemanticHTMLParser:
                 for t in types
             )
 
-        def _visit(node: Any) -> None:
+        def _visit(node: Any, depth: int = 0) -> None:
             nonlocal saw_article_node, article_accessible_for_free, fallback_typeless_accessible, duration_seconds
+            if depth > 8:
+                return
             if isinstance(node, list):
                 for item in node:
-                    _visit(item)
+                    _visit(item, depth + 1)
                 return
             if not isinstance(node, dict):
                 return
+            node_id = id(node)
+            if node_id in visited:
+                return
+            visited.add(node_id)
             graph = node.get("@graph")
-            if isinstance(graph, list):
-                _visit(graph)
+            if isinstance(graph, (list, dict)):
+                _visit(graph, depth + 1)
+            main_entity = node.get("mainEntity")
+            if isinstance(main_entity, (list, dict)):
+                _visit(main_entity, depth + 1)
+            main_entity_of_page = node.get("mainEntityOfPage")
+            if isinstance(main_entity_of_page, (list, dict)):
+                _visit(main_entity_of_page, depth + 1)
 
             is_article = _is_primary_article(node.get("@type"))
             if is_article:

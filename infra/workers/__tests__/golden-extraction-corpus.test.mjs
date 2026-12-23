@@ -1386,4 +1386,39 @@ describe("Per-Article Factual Paywall Hardening & $0 Direct-Fetch False-Positive
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("fails closed on WebPage/CreativeWork/mainEntity JSON-LD isAccessibleForFree=false and >220w metered paywall banners", async () => {
+    const url = "https://www.theatlantic.com/ideas/archive/2026/12/paid-feature/123456/";
+    for (const [label, jsonLd] of [
+      ["WebPage paid", { "@type": "WebPage", isAccessibleForFree: false }],
+      ["CreativeWork paid", { "@type": "CreativeWork", isAccessibleForFree: false }],
+      [
+        "@graph WebPage paid + NewsArticle",
+        { "@graph": [{ "@type": "WebPage", isAccessibleForFree: false }, { "@type": "NewsArticle", headline: "Story" }] },
+      ],
+      [
+        "WebPage mainEntity NewsArticle paid",
+        { "@type": "WebPage", mainEntity: { "@type": "NewsArticle", isAccessibleForFree: false } },
+      ],
+    ]) {
+      const paidHtml = `<!doctype html><html><head><title>Paid Story</title>
+        <script type="application/ld+json">${JSON.stringify(jsonLd)}</script>
+      </head><body><article><h1>Paid Story</h1>${makeParagraphs(18)}</article></body></html>`;
+      assert.equal(recoveryAccess(paidHtml, url).state, "marked", label);
+      await assert.rejects(extractArticleFromHtml(paidHtml, url, true), /restricted_article/, label);
+      const res = await extractArticleFromHtml(paidHtml, url, false);
+      assert.equal(res.access_state, "paywall_preview", label);
+      assert.equal(res.fallback_reason, "paywall_jsonld_declared", label);
+    }
+
+    // ~290-word metered preview with explicit .paywall-banner + multi-word teaser phrase fails closed even at >220w
+    const meteredPreviewHtml = `<!doctype html><html><head><title>Paid Feature</title></head><body>
+      <article><h1>Paid Feature</h1>${makeParagraphs(12)}</article>
+      <div class="paywall-banner"><p>Subscribe to The Atlantic to continue reading.</p></div>
+    </body></html>`;
+    await assert.rejects(extractArticleFromHtml(meteredPreviewHtml, url, true), /restricted_article/);
+    const nonPublicRes = await extractArticleFromHtml(meteredPreviewHtml, url, false);
+    assert.equal(nonPublicRes.access_state, "paywall_preview");
+    assert.equal(nonPublicRes.fallback_reason, "paywall_teaser_detected");
+  });
 });

@@ -36,6 +36,55 @@ def test_canonicalize_url_strips_tracking_params():
     assert retained_source == "https://example.com/post/hello?id=42&source=archive&src=print"
 
 
+def test_canonicalize_url_strips_gift_tokens_feed_attribution_and_bbc_rss_parity():
+    # Gift/share tokens and feed/social attribution params strip cleanly (TS <-> Python parity)
+    assert (
+        canonicalize_url("https://www.dw.com/en/europe-energy-grid/a-71234567?maca=en-rss-en-all-1573-rdf")[0]
+        == "https://www.dw.com/en/europe-energy-grid/a-71234567"
+    )
+    assert (
+        canonicalize_url(
+            "https://www.nytimes.com/2026/12/23/technology/chip-supply.html?smid=url-share&unlocked_article_code=1.ABC.xyz"
+        )[0]
+        == "https://www.nytimes.com/2026/12/23/technology/chip-supply.html"
+    )
+    assert (
+        canonicalize_url(
+            "https://www.bloomberg.com/news/articles/2026-12-23/markets-outlook?accessToken=secret-gift-token&ocid=social"
+        )[0]
+        == "https://www.bloomberg.com/news/articles/2026-12-23/markets-outlook"
+    )
+    assert (
+        canonicalize_url(
+            "https://www.reuters.com/world/europe/trade-deal-2026-12-23/?taid=99&link_source=ta_bluesky&pk_campaign=rss&pk_kwd=news&view_token=v1&gift_code=g1"
+        )[0]
+        == "https://www.reuters.com/world/europe/trade-deal-2026-12-23"
+    )
+    # Non-tracking edition param stays intact
+    assert (
+        canonicalize_url("https://www.dw.com/en/story/a-123?maca=en-rss&edition=intl")[0]
+        == "https://www.dw.com/en/story/a-123?edition=intl"
+    )
+    # Exact BBC RSS attribution pair strips across expanded article paths without collapsing bbc.co.uk -> bbc.com
+    for bbc_base in (
+        "https://www.bbc.co.uk/news/articles/cfixture01",
+        "https://www.bbc.com/news/articles/cfixture01",
+        "https://www.bbc.co.uk/weather/articles/cweather01",
+        "https://www.bbc.co.uk/sport/football/articles/csport01",
+        "https://www.bbc.co.uk/news/resources/idt-1234",
+    ):
+        assert canonicalize_url(f"{bbc_base}?at_medium=RSS&at_campaign=rss")[0] == bbc_base
+        assert canonicalize_url(f"{bbc_base}?at_campaign=rss&at_medium=RSS")[0] == bbc_base
+    # Non-RSS / preview / extra-param BBC URLs retain query parameters
+    for retained_bbc in (
+        "https://www.bbc.co.uk/news/articles/cfixture01?at_medium=RSS&at_campaign=rss&edition=world",
+        "https://www.bbc.co.uk/news/preview/cfixture01?at_medium=RSS&at_campaign=rss",
+        "https://www.bbc.co.uk/iplayer/episode/m00123?at_medium=RSS&at_campaign=rss",
+        "https://www.bbc.co.uk/news/articles/cfixture01?at_medium=RSS",
+    ):
+        assert "?" in canonicalize_url(retained_bbc)[0], retained_bbc
+
+
 @pytest.mark.parametrize(
     "bad_url",
     [

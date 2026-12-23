@@ -154,6 +154,7 @@ test("canonical publisher grouping folds verified BBC, CNN (edition/amp), and *.
   for (const host of ["reuters.com", "www.reuters.com", "uk.reuters.com", "ca.reuters.com", "jp.reuters.com"]) {
     assert.equal(canonicalDiscoverPublisherHost(host), "reuters.com", `${host} must fold to reuters.com`);
   }
+  assert.equal(canonicalDiscoverPublisherHost("vitalik.eth.limo"), "vitalik.ca");
 
   // CNN aliases share a single 5% ordinary ceiling (2/40), and BBC aliases share a single 5% ceiling (2/40).
   const cnnCards = [
