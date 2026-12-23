@@ -3873,9 +3873,12 @@ export async function extractArticleFromHtml(
   const hasPaywallDomBanner = Array.from(origDoc.querySelectorAll(PUBLIC_PAYWALL_BANNER_SELECTOR)).some(
     (el) => !el.closest('script, style, noscript, template, [hidden], [aria-hidden="true"]')
   );
-  const hasMicrodataPaid = Array.from(
-    origDoc.querySelectorAll('[itemprop="isAccessibleForFree" i][content="false" i]')
-  ).some((el) => !el.closest('script, style, noscript, template, [itemprop="hasPart" i], .emailwall'));
+  const hasMicrodataPaid = Array.from(origDoc.querySelectorAll("[itemprop][content]")).some(
+    (el) =>
+      (el.getAttribute("itemprop") || "").trim().toLowerCase() === "isaccessibleforfree" &&
+      (el.getAttribute("content") || "").trim().toLowerCase() === "false" &&
+      !el.closest('script, style, noscript, template, [itemprop="hasPart" i], .emailwall')
+  );
   const effectiveIsAccessibleForFree = hasMicrodataPaid ? false : jsonLd.isAccessibleForFree;
   const hasPaidContentTierMeta = Boolean(
     articleContentTierMeta &&

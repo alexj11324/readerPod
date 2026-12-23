@@ -549,9 +549,12 @@ export async function inspectPublicHtml(url: string, html: string, requireFreeDe
 
   const jsonLd = inspectPrimaryArticleJsonLd(doc, url, resolvedCanonical);
   if (jsonLd.declaredPaid) return { reason: "declared_paid" };
-  const hasMicrodataPaid = Array.from(
-    doc.querySelectorAll('[itemprop="isAccessibleForFree" i][content="false" i]')
-  ).some((el) => !el.closest('script, style, noscript, template, [itemprop="hasPart" i], .emailwall'));
+  const hasMicrodataPaid = Array.from(doc.querySelectorAll("[itemprop][content]")).some(
+    (el) =>
+      (el.getAttribute("itemprop") || "").trim().toLowerCase() === "isaccessibleforfree" &&
+      (el.getAttribute("content") || "").trim().toLowerCase() === "false" &&
+      !el.closest('script, style, noscript, template, [itemprop="hasPart" i], .emailwall')
+  );
   if (hasMicrodataPaid) {
     return { reason: "declared_paid" };
   }

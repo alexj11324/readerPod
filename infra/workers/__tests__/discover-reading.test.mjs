@@ -507,4 +507,8 @@ test("blind-review regression guards: metered paywall banner (>220w), WebPage/ma
     </article>
   </body></html>`;
   assert.equal((await inspectPublicHtml(url, inertNodesHtml, false)).reason, "public_full");
+
+  // Parity (#63): whitespace-padded Microdata content=" false " fails closed as declared_paid.
+  const paddedMicrodataHtml = await page('<meta itemprop="isAccessibleForFree" content=" false ">').text();
+  assert.equal((await inspectPublicHtml(url, paddedMicrodataHtml, false)).reason, "declared_paid");
 });

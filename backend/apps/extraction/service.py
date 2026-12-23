@@ -1058,7 +1058,10 @@ def parse_markdown_to_blocks(markdown_text: str) -> list[ContentBlock]:
 class SemanticHTMLParser:
     """Defuddle-style semantic HTML parser producing deterministic ContentBlocks."""
 
-    REMOVE_TAGS = ("script", "style", "noscript", "iframe", "svg", "canvas", "nav", "footer", "aside", "form", "button")
+    REMOVE_TAGS = (
+        "script", "style", "noscript", "template", "iframe", "svg", "canvas",
+        "nav", "footer", "aside", "form", "button",
+    )
     REMOVE_ROLES = frozenset({"tooltip", "dialog", "menu", "menubar", "navigation", "complementary", "contentinfo"})
     _HIDDEN_STYLE_RE = re.compile(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", re.IGNORECASE)
     _CSS_SIZE_VAR_RE = re.compile(r"(?:^|;)\s*--size\s*:\s*(\d+(?:\.\d+)?)px", re.IGNORECASE)
@@ -1711,7 +1714,7 @@ class SemanticHTMLParser:
         has_microdata_paid = False
         for md_node in soup_for_paywall.find_all(
             attrs={
-                "itemprop": lambda v: isinstance(v, str) and v.lower() == "isaccessibleforfree",
+                "itemprop": lambda v: isinstance(v, str) and v.strip().lower() == "isaccessibleforfree",
                 "content": lambda v: isinstance(v, str) and v.strip().lower() == "false",
             }
         ):
@@ -2002,7 +2005,11 @@ def classify_access_state(
 
     # Detect HTTP 200 paywall teasers / subscriber walls (never classify as public_full;
     # mirrors Edge Worker `classifyExtractedAccessState` while preserving Zone C authorized captures).
-    paywall_scan_text = parsed.visible_text_lower if parsed.visible_text_lower else combined_text
+    extracted_prose_lower = " ".join(
+        b.plain_text for b in parsed.blocks if b.block_type not in {"image", "cover", "divider"}
+    ).lower()
+    visible_text_lower = parsed.visible_text_lower if parsed.visible_text_lower else combined_text
+    paywall_scan_text = " ".join(part for part in (visible_text_lower, extracted_prose_lower) if part)
     has_paywall_marker = any(marker in paywall_scan_text for marker in PAYWALL_TEXT_MARKERS)
     has_explicit_paywall_phrase = bool(PUBLIC_PAYWALL_PHRASE_RE.search(paywall_scan_text))
     has_explicit_paywall_wall = parsed.has_paywall_dom_banner or has_explicit_paywall_phrase
@@ -2314,12 +2321,26 @@ class ContentExtractionService:
                 escalation_chain.append(self.firecrawl_provider)
 
             for fallback_provider in escalation_chain:
-                if access_state in {"public_full", "authorized_full"}:
+                if access_state in {"public_full", "authorized_full", "paywall_preview", "paywall_direct"}:
                     break
                 if fetched.provider_used == fallback_provider.provider_name:
                     continue
                 escalated_fetched = fallback_provider.fetch(fetched.canonical_url)
                 if escalated_fetched.status_code in {401, 402, 403}:
+                    is_provider_error = escalated_fetched.error_category in {
+                        "provider_http_error",
+                        "provider_auth_error",
+                    }
+                    if not is_provider_error and (
+                        access_state == "fetch_failed" or escalated_fetched.status_code in {401, 402}
+                    ):
+                        paywall_reason = (
+                            "paywall_402" if escalated_fetched.status_code == 402 else "paywall_401_403"
+                        )
+                        if access_state == "fetch_failed":
+                            fetched = escalated_fetched
+                            parsed = self._parse_response(escalated_fetched, source_type)
+                        access_state, fallback_reason = "paywall_preview", paywall_reason
                     break
                 escalated_parsed = self._parse_response(escalated_fetched, source_type)
                 esc_state, esc_reason = classify_access_state(
@@ -2328,6 +2349,12 @@ class ContentExtractionService:
                     source_type=source_type,
                     transcript=None,
                 )
+                # Constitution IV: immediately lock factual paywall regardless of word count and halt escalation.
+                if esc_state in {"paywall_preview", "paywall_direct"}:
+                    fetched = escalated_fetched
+                    parsed = escalated_parsed
+                    access_state, fallback_reason = esc_state, esc_reason
+                    break
                 if esc_state in {"public_full", "authorized_full"} or escalated_parsed.word_count > parsed.word_count:
                     fetched = escalated_fetched
                     parsed = escalated_parsed

@@ -456,6 +456,165 @@ def test_extraction_service_rejects_long_metered_paywall_previews_with_and_witho
     ).extract("https://www.nytimes.com/2026/12/23/business/self-emailwall.html")
     assert emailwall_res.access_state == "public_full"
 
+    # Inert <template> inside <article> must never leak paywall banner prose into extracted blocks
+    article_template_html = (
+        '<!doctype html><html lang="en"><head><title>Article Template</title></head>'
+        f"<body><article><h1>Article Template</h1>{long_paragraphs}"
+        '<template><div class="paywall-banner"><p>Subscribe to continue reading.</p></div></template>'
+        "</article></body></html>"
+    )
+    article_template_res = ContentExtractionService(
+        primary_fetcher=_FixedResponseFetcher(status_code=200, html=article_template_html)
+    ).extract("https://www.nytimes.com/2026/12/23/business/article-template.html")
+    assert article_template_res.access_state == "public_full"
+
+
+def test_extraction_service_halts_escalation_on_factual_paywall_and_scans_fallback_markdown(monkeypatch):
+    monkeypatch.delenv("EXTRACTION_DOMAIN_BLOCKLIST", raising=False)
+    monkeypatch.delenv("EXTRACTION_BLOCKLIST_EXTRA", raising=False)
+    url = "https://www.economist.com/finance-and-economics/2026/12/23/markets-paywall"
+    js_shell_25w = (
+        '<!doctype html><html lang="en"><head><title>Markets Paywall</title></head>'
+        "<body><article><h1>Markets Paywall</h1>"
+        "<p>Please enable JavaScript in your browser to view this interactive financial briefing and read the full global markets report from our London bureau today.</p>"
+        "</article></body></html>"
+    )
+    clean_cloud_markdown = "\n\n".join(
+        f"Paragraph {i} analyzes global trade balances, sovereign yields, industrial output, and monetary policy decisions across Europe, Asia, and North America."
+        for i in range(16)
+    )
+
+    class _CountingProvider:
+        def __init__(self, provider_name: str, doc: FetchedDocument) -> None:
+            self.provider_name = provider_name
+            self.is_configured = True
+            self._doc = doc
+            self.calls: list[str] = []
+
+        def fetch(self, target_url: str, *, timeout_seconds: float = 20.0) -> FetchedDocument:
+            self.calls.append(target_url)
+            return self._doc
+
+    # (a) Stage 1 25w JS shell -> Stage 2a firecrawl_local returns JSON-LD isAccessibleForFree:false HTML
+    # (tested for BOTH 60w and 15w, i.e. > and <= Stage 1 word count) -> Stage 3 paid firecrawl MUST NOT run.
+    for label, teaser_words in (("60w_gt_stage1", 60), ("15w_lte_stage1", 15)):
+        teaser_body = " ".join(f"word{i}" for i in range(teaser_words))
+        paid_local_html = (
+            '<!doctype html><html lang="en"><head><title>Markets Paywall</title>'
+            '<script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>'
+            f"</head><body><article><h1>Markets Paywall</h1><p>{teaser_body}</p></article></body></html>"
+        )
+        local_provider = _CountingProvider(
+            "firecrawl_local",
+            FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="www.economist.com",
+                status_code=200,
+                html=paid_local_html,
+                provider_used="firecrawl_local",
+            ),
+        )
+        cloud_provider = _CountingProvider(
+            "firecrawl",
+            FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="www.economist.com",
+                status_code=200,
+                html="",
+                markdown=clean_cloud_markdown,
+                provider_used="firecrawl",
+            ),
+        )
+        svc = ContentExtractionService(
+            primary_fetcher=_FixedResponseFetcher(status_code=200, html=js_shell_25w),
+            firecrawl_local_provider=local_provider,
+            firecrawl_provider=cloud_provider,
+            allow_paid_fallback=True,
+        )
+        res = svc.extract(url)
+        assert res.access_state == "paywall_preview", label
+        assert res.provider_used == "firecrawl_local", label
+        assert len(local_provider.calls) == 1, label
+        assert cloud_provider.calls == [], f"{label}: Stage 3 cloud firecrawl must not run after factual paywall"
+
+    # (b) Stage 1 HTTP 503 fetch_failed -> Stage 2a origin HTTP 401/402/403 locks paywall_preview & halts Stage 3
+    for status_code, expected_reason in ((401, "paywall_401_403"), (402, "paywall_402"), (403, "paywall_401_403")):
+        local_denied = _CountingProvider(
+            "firecrawl_local",
+            FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="www.economist.com",
+                status_code=status_code,
+                html="",
+                provider_used="firecrawl_local",
+            ),
+        )
+        cloud_provider = _CountingProvider(
+            "firecrawl",
+            FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="www.economist.com",
+                status_code=200,
+                html="",
+                markdown=clean_cloud_markdown,
+                provider_used="firecrawl",
+            ),
+        )
+        svc = ContentExtractionService(
+            primary_fetcher=_FixedResponseFetcher(status_code=503, html="Service Unavailable"),
+            firecrawl_local_provider=local_denied,
+            firecrawl_provider=cloud_provider,
+            allow_paid_fallback=True,
+        )
+        res = svc.extract(url)
+        assert res.access_state == "paywall_preview", status_code
+        assert res.fallback_reason == expected_reason, status_code
+        assert cloud_provider.calls == [], status_code
+
+    # (c) Finding 2 (#63): Thin HTML with <title> + 248w fallback markdown containing paywall CTA fails closed
+    paywall_markdown = (
+        f"{clean_cloud_markdown}\n\nSubscribe to continue reading this article."
+    )
+    local_md_paywall = _CountingProvider(
+        "firecrawl_local",
+        FetchedDocument(
+            url=url,
+            canonical_url=url,
+            source_domain="www.economist.com",
+            status_code=200,
+            html="<html><head><title>Paid Story</title></head><body><div></div></body></html>",
+            markdown=paywall_markdown,
+            provider_used="firecrawl_local",
+        ),
+    )
+    cloud_never = _CountingProvider(
+        "firecrawl",
+        FetchedDocument(
+            url=url,
+            canonical_url=url,
+            source_domain="www.economist.com",
+            status_code=200,
+            html="",
+            markdown=clean_cloud_markdown,
+            provider_used="firecrawl",
+        ),
+    )
+    md_svc = ContentExtractionService(
+        primary_fetcher=_FixedResponseFetcher(status_code=200, html=js_shell_25w),
+        firecrawl_local_provider=local_md_paywall,
+        firecrawl_provider=cloud_never,
+        allow_paid_fallback=True,
+    )
+    md_res = md_svc.extract(url)
+    assert md_res.access_state == "paywall_preview"
+    assert md_res.fallback_reason == "paywall_teaser_detected"
+    assert md_res.provider_used == "firecrawl_local"
+    assert cloud_never.calls == []
+
 
 def test_extraction_service_allows_major_media_and_open_sites(monkeypatch):
     monkeypatch.delenv("PAYWALL_ALLOWLIST_DOMAINS", raising=False)

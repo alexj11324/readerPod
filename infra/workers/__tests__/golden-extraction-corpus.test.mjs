@@ -1687,7 +1687,7 @@ describe("Per-Article Factual Paywall Hardening & $0 Direct-Fetch False-Positive
       assert.equal(dataC.extractor_provider, "firecrawl_local");
       assert.equal(bucketC.puts.filter((p) => p.key.startsWith("cache/extract/")).length, 0);
 
-      // (d) Inert <template> microdata/meta tags stay public_full on Edge extractArticleFromHtml
+      // (d) Inert <template> microdata/meta tags stay public_full; padded content=" false " fails closed (#63)
       const templateMetaHtml = `<!doctype html><html><head><title>Inert Template Meta</title></head><body>
         <article><h1>Inert Template Meta</h1>${makeParagraphs(14)}</article>
         <template>
@@ -1697,6 +1697,12 @@ describe("Per-Article Factual Paywall Hardening & $0 Direct-Fetch False-Positive
       </body></html>`;
       assert.equal((await extractArticleFromHtml(templateMetaHtml, targetUrl, false, false)).access_state, "public_full");
       assert.equal((await extractArticleFromHtml(templateMetaHtml, targetUrl, true, false)).access_state, "public_full");
+
+      const paddedMicrodataHtml = `<!doctype html><html><head><title>Padded Microdata</title>
+        <meta itemprop="isAccessibleForFree" content=" false ">
+      </head><body><article><h1>Padded Microdata</h1>${makeParagraphs(14)}</article></body></html>`;
+      await assert.rejects(extractArticleFromHtml(paddedMicrodataHtml, targetUrl, true, false), /restricted_article/);
+      assert.equal((await extractArticleFromHtml(paddedMicrodataHtml, targetUrl, false, false)).access_state, "paywall_preview");
     } finally {
       globalThis.fetch = originalFetch;
     }
