@@ -380,6 +380,23 @@ def test_django_hydration_blocks_sibling_staff_cjk_and_article_hero_theft():
         assert nested_res["avatar_url"] == "", f"Nested {container_key} lede must not be stolen"
         assert nested_res["bio"] == "", f"Nested {container_key} title must not be stolen"
 
+    # Blocker #3: English -ies plurals & plural cards (latestStories, recentEntries, storyCards)
+    for plural_key in ("latestStories", "recentEntries", "storyCards"):
+        nested_plural = {
+            "author": {
+                "name": "Casey Crownhart",
+                plural_key: [
+                    {"image": {"url": "https://cdn.pub.example/story-cover.jpg", "width": 800, "height": 600}}
+                ],
+            }
+        }
+        plural_res = extract_author_hydration_signals_from_html(
+            f'<script type="application/json">{json.dumps(nested_plural)}</script>',
+            "https://www.pub.example/author/casey-crownhart/",
+            author_name_hint="Casey Crownhart",
+        )
+        assert plural_res["avatar_url"] == "", f"Nested {plural_key} cover must not leak"
+
 
 def test_django_hydration_parity_same_as_mastodon_json_parse_and_html_banner_rejection():
     # Single-quoted JSON.parse with \\n escape, single-string sameAs, Mastodon @user@instance
@@ -533,3 +550,65 @@ def test_django_layer1_ambiguous_bluesky_handles_fail_closed_and_homepage_logo_b
             http_client=client,
         )
         assert logo_res.avatar_url == "", "Homepage og:image logo must be rejected"
+
+
+@pytest.mark.django_db
+def test_django_layer1_profile_page_propagates_multi_author_blocks_share_card_and_ignores_bsky_post_links(monkeypatch):
+    monkeypatch.setattr("apps.discovery.author_enrichment.assert_safe_public_url", lambda url: url)
+
+    bsky_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://www.climate-review.example/author/casey-crownhart/":
+            # Non-logo publication share card og:image on multi-author /author/<slug>/ page
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text="""<!doctype html><html><head>
+                    <meta property="og:image" content="https://cdn.climate-review.example/social/publication-share-card.jpg">
+                    <link rel="me" href="https://bsky.app/profile/caseycrownhart.bsky.social">
+                </head><body></body></html>""",
+            )
+        if url == "https://www.postlink-press.example/author/john-smith/":
+            # Bluesky /post/<rkey> URL must NEVER be parsed as a profile anchor
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text="""<!doctype html><html><head>
+                    <link rel="me" href="https://bsky.app/profile/stranger.bsky.social/post/3abc">
+                </head><body></body></html>""",
+            )
+        if url.startswith("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile"):
+            bsky_calls.append(url)
+            return httpx.Response(
+                200,
+                json={
+                    "handle": "caseycrownhart.bsky.social",
+                    "displayName": "Casey Crownhart",
+                    "description": "Senior climate reporter.",
+                    "avatar": "https://cdn.bsky.app/img/avatar/plain/did:plc:casey/avatar.png",
+                },
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = run_layer1_rsshub_and_native(
+            author_name="Casey Crownhart",
+            domain="climate-review.example",
+            profile_url="https://www.climate-review.example/author/casey-crownhart/",
+            http_client=client,
+        )
+        assert res.is_multi_author_signal is True
+        assert res.avatar_url == "https://cdn.bsky.app/img/avatar/plain/did:plc:casey/avatar.png"
+        assert res.avatar_source == "bluesky_profile"
+
+        bsky_calls.clear()
+        post_res = run_layer1_rsshub_and_native(
+            author_name="John Smith",
+            domain="postlink-press.example",
+            profile_url="https://www.postlink-press.example/author/john-smith/",
+            http_client=client,
+        )
+        assert post_res.avatar_url == ""
+        assert bsky_calls == [], "Bluesky /post/<rkey> URL must never trigger profile lookup"

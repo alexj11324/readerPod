@@ -237,9 +237,9 @@ def _is_non_author_subtree_key(raw_key: str) -> bool:
     low = raw_key.lower()
     if low in _SKIP_SUBTREE_KEYS:
         return True
-    if re.search(r"(?:article|story|post|entry|promo|newsletter)s?$", low):
+    if re.search(r"(?:articles?|stor(?:y|ies)|posts?|entr(?:y|ies)|promos?|newsletters?)$", low):
         return True
-    if low.endswith("card") and not re.match(r"^(?:author|profile|contributor|bio|writer|person)[_-]?card$", low):
+    if re.search(r"cards?$", low) and not re.match(r"^(?:author|profile|contributor|bio|writer|person)[_-]?cards?$", low):
         return True
     return False
 _PERSON_STRONG_CONTEXT_KEYS = frozenset(

@@ -192,8 +192,8 @@ const DIRECT_AUTHOR_SUBCONTAINER_KEYS = new Set<string>([
 function isNonAuthorSubtreeKey(rawKey: string): boolean {
   const low = rawKey.toLowerCase();
   if (SKIP_SUBTREE_KEYS.has(low)) return true;
-  if (/(?:article|story|post|entry|promo|newsletter)s?$/i.test(low)) return true;
-  if (low.endsWith("card") && !/^(?:author|profile|contributor|bio|writer|person)[_-]?card$/i.test(low)) {
+  if (/(?:articles?|stor(?:y|ies)|posts?|entr(?:y|ies)|promos?|newsletters?)$/i.test(low)) return true;
+  if (/cards?$/i.test(low) && !/^(?:author|profile|contributor|bio|writer|person)[_-]?cards?$/i.test(low)) {
     return true;
   }
   return false;

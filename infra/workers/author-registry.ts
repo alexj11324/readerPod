@@ -1497,7 +1497,7 @@ export function hasHealableAvatarSignal(
       const trimmed = raw.trim();
       if (!/^https?:\/\//i.test(trimmed)) continue;
       if (
-        /^https?:\/\/(?:www\.)?bsky\.app\/profile\/[a-z0-9._:-]+/i.test(trimmed) ||
+        /^https?:\/\/(?:www\.)?bsky\.app\/profile\/[a-z0-9._:-]+\/?$/i.test(trimmed) ||
         /^https?:\/\/(?:www\.)?github\.com\/[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/?$/i.test(trimmed) ||
         /^https:\/\/[^/?#]+\/@[a-z0-9_.-]{1,64}\/?$/i.test(trimmed)
       ) {
@@ -1509,11 +1509,11 @@ export function hasHealableAvatarSignal(
     const cleanRecordDomain = normalizeRegistryDomain(record.domain);
     for (const edge of record.cross_platform_evidence) {
       if (!edge || typeof edge !== "object") continue;
-      if (edge.corroborated !== true) continue;
+      if (edge.corroborated !== true || edge.kind === "social_post_link") continue;
       const src = typeof edge.claim_source === "string" ? edge.claim_source.trim() : "";
       const bskyMatch =
         src && src !== "bluesky_guessed_candidate"
-          ? /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(src)
+          ? /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(src)
           : null;
       if (!bskyMatch) continue;
       const handle = bskyMatch[1].toLowerCase();
@@ -3306,7 +3306,7 @@ export async function saveAuthorRegistryRecord(
               edgeDomain.endsWith(`.${recordCleanDomain}`) ||
               recordCleanDomain.endsWith(`.${edgeDomain}`))
         );
-        const bskyMatch = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(
+        const bskyMatch = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(
           String(edge.claim_source || "").trim()
         );
         const handle = bskyMatch ? bskyMatch[1].toLowerCase() : "";

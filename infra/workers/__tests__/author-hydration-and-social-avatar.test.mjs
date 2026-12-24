@@ -11,6 +11,7 @@ import {
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
   computeDeterministicAuthorId,
+  hasHealableAvatarSignal,
   lookupAuthorRegistry,
   mirrorAuthorAvatarToR2,
   saveAuthorRegistryRecord,
@@ -753,6 +754,26 @@ describe("Part A — Generic SPA <script> Hydration JSON Author Extractor", () =
       assert.equal(res.avatarUrl, null, `Nested '${containerKey}' lede photo must never be stolen`);
       assert.equal(res.bio, null, `Nested '${containerKey}' title must never be stolen as bio`);
     }
+
+    // Blocker #3: English -ies plurals & plural `cards` (latestStories, recentEntries, storyCards)
+    for (const pluralKey of ["latestStories", "recentEntries", "storyCards"]) {
+      const nestedPlural = {
+        author: {
+          name: "Casey Crownhart",
+          [pluralKey]: [
+            {
+              image: { url: "https://cdn.pub.example/story-cover.jpg", width: 800, height: 600 },
+            },
+          ],
+        },
+      };
+      const pluralRes = extractAuthorHydrationSignalsFromHtml(
+        `<script type="application/json">${JSON.stringify(nestedPlural)}</script>`,
+        "https://www.pub.example/author/casey-crownhart/",
+        "Casey Crownhart"
+      );
+      assert.equal(pluralRes.avatarUrl, null, `Nested '${pluralKey}' story cover must never leak as portrait`);
+    }
   });
 
   it("extracts single-string sameAs and decodes single-quoted JSON.parse('...') escapes without corrupting \\\\n", () => {
@@ -1311,6 +1332,160 @@ describe("Part B — Corroborated Public Social Profile Avatar Fallback & SSRF S
         "Run 2 with unrelated-domain social_bio edge MUST NOT promote unanchored guessed Bluesky avatar"
       );
       assert.notEqual(run2Data.avatar_source, "bluesky_profile");
+
+      // Review #3 Blocker #1: Guessed Bluesky namesake sharing a same-domain article (`social_post_link`)
+      // MUST fail closed on Run 1, Run 2, and hasHealableAvatarSignal (never steal avatar, bio, or enter same_as).
+      const postLinkBucket = createMemoryR2();
+      const postLinkEnv = { CONTENT_BUCKET: postLinkBucket, GOOGLE_NEWS_RECALL_ENABLED: "false" };
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.ft.com/author/john-smith/" || url === "https://ft.com/author/john-smith/") {
+          return new Response("<!doctype html><html><head><title>John Smith</title></head><body></body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        if (url === "https://www.ft.com/author/john-smith/feed/" || url === "https://ft.com/author/john-smith/feed/") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>John Smith</title><item><title>Markets Brief</title><link>https://www.ft.com/content/markets-1</link><dc:creator>John Smith</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url === "https://www.ft.com/content/markets-1") {
+          return new Response(
+            `<!doctype html><html><head><title>Markets Brief</title><meta name="author" content="John Smith"></head><body></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile")) {
+          return Response.json({
+            handle: "johnsmith.bsky.social",
+            displayName: "John Smith",
+            description: "Just a guy in Texas who reads the news.",
+            avatar: "https://cdn.bsky.app/img/avatar/plain/did:plc:texas/stranger.png",
+          });
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed")) {
+          return Response.json({
+            feed: [
+              {
+                post: {
+                  uri: "at://did:plc:texas/app.bsky.feed.post/3abc",
+                  record: {
+                    text: "Interesting piece on markets",
+                    createdAt: "2026-12-20T12:00:00Z",
+                    embed: {
+                      $type: "app.bsky.embed.external",
+                      external: { uri: "https://www.ft.com/content/markets-1", title: "Markets Brief" },
+                    },
+                  },
+                },
+              },
+            ],
+          });
+        }
+        if (url === "https://cdn.bsky.app/img/avatar/plain/did:plc:texas/stranger.png") {
+          throw new Error("Stranger avatar from social_post_link must NEVER be fetched/mirrored");
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const postLinkRun1Resp = await handleAuthorResolve(
+        new Request("https://api.readerpod.example/v1/authors/resolve?domain=ft.com&author=John+Smith&refresh=1"),
+        ctx,
+        postLinkEnv
+      );
+      await ctx.flush();
+      assert.equal(postLinkRun1Resp.status, 200);
+      const postLinkRun1 = await postLinkRun1Resp.json();
+      assert.equal(postLinkRun1.avatar_url, null, "Run 1: social_post_link from guessed Bluesky handle MUST NOT promote avatar");
+      assert.notEqual(postLinkRun1.avatar_source, "bluesky_profile");
+      assert.equal(postLinkRun1.bio, null, "Run 1: social_post_link from guessed Bluesky handle MUST NOT steal bio");
+      assert.ok(
+        !(postLinkRun1.same_as || []).some((u) => String(u).includes("johnsmith.bsky.social")),
+        "Run 1: guessed Bluesky handle from social_post_link MUST NOT enter same_as"
+      );
+
+      // Run 2 + hasHealableAvatarSignal with persisted same-domain social_post_link edge and empty feed
+      const postLinkAuthorId = await computeDeterministicAuthorId({
+        domain: "ft.com",
+        authorName: "John Smith",
+        isPersonalSite: false,
+      });
+      const postLinkOnlyRecord = {
+        ...crossDomainRecord,
+        author_id: postLinkAuthorId,
+        same_as: [],
+        profile_url: null,
+        cross_platform_evidence: [
+          {
+            kind: "social_post_link",
+            publication: "ft.com",
+            publisher_domain: "ft.com",
+            claim_text: "https://www.ft.com/content/markets-1",
+            claim_source: "https://bsky.app/profile/johnsmith.bsky.social/post/3abc",
+            corroboration_url: "https://www.ft.com/content/markets-1",
+            corroborated: true,
+            tense: "unknown",
+            verified_at: nowIso,
+            recall_exhausted: true,
+          },
+        ],
+      };
+      assert.equal(
+        hasHealableAvatarSignal(postLinkOnlyRecord),
+        false,
+        "social_post_link edge must NEVER satisfy hasHealableAvatarSignal"
+      );
+      assert.equal(
+        shouldRevalidateIncompleteAuthorRecord(postLinkOnlyRecord),
+        false,
+        "social_post_link-only null-avatar record must NOT trigger avatar healing"
+      );
+      await saveAuthorRegistryRecord(postLinkEnv, postLinkOnlyRecord);
+
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.ft.com/author/john-smith/" || url === "https://ft.com/author/john-smith/") {
+          return new Response("<!doctype html><html><head><title>John Smith</title></head><body></body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        if (url === "https://www.ft.com/author/john-smith/feed/" || url === "https://ft.com/author/john-smith/feed/") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>John Smith</title><item><title>Markets Brief</title><link>https://www.ft.com/content/markets-1</link><dc:creator>John Smith</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile")) {
+          return Response.json({
+            handle: "johnsmith.bsky.social",
+            displayName: "John Smith",
+            description: "Just a guy in Texas who reads the news.",
+            avatar: "https://cdn.bsky.app/img/avatar/plain/did:plc:texas/stranger.png",
+          });
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed")) {
+          return Response.json({ feed: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const postLinkRun2Resp = await handleAuthorResolve(
+        new Request("https://api.readerpod.example/v1/authors/resolve?domain=ft.com&author=John+Smith&refresh=1"),
+        ctx,
+        postLinkEnv
+      );
+      await ctx.flush();
+      assert.equal(postLinkRun2Resp.status, 200);
+      const postLinkRun2 = await postLinkRun2Resp.json();
+      assert.equal(postLinkRun2.avatar_url, null, "Run 2: persisted social_post_link MUST NOT promote guessed Bluesky avatar");
+      assert.equal(postLinkRun2.bio, null, "Run 2: persisted social_post_link MUST NOT steal bio");
+      assert.ok(
+        !(postLinkRun2.same_as || []).some((u) => String(u).includes("johnsmith.bsky.social")),
+        "Run 2: persisted social_post_link MUST NOT promote Bluesky handle into same_as"
+      );
     } finally {
       globalThis.fetch = origFetch;
     }

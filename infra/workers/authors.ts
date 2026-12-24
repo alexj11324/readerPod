@@ -6691,7 +6691,7 @@ async function resolveCorroboratedSocialProfileFallback(params: {
   >();
   const observedBskyHandles = new Set<string>();
   for (const rawObserved of params.observedSameAs || []) {
-    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(
       (rawObserved || "").trim()
     );
     if (m) observedBskyHandles.add(m[1].toLowerCase());
@@ -6700,13 +6700,15 @@ async function resolveCorroboratedSocialProfileFallback(params: {
   // Track Bluesky handles that appear on cross-domain `social_bio` evidence edges so legacy
   // pre-fix records where `saveAuthorRegistryRecord` promoted a cross-domain `social_bio`
   // `claim_source` into `same_as` cannot bypass fail-closed avatar checks.
+  // Never admit `social_post_link` edges (sharing an article link does not prove profile ownership).
   const crossDomainOnlySocialBioHandles = new Set<string>();
   const sameDomainEvidenceHandles = new Set<string>();
   for (const edge of params.existingCrossPlatformEvidence || []) {
     if (!edge || typeof edge !== "object" || edge.corroborated !== true) continue;
+    if (edge.kind === "social_post_link") continue;
     const claimSource = typeof edge.claim_source === "string" ? edge.claim_source.trim() : "";
     if (!claimSource || claimSource === "bluesky_guessed_candidate") continue;
-    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(claimSource);
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(claimSource);
     if (!m) continue;
     const handle = m[1].toLowerCase();
     const edgeDomain = normalizeRegistryDomain(edge.publisher_domain);
@@ -6733,7 +6735,7 @@ async function resolveCorroboratedSocialProfileFallback(params: {
   }
 
   for (const rawLink of params.sameAs) {
-    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(
       (rawLink || "").trim()
     );
     if (m) {
@@ -7014,7 +7016,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
   const explicitBskyHandles = new Set<string>();
   const bskyHandles = new Map<string, boolean>();
   for (const link of options.sameAs || []) {
-    const m = /bsky\.app\/profile\/([a-z0-9._:-]+)/i.exec(link || "");
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec((link || "").trim());
     if (m) {
       const h = m[1].toLowerCase();
       explicitBskyHandles.add(h);
@@ -7320,7 +7322,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
         const hasCorroboratedSameDomainEdge = crossPlatformEvidence
           .slice(edgesStartIdx)
           .some((edge) => {
-            if (edge.corroborated !== true) return false;
+            if (edge.corroborated !== true || edge.kind === "social_post_link") return false;
             const edgeDomain = normalizeRegistryDomain(edge.publisher_domain);
             return Boolean(
               cleanPrimaryDomain &&

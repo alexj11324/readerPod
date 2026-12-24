@@ -992,12 +992,16 @@ def _extract_html_signals(
     if org_publisher_names and effective_name and effective_name not in org_publisher_names:
         signals["is_multi_author"] = True
 
-    # Extract profile_slug from profile_url if present
-    if signals["profile_url"]:
-        slug_match = _AUTHOR_PATH_SEGMENT_RE.search(urlsplit(signals["profile_url"]).path)
+    # Extract profile_slug from profile_url (or page_url itself when fetching an /author/<slug>/ page)
+    for candidate_profile_url in (signals["profile_url"], page_url):
+        if not candidate_profile_url:
+            continue
+        slug_match = _AUTHOR_PATH_SEGMENT_RE.search(urlsplit(candidate_profile_url).path)
         if slug_match:
-            signals["profile_slug"] = normalize_profile_slug(slug_match.group(1))
+            if not signals["profile_slug"]:
+                signals["profile_slug"] = normalize_profile_slug(slug_match.group(1))
             signals["is_multi_author"] = True
+            break
 
     # SPA `<script>` hydration JSON fallback when JSON-LD omitted portrait or bio
     if not signals["avatar_url"] or not signals["bio"]:
@@ -1425,6 +1429,8 @@ def run_layer1_rsshub_and_native(
                 if normalize_domain(str(resp.url)) == norm_domain and "substackcdn.com" in resp.text:
                     return _read_substack_feed(client, result)
                 sig = _extract_html_signals(resp.text, str(resp.url), requested_author=author_name)
+                if sig["is_multi_author"]:
+                    result.is_multi_author_signal = True
                 if sig["display_name"] and not result.display_name:
                     result.display_name = sig["display_name"]
                 if sig["bio"] and not result.bio:
@@ -1436,8 +1442,6 @@ def run_layer1_rsshub_and_native(
                     result.profile_url = sig["profile_url"]
                 if sig["profile_slug"] and not result.profile_slug:
                     result.profile_slug = sig["profile_slug"]
-                if sig["is_multi_author"]:
-                    result.is_multi_author_signal = True
                 for u in sig["same_as"]:
                     if u not in result.same_as:
                         result.same_as.append(u)
@@ -1451,6 +1455,8 @@ def run_layer1_rsshub_and_native(
                 if normalize_domain(str(resp.url)) == norm_domain and "substackcdn.com" in resp.text:
                     return _read_substack_feed(client, result)
                 sig = _extract_html_signals(resp.text, str(resp.url), requested_author=author_name)
+                if sig["is_multi_author"]:
+                    result.is_multi_author_signal = True
                 if sig["display_name"] and not result.display_name:
                     result.display_name = sig["display_name"]
                 if sig["bio"] and not result.bio:
@@ -1601,7 +1607,7 @@ def run_layer1_rsshub_and_native(
             distinct_bsky_handles: set[str] = set()
             for same_as_url in result.same_as:
                 bsky_match = re.match(
-                    r"^https?://(?:www\.)?bsky\.app/profile/([a-z0-9._:-]+)(?:/|$)",
+                    r"^https?://(?:www\.)?bsky\.app/profile/([a-z0-9._:-]+)/?$",
                     str(same_as_url or "").strip(),
                     re.IGNORECASE,
                 )
