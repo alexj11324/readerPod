@@ -7,7 +7,7 @@ const MAX_VISIT_MS = 30 * 60 * 1000;
 
 type Source = 'website_home' | 'other';
 type Step = 'web_app_landed' | 'web_account_activated';
-type Visit = { id: string; at: number; source: Source; landed: boolean; activated: boolean };
+type Visit = { consent: string; id: string; at: number; source: Source; landed: boolean; activated: boolean };
 
 export function landingSource(url: URL, referrer: string): Source {
   if (url.pathname !== '/' || url.searchParams.get('rp_entry') !== 'home') return 'other';
@@ -30,47 +30,62 @@ export function createWebFunnel(browser: Browser, token: string, reference: stri
   const canSetConsent = !initial.pathname.startsWith('/oauth/') && initial.pathname !== '/oauth';
   const initialSource = landingSource(initial, reference);
 
-  function consented(): boolean {
+  function consentGrant(): string | null {
     try {
-      return enabled && browser.localStorage.getItem(PREFERENCE) === 'yes';
+      const value = enabled ? browser.localStorage.getItem(PREFERENCE) : null;
+      return value && /^yes:[a-f0-9-]{36}$/.test(value) ? value : null;
     } catch {
-      return false;
+      return null;
     }
+  }
+
+  function consented(): boolean {
+    return consentGrant() !== null;
   }
 
   function setConsent(allowed: boolean): boolean {
     if (!enabled || !canSetConsent) return false;
     try {
-      browser.localStorage.setItem(PREFERENCE, allowed ? 'yes' : 'no');
-      if (!allowed) browser.sessionStorage.removeItem(VISIT);
+      if (allowed) {
+        if (!consentGrant()) browser.localStorage.setItem(PREFERENCE, 'yes:' + browser.crypto.randomUUID());
+      } else {
+        browser.localStorage.setItem(PREFERENCE, 'no');
+        browser.sessionStorage.removeItem(VISIT);
+      }
       return allowed;
     } catch {
       return false;
     }
   }
 
-  function visit(): Visit | null {
+  function visit(consent: string): Visit | null {
     const ts = now();
     const saved: unknown = JSON.parse(browser.sessionStorage.getItem(VISIT) || 'null');
     if (saved && typeof saved === 'object') {
       const p = saved as Partial<Visit>;
       if (
+        p.consent === consent &&
         typeof p.id === 'string' &&
         /^[a-f0-9-]{36}$/.test(p.id) &&
         typeof p.at === 'number' &&
         ts >= p.at && ts - p.at < MAX_VISIT_MS &&
         (p.source === 'website_home' || p.source === 'other') &&
         typeof p.landed === 'boolean' && typeof p.activated === 'boolean'
-      ) return p as Visit;
+      ) {
+        // Leave a prior direct arrival alone, but start a distinct visit after
+        // a confirmed homepage navigation. Page reloads still reuse the visit.
+        if (initialSource !== 'website_home' || p.source === 'website_home') return p as Visit;
+      }
     }
     if (!eligible) return null;
-    return { id: browser.crypto.randomUUID(), at: ts, source: initialSource, landed: false, activated: false };
+    return { consent, id: browser.crypto.randomUUID(), at: ts, source: initialSource, landed: false, activated: false };
   }
 
   function record(event: Step): void {
-    if (!consented() || !eligible) return;
+    const consent = consentGrant();
+    if (!consent || !eligible) return;
     try {
-      const current = visit();
+      const current = visit(consent);
       if (!current) return;
       if (event === 'web_app_landed') {
         if (current.landed) return;
@@ -79,6 +94,7 @@ export function createWebFunnel(browser: Browser, token: string, reference: stri
         if (!current.landed || current.activated) return;
         current.activated = true;
       }
+      if (consentGrant() !== consent) return;
       browser.sessionStorage.setItem(VISIT, JSON.stringify(current));
       // No browser SDK, autocapture, session replay, IDs from Clerk or URL/referrer strings.
       // Receipt loss is preferable to blocking reading or recording a duplicate.

@@ -11,6 +11,11 @@ export function WebAnalyticsLanding() {
 export function WebAnalyticsPreference() {
   const funnel = webFunnel();
   const [enabled, setEnabled] = useState(() => funnel.consented());
+  useEffect(() => {
+    const refresh = () => setEnabled(funnel.consented());
+    window.addEventListener('storage', refresh);
+    return () => window.removeEventListener('storage', refresh);
+  }, [funnel]);
 
   if (!funnel.enabled) return null;
   return (
