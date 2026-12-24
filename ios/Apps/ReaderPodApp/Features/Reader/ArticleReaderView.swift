@@ -65,6 +65,8 @@ public struct ArticleReaderView: View {
     @State var resolvedMastheadIsDarkSurface: Bool? = nil
     @State private var resolvedMastheadSiteName: String? = nil
     @State private var depthLease = ReaderDepthLease()
+    @State var stableArticleSessionKey: String = ""
+    @State private var ownedArticleIDs: Set<String> = []
     @State private var completedExtractionTaskKey: String? = nil
     @State var authorAvatarRefreshToken: Int = 0
     @State var cachedAuthorProfile: AuthorEntityProfile? = nil
@@ -136,6 +138,9 @@ public struct ArticleReaderView: View {
         self._hasRestoredSavedPosition = State(initialValue: restore.savedLocatorID != nil)
         self._scrollMetrics = State(initialValue: metrics)
         self._hnStore = State(initialValue: HackerNewsDiscussionStore(canonicalURL: resolvedItem.canonicalURL))
+        let initialSessionKey = resolvedItem.articleID.isEmpty ? resolvedItem.id : resolvedItem.articleID
+        self._stableArticleSessionKey = State(initialValue: initialSessionKey)
+        self._ownedArticleIDs = State(initialValue: resolvedItem.articleID.isEmpty ? [] : [resolvedItem.articleID])
 
         if initialShowAppearance {
             self._activeSheet = State(initialValue: .appearance)
@@ -359,7 +364,8 @@ public struct ArticleReaderView: View {
             formattedPublishDate: formattedPublishDate,
             initialRestoreLocatorID: initialRestoreLocatorID,
             stackBaseSpacing: stackBaseSpacing,
-            blockSpacingByID: blockSpacingByID
+            blockSpacingByID: blockSpacingByID,
+            sessionArticleKeyOverride: stableArticleSessionKey
         )
         let callbacks = makeCollectionCallbacks(
             currentItem: currentItem,
@@ -611,7 +617,10 @@ public struct ArticleReaderView: View {
                 await runContentExtraction(taskKey: taskKey, forceResetAnchors: false)
             }
             .onAppear {
-                depthLease.acquire(store: store)
+                depthLease.acquire(store: store, item: liveItem)
+                if !liveItem.articleID.isEmpty {
+                    ownedArticleIDs.insert(liveItem.articleID)
+                }
                 refreshAuthorIdentityState()
                 prefetchUpcomingArticleImages(blocks: blocks)
                 findController.preferredStartLocatorProvider = {
@@ -653,7 +662,15 @@ public struct ArticleReaderView: View {
                     scrollMetrics.anchorCoordinator.cancelLock()
                     openTracker.cancelIfPending(isOffline: store.isOfflineMode)
                     depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedReaderArticle != nil)
-                    LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
+                    var candidateArticleIDs = ownedArticleIDs
+                    if !item.articleID.isEmpty { candidateArticleIDs.insert(item.articleID) }
+                    if !liveItem.articleID.isEmpty { candidateArticleIDs.insert(liveItem.articleID) }
+                    for candidateID in candidateArticleIDs {
+                        let canonical = store.canonicalArticleID(for: candidateID)
+                        if !store.hasActiveReader(forArticleID: canonical) {
+                            LiveTranslationCache.shared.cancelArticleTranslation(articleID: canonical)
+                        }
+                    }
                     imagePrefetchCoordinator.reset()
                     if activeFullScreenMedia == nil { activeSheet = nil }
                 }
@@ -669,11 +686,34 @@ public struct ArticleReaderView: View {
                 if isShowing { dismissFindAndKeyboardForNavigation() }
                 if wasShowing && !isShowing { refreshAuthorIdentityState() }
             }
-            .onChange(of: readerArticleTaskKey) { oldArticleID, _ in
-                LiveTranslationCache.shared.cancelArticleTranslation(articleID: oldArticleID)
+            .onChange(of: liveItem.articleID) { oldArticleID, newArticleID in
+                let isReconciled = !oldArticleID.isEmpty
+                    && !newArticleID.isEmpty
+                    && store.canonicalArticleID(for: oldArticleID) == store.canonicalArticleID(for: newArticleID)
+                if isReconciled {
+                    ownedArticleIDs.insert(newArticleID)
+                    depthLease.updateItem(liveItem, in: store)
+                    return
+                }
+                depthLease.updateItem(liveItem, in: store)
+                let canonicalOld = store.canonicalArticleID(for: oldArticleID)
+                if !canonicalOld.isEmpty && !store.hasActiveReader(forArticleID: canonicalOld) {
+                    LiveTranslationCache.shared.cancelArticleTranslation(articleID: canonicalOld)
+                }
                 LiveTranslationCache.shared.scheduleFlushPendingPersistence()
+                stableArticleSessionKey = newArticleID.isEmpty ? liveItem.id : newArticleID
+                ownedArticleIDs = newArticleID.isEmpty ? [] : [newArticleID]
             }
-            .onChange(of: item.id) { _, _ in
+            .onChange(of: item.id) { oldID, newID in
+                if store.isSameReconciledItem(oldID, newID) {
+                    let current = liveItem
+                    if !current.articleID.isEmpty {
+                        ownedArticleIDs.insert(current.articleID)
+                    }
+                    depthLease.updateItem(current, in: store)
+                    return
+                }
+                let previousArticleIDs = ownedArticleIDs
                 previewItem = nil; completedExtractionTaskKey = nil; didApplyDefaultReaderMode = false; hasRestoredSavedPosition = false
                 isScrolledPastMasthead = false; heroLoadFailed = false; initialRestoreLocatorID = nil
                 dismissFindAndKeyboardForNavigation(); findController.clearResults()
@@ -682,6 +722,16 @@ public struct ArticleReaderView: View {
                 firstVisibleBlockLocatorID = nil; resolvedMastheadSiteName = nil
                 resetRelatedNotesState()
                 let nextItem = liveItem
+                stableArticleSessionKey = nextItem.articleID.isEmpty ? nextItem.id : nextItem.articleID
+                ownedArticleIDs = nextItem.articleID.isEmpty ? [] : [nextItem.articleID]
+                depthLease.updateItem(nextItem, in: store)
+                for prevID in previousArticleIDs {
+                    let canonicalPrev = store.canonicalArticleID(for: prevID)
+                    if canonicalPrev != store.canonicalArticleID(for: nextItem.articleID),
+                       !store.hasActiveReader(forArticleID: canonicalPrev) {
+                        LiveTranslationCache.shared.cancelArticleTranslation(articleID: canonicalPrev)
+                    }
+                }
                 _ = hnStore.hydrateFromMemoryCache(url: nextItem.canonicalURL)
                 let nextBlocks = Self.computeDisplayBlocks(for: nextItem)
                 let nextAwaiting = Self.resolveAwaitingExtraction(
@@ -965,8 +1015,8 @@ public struct ArticleReaderView: View {
         let startedWithPlaceholder = forceResetAnchors || initialAction == .showSkeletonAndFetchFull || initialBlocks.isEmpty || Self.isPlaceholderOnlyBlocks(for: initialItem, blocks: initialBlocks)
         openTracker.beginOpen(item: initialItem, startedWithPlaceholder: startedWithPlaceholder, isOffline: store.isOfflineMode)
         if startedWithPlaceholder { isExtractingContent = true }
-        if store.items.contains(where: { $0.id == initialItem.id }) {
-            await store.ensureExtractedIfPlaceholder(for: initialItem.id)
+        if let resolved = store.item(for: initialItem.id) {
+            await store.ensureExtractedIfPlaceholder(for: resolved.id)
         } else {
             previewItem = await store.extractPreviewItem(initialItem)
         }

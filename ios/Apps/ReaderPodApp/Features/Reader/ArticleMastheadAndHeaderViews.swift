@@ -5,12 +5,14 @@ import SwiftUI
 import UIKit
 #endif
 
-/// RAII lease tracking `ReaderPodAppStore.activeReaderDepth` cleanly across interactive push/pop transitions.
+/// RAII lease tracking `ReaderPodAppStore.activeReaderDepth` and the active Reader's open article identity
+/// cleanly across interactive push/pop transitions and background ID reconciliation.
 final class ReaderDepthLease: @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock()
+    private let leaseToken = UUID()
     private var store: ReaderPodAppStore?
 
-    @MainActor func acquire(store: ReaderPodAppStore) {
+    @MainActor func acquire(store: ReaderPodAppStore, item: LibraryItemViewModel? = nil) {
         lock.lock()
         let acquired: Bool
         if self.store == nil {
@@ -21,6 +23,18 @@ final class ReaderDepthLease: @unchecked Sendable {
         }
         lock.unlock()
         if acquired { store.activeReaderDepth += 1 }
+        if let item {
+            store.registerOpenReaderLease(token: leaseToken, item: item)
+        }
+    }
+
+    @MainActor func updateItem(_ item: LibraryItemViewModel, in store: ReaderPodAppStore) {
+        lock.lock()
+        let isHeld = self.store === store
+        lock.unlock()
+        if isHeld {
+            store.registerOpenReaderLease(token: leaseToken, item: item)
+        }
     }
 
     @MainActor func release(isShowingAuthorDetail: Bool, hasPushedSimilar: Bool) {
@@ -30,6 +44,7 @@ final class ReaderDepthLease: @unchecked Sendable {
         self.store = nil
         lock.unlock()
         if let target {
+            target.unregisterOpenReaderLease(token: leaseToken)
             target.activeReaderDepth = max(0, target.activeReaderDepth - 1)
         }
     }
@@ -39,8 +54,12 @@ final class ReaderDepthLease: @unchecked Sendable {
         let target = self.store
         self.store = nil
         lock.unlock()
+        let token = leaseToken
         if let target {
-            Task { @MainActor in target.activeReaderDepth = max(0, target.activeReaderDepth - 1) }
+            Task { @MainActor in
+                target.unregisterOpenReaderLease(token: token)
+                target.activeReaderDepth = max(0, target.activeReaderDepth - 1)
+            }
         }
     }
 }
