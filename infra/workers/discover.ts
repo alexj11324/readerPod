@@ -8095,19 +8095,54 @@ export async function handleDiscoverFeed(
   // Stage 3 deterministic 3-pool Home interleaving strictly BEFORE ADR-0299 discoverWindows,
   // preserving a 1:1 permutation for ADR-0294 cursor traversal while surfacing mainstream +
   // flagship evergreen + specialist/personalized cards upfront.
-  let rankedHome = diversifyRankedHome(interleaveHome(rawRankedHome));
+  // During Home Scan (`scanToken !== null`), exclude mutable R2 `profile` weights from
+  // interleaving so mid-scan opens/saves cannot shift `rankedHome` and invalidate `home.1.*`
+  // cursors, and match cold-start vs personalized scan order cleanly against `optedOut`.
+  const initialInterleaveProfile = scanToken !== null ? null : profile;
+  const rankedHomePersonalized = diversifyRankedHome(
+    interleaveHome(rawRankedHome, preferredTopics, initialInterleaveProfile),
+  );
+  const rankedHomeColdStart =
+    scanToken !== null && preferredTopics.size > 0
+      ? diversifyRankedHome(interleaveHome(rawRankedHome, new Set(), null))
+      : rankedHomePersonalized;
+  let rankedHome = rankedHomePersonalized;
   if (start && start >= rankedHome.length) return invalidDiscoverCursor();
-  let top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
-  let initialEnd = start + top.length;
-  let initialMore = initialEnd < rankedHome.length;
   // A hidden server reserve cannot safely change the final denominator
   // when swapped into an independently filtered client view.
   const wantsRefill = !recommendationKeys && url.searchParams.get("top_reserve") === "1";
-  const scan = scanToken === null ? undefined : await prepareHomeScan(
-    scanToken, start, rankedHome, snapshot, userId, preferredTopics,
-    limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
-  );
-  if (scan === null) return invalidDiscoverCursor();
+  let scan: Awaited<ReturnType<typeof prepareHomeScan>> | undefined;
+  if (scanToken !== null) {
+    if (start && rankedHomeColdStart !== rankedHomePersonalized) {
+      const personalizedScan = await prepareHomeScan(
+        scanToken, start, rankedHomePersonalized, snapshot, userId, preferredTopics,
+        limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+      );
+      if (personalizedScan && personalizedScan.previous === false) {
+        scan = personalizedScan;
+      } else {
+        const coldStartScan = await prepareHomeScan(
+          scanToken, start, rankedHomeColdStart, snapshot, userId, preferredTopics,
+          limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+        );
+        if (coldStartScan && coldStartScan.previous === true) {
+          rankedHome = rankedHomeColdStart;
+          scan = coldStartScan;
+        } else {
+          return invalidDiscoverCursor();
+        }
+      }
+    } else {
+      scan = await prepareHomeScan(
+        scanToken, start, rankedHome, snapshot, userId, preferredTopics,
+        limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+      );
+      if (scan === null) return invalidDiscoverCursor();
+    }
+  }
+  let top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
+  let initialEnd = start + top.length;
+  let initialMore = initialEnd < rankedHome.length;
   // Legacy deployments with no publication gate and a single cohort may
   // still admit Django's own, independently read-filtered archive recall.
   let scoped = !!loadProjection && (scanToken !== null || initialMore || env.DISCOVER_PUBLIC_READING === "true");
@@ -8262,24 +8297,40 @@ export async function handleDiscoverFeed(
   const optedOut = backend?.personalization_state === "personalization_disabled";
 
   const hasInterleavePersonalization =
-    scanToken === null &&
-    (preferredTopics.size > 0 ||
-      Object.values(profile?.source_weights ?? {}).some((w) => w > 0) ||
-      Object.values(profile?.topic_weights ?? {}).some((w) => w > 0));
+    (scanToken === null &&
+      (preferredTopics.size > 0 ||
+        Object.values(profile?.source_weights ?? {}).some((w) => w > 0) ||
+        Object.values(profile?.topic_weights ?? {}).some((w) => w > 0))) ||
+    (scanToken !== null && start === 0 && rankedHome !== rankedHomeColdStart);
   if (optedOut && (candidateExposureFatigue || hasInterleavePersonalization)) {
     const previousShortlistSet = new Set(shortlist);
-    rawRankedHome = buildSectionItems("top_picks", recommendationItems, {
-      nowMs: rankTime,
-      preferredTopics,
-      profile,
-      preFiltered: true,
-      applyExposureFatigue: false,
-      editionIndex,
-    });
-    rankedHome = diversifyRankedHome(interleaveHome(rawRankedHome, new Set(), null));
-    initialEnd = Math.min(MAX_REFRESH_WINDOW, rankedHome.length);
+    if (candidateExposureFatigue) {
+      rawRankedHome = buildSectionItems("top_picks", recommendationItems, {
+        nowMs: rankTime,
+        preferredTopics,
+        profile,
+        preFiltered: true,
+        applyExposureFatigue: false,
+        editionIndex,
+      });
+      rankedHome = diversifyRankedHome(interleaveHome(rawRankedHome, new Set(), null));
+    } else {
+      rankedHome =
+        scanToken !== null
+          ? rankedHomeColdStart
+          : diversifyRankedHome(interleaveHome(rawRankedHome, new Set(), null));
+    }
+    if (scanToken !== null && start === 0) {
+      const rebuiltScan = await prepareHomeScan(
+        scanToken, 0, rankedHome, snapshot, userId, preferredTopics,
+        limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+      );
+      if (rebuiltScan === null) return invalidDiscoverCursor();
+      scan = rebuiltScan;
+    }
+    initialEnd = Math.min(start + MAX_REFRESH_WINDOW, rankedHome.length);
     initialMore = initialEnd < rankedHome.length;
-    scoped = !!loadProjection && (initialMore || env.DISCOVER_PUBLIC_READING === "true");
+    scoped = !!loadProjection && (scanToken !== null || initialMore || env.DISCOVER_PUBLIC_READING === "true");
     const nextCohort = buildBalancedHomeCohort(rankedHome, recommendationItems, false);
     top = nextCohort.topEntries;
     homeItems = nextCohort.cohortItems.filter(item => {

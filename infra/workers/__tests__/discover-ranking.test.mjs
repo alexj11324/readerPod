@@ -16,7 +16,9 @@ import {
   computeEditorialReachMultiplier,
   interleaveDiscoverHomePools,
   isFlagshipEvergreen,
+  isJevVerifiedForRanking,
   normalizeRankingHost,
+  recommendationValueScore,
   resolveCalibratedQualityWeight,
   resolveEditorialReach,
 } from "../discover-ranking.ts";
@@ -139,6 +141,19 @@ describe("ADR-1037 / FR-024 • Discover 3-Stage Ranking Funnel, Editorial Reach
   });
 
   it("calibrates inverted regional_niche FeedsBar sources in CURATED_DISCOVER_SOURCES to 0.68-0.76", () => {
+    // Verify exact 231-domain tier counts stay in parity with ADR-1037 / FR-024 documentation.
+    const tierCounts = { global_mainstream: 0, flagship_longform: 0, specialist_beat: 0, regional_niche: 0 };
+    for (const profile of Object.values(CALIBRATED_DOMAIN_EDITORIAL_PROFILES)) {
+      tierCounts[profile.editorialReach] += 1;
+    }
+    assert.deepEqual(tierCounts, {
+      global_mainstream: 65,
+      flagship_longform: 41,
+      specialist_beat: 101,
+      regional_niche: 24,
+    });
+    assert.equal(Object.keys(CALIBRATED_DOMAIN_EDITORIAL_PROFILES).length, 231);
+
     const regionalDomains = [
       "africasacountry.com",
       "kyivindependent.com",
@@ -195,6 +210,14 @@ describe("ADR-1037 / FR-024 • Discover 3-Stage Ranking Funnel, Editorial Reach
     assert.equal(isFlagshipEvergreen({ ...wip, jev_timeliness_type: "timely_discussion" }), false);
     assert.equal(isFlagshipEvergreen({ ...wip, jev_composite_score: 0.71 }), false);
     assert.equal(isFlagshipEvergreen({ ...wip, jev_composite_score: null }), false);
+    assert.equal(isFlagshipEvergreen({ ...wip, jev_assessed: false }), false);
+    assert.equal(isFlagshipEvergreen({ ...wip, jev_triage_action: "unassessed" }), false);
+    assert.equal(isFlagshipEvergreen({ ...wip, jev_triage_action: "downrank" }), false);
+    assert.equal(isFlagshipEvergreen({ ...wip, jev_triage_action: "uncertain" }), false);
+    assert.equal(isFlagshipEvergreen({ ...wip, jev_triage_action: "suppress_from_discover" }), false);
+    assert.equal(isJevVerifiedForRanking(wip), true);
+    assert.equal(isJevVerifiedForRanking({ ...wip, jev_assessed: false }), false);
+    assert.equal(isJevVerifiedForRanking({ ...wip, jev_triage_action: "unassessed" }), false);
 
     // Specialist beat (< 0.92 calibrated) is NOT flagship evergreen.
     const specialistEvergreen = makeArticle({
@@ -348,6 +371,62 @@ describe("ADR-1037 / FR-024 • Discover 3-Stage Ranking Funnel, Editorial Reach
       jev_composite_score: 0.80,
     });
     assert.deepEqual([tieB, tieA].sort(compareRecommendationValue).map((x) => x.id), ["tie-a", "tie-b"]);
+
+    // Unassessed items use `calibratedQw * 0.72` directly (no 0.42 re-blend) and never invert above Jev-verified items.
+    const unassessedGuardian = makeArticle({
+      id: "unassessed-guardian",
+      canonical_url: "https://www.theguardian.com/world/2026/dec/23/unassessed",
+      source_domain: "theguardian.com",
+      published_at: freshIso,
+      jev_assessed: false,
+      jev_composite_score: null,
+      jev_triage_action: "unassessed",
+    });
+    const verifiedGuardianLow = makeArticle({
+      id: "verified-guardian-low",
+      canonical_url: "https://www.theguardian.com/world/2026/dec/23/verified-low",
+      source_domain: "theguardian.com",
+      published_at: freshIso,
+      jev_assessed: true,
+      jev_composite_score: 0.68,
+      jev_triage_action: "pass",
+    });
+    const verifiedTime = makeArticle({
+      id: "verified-time",
+      canonical_url: "https://time.com/article/2026/12/23/verified",
+      source_domain: "time.com",
+      published_at: freshIso,
+      jev_assessed: true,
+      jev_composite_score: 0.71,
+      jev_triage_action: "pass",
+    });
+    const downrankedGuardian = makeArticle({
+      id: "downranked-guardian",
+      canonical_url: "https://www.theguardian.com/world/2026/dec/23/downranked",
+      source_domain: "theguardian.com",
+      published_at: freshIso,
+      jev_assessed: true,
+      jev_composite_score: 0.85,
+      jev_triage_action: "downrank",
+    });
+    assert.ok(
+      recommendationValueScore(verifiedGuardianLow) > recommendationValueScore(unassessedGuardian),
+      `Verified Guardian (${recommendationValueScore(verifiedGuardianLow)}) must outrank unassessed Guardian (${recommendationValueScore(unassessedGuardian)})`,
+    );
+    assert.ok(
+      recommendationValueScore(verifiedTime) > recommendationValueScore(unassessedGuardian),
+      `Verified TIME (${recommendationValueScore(verifiedTime)}) must outrank unassessed Guardian (${recommendationValueScore(unassessedGuardian)})`,
+    );
+    assert.ok(
+      recommendationValueScore(unassessedGuardian) > recommendationValueScore(downrankedGuardian),
+      `Downranked Guardian (${recommendationValueScore(downrankedGuardian)}) must rank below unassessed Guardian`,
+    );
+    assert.deepEqual(
+      [downrankedGuardian, unassessedGuardian, verifiedGuardianLow, verifiedTime]
+        .sort(compareRecommendationValue)
+        .map((x) => x.id),
+      ["verified-time", "verified-guardian-low", "unassessed-guardian", "downranked-guardian"],
+    );
   });
 
   it("rebalances scoreArticleHybridDetailed: calibrated weights, 0.58/0.42 blend, 0.60 flagship evergreen floor, and reach relaxation in for_you", () => {
@@ -512,7 +591,8 @@ describe("ADR-1037 / FR-024 • Discover 3-Stage Ranking Funnel, Editorial Reach
     const worldRegTop12 = worldInterleaved.slice(0, 12).filter((e) => resolveEditorialReach(e.item) === "regional_niche").length;
     assert.ok(worldRegTop12 >= 2, `World-interested user should not be capped at 1 regional_niche per 12 (got ${worldRegTop12})`);
 
-    // Exposure-fatigued flagship evergreen items (score < rawScore) must NOT be rescued into Pool B slot #3
+    // Finding 1 Repro A: Exposure-fatigued flagship evergreen items (score < rawScore) are routed to
+    // the deferred fatigued tail strictly AFTER ALL unread items (never rescued into slot #3 or #4).
     const fatiguedWip = {
       item: makeArticle({
         id: "fatigued-wip",
@@ -521,25 +601,85 @@ describe("ADR-1037 / FR-024 • Discover 3-Stage Ranking Funnel, Editorial Reach
         jev_timeliness_type: "evergreen_deep",
         jev_composite_score: 0.90,
       }),
-      score: 0.45,
-      rawScore: 0.78,
+      score: 0.15,
+      rawScore: 0.80,
     };
     const unreadMainstream = mainstreamDomains.slice(0, 6).map((d, i) => ({
       item: makeArticle({ id: `um-${i}`, source_domain: d, published_at: freshIso, jev_composite_score: 0.82 }),
-      score: 0.75 - i * 0.01,
-      rawScore: 0.75 - i * 0.01,
+      score: 0.80 - i * 0.01,
+      rawScore: 0.80 - i * 0.01,
     }));
-    const fatiguedOut = interleaveDiscoverHomePools([...unreadMainstream, fatiguedWip], {
+    const fatiguedOutA = interleaveDiscoverHomePools([...unreadMainstream, fatiguedWip], {
       nowMs,
       preferredTopics: new Set(),
       profile: null,
     });
+    assert.equal(fatiguedOutA.length, unreadMainstream.length + 1);
     assert.equal(
-      fatiguedOut.slice(0, 3).some((e) => e.item.id === "fatigued-wip"),
-      false,
-      "Exposure-fatigued flagship evergreen item must not be rescued into Top 3 ahead of unread mainstream articles",
+      fatiguedOutA[fatiguedOutA.length - 1].item.id,
+      "fatigued-wip",
+      "Repro A: fatigued evergreen must be placed strictly after ALL unread items (index 6, never index 3)",
     );
-    assert.equal(fatiguedOut.length, unreadMainstream.length + 1);
+
+    // Finding 1 Repro B: Fatigued item must NEVER skip ahead of unread repeated-publisher specialist items
+    const unreadSpecs = [
+      {
+        item: makeArticle({ id: "spec-1", canonical_url: "https://simonwillison.net/2026/12/a", source_domain: "simonwillison.net", published_at: freshIso }),
+        score: 0.72,
+        rawScore: 0.72,
+      },
+      {
+        item: makeArticle({ id: "spec-2", canonical_url: "https://simonwillison.net/2026/12/b", source_domain: "simonwillison.net", published_at: freshIso }),
+        score: 0.71,
+        rawScore: 0.71,
+      },
+    ];
+    const fatiguedOutB = interleaveDiscoverHomePools([...unreadMainstream, ...unreadSpecs, fatiguedWip], {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+    assert.equal(fatiguedOutB.length, unreadMainstream.length + unreadSpecs.length + 1);
+    assert.equal(
+      fatiguedOutB[fatiguedOutB.length - 1].item.id,
+      "fatigued-wip",
+      "Repro B: fatigued item must stay strictly behind all unread mainstream and specialist items",
+    );
+
+    // Finding 1 Repro C: When Pool B is empty and Pool A repeats one publisher, fallback must NEVER
+    // jump to a lower-ranked Pool C item ahead of unread Pool A items solely for publisher spread.
+    const repeatedGuardian = Array.from({ length: 4 }, (_, i) => ({
+      item: makeArticle({
+        id: `guard-${i}`,
+        canonical_url: `https://www.theguardian.com/world/2026/dec/23/story-${i}`,
+        source_domain: "theguardian.com",
+        published_at: freshIso,
+      }),
+      score: 0.88 - i * 0.01,
+      rawScore: 0.88 - i * 0.01,
+    }));
+    const lowRegional = {
+      item: makeArticle({
+        id: "low-reg",
+        canonical_url: "https://kyivindependent.com/2026/12/23/low",
+        source_domain: "kyivindependent.com",
+        published_at: freshIso,
+      }),
+      score: 0.30,
+      rawScore: 0.30,
+    };
+    const reproCOut = interleaveDiscoverHomePools([...repeatedGuardian, lowRegional], {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+    assert.deepEqual(
+      reproCOut.slice(0, 3).map((e) => e.item.id),
+      ["guard-0", "guard-1", "guard-2"],
+      "Repro C: empty Pool B fallback must stay in higher-ranked Pool A instead of jumping to low-score Pool C at slot #3",
+    );
+    assert.equal(reproCOut[3].item.id, "low-reg", "Pool C still fills its dedicated 4th cadence slot");
+    assert.equal(reproCOut.length, 5);
 
     // 100 randomized property trials: exact 1:1 permutation + regional-niche 1-per-12 guard whenever non-regional supply exists
     const rng = makeRng(0x1037beef);
@@ -893,16 +1033,116 @@ describe("ADR-1037 / FR-024 • Discover 3-Stage Ranking Funnel, Editorial Reach
       assert.equal(seen.size, items.length, `Home scan must traverse every item (got ${seen.size}/${items.length})`);
 
       // 4. personalization_disabled resets Home interleaving to cold-start even if query requests topics=world
+      // (both on regular Home loads AND on Home Scan `X-ReaderPod-Discover-Scan` requests with R2 profile weights)
       resetDiscoverCacheForTests();
+      let profileSourceWeight = 2.0;
+      const optOutBucket = {
+        async get(key) {
+          if (key === "discover/catalog_v1.json") {
+            return { key, uploaded: new Date(nowMs), json: async () => fullScanSnapshot };
+          }
+          if (key === "discover/signals/optout-u1.json") {
+            const prof = {
+              user_id: "optout-u1",
+              updated_at: new Date(nowMs).toISOString(),
+              saved_urls: [],
+              dismissed_urls: [],
+              topic_weights: { world: 3.0, geopolitics: 3.0 },
+              source_weights: {
+                "kyivindependent.com": profileSourceWeight,
+                "meduza.io": profileSourceWeight,
+                "mg.co.za": profileSourceWeight,
+                "africasacountry.com": profileSourceWeight,
+              },
+              recent_signals: [],
+            };
+            return { key, uploaded: new Date(nowMs), json: async () => prof, text: async () => JSON.stringify(prof) };
+          }
+          return null;
+        },
+        async list() {
+          assert.fail("Home feed must not LIST R2");
+        },
+      };
+      const optOutEnv = { CONTENT_BUCKET: optOutBucket };
+      const optOutProjection = async () =>
+        Response.json(
+          { sections: [], personalization_state: "personalization_disabled" },
+          {
+            headers: {
+              "X-ReaderPod-Discover-Policy": "completed-v3",
+              "X-ReaderPod-Discover-Completed-V3": "-",
+            },
+          },
+        );
       const optOutRes = await handleDiscoverFeed(
         new Request("https://api.example/v1/discover/feed?user_id=optout-u1&topics=world&limit_per_section=12", {
           headers: { Authorization: "Bearer synthetic-token" },
         }),
-        env,
+        optOutEnv,
+        undefined,
+        optOutProjection,
+      );
+      assert.equal(optOutRes.status, 200);
+      const optOutBody = await optOutRes.json();
+      assert.equal(optOutBody.personalization_state, "personalization_disabled");
+      const optOutTop = optOutBody.sections.find((s) => s.slug === "top_picks")?.cards ?? [];
+      const optOutRegional = optOutTop.filter((c) => resolveEditorialReach(c) === "regional_niche").length;
+      assert.ok(optOutRegional <= 1, `personalization_disabled must enforce cold-start regional_niche cap (got ${optOutRegional})`);
+
+      // Same request with `X-ReaderPod-Discover-Scan: start` must ALSO enforce cold-start cap,
+      // stay immune to mid-scan R2 weight mutations, traverse all items, and reject cursor if optedOut flips!
+      resetDiscoverCacheForTests();
+      const optOutScan1 = await handleDiscoverFeed(
+        new Request("https://api.example/v1/discover/feed?user_id=optout-u1&topics=world&limit_per_section=12", {
+          headers: {
+            Authorization: "Bearer synthetic-token",
+            "X-ReaderPod-Discover-Scan": "start",
+          },
+        }),
+        optOutEnv,
+        undefined,
+        optOutProjection,
+      );
+      assert.equal(optOutScan1.status, 200);
+      const optOutScan1Body = await optOutScan1.json();
+      const scan1Top = optOutScan1Body.sections.find((s) => s.slug === "top_picks")?.cards ?? [];
+      const scan1Regional = scan1Top.filter((c) => resolveEditorialReach(c) === "regional_niche").length;
+      assert.ok(
+        scan1Regional <= 1,
+        `personalization_disabled + Home Scan must enforce cold-start regional_niche cap (got ${scan1Regional})`,
+      );
+      const optOutNextCursor = optOutScan1Body.home_scan?.next_cursor;
+      assert.ok(optOutNextCursor, "Expected valid continuation cursor on personalization_disabled Home Scan page 1");
+
+      // Mutating R2 profile source_weights mid-scan must NOT invalidate active Home Scan cursor
+      profileSourceWeight = 0.0;
+      const optOutScan2 = await handleDiscoverFeed(
+        new Request("https://api.example/v1/discover/feed?user_id=optout-u1&topics=world&limit_per_section=12", {
+          headers: {
+            Authorization: "Bearer synthetic-token",
+            "X-ReaderPod-Discover-Scan": optOutNextCursor,
+          },
+        }),
+        optOutEnv,
+        undefined,
+        optOutProjection,
+      );
+      assert.equal(optOutScan2.status, 200, "Home Scan cursor must remain valid when R2 profile weights mutate mid-scan");
+
+      // Toggling personalization back ON mid-scan must cleanly reject the cold-start cursor with 400 invalid_cursor
+      const toggledScan = await handleDiscoverFeed(
+        new Request("https://api.example/v1/discover/feed?user_id=optout-u1&topics=world&limit_per_section=12", {
+          headers: {
+            Authorization: "Bearer synthetic-token",
+            "X-ReaderPod-Discover-Scan": optOutNextCursor,
+          },
+        }),
+        optOutEnv,
         undefined,
         async () =>
           Response.json(
-            { sections: [], personalization_state: "personalization_disabled" },
+            { sections: [], personalization_state: "personalized" },
             {
               headers: {
                 "X-ReaderPod-Discover-Policy": "completed-v3",
@@ -911,12 +1151,7 @@ describe("ADR-1037 / FR-024 • Discover 3-Stage Ranking Funnel, Editorial Reach
             },
           ),
       );
-      assert.equal(optOutRes.status, 200);
-      const optOutBody = await optOutRes.json();
-      assert.equal(optOutBody.personalization_state, "personalization_disabled");
-      const optOutTop = optOutBody.sections.find((s) => s.slug === "top_picks")?.cards ?? [];
-      const optOutRegional = optOutTop.filter((c) => resolveEditorialReach(c) === "regional_niche").length;
-      assert.ok(optOutRegional <= 1, `personalization_disabled must enforce cold-start regional_niche cap (got ${optOutRegional})`);
+      assert.equal(toggledScan.status, 400, "Toggling personalization mid-scan must fail closed with 400 invalid_cursor");
     } finally {
       Date.now = realNow;
       resetDiscoverCacheForTests();

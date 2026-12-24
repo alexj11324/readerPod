@@ -378,15 +378,40 @@ export function resolveEditorialReach(
   return "specialist_beat";
 }
 
+export function isJevVerifiedForRanking(
+  item: Pick<DiscoverCatalogArticle, "jev_assessed" | "jev_composite_score" | "jev_triage_action">,
+): boolean {
+  return (
+    item.jev_assessed === true &&
+    typeof item.jev_composite_score === "number" &&
+    Number.isFinite(item.jev_composite_score) &&
+    item.jev_triage_action !== "unassessed"
+  );
+}
+
 export function isFlagshipEvergreen(
   item: Pick<
     DiscoverCatalogArticle,
-    "canonical_url" | "source_domain" | "quality_weight" | "content_kind" | "jev_timeliness_type" | "jev_composite_score"
+    | "canonical_url"
+    | "source_domain"
+    | "quality_weight"
+    | "content_kind"
+    | "jev_assessed"
+    | "jev_triage_action"
+    | "jev_timeliness_type"
+    | "jev_composite_score"
   >,
 ): boolean {
+  if (!isJevVerifiedForRanking(item)) return false;
+  if (
+    item.jev_triage_action === "downrank" ||
+    item.jev_triage_action === "suppress_from_discover" ||
+    item.jev_triage_action === "uncertain"
+  ) {
+    return false;
+  }
   if (item.jev_timeliness_type !== "evergreen_deep") return false;
-  if (typeof item.jev_composite_score !== "number" || !Number.isFinite(item.jev_composite_score)) return false;
-  if (item.jev_composite_score < FLAGSHIP_EVERGREEN_MIN_JEV_SCORE) return false;
+  if (item.jev_composite_score! < FLAGSHIP_EVERGREEN_MIN_JEV_SCORE) return false;
   const calibratedQw = resolveCalibratedQualityWeight(item);
   if (calibratedQw < FLAGSHIP_EVERGREEN_MIN_QUALITY_WEIGHT) return false;
   return resolveEditorialReach(item) !== "regional_niche";
@@ -457,19 +482,30 @@ export function computeEditorialReachMultiplier(
 export function recommendationValueScore(
   item: Pick<
     DiscoverCatalogArticle,
-    "canonical_url" | "source_domain" | "quality_weight" | "content_kind" | "jev_composite_score"
+    | "canonical_url"
+    | "source_domain"
+    | "quality_weight"
+    | "content_kind"
+    | "jev_assessed"
+    | "jev_triage_action"
+    | "jev_composite_score"
   >,
 ): number {
   const calibratedQw = resolveCalibratedQualityWeight(item);
   const reach = resolveEditorialReach(item);
   const reachMultiplier = EDITORIAL_REACH_MULTIPLIERS[reach];
-  const jevScore =
-    typeof item.jev_composite_score === "number" && Number.isFinite(item.jev_composite_score)
-      ? item.jev_composite_score
-      : calibratedQw * 0.72;
-  const effectiveQuality =
-    jevScore * EFFECTIVE_QUALITY_JEV_WEIGHT + calibratedQw * EFFECTIVE_QUALITY_SOURCE_WEIGHT;
-  return Number((effectiveQuality * reachMultiplier).toFixed(6));
+  // Match scoreArticleHybridDetailed: unassessed candidates use the conservative scaled prior
+  // `calibratedQw * 0.72` directly so they never invert above Jev-verified articles.
+  const effectiveQuality = isJevVerifiedForRanking(item)
+    ? item.jev_composite_score! * EFFECTIVE_QUALITY_JEV_WEIGHT + calibratedQw * EFFECTIVE_QUALITY_SOURCE_WEIGHT
+    : calibratedQw * 0.72;
+  const downrankFactor =
+    item.jev_triage_action === "downrank"
+      ? 0.45
+      : item.jev_triage_action === "uncertain"
+        ? 0.82
+        : 1.0;
+  return Number((effectiveQuality * reachMultiplier * downrankFactor).toFixed(6));
 }
 
 /**
@@ -669,9 +705,14 @@ export function interleaveDiscoverHomePools<
     evergreen_flagship: createPoolState<T>(),
     personalized_and_specialist: createPoolState<T>(),
   };
+  // Exposure-fatigued items (seen/opened/saved, score < rawScore) are routed to a dedicated
+  // deferred tail emitted strictly AFTER all non-fatigued items so Pool B/C cadence slots
+  // never rescue a fatigued article ahead of unread items.
+  const fatiguedTail = createPoolState<T>();
 
-  let firstEntryPool: DiscoverHomePool = "fresh_mainstream";
-  let firstEntryGuarded = false;
+  let firstActivePool: DiscoverHomePool | null = null;
+  let firstActiveGuarded = false;
+  let activeCount = 0;
 
   for (let inputIndex = 0; inputIndex < entries.length; inputIndex += 1) {
     const entry = entries[inputIndex];
@@ -687,23 +728,33 @@ export function interleaveDiscoverHomePools<
     const archive = isArchiveAt(item, options.nowMs);
     const publisher = resolveRankingItemHost(item) || (item.source_domain || "").toLowerCase();
     const guardedRegionalNiche = reach === "regional_niche" && !hasAffinity;
-    // Never let Pool B rescue an item already demoted by exposure fatigue (seen/opened/saved)
-    // back into an early Home slot ahead of fresh unread articles.
     const isExposureFatigued =
       typeof entry.score === "number" &&
       typeof entry.rawScore === "number" &&
       entry.score < entry.rawScore;
 
-    const poolName: DiscoverHomePool = flagshipEvergreen && !isExposureFatigued
+    if (isExposureFatigued) {
+      pushPoolItem(fatiguedTail, {
+        entry,
+        inputIndex,
+        publisher,
+        guardedRegionalNiche,
+        consumed: false,
+      });
+      continue;
+    }
+
+    const poolName: DiscoverHomePool = flagshipEvergreen
       ? "evergreen_flagship"
-      : !archive && !isExposureFatigued && (reach === "global_mainstream" || reach === "flagship_longform")
+      : !archive && (reach === "global_mainstream" || reach === "flagship_longform")
         ? "fresh_mainstream"
         : "personalized_and_specialist";
 
-    if (inputIndex === 0) {
-      firstEntryPool = poolName;
-      firstEntryGuarded = guardedRegionalNiche;
+    if (firstActivePool === null) {
+      firstActivePool = poolName;
+      firstActiveGuarded = guardedRegionalNiche;
     }
+    activeCount += 1;
 
     pushPoolItem(pools[poolName], {
       entry,
@@ -717,13 +768,11 @@ export function interleaveDiscoverHomePools<
   const pickBestFallback = (
     excludePool: DiscoverHomePool,
     allowGuardedRegional: boolean,
-    usedPublishersInBlock: ReadonlySet<string>,
-    preferFreshPublisher: boolean,
   ) => {
     let best: { pool: PoolState<T>; localIdx: number; item: PoolItem<T> } | null = null;
     for (const poolName of ALL_POOLS) {
       if (poolName === excludePool) continue;
-      const cand = peekPoolCandidate(pools[poolName], allowGuardedRegional, usedPublishersInBlock, preferFreshPublisher);
+      const cand = peekPoolCandidate(pools[poolName], allowGuardedRegional, new Set(), false);
       if (cand && (!best || cand.item.inputIndex < best.item.inputIndex)) {
         best = cand;
       }
@@ -742,21 +791,26 @@ export function interleaveDiscoverHomePools<
     const directAny = peekPoolCandidate(pools[desiredPool], allowGuardedRegional, usedPublishersInBlock, false);
     if (directAny) return consumePoolCandidate(directAny);
 
-    const fallbackFresh = pickBestFallback(desiredPool, allowGuardedRegional, usedPublishersInBlock, true);
-    if (fallbackFresh) return consumePoolCandidate(fallbackFresh);
-
-    const fallbackAny = pickBestFallback(desiredPool, allowGuardedRegional, usedPublishersInBlock, false);
-    if (fallbackAny) return consumePoolCandidate(fallbackAny);
-
-    return null;
+    // Fallback selects the strictly highest-ranked remaining pool first (never jumping from
+    // unread Pool A to a lower-ranked Pool C item solely for publisher spread), then applies
+    // uniform publisher spread within that winning pool if available.
+    const fallbackBest = pickBestFallback(desiredPool, allowGuardedRegional);
+    if (!fallbackBest) return null;
+    const withinWinningFresh = peekPoolCandidate(
+      fallbackBest.pool,
+      allowGuardedRegional,
+      usedPublishersInBlock,
+      true,
+    );
+    return consumePoolCandidate(withinWinningFresh ?? fallbackBest);
   };
 
   const output: T[] = [];
   const usedPublishersInBlock = new Set<string>();
   let regionalNicheInWindow = 0;
-  const openWithEvergreen = firstEntryPool === "evergreen_flagship" && !firstEntryGuarded;
+  const openWithEvergreen = firstActivePool === "evergreen_flagship" && !firstActiveGuarded;
 
-  while (output.length < entries.length) {
+  while (output.length < activeCount) {
     const pos = output.length;
     if (pos % windowSize === 0) {
       regionalNicheInWindow = 0;
@@ -771,13 +825,31 @@ export function interleaveDiscoverHomePools<
 
     let chosen = selectForSlot(desiredPool, allowGuardedRegionalNow, usedPublishersInBlock);
     if (!chosen && !allowGuardedRegionalNow) {
-      // Only cold-start regional_niche items remain across all pools; never drop items.
+      // Only cold-start regional_niche items remain across active pools; never drop items.
       chosen = selectForSlot(desiredPool, true, usedPublishersInBlock);
     }
 
     if (!chosen) break;
     output.push(chosen.entry);
     if (chosen.publisher) usedPublishersInBlock.add(chosen.publisher);
+    if (chosen.guardedRegionalNiche) regionalNicheInWindow += 1;
+  }
+
+  // Emit deferred exposure-fatigued tail strictly after all unread items in exact Stage 2 order
+  // while continuing the cold-start 1-per-12 regional_niche guard whenever non-regional fatigued
+  // items remain.
+  while (fatiguedTail.remaining > 0) {
+    const pos = output.length;
+    if (pos % windowSize === 0) {
+      regionalNicheInWindow = 0;
+    }
+    const allowGuardedRegionalNow = regionalNicheInWindow < maxRegionalNichePerWindow;
+    const nextFatigued =
+      peekPoolCandidate(fatiguedTail, allowGuardedRegionalNow, usedPublishersInBlock, false) ??
+      peekPoolCandidate(fatiguedTail, true, usedPublishersInBlock, false);
+    if (!nextFatigued) break;
+    const chosen = consumePoolCandidate(nextFatigued);
+    output.push(chosen.entry);
     if (chosen.guardedRegionalNiche) regionalNicheInWindow += 1;
   }
 
