@@ -111,6 +111,7 @@ scopes:
         include:
           - web/**/*
           - extensions/**/*
+          - .github/workflows/web-ci.yml
       docs:
         include:
           - docs/**/*

@@ -93,13 +93,17 @@ ruby -ryaml -rjson -e '
       end
     end
 
-    # 7. Production deploy workflow must NEVER trigger on feature branches
-    if path == ".github/workflows/backend-ci.yml" && jobs.key?("publish-backend")
+    # 7. Production deploy workflows must NEVER trigger on feature branches
+    {
+      ".github/workflows/backend-ci.yml" => "publish-backend",
+      ".github/workflows/web-ci.yml" => "publish-web"
+    }.each do |pub_path, pub_job|
+      next unless path == pub_path && jobs.key?(pub_job)
       push_cfg = on_block.is_a?(Hash) ? on_block["push"] : nil
       unless push_cfg.is_a?(Hash) && push_cfg["branches"] == ["main"]
         errors << "#{path}: production publisher must use exactly on.push.branches: [main]"
       end
-      steps = jobs.dig("publish-backend", "steps") || []
+      steps = jobs.dig(pub_job, "steps") || []
       current = steps.find { |step| step["id"] == "current" } || {}
       unless current.dig("env", "GH_TOKEN") == %q(${{ github.token }}) &&
              current["run"].to_s.match?(%r{^[ \t]*git -c .*credential\.https://github\.com\.helper=!gh auth git-credential.* fetch .*origin refs/heads/main[ \t]*$})
