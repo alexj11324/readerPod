@@ -73,15 +73,23 @@ scopes:
       ios:
         include:
           - ios/**/*
+          - shared/**/*
           - .swiftlint.yml
           - .periphery.yml
           - scripts/ios-*.sh
+          - scripts/reader-test-impact.py
+          - scripts/verify-focused-tests.py
+          - scripts/verify-apple-gates.sh
+          - scripts/test-gate-c-guards.mjs
+          - scripts/__tests__/test_reader_test_impact.py
+          - scripts/__tests__/test_ios_runtime_inputs.py
           - .github/workflows/ios-ci.yml
           - .github/workflows/ios-diagnostics-nightly.yml
           - .github/workflows/ios-release.yml
       backend:
         include:
           - backend/**/*
+          - shared/**/*
           - .github/workflows/backend-ci.yml
           - .github/workflows/build-readerpod-release.yml
           - .github/workflows/deploy-readerpod-paired-protected.yml
@@ -90,6 +98,7 @@ scopes:
         include:
           - infra/**/*
           - evals/**/*
+          - shared/**/*
           - scripts/extraction-regression-gate.sh
           - scripts/ai-eval-gate.mjs
           - scripts/synthetic-canary.sh
@@ -98,6 +107,10 @@ scopes:
           - .github/workflows/build-readerpod-release.yml
           - .github/workflows/deploy-readerpod-paired-protected.yml
           - .github/workflows/readerpod-manual-discover-collect.yml
+      web:
+        include:
+          - web/**/*
+          - extensions/**/*
       docs:
         include:
           - docs/**/*
@@ -124,6 +137,12 @@ scopes:
           - .github/CODEOWNERS
         exclude:
           - scripts/ios-*.sh
+          - scripts/reader-test-impact.py
+          - scripts/verify-focused-tests.py
+          - scripts/verify-apple-gates.sh
+          - scripts/test-gate-c-guards.mjs
+          - scripts/__tests__/test_reader_test_impact.py
+          - scripts/__tests__/test_ios_runtime_inputs.py
           - scripts/extraction-regression-gate.sh
           - scripts/ai-eval-gate.mjs
           - scripts/synthetic-canary.sh

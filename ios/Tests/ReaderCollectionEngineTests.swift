@@ -1033,18 +1033,32 @@ struct ReaderCollectionEngineTests {
         container.onReadyForDisplayChanged = { readinessEvents.append($0) }
         container.attach(player: AVQueuePlayer(), videoGravity: .resizeAspectFill)
         #expect(readinessEvents.isEmpty, "attach(player:) must defer readiness callbacks out of makeUIView/updateUIView")
-        try? await Task.sleep(for: .milliseconds(20))
+        _ = await waitUntil { !readinessEvents.isEmpty }
         #expect(readinessEvents == [false], "Deferred initial readiness report must fire asynchronously on MainActor")
 
         let countBeforeNilAttach = readinessEvents.count
         container.attach(player: nil, videoGravity: .resizeAspectFill)
         #expect(readinessEvents.count == countBeforeNilAttach, "attach(player: nil) must also defer callbacks out of updateUIView")
-        try? await Task.sleep(for: .milliseconds(20))
+        _ = await waitUntil { readinessEvents.count > countBeforeNilAttach }
         #expect(readinessEvents.count == countBeforeNilAttach + 1)
         #expect(readinessEvents.last == false)
 
         container.detach()
         #expect(container.playerLayer.player == nil)
+    }
+
+    private func waitUntil(
+        timeout: Duration = .seconds(5),
+        condition: @MainActor () async -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await condition() {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return await condition()
     }
 
     @Test("ImagePrefetchCoordinator token guard prevents a slow-cancelling task from evicting a re-scheduled replacement")
@@ -1057,10 +1071,31 @@ struct ReaderCollectionEngineTests {
             var startCount = 0
             var firstFinished = false
             var secondCancelled = false
+            var firstReleaseRequested = false
+            var firstReleaseContinuation: CheckedContinuation<Void, Never>?
+
             func nextAttempt() -> Int {
                 startCount += 1
                 return startCount
             }
+
+            func waitUntilFirstCanFinish() async {
+                if firstReleaseRequested { return }
+                await withCheckedContinuation { continuation in
+                    if firstReleaseRequested {
+                        continuation.resume()
+                    } else {
+                        firstReleaseContinuation = continuation
+                    }
+                }
+            }
+
+            func releaseFirstToFinish() {
+                firstReleaseRequested = true
+                firstReleaseContinuation?.resume()
+                firstReleaseContinuation = nil
+            }
+
             func markFirstFinished() { firstFinished = true }
             func markSecondCancelled() { secondCancelled = true }
             func snapshot() -> (starts: Int, firstFinished: Bool, secondCancelled: Bool) {
@@ -1071,36 +1106,38 @@ struct ReaderCollectionEngineTests {
         let coordinator = ImagePrefetchCoordinator { _ in
             let attempt = await probe.nextAttempt()
             if attempt == 1 {
-                // Wait for cancellation, then delay before returning so replacement token 2 is already installed.
-                try? await Task.sleep(for: .seconds(5))
-                await withTaskCancellationHandler {
-                    let deadline = ContinuousClock.now + .milliseconds(35)
-                    while ContinuousClock.now < deadline {
-                        await Task.yield()
-                    }
-                } onCancel: {}
+                // Wait for cancellation, then hold until replacement token 2 is deterministically installed.
+                try? await Task.sleep(for: .seconds(30))
+                await probe.waitUntilFirstCanFinish()
                 await probe.markFirstFinished()
             } else {
                 do {
-                    try await Task.sleep(for: .seconds(5))
+                    try await Task.sleep(for: .seconds(30))
                 } catch {
                     await probe.markSecondCancelled()
                 }
             }
         }
-        defer { coordinator.reset() }
+        defer {
+            coordinator.reset()
+            Task { await probe.releaseFirstToFinish() }
+        }
 
-        // 1. Start attempt #1.
+        // 1. Start attempt #1 and wait deterministically for it to enter the executor.
         coordinator.schedule(requests: [reqA], maxConcurrent: 2)
-        try? await Task.sleep(for: .milliseconds(20))
+        _ = await waitUntil { await probe.snapshot().starts == 1 }
         #expect(coordinator.inFlightKeysForTesting.contains(keyA))
 
-        // 2. Cancel attempt #1, then immediately re-schedule urlA as attempt #2.
+        // 2. Cancel attempt #1, immediately re-schedule urlA as attempt #2, then allow #1 to finish unwinding.
         coordinator.schedule(requests: [], maxConcurrent: 2)
         coordinator.schedule(requests: [reqA], maxConcurrent: 2)
+        _ = await waitUntil { await probe.snapshot().starts == 2 }
+        await probe.releaseFirstToFinish()
 
-        // 3. Wait for attempt #1's delayed unwind + MainActor.run completion to execute.
-        try? await Task.sleep(for: .milliseconds(80))
+        // 3. Wait deterministically for attempt #1's unwind + MainActor completion hop to execute.
+        _ = await waitUntil {
+            await probe.snapshot().firstFinished && coordinator.completedTaskCountForTesting >= 1
+        }
         let midState = await probe.snapshot()
         #expect(midState.firstFinished, "Cancelled attempt #1 should have finished unwinding")
         #expect(midState.starts == 2, "Replacement attempt #2 should have started once")
@@ -1108,13 +1145,14 @@ struct ReaderCollectionEngineTests {
 
         // 4. Re-scheduling urlA while attempt #2 is still tracked must NOT spawn attempt #3.
         coordinator.schedule(requests: [reqA], maxConcurrent: 2)
-        try? await Task.sleep(for: .milliseconds(20))
+        await Task(priority: .utility) { await Task.yield() }.value
+        for _ in 0..<5 { await Task.yield() }
         let afterReschedule = await probe.snapshot()
         #expect(afterReschedule.starts == 2, "Tracking attempt #2 must prevent duplicate concurrent executions")
 
         // 5. Reset must cancel replacement attempt #2 cleanly.
         coordinator.reset()
-        try? await Task.sleep(for: .milliseconds(30))
+        _ = await waitUntil { await probe.snapshot().secondCancelled }
         let finalState = await probe.snapshot()
         #expect(finalState.secondCancelled, "reset() must cancel replacement attempt #2")
         #expect(coordinator.inFlightKeysForTesting.isEmpty)
@@ -1138,7 +1176,7 @@ struct ReaderCollectionEngineTests {
         let coordinator = ImagePrefetchCoordinator { request in
             await log.recordStart(request.url)
             do {
-                try await Task.sleep(for: .seconds(5))
+                try await Task.sleep(for: .seconds(30))
             } catch {
                 await log.recordCancel(request.url)
             }
@@ -1152,12 +1190,21 @@ struct ReaderCollectionEngineTests {
 
         // Initial lookahead window: [A, B, C]
         coordinator.schedule(requests: [reqA, reqB, reqC], maxConcurrent: 3)
-        try? await Task.sleep(for: .milliseconds(30))
+        _ = await waitUntil {
+            let started = await log.snapshot().started
+            return started.contains(urlA) && started.contains(urlB) && started.contains(urlC)
+        }
 
         // Scroll advances by 1 item -> window slides to [B, C, D].
         // A must cancel, B & C must NOT be cancelled or restarted, D must start.
         coordinator.schedule(requests: [reqB, reqC, reqD], maxConcurrent: 3)
-        try? await Task.sleep(for: .milliseconds(40))
+        _ = await waitUntil {
+            let events = await log.snapshot()
+            return events.cancelled.contains(urlA)
+                && events.started.contains(urlD)
+                && coordinator.completedTaskCountForTesting >= 1
+        }
+        await Task(priority: .utility) { await Task.yield() }.value
 
         let events = await log.snapshot()
         #expect(events.cancelled.contains(urlA), "Out-of-window prefetch A must be cancelled")
