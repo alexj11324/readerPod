@@ -289,6 +289,7 @@ public final class ImagePrefetchCoordinator {
     }
 
     private func completeInFlight(key: String, token: UInt64) {
+        completedTaskCountForTesting += 1
         guard inFlightByKey[key]?.token == token else { return }
         inFlightByKey.removeValue(forKey: key)
         drainQueueIfNeeded()
@@ -297,6 +298,8 @@ public final class ImagePrefetchCoordinator {
     var inFlightKeysForTesting: Set<String> {
         Set(inFlightByKey.keys)
     }
+
+    private(set) var completedTaskCountForTesting: Int = 0
 
     public func scheduleLibraryLookahead(
         items: [LibraryItemViewModel],
