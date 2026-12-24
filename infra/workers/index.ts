@@ -9123,11 +9123,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         console.warn("manual_discover_resume_unavailable")
       );
       if (env.CONTENT_BUCKET) {
-        await resumeManualDiscoverPublish({
-          ...env,
-          CONTENT_BUCKET: env.CONTENT_BUCKET,
-          IMPORT_QUEUE: env.IMPORT_QUEUE,
-        }).catch(() => console.warn("manual_discover_publish_resume_unavailable"));
+        await resumeManualDiscoverPublish(
+          {
+            ...env,
+            CONTENT_BUCKET: env.CONTENT_BUCKET,
+            IMPORT_QUEUE: env.IMPORT_QUEUE,
+          },
+          scheduledDate,
+        ).catch(() => console.warn("manual_discover_publish_resume_unavailable"));
       }
     }
     if (env.DISCOVER_AUTOMATIC_READING === "true") {

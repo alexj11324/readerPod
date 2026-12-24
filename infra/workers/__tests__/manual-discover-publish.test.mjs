@@ -920,6 +920,308 @@ test("watchdog resumes unfinished pre-05:00 run, enforces 2-hour lifetime & hop 
   assert.deepEqual(queued, []);
 });
 
+test("regression: resumeManualDiscoverPublish yields >= 05:00 UTC exclusively to scheduleDailyReading (zero duplicate discover_cycle or Stage-1 race)", async (t) => {
+  const fixedDay = "2026-12-24";
+  const at0445 = Date.parse(`${fixedDay}T04:45:00Z`);
+  const at0500 = Date.parse(`${fixedDay}T05:00:00Z`);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(at0500) });
+
+  // Case A: Post-dispatch (`dispatched_discover_cycle`, `!publicationFinished`) at 05:00 UTC via real worker.scheduled
+  {
+    const { bucket, queued, env } = createFixture();
+    const job = buildPublishJob("3060", { issued_at: isoSecond(new Date(at0445)) });
+    const prefix = `discover/manual-publish/v1/${fixedDay}/${job.run_id}/`;
+    await bucket.put("discover/manual-publish/v1/active.json", JSON.stringify(job));
+    await bucket.put(`${prefix}request.json`, JSON.stringify(job));
+    await bucket.put(
+      `${prefix}receipt.json`,
+      JSON.stringify({
+        status: "dispatched_discover_cycle",
+        day: fixedDay,
+        run_id: job.run_id,
+        dispatched_at: isoSecond(new Date(at0445)),
+        catalog_item_count: 1,
+        hops: 1,
+      }),
+    );
+    // Today's catalog is already collected and classified, awaiting Stage 2-4 completion
+    await bucket.put(`discover/daily-run/v1/${fixedDay}.json`, JSON.stringify({ run_date: fixedDay, item_count: 1 }));
+    await bucket.put(
+      DISCOVER_CATALOG_R2_KEY,
+      JSON.stringify({
+        version: 1,
+        generated_at: isoSecond(new Date(at0445)),
+        run_completed_at: isoSecond(new Date(at0445)),
+        daily_run_date: fixedDay,
+        source_count: 1,
+        synced_sources: 1,
+        failed_sources: [],
+        item_count: 1,
+        items: [
+          {
+            canonical_url: "https://observatory-press.example.org/articles/ready",
+            title: "Ready Essay",
+            summary: "Summary",
+            source_name: "Observatory Press",
+            source_domain: "observatory-press.example.org",
+            source_slug: "observatory-press",
+            content_kind: "article",
+            jev_assessed: true,
+            jev_assessed_at: isoSecond(new Date(at0445)),
+          },
+        ],
+      }),
+    );
+
+    const fetchStub = t.mock.method(globalThis, "fetch", async () => new Response("offline", { status: 503 }));
+    await worker.scheduled({ scheduledTime: at0500, cron: "*/15 * * * *" }, env, CONTEXT);
+    fetchStub.mock.restore();
+
+    const cycleMessages = queued.filter((m) => m.body?.kind === "discover_cycle" && m.body?.day === fixedDay);
+    const manualPublishMessages = queued.filter((m) => m.body?.kind === "discover_manual_publish");
+    assert.equal(cycleMessages.length, 1, "05:00 UTC tick must enqueue exactly ONE discover_cycle (solely from scheduleDailyReading)");
+    assert.equal(manualPublishMessages.length, 0);
+  }
+
+  // Case B: Stage-1 still pending (`!receipt`) at 05:00 UTC + UTC-day mismatch guard
+  {
+    const { bucket, queued, env } = createFixture();
+    const job = buildPublishJob("3061", { issued_at: isoSecond(new Date(at0445)) });
+    const prefix = `discover/manual-publish/v1/${fixedDay}/${job.run_id}/`;
+    await bucket.put("discover/manual-publish/v1/active.json", JSON.stringify(job));
+    await bucket.put(`${prefix}request.json`, JSON.stringify(job));
+
+    await resumeManualDiscoverPublish(env, new Date(at0500));
+    assert.deepEqual(queued, [], "resumeManualDiscoverPublish must return early at >= 05:00 UTC");
+
+    // Non-today `at` date before 05:00 must also fail closed
+    await resumeManualDiscoverPublish(env, new Date("2026-12-25T00:15:00Z"));
+    assert.deepEqual(queued, [], "resumeManualDiscoverPublish must return early when `at` UTC day !== today()");
+
+    // Verify full worker.scheduled at 05:00 UTC never emits discover_manual_publish while scheduleDailyReading runs
+    const site = "stage1-race.example.org";
+    const feedUrl = `https://${site}/rss.xml`;
+    const directoryRow = {
+      domain: site,
+      slug: "stage1-race",
+      name: "Stage1 Race",
+      feed_url: feedUrl,
+      is_active: true,
+      is_withdrawn: false,
+      kind: "publisher",
+      adapter: "rss",
+    };
+    t.mock.method(globalThis, "fetch", async (input, init = {}) => {
+      const url = String(input.url || input);
+      if (
+        url.startsWith("https://backend.example/v1/discover/catalog/source-directory") ||
+        url.startsWith("https://backend.example/v1/discover/catalog/source-states")
+      ) {
+        return Response.json({ sources: [directoryRow] });
+      }
+      if (url === "https://backend.example/v1/discover/catalog/upsert-batch") {
+        const payload = JSON.parse(init.body);
+        return Response.json({ ok: true, sync_key: payload.sync_key, items_upserted: payload.items?.length ?? 0, blocked_items: 0, skipped_items: 0 });
+      }
+      if (url === feedUrl) {
+        const pubDate = new Date(at0500 - 3600_000).toUTCString();
+        return new Response(
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>Stage1 Race</title><item><title>Morning Dispatch</title><link>https://${site}/articles/morning</link><description>Substantive essay.</description><pubDate>${pubDate}</pubDate></item></channel></rss>`,
+          { status: 200, headers: { "content-type": "application/rss+xml" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    await worker.scheduled({ scheduledTime: at0500, cron: "*/15 * * * *" }, env, CONTEXT);
+    assert.equal(queued.filter((m) => m.body?.kind === "discover_manual_publish").length, 0);
+    assert.equal(queued.filter((m) => m.body?.kind === "discover_cycle").length, 1);
+  }
+});
+
+test("regression: unreleased claims/collection lease (simulated mid-refresh isolate crash) backs off at 60s, outlasts 14m TTL, and completes without hitting max_hops_exceeded", async (t) => {
+  const fixedDay = "2026-12-24";
+  const startMs = Date.parse(`${fixedDay}T00:15:00Z`);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(startMs) });
+
+  const { bucket, queued, env } = createFixture();
+  const site = "crash-recovery.example.org";
+  const feedUrl = `https://${site}/rss.xml`;
+  const directoryRow = {
+    domain: site,
+    slug: "crash-recovery",
+    name: "Crash Recovery Press",
+    feed_url: feedUrl,
+    is_active: true,
+    is_withdrawn: false,
+    kind: "publisher",
+    adapter: "rss",
+  };
+
+  t.mock.method(globalThis, "fetch", async (input, init = {}) => {
+    const url = String(input.url || input);
+    const jwks = jwksResponse(url);
+    if (jwks) return jwks;
+    if (
+      url.startsWith("https://backend.example/v1/discover/catalog/source-directory") ||
+      url.startsWith("https://backend.example/v1/discover/catalog/source-states")
+    ) {
+      return Response.json({ sources: [directoryRow] });
+    }
+    if (url === "https://backend.example/v1/discover/catalog/upsert-batch") {
+      const payload = JSON.parse(init.body);
+      return Response.json({ ok: true, sync_key: payload.sync_key, items_upserted: payload.items?.length ?? 0, blocked_items: 0, skipped_items: 0 });
+    }
+    if (url === feedUrl) {
+      const pubDate = new Date(startMs - 1800_000).toUTCString();
+      return new Response(
+        `<?xml version="1.0"?><rss version="2.0"><channel><title>Crash Recovery</title><item><title>Recovered Essay</title><link>https://${site}/articles/recovered</link><description>Detailed report recovered after lease expiry.</description><pubDate>${pubDate}</pubDate></item></channel></rss>`,
+        { status: 200, headers: { "content-type": "application/rss+xml" } },
+      );
+    }
+    assert.fail(`unexpected fetch: ${url}`);
+  });
+
+  // Simulate a prior Worker isolate crashing right after acquiring `claims/collection` (unreleased 14m lease)
+  await bucket.put(`discover/acquisition/v1/${fixedDay}/claims/collection`, "crashed-isolate-lease");
+
+  const job = buildPublishJob("3070");
+  let nextMessage = signProof(job);
+  let contentionHops = 0;
+  let outcome = "";
+
+  for (let step = 0; step < 24; step += 1) {
+    queued.length = 0;
+    outcome = await runManualDiscoverPublish(env, nextMessage, CONTEXT);
+    if (outcome !== "continuing") break;
+    contentionHops += 1;
+    const cont = queued.find((entry) => entry.body?.kind === "discover_manual_publish");
+    assert.ok(cont, `expected continuation enqueue at step ${step}`);
+    assert.equal(cont.delaySeconds, 60, "lease-contention backoff must be >= 60s so 24 hops outlast the 14m TTL");
+    assert.equal("proof" in cont.body, false);
+    nextMessage = cont.body;
+    t.mock.timers.setTime(Date.now() + cont.delaySeconds * 1000);
+  }
+
+  assert.equal(outcome, "dispatched_discover_cycle", "must recover once 14m lease expires instead of terminating with max_hops_exceeded");
+  assert.equal(contentionHops, 14, "expected 14 × 60s contention hops to clear the 840s lease TTL");
+  assert.ok(queued.some((entry) => entry.body?.kind === "discover_cycle" && entry.body?.day === fixedDay));
+  const receipt = await (
+    await bucket.get(`discover/manual-publish/v1/${fixedDay}/${job.run_id}/receipt.json`)
+  ).json();
+  assert.equal(receipt.status, "dispatched_discover_cycle");
+  assert.equal(receipt.catalog_item_count, 1);
+  assert.equal(receipt.hops, 15);
+});
+
+test("regression: transient R2 failure in releaseClaim before collection_continuation_pending propagates for queue retry instead of stranding an unreleased lease", async (t) => {
+  const fixedDay = "2026-12-24";
+  const startMs = Date.parse(`${fixedDay}T00:20:00Z`);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(startMs) });
+
+  const { bucket, queued, env } = createFixture();
+  const sourceCount = 140;
+  const directoryRows = Array.from({ length: sourceCount }, (_, i) => ({
+    domain: `relfail-${i}.example.org`,
+    slug: `relfail-${i}`,
+    name: `Release Fail Source ${i}`,
+    feed_url: `https://relfail-${i}.example.org/rss.xml`,
+    is_active: true,
+    is_withdrawn: false,
+    kind: "publisher",
+    adapter: "rss",
+  }));
+
+  t.mock.method(globalThis, "fetch", async (input, init = {}) => {
+    const url = String(input.url || input);
+    const jwks = jwksResponse(url);
+    if (jwks) return jwks;
+    if (
+      url.startsWith("https://backend.example/v1/discover/catalog/source-directory") ||
+      url.startsWith("https://backend.example/v1/discover/catalog/source-states")
+    ) {
+      return Response.json({ sources: directoryRows });
+    }
+    if (url === "https://backend.example/v1/discover/catalog/upsert-batch") {
+      const payload = JSON.parse(init.body);
+      return Response.json({ ok: true, sync_key: payload.sync_key, items_upserted: payload.items?.length ?? 0, blocked_items: 0, skipped_items: 0 });
+    }
+    const match = /^https:\/\/relfail-(\d+)\.example\.org\/rss\.xml$/.exec(url);
+    if (match) {
+      const idx = Number(match[1]);
+      const pubDate = new Date(startMs - 1800_000).toUTCString();
+      return new Response(
+        `<?xml version="1.0"?><rss version="2.0"><channel><title>Source ${idx}</title><item><title>Essay ${idx}</title><link>https://relfail-${idx}.example.org/articles/a-${idx}</link><description>Report ${idx}.</description><pubDate>${pubDate}</pubDate></item></channel></rss>`,
+        { status: 200, headers: { "content-type": "application/rss+xml", etag: `"rf-${idx}"` } },
+      );
+    }
+    assert.fail(`unexpected fetch: ${url}`);
+  });
+
+  // Inject transient R2 failure ONLY on the first release write to `claims/collection`;
+  // `finally`'s best-effort attempt succeeds, while the strict release error STILL propagates to queue retry.
+  const collectionLeaseKey = `discover/acquisition/v1/${fixedDay}/claims/collection`;
+  const originalPut = bucket.put.bind(bucket);
+  let injectedReleaseFailures = 0;
+  bucket.put = async (key, raw, opts = {}) => {
+    if (key === collectionLeaseKey && opts.customMetadata?.released === "true" && injectedReleaseFailures === 0) {
+      injectedReleaseFailures += 1;
+      throw new Error("r2_transient_release_error");
+    }
+    return originalPut(key, raw, opts);
+  };
+
+  const job = buildPublishJob("3071");
+  const signed = signProof(job);
+  const runPrefix = `discover/manual-publish/v1/${fixedDay}/${job.run_id}/`;
+
+  let retriedDelay = null;
+  let acked = false;
+  await worker.queue(
+    {
+      queue: MANUAL_COLLECTION_QUEUE,
+      messages: [
+        {
+          body: signed,
+          attempts: 1,
+          ack() {
+            acked = true;
+          },
+          retry(opts) {
+            retriedDelay = opts.delaySeconds;
+          },
+        },
+      ],
+    },
+    env,
+    CONTEXT,
+  );
+
+  assert.equal(injectedReleaseFailures, 1);
+  assert.equal(acked, false, "transient releaseClaim error must NOT silently ack");
+  assert.equal(retriedDelay, 45, "transient releaseClaim error must propagate so queue retries cleanly");
+  assert.equal(queued.length, 0, "must NOT enqueue a premature 15s continuation when strict release fails");
+  assert.equal(await bucket.get(`${runPrefix}progress.json`), null, "must NOT burn a continuation hop on release failure");
+  assert.equal(
+    (await bucket.get(collectionLeaseKey))?.customMetadata?.released,
+    "true",
+    "finally best-effort release recovers the lease once transient R2 blip clears",
+  );
+
+  // Queue retry (attempt 2, even without OIDC proof since request.json is persisted) finishes cleanly!
+  let outcome = await runManualDiscoverPublish(env, job, CONTEXT);
+  let hops = 1;
+  while (outcome === "continuing" && hops < 10) {
+    const nextCont = queued.find((entry) => entry.body?.kind === "discover_manual_publish");
+    assert.ok(nextCont);
+    queued.length = 0;
+    hops += 1;
+    outcome = await runManualDiscoverPublish(env, nextCont.body, CONTEXT);
+  }
+  assert.equal(outcome, "dispatched_discover_cycle");
+  assert.ok(queued.some((entry) => entry.body?.kind === "discover_cycle" && entry.body?.day === fixedDay));
+});
+
 test("static & embedded producer guard: readerpod-manual-discover-publish.yml preserves exact owner/main/Backend-CI/queue/OIDC invariants", () => {
   const workflowPath = path.join(REPO_ROOT, ".github/workflows/readerpod-manual-discover-publish.yml");
   const raw = fs.readFileSync(workflowPath, "utf8");

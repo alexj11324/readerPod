@@ -32,6 +32,7 @@ const ACTIVE_KEY = ROOT + "active.json";
 const MAX_LIFETIME_MS = 2 * 60 * 60_000;
 const MAX_CONTINUATION_HOPS = 24;
 const CONTINUATION_DELAY_SECONDS = 15;
+const LEASE_CONTENTION_DELAY_SECONDS = 60;
 const COLLECTION_LEASE_SECONDS = 14 * 60;
 const STEP_LEASE_SECONDS = 120;
 
@@ -332,15 +333,24 @@ export async function runManualDiscoverPublish(
           });
           return saved.status;
         }
-        await env.IMPORT_QUEUE.send(job, { delaySeconds: CONTINUATION_DELAY_SECONDS });
+        await env.IMPORT_QUEUE.send(job, { delaySeconds: LEASE_CONTENTION_DELAY_SECONDS });
         return "continuing";
       }
 
       let collectionReleased = false;
-      const releaseCollection = async () => {
+      const releaseCollectionStrict = async () => {
         if (collectionReleased) return;
+        await releaseClaim(bucket, collectionLease);
         collectionReleased = true;
-        await releaseClaim(bucket, collectionLease).catch(() => undefined);
+      };
+      const releaseCollectionBestEffort = async () => {
+        if (collectionReleased) return;
+        try {
+          await releaseClaim(bucket, collectionLease);
+          collectionReleased = true;
+        } catch {
+          // Best-effort cleanup while unwinding an existing error; never mask the root cause.
+        }
       };
 
       try {
@@ -349,9 +359,10 @@ export async function runManualDiscoverPublish(
           skipYieldCycleEnqueue: true,
         });
         if (catalog.collection_continuation_pending) {
-          // Release the shared `collection` lease BEFORE scheduling the next hop
-          // so continuation never deadlocks on the 14-minute lease window.
-          await releaseCollection();
+          // Release the shared `collection` lease strictly BEFORE recording/scheduling
+          // the next hop. Propagate any R2 release error so queue retry recovers instead
+          // of silently stranding an unreleased 14-minute lease.
+          await releaseCollectionStrict();
           await recordHop();
           if (job.day !== today() || !isPublishResumeOpen(job)) {
             const saved = await writeReceiptOnce(env, prefix, {
@@ -367,7 +378,7 @@ export async function runManualDiscoverPublish(
           await env.IMPORT_QUEUE.send(job, { delaySeconds: CONTINUATION_DELAY_SECONDS });
           return "continuing";
         }
-        await releaseCollection();
+        await releaseCollectionStrict();
 
         if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, job.day) === "verified_empty") {
           const saved = await writeReceiptOnce(env, prefix, {
@@ -394,7 +405,7 @@ export async function runManualDiscoverPublish(
         }
         catalogItemCount = catalog.items.length;
       } finally {
-        await releaseCollection();
+        await releaseCollectionBestEffort();
       }
     }
 
@@ -439,12 +450,14 @@ export async function runManualDiscoverPublish(
 }
 
 // Watchdog for the existing `*/15 * * * *` cron: if an owner-authorized manual
-// full-pipeline run is still active within its 2-hour window before 05:00 UTC
+// full-pipeline run is still active within its 2-hour window BEFORE 05:00 UTC
 // (e.g. a delayed acquire retry finished after `fanOut`'s follow-up cycle or a
 // Stage-1 continuation message was lost), re-enqueue the exact next step until
-// `publicationFinished(env, day)` is true. Never starts a new run on its own.
-export async function resumeManualDiscoverPublish(env: Env): Promise<void> {
+// `publicationFinished(env, day)` is true. Yields >= 05:00 UTC watchdog
+// ownership exclusively to `scheduleDailyReading`. Never starts a new run.
+export async function resumeManualDiscoverPublish(env: Env, at: Date = new Date()): Promise<void> {
   if (!env.CONTENT_BUCKET || !env.IMPORT_QUEUE || disabledSwitchReason(env)) return;
+  if (at.getUTCHours() >= 5 || at.toISOString().slice(0, 10) !== today()) return;
   const job = await read<ManualDiscoverPublishJob>(env, ACTIVE_KEY);
   if (!job || !isManualDispatchWellFormed(job, "discover_manual_publish") ||
       job.day !== today() || !isPublishResumeOpen(job)) return;
