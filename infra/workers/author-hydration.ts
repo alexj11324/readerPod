@@ -89,6 +89,12 @@ const ARTICLE_CONTAINER_KEYS = new Set<string>([
   "articlebody",
   "article_body",
   "headline",
+  "subhead",
+  "subheadline",
+  "standfirst",
+  "dek",
+  "kicker",
+  "rubric",
   "datepublished",
   "date_published",
   "publishedat",
@@ -101,6 +107,25 @@ const ARTICLE_CONTAINER_KEYS = new Set<string>([
   "reading_time",
   "wordcount",
   "word_count",
+  "leadart",
+  "lead_art",
+  "leadimage",
+  "lead_image",
+  "heroimage",
+  "hero_image",
+  "featuredimage",
+  "featured_image",
+  "bodyhtml",
+  "body_html",
+  "bodytext",
+  "body_text",
+  "paragraphs",
+  "commentcount",
+  "comment_count",
+  "paywalled",
+  "ispaywalled",
+  "is_paywalled",
+  "bylines",
 ]);
 
 const SKIP_SUBTREE_KEYS = new Set<string>([
@@ -125,7 +150,6 @@ const SKIP_SUBTREE_KEYS = new Set<string>([
   "menu",
   "footer",
   "header_menu",
-  "onenav",
   "ads",
   "analytics",
   "tracking",
@@ -135,6 +159,219 @@ const SKIP_SUBTREE_KEYS = new Set<string>([
   "featureflags",
   "translations",
   "i18n",
+]);
+
+const PERSON_STRONG_CONTEXT_KEYS = new Set<string>([
+  "authorurl",
+  "author_url",
+  "profileurl",
+  "profile_url",
+  "permalink",
+  "bio",
+  "longbio",
+  "long_bio",
+  "shortbio",
+  "short_bio",
+  "biography",
+  "dangerousbio",
+  "dangerous_bio",
+  "authorbio",
+  "author_bio",
+  "profilebio",
+  "profile_bio",
+  "twitter",
+  "x",
+  "bluesky",
+  "bsky",
+  "mastodon",
+  "github",
+  "sameas",
+  "same_as",
+  "title",
+  "jobtitle",
+  "job_title",
+  "role",
+  "position",
+  "avatar",
+  "avatarurl",
+  "avatar_url",
+  "headshot",
+  "headshoturl",
+  "headshot_url",
+  "image",
+  "imageurl",
+  "image_url",
+  "photo",
+  "photourl",
+  "photo_url",
+  "portrait",
+  "portraiturl",
+  "portrait_url",
+  "profileimage",
+  "profile_image",
+  "profilephoto",
+  "profile_photo",
+  "authorimage",
+  "author_image",
+  "picture",
+  "lede",
+]);
+
+const AUTHOR_URL_CONFLICT_KEYS = new Set<string>([
+  "url",
+  "permalink",
+  "profileurl",
+  "profile_url",
+  "authorurl",
+  "author_url",
+  "canonicalurl",
+  "canonical_url",
+  "href",
+  "path",
+  "uri",
+]);
+
+const GENERIC_NON_AUTHOR_CONTAINER_KEYS = new Set<string>([
+  "pageprops",
+  "initialstate",
+  "preloadedstate",
+  "props",
+  "state",
+  "store",
+  "article",
+  "story",
+  "post",
+  "entry",
+  "page",
+  "document",
+  "content",
+  "newsletter",
+  "card",
+  "promo",
+  "hero",
+  "feature",
+  "feed",
+  "river",
+  "list",
+  "items",
+  "results",
+  "response",
+  "responses",
+  "query",
+  "queries",
+]);
+
+const PAGE_OR_COLLECTION_WRAPPER_KEYS = new Set<string>([
+  "pageprops",
+  "buildid",
+  "router",
+  "articles",
+  "posts",
+  "stories",
+  "items",
+  "river",
+  "feed",
+  "related",
+  "recommendations",
+  "sections",
+  "blocks",
+  "authors",
+  "contributors",
+  "staff",
+  "team",
+]);
+
+const EXPLICIT_AUTHOR_CONTAINER_KEYS = new Set<string>([
+  "author",
+  "contributor",
+  "writer",
+  "profile",
+  "person",
+  "byline",
+  "columnist",
+  "journalist",
+  "reporter",
+  "staffmember",
+  "staff_member",
+  "authorinfo",
+  "author_info",
+  "authorprofile",
+  "author_profile",
+  "authordata",
+  "author_data",
+  "contributorinfo",
+  "contributor_info",
+  "contributorprofile",
+  "contributor_profile",
+  "authorheader",
+  "author_header",
+]);
+
+const AUTHOR_ONLY_ENTITY_FIELDS = new Set<string>([
+  "bio",
+  "longbio",
+  "long_bio",
+  "shortbio",
+  "short_bio",
+  "biography",
+  "dangerousbio",
+  "dangerous_bio",
+  "authorbio",
+  "author_bio",
+  "profilebio",
+  "profile_bio",
+  "avatar",
+  "avatarurl",
+  "avatar_url",
+  "headshot",
+  "headshoturl",
+  "headshot_url",
+  "profileimage",
+  "profile_image",
+  "profilephoto",
+  "profile_photo",
+  "authorimage",
+  "author_image",
+]);
+
+const GENERIC_SINGLE_WORD_LABELS = new Set<string>([
+  "default",
+  "square",
+  "portrait",
+  "original",
+  "small",
+  "medium",
+  "large",
+  "thumbnail",
+  "image",
+  "photo",
+  "avatar",
+  "headshot",
+  "header",
+  "footer",
+  "nav",
+  "main",
+  "root",
+  "page",
+  "body",
+  "content",
+  "primary",
+  "secondary",
+  "hero",
+  "banner",
+  "icon",
+  "logo",
+  "card",
+  "item",
+]);
+
+const BYLINE_ONLY_NAME_KEYS = new Set<string>([
+  "authorname",
+  "author_name",
+  "bylinename",
+  "byline_name",
+  "contributorname",
+  "contributor_name",
 ]);
 
 const NON_PORTRAIT_IMAGE_KEYS = new Set<string>([
@@ -528,7 +765,26 @@ function isLikelyComponentTag(value: string, obj: Record<string, unknown>): bool
   return /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(trimmed);
 }
 
-function isArticleOrPostContainer(obj: Record<string, unknown>): boolean {
+function isDatedOrHtmlArticleUrl(raw: string, baseUrl: string): boolean {
+  try {
+    const parsed = baseUrl ? new URL(raw, baseUrl) : new URL(raw);
+    const pathname = parsed.pathname;
+    if (extractCanonicalAuthorPath(raw, baseUrl)) return false;
+    if (/\.html?$/i.test(pathname)) return true;
+    if (
+      /\/(?:19|20)\d{2}\/\d{2}\//.test(pathname) &&
+      !STATIC_ASSET_PATH_EXT_RE.test(pathname) &&
+      !/(?:images?|photos?|media|uploads?|cdn|thumbor|imgix|cloudinary)/i.test(raw)
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isArticleOrPostContainer(obj: Record<string, unknown>, baseUrl = ""): boolean {
   for (const key of Object.keys(obj)) {
     const low = key.toLowerCase();
     if (ARTICLE_CONTAINER_KEYS.has(low)) {
@@ -546,6 +802,12 @@ function isArticleOrPostContainer(obj: Record<string, unknown>): boolean {
   ) {
     return true;
   }
+  for (const urlKey of ["url", "canonicalUrl", "canonical_url", "permalink", "path"]) {
+    const rawUrl = obj[urlKey];
+    if (typeof rawUrl === "string" && rawUrl.trim() && isDatedOrHtmlArticleUrl(rawUrl, baseUrl)) {
+      return true;
+    }
+  }
   for (const typeKey of ["__typename", "type", "contentType", "content_type", "kind"]) {
     const rawType = obj[typeKey];
     if (typeof rawType === "string" && rawType.trim()) {
@@ -557,8 +819,107 @@ function isArticleOrPostContainer(obj: Record<string, unknown>): boolean {
   if (typeof obj.name === "string" && isLikelyComponentTag(obj.name, obj)) {
     const tag = obj.name.toLowerCase();
     const isAuthorTag = /(?:author|profile|contributor|bio|writer)/i.test(tag);
-    const isNonAuthorTag = /(?:story|article|post|card|team-module-item|newsletter|promo|banner|nav|footer|site-header)/i.test(tag);
+    const isNonAuthorTag = /(?:story|article|post|card|newsletter|promo|banner|nav|footer|site-header)/i.test(tag);
     if (isNonAuthorTag && !isAuthorTag) return true;
+  }
+  return false;
+}
+
+function hasStrongAuthorTypeOrKey(
+  obj: Record<string, unknown>,
+  containerKey: string | null
+): boolean {
+  if (containerKey && EXPLICIT_AUTHOR_CONTAINER_KEYS.has(containerKey.toLowerCase())) {
+    return true;
+  }
+  for (const typeKey of ["__typename", "type", "contentType", "content_type", "kind"]) {
+    const rawType = obj[typeKey];
+    if (
+      typeof rawType === "string" &&
+      /(?:author|person|contributor|profile|writer|staff|journalist|reporter|columnist|bio)/i.test(rawType)
+    ) {
+      return true;
+    }
+  }
+  if (
+    typeof obj.name === "string" &&
+    isLikelyComponentTag(obj.name, obj) &&
+    /(?:author|profile|contributor|bio|writer|byline|staff|person)/i.test(obj.name)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function hasExplicitAuthorMarker(
+  obj: Record<string, unknown>,
+  containerKey: string | null
+): boolean {
+  if (hasStrongAuthorTypeOrKey(obj, containerKey)) return true;
+  for (const key of Object.keys(obj)) {
+    if (AUTHOR_ONLY_ENTITY_FIELDS.has(key.toLowerCase())) {
+      const val = obj[key];
+      if (val !== null && val !== undefined && val !== "" && val !== false) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isGenericPageOrArticleContainer(
+  obj: Record<string, unknown>,
+  containerKey: string | null,
+  baseUrl: string
+): boolean {
+  if (isArticleOrPostContainer(obj, baseUrl)) return true;
+  if (containerKey && GENERIC_NON_AUTHOR_CONTAINER_KEYS.has(containerKey.toLowerCase())) {
+    return true;
+  }
+  for (const key of Object.keys(obj)) {
+    const low = key.toLowerCase();
+    if (PAGE_OR_COLLECTION_WRAPPER_KEYS.has(low)) {
+      const val = obj[key];
+      if (val !== null && val !== undefined && val !== "" && val !== false) {
+        return true;
+      }
+    }
+  }
+  // An object with an article-style `title` and no explicit author markers is a page/article container, not an author scope.
+  if (typeof obj.title === "string" && obj.title.trim() && !hasExplicitAuthorMarker(obj, containerKey)) {
+    return true;
+  }
+  return false;
+}
+
+function isMediaAssetObject(obj: Record<string, unknown>, baseUrl: string): boolean {
+  for (const typeKey of ["__typename", "type", "contentType", "content_type", "kind"]) {
+    const rawType = obj[typeKey];
+    if (
+      typeof rawType === "string" &&
+      /^(?:image|imageobject|photo|media|mediaobject|asset|picture|file|crop|rendition|thumbnail)$/i.test(rawType.trim())
+    ) {
+      return true;
+    }
+  }
+  const keysLower = Object.keys(obj).map((k) => k.toLowerCase());
+  const hasStrongPersonField = keysLower.some((k) => PERSON_STRONG_CONTEXT_KEYS.has(k));
+  if (hasStrongPersonField) return false;
+  const hasAssetHint = keysLower.some((k) =>
+    k === "src" || k === "srcset" || k === "width" || k === "height" || k === "aspectratio" || k === "aspect_ratio" || k === "mimetype"
+  );
+  if (hasAssetHint) return true;
+  for (const urlKey of ["url", "href", "path", "uri", "canonicalUrl", "canonical_url"]) {
+    const val = obj[urlKey];
+    if (typeof val === "string" && val.trim()) {
+      if (extractCanonicalAuthorPath(val, baseUrl)) return false;
+      try {
+        const parsed = baseUrl ? new URL(val, baseUrl) : new URL(val);
+        if (STATIC_ASSET_PATH_EXT_RE.test(parsed.pathname)) return true;
+      } catch {
+        // ignore
+      }
+    }
   }
   return false;
 }
@@ -566,9 +927,11 @@ function isArticleOrPostContainer(obj: Record<string, unknown>): boolean {
 function extractNodePersonIdentity(
   obj: Record<string, unknown>,
   baseUrl: string
-): { names: string[]; authorPaths: Array<{ path: string; slug: string }> } {
+): { names: string[]; authorPaths: Array<{ path: string; slug: string }>; matchedOnlyBylineKey: boolean } {
   const names: string[] = [];
   const authorPaths: Array<{ path: string; slug: string }> = [];
+  let matchedNonBylineName = false;
+  let matchedBylineName = false;
 
   for (const key of PERSON_NAME_KEYS) {
     const val = obj[key];
@@ -577,6 +940,11 @@ function extractNodePersonIdentity(
     const folded = foldPersonName(val);
     if (folded && folded.length <= 80) {
       names.push(folded);
+      if (BYLINE_ONLY_NAME_KEYS.has(key.toLowerCase())) {
+        matchedBylineName = true;
+      } else {
+        matchedNonBylineName = true;
+      }
     }
   }
 
@@ -588,15 +956,22 @@ function extractNodePersonIdentity(
     if (parsedPath) authorPaths.push(parsedPath);
   }
 
-  return { names, authorPaths };
+  return {
+    names,
+    authorPaths,
+    matchedOnlyBylineKey: matchedBylineName && !matchedNonBylineName && authorPaths.length === 0,
+  };
 }
 
 function nodeConflictsWithTarget(
   obj: Record<string, unknown>,
   targetName: string,
   targetSlug: string,
-  baseUrl: string
+  baseUrl: string,
+  pageAuthorPath: { path: string; slug: string } | null = null
 ): boolean {
+  let nodeMatchesTargetName = false;
+
   // Check strict person-name keys first (authorName, displayName, fullName, etc.)
   for (const key of Object.keys(obj)) {
     const low = key.toLowerCase();
@@ -604,35 +979,51 @@ function nodeConflictsWithTarget(
     const val = obj[key];
     if (typeof val !== "string" || !val.trim()) continue;
     const folded = foldPersonName(val);
-    if (folded && targetName && folded !== targetName) {
-      return true;
+    if (folded && targetName) {
+      if (folded !== targetName) return true;
+      nodeMatchesTargetName = true;
     }
   }
-  // Check `name` when it clearly looks like a different human name (2-4 words, not a component tag)
+  // Check `name` when it clearly looks like a different human name (including CJK/non-Latin names)
   if (typeof obj.name === "string" && obj.name.trim() && !isLikelyComponentTag(obj.name, obj)) {
     const folded = foldPersonName(obj.name);
-    if (folded && targetName && folded !== targetName) {
-      const words = folded.split(" ").filter(Boolean);
-      const hasPersonContext =
-        "authorUrl" in obj ||
-        "profileUrl" in obj ||
-        "permalink" in obj ||
-        "bio" in obj ||
-        "twitter" in obj ||
-        "title" in obj ||
-        "avatar" in obj ||
-        "headshot" in obj;
-      if (hasPersonContext && words.length >= 2 && words.length <= 4) {
-        return true;
+    if (folded && targetName) {
+      if (folded === targetName) {
+        nodeMatchesTargetName = true;
+      } else if (!isMediaAssetObject(obj, baseUrl)) {
+        const keysLower = Object.keys(obj).map((k) => k.toLowerCase());
+        const hasStrongPersonContext = keysLower.some((k) => PERSON_STRONG_CONTEXT_KEYS.has(k));
+        const hasUrlContext = keysLower.some((k) => AUTHOR_URL_CONFLICT_KEYS.has(k));
+        const hasAuthorType = hasStrongAuthorTypeOrKey(obj, null);
+        const hasPersonContext = hasStrongPersonContext || hasUrlContext || hasAuthorType;
+        if (hasPersonContext) {
+          const words = folded.split(" ").filter(Boolean);
+          const hasNonLatin = /[^\u0000-\u007F]/.test(folded);
+          const isCjkOrNonLatinName = hasNonLatin && folded.length >= 2 && folded.length <= 40 && words.length <= 4;
+          const isMultiWordLatinName = words.length >= 2 && words.length <= 4;
+          const isSingleWordPersonEntity =
+            words.length === 1 &&
+            folded.length >= 2 &&
+            !GENERIC_SINGLE_WORD_LABELS.has(folded) &&
+            (hasAuthorType || keysLower.some((k) => AUTHOR_ONLY_ENTITY_FIELDS.has(k)));
+          if (isCjkOrNonLatinName || isMultiWordLatinName || isSingleWordPersonEntity) {
+            return true;
+          }
+        }
       }
     }
   }
-  // Check author profile URLs pointing to a different author slug
-  for (const key of ["authorUrl", "author_url", "profileUrl", "profile_url", "permalink"]) {
+  // Check ALL author profile URL keys (except bare `slug`) pointing to a different author slug
+  for (const key of Object.keys(obj)) {
+    if (!AUTHOR_URL_CONFLICT_KEYS.has(key.toLowerCase())) continue;
     const val = obj[key];
     if (typeof val !== "string" || !val.trim()) continue;
     const parsed = extractCanonicalAuthorPath(val, baseUrl);
     if (parsed && targetSlug && parsed.slug !== targetSlug) {
+      // Allow canonical page path when the node's own name matches target (e.g. romanized CJK or shortened slug)
+      if (pageAuthorPath && parsed.path === pageAuthorPath.path && (nodeMatchesTargetName || !targetName)) {
+        continue;
+      }
       return true;
     }
   }
@@ -691,6 +1082,99 @@ function sliceBalancedJsonLiteral(
 }
 
 /**
+ * Single-pass ECMAScript string-literal escape decoder (without eval).
+ * Decodes `\\`, `\'`, `\"`, `\n`, `\r`, `\t`, `\b`, `\f`, `\v`, `\0`, `\xHH`, `\uHHHH`, `\u{H...}`
+ * in one linear scan so valid escaped sequences like `\\n` are never corrupted into raw newlines.
+ */
+function decodeJsStringLiteralBody(inner: string): string {
+  let out = "";
+  for (let idx = 0; idx < inner.length; idx += 1) {
+    const ch = inner[idx];
+    if (ch !== "\\" || idx + 1 >= inner.length) {
+      out += ch;
+      continue;
+    }
+    idx += 1;
+    const esc = inner[idx];
+    switch (esc) {
+      case "\\":
+        out += "\\";
+        break;
+      case "'":
+        out += "'";
+        break;
+      case '"':
+        out += '"';
+        break;
+      case "n":
+        out += "\n";
+        break;
+      case "r":
+        out += "\r";
+        break;
+      case "t":
+        out += "\t";
+        break;
+      case "b":
+        out += "\b";
+        break;
+      case "f":
+        out += "\f";
+        break;
+      case "v":
+        out += "\v";
+        break;
+      case "0":
+        out += "\0";
+        break;
+      case "x": {
+        const hex = inner.slice(idx + 1, idx + 3);
+        if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+          out += String.fromCharCode(Number.parseInt(hex, 16));
+          idx += 2;
+        } else {
+          out += "x";
+        }
+        break;
+      }
+      case "u": {
+        if (inner[idx + 1] === "{") {
+          const closeBrace = inner.indexOf("}", idx + 2);
+          if (closeBrace !== -1 && closeBrace - (idx + 2) <= 6) {
+            const hex = inner.slice(idx + 2, closeBrace);
+            if (/^[0-9a-fA-F]+$/.test(hex)) {
+              const cp = Number.parseInt(hex, 16);
+              if (cp <= 0x10ffff) {
+                out += String.fromCodePoint(cp);
+                idx = closeBrace;
+                break;
+              }
+            }
+          }
+        }
+        const hex4 = inner.slice(idx + 1, idx + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex4)) {
+          out += String.fromCharCode(Number.parseInt(hex4, 16));
+          idx += 4;
+        } else {
+          out += "u";
+        }
+        break;
+      }
+      case "\n":
+        break;
+      case "\r":
+        if (inner[idx + 1] === "\n") idx += 1;
+        break;
+      default:
+        out += esc;
+        break;
+    }
+  }
+  return out;
+}
+
+/**
  * Extracts a quoted JS string argument from `JSON.parse("...")` or `JSON.parse('...')`.
  */
 function extractJsonParseStringArg(
@@ -717,20 +1201,12 @@ function extractJsonParseStringArg(
       if (quote === '"') {
         try {
           const decoded = JSON.parse(rawLiteral);
-          return typeof decoded === "string" ? decoded : null;
+          if (typeof decoded === "string") return decoded;
         } catch {
-          return null;
+          // Fall back to single-pass JS string decoder (e.g. `\'` inside double-quoted JS string)
         }
       }
-      // Single-quoted JS string: safely decode common escapes without eval
-      const inner = source.slice(startIdx + 1, i);
-      return inner
-        .replace(/\\'/g, "'")
-        .replace(/\\"/g, '"')
-        .replace(/\\n/g, "\n")
-        .replace(/\\r/g, "\r")
-        .replace(/\\t/g, "\t")
-        .replace(/\\\\/g, "\\");
+      return decodeJsStringLiteralBody(source.slice(startIdx + 1, i));
     }
   }
   return null;
@@ -1095,18 +1571,25 @@ export function extractAuthorHydrationSignalsFromHtml(
   interface MatchedScope {
     root: Record<string, unknown>;
     matchScore: number;
+    isExplicitAuthorScope: boolean;
   }
   const matchedScopes: MatchedScope[] = [];
   const seenScopeRoots = new Set<object>();
   let totalNodesVisited = 0;
   let nestedParseCount = 0;
 
-  const scoreAuthorNodeMatch = (obj: Record<string, unknown>): number => {
-    if (isArticleOrPostContainer(obj)) return 0;
-    if (nodeConflictsWithTarget(obj, targetNormName, effectiveSlug, baseUrl)) return 0;
+  const scoreAuthorNodeMatch = (
+    obj: Record<string, unknown>,
+    keyInParent: string | null
+  ): { score: number; matchedAuthorUrl: boolean } => {
+    if (isArticleOrPostContainer(obj, baseUrl)) return { score: 0, matchedAuthorUrl: false };
+    if (nodeConflictsWithTarget(obj, targetNormName, effectiveSlug, baseUrl, pageAuthorPath)) {
+      return { score: 0, matchedAuthorUrl: false };
+    }
 
     const identity = extractNodePersonIdentity(obj, baseUrl);
     let score = 0;
+    let matchedAuthorUrl = false;
 
     if (targetNormName && identity.names.includes(targetNormName)) {
       score += 100;
@@ -1117,11 +1600,13 @@ export function extractAuthorHydrationSignalsFromHtml(
       identity.authorPaths.some((p) => p.path === pageAuthorPath.path || p.slug === pageAuthorPath.slug)
     ) {
       score += 85;
+      matchedAuthorUrl = true;
     } else if (
       effectiveSlug &&
       identity.authorPaths.some((p) => p.slug === effectiveSlug)
     ) {
       score += 80;
+      matchedAuthorUrl = true;
     }
 
     // Slug match only boosts or qualifies when corroborated by author-entity shape
@@ -1140,7 +1625,17 @@ export function extractAuthorHydrationSignalsFromHtml(
       }
     }
 
-    if (score === 0) return 0;
+    if (score === 0) return { score: 0, matchedAuthorUrl: false };
+
+    // Reject bare article/card objects that only carry a byline foreign-key (`authorName`) alongside
+    // an article headline (`title`) or lead image (`lede`) without any explicit author-entity markers.
+    if (
+      identity.matchedOnlyBylineKey &&
+      !hasExplicitAuthorMarker(obj, keyInParent) &&
+      ("title" in obj || "lede" in obj)
+    ) {
+      return { score: 0, matchedAuthorUrl: false };
+    }
 
     for (const typeKey of ["__typename", "type", "contentType"]) {
       const val = obj[typeKey];
@@ -1149,46 +1644,77 @@ export function extractAuthorHydrationSignalsFromHtml(
         break;
       }
     }
-    return score;
+    return { score, matchedAuthorUrl };
   };
 
   const resolveScopeRoot = (
     matchedObj: Record<string, unknown>,
     parentObj: Record<string, unknown> | null,
-    keyInParent: string | null
-  ): Record<string, unknown> => {
-    if (!parentObj || !keyInParent) return matchedObj;
-    if (isArticleOrPostContainer(parentObj)) return matchedObj;
-    if (nodeConflictsWithTarget(parentObj, targetNormName, effectiveSlug, baseUrl)) {
-      return matchedObj;
+    keyInParent: string | null,
+    parentKey: string | null
+  ): { root: Record<string, unknown>; rootKey: string | null } => {
+    if (!parentObj || !keyInParent) return { root: matchedObj, rootKey: keyInParent };
+    if (isGenericPageOrArticleContainer(parentObj, parentKey, baseUrl)) {
+      return { root: matchedObj, rootKey: keyInParent };
+    }
+    if (nodeConflictsWithTarget(parentObj, targetNormName, effectiveSlug, baseUrl, pageAuthorPath)) {
+      return { root: matchedObj, rootKey: keyInParent };
     }
     const lowKey = keyInParent.toLowerCase();
-    const isComponentWrapper =
-      (lowKey === "config" || lowKey === "props" || lowKey === "data" || lowKey === "attributes") &&
-      (Array.isArray(parentObj.children) ||
-        "image" in parentObj ||
-        "avatar" in parentObj ||
-        "headshot" in parentObj ||
-        "lede" in parentObj ||
-        "bio" in parentObj);
-    const isProfileContainer =
-      (lowKey === "header" || lowKey === "profile" || lowKey === "meta" || lowKey === "info" || lowKey === "details") &&
-      Object.keys(parentObj).length <= 15;
-    if (isComponentWrapper || isProfileContainer) {
-      return parentObj;
+    // Component wrapper lifting (e.g. `{ name: "author-partial", config: { ... }, children: [image, html] }`)
+    if (lowKey === "config" || lowKey === "props" || lowKey === "attributes") {
+      const isAuthorComponent =
+        typeof parentObj.name === "string" &&
+        isLikelyComponentTag(parentObj.name, parentObj) &&
+        /(?:author|profile|contributor|bio|writer|byline|staff|person)/i.test(parentObj.name) &&
+        (Array.isArray(parentObj.children) || hasExplicitAuthorMarker(parentObj, parentKey));
+      const hasAuthorWrapperShape =
+        hasExplicitAuthorMarker(parentObj, parentKey) &&
+        (Array.isArray(parentObj.children) ||
+          "image" in parentObj ||
+          "avatar" in parentObj ||
+          "headshot" in parentObj ||
+          "lede" in parentObj ||
+          "bio" in parentObj);
+      if (isAuthorComponent || hasAuthorWrapperShape) {
+        return { root: parentObj, rootKey: parentKey };
+      }
+      return { root: matchedObj, rootKey: keyInParent };
     }
-    return matchedObj;
+    // Nested profile containers (e.g. `contributor: { header: { name, url }, lede: { ... }, bio: "..." }`):
+    // Never lift into generic `pageProps` or article objects — require explicit author-entity markers on `parentObj`.
+    if (
+      lowKey === "header" ||
+      lowKey === "profile" ||
+      lowKey === "meta" ||
+      lowKey === "info" ||
+      lowKey === "details" ||
+      lowKey === "data"
+    ) {
+      if (Object.keys(parentObj).length <= 15 && hasExplicitAuthorMarker(parentObj, parentKey)) {
+        if (
+          (lowKey === "meta" || lowKey === "info" || lowKey === "details" || lowKey === "data") &&
+          !hasStrongAuthorTypeOrKey(parentObj, parentKey)
+        ) {
+          return { root: matchedObj, rootKey: keyInParent };
+        }
+        return { root: parentObj, rootKey: parentKey };
+      }
+    }
+    return { root: matchedObj, rootKey: keyInParent };
   };
 
   const tokenHintsForNestedJson = [
     ...(targetTokens.length > 0 ? [targetTokens[targetTokens.length - 1]] : []),
-    ...(effectiveSlug ? [effectiveSlug] : []),
-  ].filter((t) => t.length >= 3);
+    ...(/[^\u0000-\u007F]/.test(targetNormName) && targetNormName.length >= 2 ? [targetNormName] : []),
+    ...(effectiveSlug && effectiveSlug.length >= 2 ? [effectiveSlug] : []),
+  ].filter((t) => t.length >= 2);
 
   const searchNode = (
     node: unknown,
     parentObj: Record<string, unknown> | null,
     keyInParent: string | null,
+    parentKey: string | null,
     depth: number,
     allowNestedJsonParse: boolean
   ): void => {
@@ -1215,7 +1741,7 @@ export function extractAuthorHydrationSignalsFromHtml(
             nestedParseCount += 1;
             const nestedParsed = parseJsonWithDepthCap(trimmed);
             if (nestedParsed && typeof nestedParsed === "object") {
-              searchNode(nestedParsed, null, null, depth + 1, false);
+              searchNode(nestedParsed, null, null, null, depth + 1, false);
             }
           }
         }
@@ -1229,30 +1755,35 @@ export function extractAuthorHydrationSignalsFromHtml(
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i += 1) {
         if (totalNodesVisited >= MAX_HYDRATION_NODES_VISITED) break;
-        searchNode(node[i], null, null, depth + 1, allowNestedJsonParse);
+        searchNode(node[i], null, null, null, depth + 1, allowNestedJsonParse);
       }
       return;
     }
 
     const obj = node as Record<string, unknown>;
-    const matchScore = scoreAuthorNodeMatch(obj);
+    const { score: matchScore, matchedAuthorUrl } = scoreAuthorNodeMatch(obj, keyInParent);
     if (matchScore >= 80) {
-      const scopeRoot = resolveScopeRoot(obj, parentObj, keyInParent);
+      const { root: scopeRoot, rootKey } = resolveScopeRoot(obj, parentObj, keyInParent, parentKey);
       if (!seenScopeRoots.has(scopeRoot)) {
         seenScopeRoots.add(scopeRoot);
-        matchedScopes.push({ root: scopeRoot, matchScore });
+        const isExplicitAuthorScope =
+          matchedAuthorUrl ||
+          hasExplicitAuthorMarker(scopeRoot, rootKey) ||
+          hasExplicitAuthorMarker(obj, keyInParent) ||
+          Boolean(pageAuthorPath && !isArticleOrPostContainer(scopeRoot, baseUrl));
+        matchedScopes.push({ root: scopeRoot, matchScore, isExplicitAuthorScope });
       }
     }
 
     for (const [k, v] of Object.entries(obj)) {
       if (totalNodesVisited >= MAX_HYDRATION_NODES_VISITED) break;
-      searchNode(v, obj, k, depth + 1, allowNestedJsonParse);
+      searchNode(v, obj, k, keyInParent, depth + 1, allowNestedJsonParse);
     }
   };
 
   for (const payload of payloads) {
     if (totalNodesVisited >= MAX_HYDRATION_NODES_VISITED) break;
-    searchNode(payload, null, null, 0, true);
+    searchNode(payload, null, null, null, 0, true);
   }
 
   if (matchedScopes.length === 0) return empty;
@@ -1390,7 +1921,8 @@ export function extractAuthorHydrationSignalsFromHtml(
     matchScore: number,
     budget: { visited: number },
     inImageContext: boolean,
-    inBioContext: boolean
+    inBioContext: boolean,
+    isExplicitAuthorScope: boolean
   ): void => {
     if (depth > MAX_SCOPED_DEPTH || budget.visited >= MAX_SCOPED_NODES) return;
     if (node === null || node === undefined || typeof node !== "object") return;
@@ -1399,15 +1931,35 @@ export function extractAuthorHydrationSignalsFromHtml(
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length && i < 40; i += 1) {
         if (budget.visited >= MAX_SCOPED_NODES) break;
-        inspectScopedNode(node[i], keyPath, depth + 1, matchScore, budget, inImageContext, inBioContext);
+        inspectScopedNode(
+          node[i],
+          keyPath,
+          depth + 1,
+          matchScore,
+          budget,
+          inImageContext,
+          inBioContext,
+          isExplicitAuthorScope
+        );
       }
       return;
     }
 
     const obj = node as Record<string, unknown>;
     if (depth > 0) {
-      if (isArticleOrPostContainer(obj)) return;
-      if (nodeConflictsWithTarget(obj, targetNormName, effectiveSlug, baseUrl)) return;
+      if (isArticleOrPostContainer(obj, baseUrl)) return;
+      if (nodeConflictsWithTarget(obj, targetNormName, effectiveSlug, baseUrl, pageAuthorPath)) return;
+      // Prune wrapped sibling staff/article components whose identity sits in `config`/`props`/`header`/`meta`
+      for (const subKey of ["config", "props", "attributes", "header", "meta"]) {
+        const sub = obj[subKey];
+        if (
+          isPlainObject(sub) &&
+          (isArticleOrPostContainer(sub, baseUrl) ||
+            nodeConflictsWithTarget(sub, targetNormName, effectiveSlug, baseUrl, pageAuthorPath))
+        ) {
+          return;
+        }
+      }
     }
 
     const componentTag =
@@ -1430,10 +1982,22 @@ export function extractAuthorHydrationSignalsFromHtml(
       const low = k.toLowerCase();
       if (SKIP_SUBTREE_KEYS.has(low)) continue;
       if (NON_PORTRAIT_IMAGE_KEYS.has(low)) continue;
+      // `lede` is only an author portrait on explicit author/contributor scopes (never article lead photos)
+      if (low === "lede" && !isExplicitAuthorScope) continue;
 
       const nextPath = keyPath ? `${keyPath}.${k}` : k;
 
-      // 1. Author-scoped social links
+      // 1. Author-scoped social links (`sameAs` / `same_as` handles both string and array)
+      if (low === "sameas" || low === "same_as") {
+        const list = Array.isArray(v) ? v : typeof v === "string" ? [v] : [];
+        for (const entry of list) {
+          if (typeof entry === "string") {
+            const socialUrl = normalizeSocialUrlFromField("sameAs", entry, baseUrl);
+            if (socialUrl) sameAsSet.add(socialUrl);
+          }
+        }
+        continue;
+      }
       if (typeof v === "string" && v.trim()) {
         if (
           low === "twitter" ||
@@ -1451,14 +2015,6 @@ export function extractAuthorHydrationSignalsFromHtml(
         ) {
           const socialUrl = normalizeSocialUrlFromField(low, v, baseUrl);
           if (socialUrl) sameAsSet.add(socialUrl);
-        }
-      } else if (low === "sameas" || low === "same_as") {
-        const list = Array.isArray(v) ? v : typeof v === "string" ? [v] : [];
-        for (const entry of list) {
-          if (typeof entry === "string") {
-            const socialUrl = normalizeSocialUrlFromField("sameAs", entry, baseUrl);
-            if (socialUrl) sameAsSet.add(socialUrl);
-          }
         }
       }
 
@@ -1478,8 +2034,10 @@ export function extractAuthorHydrationSignalsFromHtml(
         continue;
       }
       if (BIO_ROLE_KEYS.has(low) && typeof v === "string") {
-        // Role/jobTitle is only a low-priority fallback when no full bio paragraph exists
-        considerBioText(v, 40);
+        // Role/jobTitle is only a low-priority fallback on explicit author scopes (never article headlines)
+        if (low !== "title" || (isExplicitAuthorScope && v.trim().length <= 80 && !v.includes("?"))) {
+          considerBioText(v, 40);
+        }
         continue;
       }
 
@@ -1519,13 +2077,31 @@ export function extractAuthorHydrationSignalsFromHtml(
       if (v && typeof v === "object") {
         const childImageContext =
           localImageContext || IMAGE_CONTAINER_KEYS.has(low) || DEDICATED_PORTRAIT_KEY_RE.test(low);
-        inspectScopedNode(v, nextPath, depth + 1, matchScore, budget, childImageContext, localBioContext);
+        inspectScopedNode(
+          v,
+          nextPath,
+          depth + 1,
+          matchScore,
+          budget,
+          childImageContext,
+          localBioContext,
+          isExplicitAuthorScope
+        );
       }
     }
   };
 
   for (const scope of matchedScopes) {
-    inspectScopedNode(scope.root, "", 0, scope.matchScore, { visited: 0 }, false, false);
+    inspectScopedNode(
+      scope.root,
+      "",
+      0,
+      scope.matchScore,
+      { visited: 0 },
+      false,
+      false,
+      scope.isExplicitAuthorScope
+    );
   }
 
   return {

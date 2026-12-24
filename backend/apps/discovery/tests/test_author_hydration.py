@@ -8,7 +8,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from apps.discovery.author_enrichment import _extract_html_signals, run_layer1_rsshub_and_native
+from apps.discovery.author_enrichment import (
+    _extract_html_signals,
+    _safe_http_get,
+    run_layer1_rsshub_and_native,
+)
 from apps.discovery.author_hydration import (
     MAX_HYDRATION_SCRIPT_CHARS,
     extract_author_hydration_signals_from_html,
@@ -246,5 +250,206 @@ def test_django_author_hydration_zero_hardcoded_domains():
         "wired.com",
         "vox.com",
         "theverge.com",
+        "onenav",
+        "team-module-item",
     ):
-        assert forbidden not in src, f"Hardcoded domain {forbidden} found in author_hydration.py"
+        assert forbidden not in src, f"Hardcoded/vendor token {forbidden} found in author_hydration.py"
+
+
+def test_django_hydration_blocks_sibling_staff_cjk_and_article_hero_theft():
+    # Sibling staff using url+image inside shared pageProps
+    sibling_payload = {
+        "props": {
+            "pageProps": {
+                "header": {"name": "Casey Crownhart"},
+                "relatedStaff": [
+                    {
+                        "name": "Charlotte Jee",
+                        "url": "/author/charlotte-jee",
+                        "image": "https://cdn.pub.example/Charlotte-Jee.png",
+                    }
+                ],
+            }
+        }
+    }
+    res = extract_author_hydration_signals_from_html(
+        f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(sibling_payload)}</script>',
+        "https://www.pub.example/author/casey-crownhart/",
+        author_name_hint="Casey Crownhart",
+    )
+    assert res["avatar_url"] == ""
+
+    # CJK sibling staff (张伟 vs 李明)
+    cjk_payload = {
+        "author": {
+            "header": {"name": "李明"},
+            "colleagues": [
+                {
+                    "name": "张伟",
+                    "image": "https://cdn.pub.example/zhangwei.jpg",
+                    "bio": "张伟是资深科技与商业专栏作者，长期关注人工智能与能源转型。",
+                }
+            ],
+        }
+    }
+    cjk_res = extract_author_hydration_signals_from_html(
+        f'<script type="application/json">{json.dumps(cjk_payload)}</script>',
+        "https://www.pub.example/author/li-ming/",
+        author_name_hint="李明",
+    )
+    assert cjk_res["avatar_url"] == ""
+    assert cjk_res["bio"] == ""
+
+    # Article page with { title, meta: { authorName }, lede }
+    article_payload = {
+        "title": "How Next-Gen Battery Factories Are Scaling Up",
+        "meta": {"authorName": "Casey Crownhart"},
+        "lede": {"url": "https://cdn.pub.example/battery-factory.jpg", "width": 800, "height": 600},
+    }
+    art_res = extract_author_hydration_signals_from_html(
+        f'<script type="application/json">{json.dumps(article_payload)}</script>',
+        "https://www.pub.example/2026/12/battery-factories/",
+        author_name_hint="Casey Crownhart",
+    )
+    assert art_res["avatar_url"] == ""
+    assert art_res["bio"] == ""
+
+
+def test_django_hydration_parity_same_as_mastodon_json_parse_and_html_banner_rejection():
+    # Single-quoted JSON.parse with \\n escape, single-string sameAs, Mastodon @user@instance
+    inner = json.dumps(
+        {
+            "author": {
+                "name": "Kelsey Piper",
+                "avatar": "https://cdn.pub.example/kelsey.jpg",
+                "bio": "Science and AI policy writer.\nAuthor of O'Connor essays.",
+                "sameAs": "https://bsky.app/profile/kelseypiper.bsky.social",
+                "mastodon": "@kelseypiper@mastodon.social",
+            }
+        }
+    )
+    js_single = inner.replace("\\", "\\\\").replace("'", "\\'")
+    html = f"<script>window.__INITIAL_STATE__ = JSON.parse('{js_single}');</script>"
+    res = extract_author_hydration_signals_from_html(
+        html,
+        "https://www.pub.example/author/kelsey-piper/",
+        author_name_hint="Kelsey Piper",
+    )
+    assert res["avatar_url"] == "https://cdn.pub.example/kelsey.jpg"
+    assert "O'Connor" in res["bio"]
+    assert "https://bsky.app/profile/kelseypiper.bsky.social" in res["same_as"]
+    assert "https://mastodon.social/@kelseypiper" in res["same_as"]
+
+    # Reject .html article link and URL-encoded -1600x900.jpg banner dimensions
+    trap_payload = {
+        "author": {
+            "name": "Maya Lin",
+            "photo": "https://pub.example/2026/12/article.html",
+            "portrait": "https://cdn.pub.example/hero-1600x900.jpg",
+            "sameAs": ["https://github.com/mayalin"],
+        }
+    }
+    trap_res = extract_author_hydration_signals_from_html(
+        f'<script type="application/json">{json.dumps(trap_payload)}</script>',
+        "https://pub.example/author/maya-lin/",
+        author_name_hint="Maya Lin",
+    )
+    assert trap_res["avatar_url"] == ""
+    assert "https://github.com/mayalin" in trap_res["same_as"]
+
+
+def test_django_safe_http_get_blocks_intermediate_private_ip_redirect_hop(monkeypatch):
+    # Ensure DNS lookup is not needed for public.example while real private-IP check stays active!
+    from apps.extraction.security import assert_safe_public_url as real_assert_safe
+
+    def safe_check(url: str) -> str:
+        if "169.254.169.254" in url or "127.0.0.1" in url:
+            return real_assert_safe(url)
+        if url.startswith(("https://public.example/", "https://www.public.example/")):
+            return url
+        return real_assert_safe(url)
+
+    monkeypatch.setattr("apps.discovery.author_enrichment.assert_safe_public_url", safe_check)
+
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen_urls.append(url)
+        if url == "https://public.example/start":
+            return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+        if "169.254.169.254" in url:
+            return httpx.Response(302, headers={"Location": "https://public.example/clean-landing"})
+        if url == "https://public.example/clean-landing":
+            return httpx.Response(200, text="bypassed!")
+        if url == "https://public.example/ok-redirect":
+            return httpx.Response(301, headers={"Location": "https://www.public.example/final"})
+        if url == "https://www.public.example/final":
+            return httpx.Response(200, text="clean")
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        blocked = _safe_http_get(client, "https://public.example/start")
+        assert blocked is None
+        assert seen_urls == ["https://public.example/start"], (
+            f"Private IP redirect hop must be rejected BEFORE issuing request; saw {seen_urls}"
+        )
+
+        allowed = _safe_http_get(client, "https://public.example/ok-redirect")
+        assert allowed is not None
+        assert allowed.text == "clean"
+
+
+@pytest.mark.django_db
+def test_django_layer1_ambiguous_bluesky_handles_fail_closed_and_homepage_logo_blocked(monkeypatch):
+    monkeypatch.setattr("apps.discovery.author_enrichment.assert_safe_public_url", lambda url: url)
+
+    bsky_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://www.ambig-press.example/author/taylor-kim/":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text="""<!doctype html><html><head>
+                    <link rel="me" href="https://bsky.app/profile/taylorkim1.bsky.social">
+                    <link rel="me" href="https://bsky.app/profile/taylorkim2.bsky.social">
+                </head><body></body></html>""",
+            )
+        if url.startswith("https://public.api.bsky.app/"):
+            bsky_calls.append(url)
+            return httpx.Response(
+                200,
+                json={
+                    "handle": "taylorkim1.bsky.social",
+                    "displayName": "Taylor Kim",
+                    "avatar": "https://cdn.bsky.app/img/avatar/plain/did:plc:tk1/a.png",
+                },
+            )
+        if url == "https://solo-logo.example/":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text="""<!doctype html><html><head>
+                    <meta property="og:image" content="https://solo-logo.example/logos/site-logo.png">
+                </head><body></body></html>""",
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = run_layer1_rsshub_and_native(
+            author_name="Taylor Kim",
+            domain="ambig-press.example",
+            profile_url="https://www.ambig-press.example/author/taylor-kim/",
+            http_client=client,
+        )
+        assert res.avatar_url == ""
+        assert bsky_calls == [], "Ambiguous multiple Bluesky handles must fail closed before probing"
+
+        logo_res = run_layer1_rsshub_and_native(
+            author_name="Solo Writer",
+            domain="solo-logo.example",
+            http_client=client,
+        )
+        assert logo_res.avatar_url == "", "Homepage og:image logo must be rejected"

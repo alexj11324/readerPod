@@ -6637,6 +6637,29 @@ interface CorroboratedSocialFallbackResult {
 }
 
 /**
+ * Strict hostname-boundary domain matcher for free-text bios.
+ * Evaluates maximal RFC-like hostname tokens so substrings like `"microsoft.com"`
+ * or attacker suffixes like `"ft.com.evil.org"` NEVER match `"ft.com"`.
+ */
+function bioMentionsExactDomainHost(
+  bioText: string | null | undefined,
+  targetDomain: string | null | undefined
+): boolean {
+  const cleanTarget = normalizeRegistryDomain(targetDomain);
+  if (!cleanTarget || !bioText || isSharedHostingApexHost(cleanTarget)) return false;
+  const tokens = bioText.toLowerCase().match(/[a-z0-9_.-]+/g);
+  if (!tokens) return false;
+  for (const rawToken of tokens) {
+    const candidate = rawToken.replace(/^\.+|\.+$/g, "");
+    if (!candidate.includes(".") || candidate.includes("_") || candidate.includes("..")) continue;
+    if (candidate === cleanTarget || candidate.endsWith(`.${cleanTarget}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Resolves a portrait avatar (and optional fallback bio) from strictly corroborated,
  * non-conflicting public social profiles (Bluesky, Mastodon, GitHub) when HTML and
  * hydration JSON yielded no portrait.
@@ -6715,12 +6738,7 @@ async function resolveCorroboratedSocialProfileFallback(params: {
       const profile = await fetchBlueskyProfile(handle);
       if (profile && profile.avatar && !params.isBlockedAvatar(profile.avatar)) {
         const profileNameNorm = normalizedExactPersonName(profile.displayName || "");
-        const bskyBioBacklinksDomain = Boolean(
-          cleanDomain &&
-            !isSharedHostingApexHost(cleanDomain) &&
-            profile.description &&
-            profile.description.toLowerCase().includes(cleanDomain.toLowerCase())
-        );
+        const bskyBioBacklinksDomain = bioMentionsExactDomainHost(profile.description, cleanDomain);
         if (
           profileNameNorm &&
           profileNameNorm === targetNormName &&
@@ -6963,18 +6981,24 @@ async function runCrossPlatformEmployerDiscovery(options: {
 
   // Bluesky identity pass (author-controlled social evidence): explicit sameAs handles
   // carry verified profile identity; guessed name-slug handles are candidate-only hints
-  // and must never be promoted into strong same_as identity anchors unless corroborated
-  // by an explicit back-link to this author's own domain.
+  // and must never be promoted into strong same_as identity anchors or avatars without
+  // verified corroboration. Multiple distinct explicit Bluesky handles fail closed.
+  const explicitBskyHandles = new Set<string>();
   const bskyHandles = new Map<string, boolean>();
   for (const link of options.sameAs || []) {
-    const m = /bsky\.app\/profile\/([a-z0-9.-]+)/i.exec(link || "");
-    if (m) bskyHandles.set(m[1].toLowerCase(), true);
+    const m = /bsky\.app\/profile\/([a-z0-9._:-]+)/i.exec(link || "");
+    if (m) {
+      const h = m[1].toLowerCase();
+      explicitBskyHandles.add(h);
+      bskyHandles.set(h, true);
+    }
     const tw = /(?:twitter\.com|x\.com)\/(@?[A-Za-z0-9_]{2,30})/i.exec(link || "");
     if (tw) {
       const guessed = `${tw[1].replace(/^@/, "").toLowerCase()}.bsky.social`;
       if (!bskyHandles.has(guessed)) bskyHandles.set(guessed, false);
     }
   }
+  const hasAmbiguousExplicitBsky = explicitBskyHandles.size > 1;
   const slug = displayName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
   if (slug.length >= 5) {
     const guessed = `${slug}.bsky.social`;
@@ -6989,12 +7013,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
       const nameMatches = (profile.displayName || "").trim().toLowerCase().replace(/\s+/g, " ")
         === displayName.trim().toLowerCase().replace(/\s+/g, " ");
       if (!nameMatches) continue;
-      const bskyBioBacklinksDomain = Boolean(
-        domain &&
-        !isSharedHostingApexHost(domain) &&
-        profile.description &&
-        profile.description.toLowerCase().includes(domain.toLowerCase())
-      );
+      const bskyBioBacklinksDomain = bioMentionsExactDomainHost(profile.description, domain);
       const socialBioClaimSource = isExplicitBskyAnchor || bskyBioBacklinksDomain
         ? profile.profileUrl
         : "bluesky_guessed_candidate";
@@ -7261,8 +7280,15 @@ async function runCrossPlatformEmployerDiscovery(options: {
           }
         }
       }
-      if (options.corroboratedSocialProfiles && profile.avatar) {
+      if (options.corroboratedSocialProfiles && profile.avatar && !hasAmbiguousExplicitBsky) {
         const cleanPrimaryDomain = normalizeRegistryDomain(domain);
+        const profileHandleLower = profile.handle.toLowerCase();
+        const handleMatchesDomain = Boolean(
+          cleanPrimaryDomain &&
+            !isSharedHostingApexHost(cleanPrimaryDomain) &&
+            (profileHandleLower === cleanPrimaryDomain ||
+              profileHandleLower.endsWith(`.${cleanPrimaryDomain}`))
+        );
         const hasCorroboratedSameDomainEdge = crossPlatformEvidence
           .slice(edgesStartIdx)
           .some((edge) => {
@@ -7276,7 +7302,9 @@ async function runCrossPlatformEmployerDiscovery(options: {
                   cleanPrimaryDomain.endsWith(`.${edgeDomain}`))
             );
           });
-        if (isExplicitBskyAnchor || bskyBioBacklinksDomain || hasCorroboratedSameDomainEdge) {
+        // Never promote a guessed handle's avatar based on free-text bio mention alone:
+        // require an explicit same_as anchor, DNS-verified custom-domain handle, or corroborated same-domain edge.
+        if (isExplicitBskyAnchor || handleMatchesDomain || hasCorroboratedSameDomainEdge) {
           options.corroboratedSocialProfiles.push({
             platform: "bluesky",
             handle: profile.handle,

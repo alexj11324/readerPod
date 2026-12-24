@@ -124,6 +124,12 @@ _ARTICLE_CONTAINER_KEYS = frozenset(
         "articlebody",
         "article_body",
         "headline",
+        "subhead",
+        "subheadline",
+        "standfirst",
+        "dek",
+        "kicker",
+        "rubric",
         "datepublished",
         "date_published",
         "publishedat",
@@ -136,6 +142,25 @@ _ARTICLE_CONTAINER_KEYS = frozenset(
         "reading_time",
         "wordcount",
         "word_count",
+        "leadart",
+        "lead_art",
+        "leadimage",
+        "lead_image",
+        "heroimage",
+        "hero_image",
+        "featuredimage",
+        "featured_image",
+        "bodyhtml",
+        "body_html",
+        "bodytext",
+        "body_text",
+        "paragraphs",
+        "commentcount",
+        "comment_count",
+        "paywalled",
+        "ispaywalled",
+        "is_paywalled",
+        "bylines",
     }
 )
 _SKIP_SUBTREE_KEYS = frozenset(
@@ -161,7 +186,6 @@ _SKIP_SUBTREE_KEYS = frozenset(
         "menu",
         "footer",
         "header_menu",
-        "onenav",
         "ads",
         "analytics",
         "tracking",
@@ -171,6 +195,227 @@ _SKIP_SUBTREE_KEYS = frozenset(
         "featureflags",
         "translations",
         "i18n",
+    }
+)
+_PERSON_STRONG_CONTEXT_KEYS = frozenset(
+    {
+        "authorurl",
+        "author_url",
+        "profileurl",
+        "profile_url",
+        "permalink",
+        "bio",
+        "longbio",
+        "long_bio",
+        "shortbio",
+        "short_bio",
+        "biography",
+        "dangerousbio",
+        "dangerous_bio",
+        "authorbio",
+        "author_bio",
+        "profilebio",
+        "profile_bio",
+        "twitter",
+        "x",
+        "bluesky",
+        "bsky",
+        "mastodon",
+        "github",
+        "sameas",
+        "same_as",
+        "title",
+        "jobtitle",
+        "job_title",
+        "role",
+        "position",
+        "avatar",
+        "avatarurl",
+        "avatar_url",
+        "headshot",
+        "headshoturl",
+        "headshot_url",
+        "image",
+        "imageurl",
+        "image_url",
+        "photo",
+        "photourl",
+        "photo_url",
+        "portrait",
+        "portraiturl",
+        "portrait_url",
+        "profileimage",
+        "profile_image",
+        "profilephoto",
+        "profile_photo",
+        "authorimage",
+        "author_image",
+        "picture",
+        "lede",
+    }
+)
+_AUTHOR_URL_CONFLICT_KEYS = frozenset(
+    {
+        "url",
+        "permalink",
+        "profileurl",
+        "profile_url",
+        "authorurl",
+        "author_url",
+        "canonicalurl",
+        "canonical_url",
+        "href",
+        "path",
+        "uri",
+    }
+)
+_GENERIC_NON_AUTHOR_CONTAINER_KEYS = frozenset(
+    {
+        "pageprops",
+        "initialstate",
+        "preloadedstate",
+        "props",
+        "state",
+        "store",
+        "article",
+        "story",
+        "post",
+        "entry",
+        "page",
+        "document",
+        "content",
+        "newsletter",
+        "card",
+        "promo",
+        "hero",
+        "feature",
+        "feed",
+        "river",
+        "list",
+        "items",
+        "results",
+        "response",
+        "responses",
+        "query",
+        "queries",
+    }
+)
+_PAGE_OR_COLLECTION_WRAPPER_KEYS = frozenset(
+    {
+        "pageprops",
+        "buildid",
+        "router",
+        "articles",
+        "posts",
+        "stories",
+        "items",
+        "river",
+        "feed",
+        "related",
+        "recommendations",
+        "sections",
+        "blocks",
+        "authors",
+        "contributors",
+        "staff",
+        "team",
+    }
+)
+_EXPLICIT_AUTHOR_CONTAINER_KEYS = frozenset(
+    {
+        "author",
+        "contributor",
+        "writer",
+        "profile",
+        "person",
+        "byline",
+        "columnist",
+        "journalist",
+        "reporter",
+        "staffmember",
+        "staff_member",
+        "authorinfo",
+        "author_info",
+        "authorprofile",
+        "author_profile",
+        "authordata",
+        "author_data",
+        "contributorinfo",
+        "contributor_info",
+        "contributorprofile",
+        "contributor_profile",
+        "authorheader",
+        "author_header",
+    }
+)
+_AUTHOR_ONLY_ENTITY_FIELDS = frozenset(
+    {
+        "bio",
+        "longbio",
+        "long_bio",
+        "shortbio",
+        "short_bio",
+        "biography",
+        "dangerousbio",
+        "dangerous_bio",
+        "authorbio",
+        "author_bio",
+        "profilebio",
+        "profile_bio",
+        "avatar",
+        "avatarurl",
+        "avatar_url",
+        "headshot",
+        "headshoturl",
+        "headshot_url",
+        "profileimage",
+        "profile_image",
+        "profilephoto",
+        "profile_photo",
+        "authorimage",
+        "author_image",
+    }
+)
+_GENERIC_SINGLE_WORD_LABELS = frozenset(
+    {
+        "default",
+        "square",
+        "portrait",
+        "original",
+        "small",
+        "medium",
+        "large",
+        "thumbnail",
+        "image",
+        "photo",
+        "avatar",
+        "headshot",
+        "header",
+        "footer",
+        "nav",
+        "main",
+        "root",
+        "page",
+        "body",
+        "content",
+        "primary",
+        "secondary",
+        "hero",
+        "banner",
+        "icon",
+        "logo",
+        "card",
+        "item",
+    }
+)
+_BYLINE_ONLY_NAME_KEYS = frozenset(
+    {
+        "authorname",
+        "author_name",
+        "bylinename",
+        "byline_name",
+        "contributorname",
+        "contributor_name",
     }
 )
 _NON_PORTRAIT_IMAGE_KEYS = frozenset(
@@ -513,12 +758,36 @@ def _is_likely_component_tag(value: str, obj: dict[str, Any]) -> bool:
     return bool(re.match(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$", trimmed))
 
 
-def _is_article_or_post_container(obj: dict[str, Any]) -> bool:
+def _is_dated_or_html_article_url(raw: str, base_url: str = "") -> bool:
+    try:
+        resolved = urljoin(base_url, raw) if base_url else raw
+        parsed = urlsplit(resolved)
+        pathname = parsed.path or ""
+        if _extract_canonical_author_path(raw, base_url):
+            return False
+        if re.search(r"\.html?$", pathname, re.IGNORECASE):
+            return True
+        if (
+            re.search(r"/(?:19|20)\d{2}/\d{2}/", pathname)
+            and not _STATIC_ASSET_EXT_RE.search(pathname)
+            and not re.search(r"(?:images?|photos?|media|uploads?|cdn|thumbor|imgix|cloudinary)", resolved, re.IGNORECASE)
+        ):
+            return True
+        return False
+    except ValueError:
+        return False
+
+
+def _is_article_or_post_container(obj: dict[str, Any], base_url: str = "") -> bool:
     for key, val in obj.items():
         if key.lower() in _ARTICLE_CONTAINER_KEYS and val not in (None, "", False):
             return True
     if isinstance(obj.get("hed"), str) and obj["hed"].strip() and isinstance(obj.get("dek"), str) and obj["dek"].strip():
         return True
+    for url_key in ("url", "canonicalUrl", "canonical_url", "permalink", "path"):
+        raw_url = obj.get(url_key)
+        if isinstance(raw_url, str) and raw_url.strip() and _is_dated_or_html_article_url(raw_url, base_url):
+            return True
     for type_key in ("__typename", "type", "contentType", "content_type", "kind"):
         raw_type = obj.get(type_key)
         if isinstance(raw_type, str) and raw_type.strip():
@@ -530,31 +799,132 @@ def _is_article_or_post_container(obj: dict[str, Any]) -> bool:
     if isinstance(raw_name, str) and _is_likely_component_tag(raw_name, obj):
         tag = raw_name.lower()
         is_author = bool(re.search(r"(?:author|profile|contributor|bio|writer)", tag))
-        is_non_author = bool(re.search(r"(?:story|article|post|card|team-module-item|newsletter|promo|banner|nav|footer|site-header)", tag))
+        is_non_author = bool(re.search(r"(?:story|article|post|card|newsletter|promo|banner|nav|footer|site-header)", tag))
         if is_non_author and not is_author:
             return True
     return False
 
 
-def _node_conflicts_with_target(obj: dict[str, Any], target_name: str, target_slug: str, base_url: str) -> bool:
+def _has_strong_author_type_or_key(obj: dict[str, Any], container_key: str | None) -> bool:
+    if container_key and container_key.lower() in _EXPLICIT_AUTHOR_CONTAINER_KEYS:
+        return True
+    for type_key in ("__typename", "type", "contentType", "content_type", "kind"):
+        raw_type = obj.get(type_key)
+        if isinstance(raw_type, str) and re.search(
+            r"(?:author|person|contributor|profile|writer|staff|journalist|reporter|columnist|bio)",
+            raw_type,
+            re.IGNORECASE,
+        ):
+            return True
+    raw_name = obj.get("name")
+    if (
+        isinstance(raw_name, str)
+        and _is_likely_component_tag(raw_name, obj)
+        and re.search(r"(?:author|profile|contributor|bio|writer|byline|staff|person)", raw_name, re.IGNORECASE)
+    ):
+        return True
+    return False
+
+
+def _has_explicit_author_marker(obj: dict[str, Any], container_key: str | None) -> bool:
+    if _has_strong_author_type_or_key(obj, container_key):
+        return True
+    for key, val in obj.items():
+        if key.lower() in _AUTHOR_ONLY_ENTITY_FIELDS and val not in (None, "", False):
+            return True
+    return False
+
+
+def _is_generic_page_or_article_container(
+    obj: dict[str, Any], container_key: str | None, base_url: str
+) -> bool:
+    if _is_article_or_post_container(obj, base_url):
+        return True
+    if container_key and container_key.lower() in _GENERIC_NON_AUTHOR_CONTAINER_KEYS:
+        return True
+    for key, val in obj.items():
+        if key.lower() in _PAGE_OR_COLLECTION_WRAPPER_KEYS and val not in (None, "", False):
+            return True
+    if isinstance(obj.get("title"), str) and obj["title"].strip() and not _has_explicit_author_marker(obj, container_key):
+        return True
+    return False
+
+
+def _is_media_asset_object(obj: dict[str, Any], base_url: str) -> bool:
+    for type_key in ("__typename", "type", "contentType", "content_type", "kind"):
+        raw_type = obj.get(type_key)
+        if isinstance(raw_type, str) and re.match(
+            r"^(?:image|imageobject|photo|media|mediaobject|asset|picture|file|crop|rendition|thumbnail)$",
+            raw_type.strip(),
+            re.IGNORECASE,
+        ):
+            return True
+    keys_lower = [k.lower() for k in obj.keys()]
+    if any(k in _PERSON_STRONG_CONTEXT_KEYS for k in keys_lower):
+        return False
+    if any(k in {"src", "srcset", "width", "height", "aspectratio", "aspect_ratio", "mimetype"} for k in keys_lower):
+        return True
+    for url_key in ("url", "href", "path", "uri", "canonicalUrl", "canonical_url"):
+        val = obj.get(url_key)
+        if isinstance(val, str) and val.strip():
+            if _extract_canonical_author_path(val, base_url):
+                return False
+            try:
+                resolved = urljoin(base_url, val) if base_url else val
+                if _STATIC_ASSET_EXT_RE.search(urlsplit(resolved).path or ""):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def _node_conflicts_with_target(
+    obj: dict[str, Any],
+    target_name: str,
+    target_slug: str,
+    base_url: str,
+    page_author_path: tuple[str, str] | None = None,
+) -> bool:
+    node_matches_target_name = False
     for key, val in obj.items():
         if key.lower() in _STRICT_PERSON_NAME_KEYS and isinstance(val, str) and val.strip():
             folded = _fold_person_name(val)
-            if folded and target_name and folded != target_name:
-                return True
+            if folded and target_name:
+                if folded != target_name:
+                    return True
+                node_matches_target_name = True
     raw_name = obj.get("name")
     if isinstance(raw_name, str) and raw_name.strip() and not _is_likely_component_tag(raw_name, obj):
         folded = _fold_person_name(raw_name)
-        if folded and target_name and folded != target_name:
-            words = [w for w in folded.split(" ") if w]
-            has_person_ctx = any(k in obj for k in ("authorUrl", "profileUrl", "permalink", "bio", "twitter", "title", "avatar", "headshot"))
-            if has_person_ctx and 2 <= len(words) <= 4:
-                return True
-    for key in ("authorUrl", "author_url", "profileUrl", "profile_url", "permalink"):
-        val = obj.get(key)
+        if folded and target_name:
+            if folded == target_name:
+                node_matches_target_name = True
+            elif not _is_media_asset_object(obj, base_url):
+                keys_lower = [k.lower() for k in obj.keys()]
+                has_strong_ctx = any(k in _PERSON_STRONG_CONTEXT_KEYS for k in keys_lower)
+                has_url_ctx = any(k in _AUTHOR_URL_CONFLICT_KEYS for k in keys_lower)
+                has_author_type = _has_strong_author_type_or_key(obj, None)
+                if has_strong_ctx or has_url_ctx or has_author_type:
+                    words = [w for w in folded.split(" ") if w]
+                    has_non_latin = any(ord(ch) > 0x7F for ch in folded)
+                    is_non_latin_name = has_non_latin and 2 <= len(folded) <= 40 and len(words) <= 4
+                    is_multi_word_latin = 2 <= len(words) <= 4
+                    is_single_word_person = (
+                        len(words) == 1
+                        and len(folded) >= 2
+                        and folded not in _GENERIC_SINGLE_WORD_LABELS
+                        and (has_author_type or any(k in _AUTHOR_ONLY_ENTITY_FIELDS for k in keys_lower))
+                    )
+                    if is_non_latin_name or is_multi_word_latin or is_single_word_person:
+                        return True
+    for key, val in obj.items():
+        if key.lower() not in _AUTHOR_URL_CONFLICT_KEYS:
+            continue
         if isinstance(val, str) and val.strip():
             parsed = _extract_canonical_author_path(val, base_url)
             if parsed and target_slug and parsed[1] != target_slug:
+                if page_author_path and parsed[0] == page_author_path[0] and (node_matches_target_name or not target_name):
+                    continue
                 return True
     return False
 
@@ -588,6 +958,97 @@ def _slice_balanced_json(source: str, start_idx: int, max_chars: int, max_depth:
                 return source[start_idx : i + 1]
             if depth < 0:
                 return None
+    return None
+
+
+def _decode_js_string_literal_body(inner: str) -> str:
+    """Single-pass JS string escape decoder without eval."""
+    out: list[str] = []
+    idx = 0
+    length = len(inner)
+    simple_escapes = {
+        "\\": "\\",
+        "'": "'",
+        '"': '"',
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "b": "\b",
+        "f": "\f",
+        "v": "\v",
+        "0": "\0",
+    }
+    while idx < length:
+        ch = inner[idx]
+        if ch != "\\" or idx + 1 >= length:
+            out.append(ch)
+            idx += 1
+            continue
+        idx += 1
+        esc = inner[idx]
+        if esc in simple_escapes:
+            out.append(simple_escapes[esc])
+            idx += 1
+        elif esc == "x":
+            hex2 = inner[idx + 1 : idx + 3]
+            if len(hex2) == 2 and all(c in "0123456789abcdefABCDEF" for c in hex2):
+                out.append(chr(int(hex2, 16)))
+                idx += 3
+            else:
+                out.append("x")
+                idx += 1
+        elif esc == "u":
+            if idx + 1 < length and inner[idx + 1] == "{":
+                close_brace = inner.find("}", idx + 2)
+                if close_brace != -1 and close_brace - (idx + 2) <= 6:
+                    hex_u = inner[idx + 2 : close_brace]
+                    if hex_u and all(c in "0123456789abcdefABCDEF" for c in hex_u):
+                        cp = int(hex_u, 16)
+                        if cp <= 0x10FFFF:
+                            out.append(chr(cp))
+                            idx = close_brace + 1
+                            continue
+            hex4 = inner[idx + 1 : idx + 5]
+            if len(hex4) == 4 and all(c in "0123456789abcdefABCDEF" for c in hex4):
+                out.append(chr(int(hex4, 16)))
+                idx += 5
+            else:
+                out.append("u")
+                idx += 1
+        elif esc == "\n":
+            idx += 1
+        elif esc == "\r":
+            idx += 2 if (idx + 1 < length and inner[idx + 1] == "\n") else 1
+        else:
+            out.append(esc)
+            idx += 1
+    return "".join(out)
+
+
+def _extract_json_parse_string_arg(source: str, start_idx: int, max_chars: int) -> str | None:
+    if start_idx >= len(source) or source[start_idx] not in {'"', "'"}:
+        return None
+    quote = source[start_idx]
+    end_limit = min(len(source), start_idx + max_chars)
+    escaped = False
+    for i in range(start_idx + 1, end_limit):
+        ch = source[i]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == quote:
+            raw_literal = source[start_idx : i + 1]
+            if quote == '"':
+                try:
+                    decoded = json.loads(raw_literal)
+                    if isinstance(decoded, str):
+                        return decoded
+                except ValueError:
+                    pass
+            return _decode_js_string_literal_body(source[start_idx + 1 : i])
     return None
 
 
@@ -678,18 +1139,26 @@ def _extract_hydration_json_payloads(html: str) -> list[Any]:
                 rhs_idx += 1
             if rhs_idx >= len(raw_body):
                 continue
-            if raw_body[rhs_idx] in "{[":
-                sliced = _slice_balanced_json(
+            json_candidate: str | None = None
+            if raw_body.startswith("JSON.parse(", rhs_idx):
+                arg_idx = rhs_idx + len("JSON.parse(")
+                while arg_idx < len(raw_body) and raw_body[arg_idx].isspace():
+                    arg_idx += 1
+                json_candidate = _extract_json_parse_string_arg(
+                    raw_body, arg_idx, MAX_HYDRATION_SCRIPT_CHARS
+                )
+            elif raw_body[rhs_idx] in "{[":
+                json_candidate = _slice_balanced_json(
                     raw_body,
                     rhs_idx,
                     MAX_HYDRATION_SCRIPT_CHARS,
                     MAX_HYDRATION_JSON_DEPTH,
                 )
-                if sliced:
-                    total_chars += len(sliced)
-                    parsed = _parse_json_with_depth_cap(sliced)
-                    if isinstance(parsed, (dict, list)):
-                        payloads.append(parsed)
+            if json_candidate:
+                total_chars += len(json_candidate)
+                parsed = _parse_json_with_depth_cap(json_candidate)
+                if isinstance(parsed, (dict, list)):
+                    payloads.append(parsed)
     return payloads
 
 
@@ -778,7 +1247,44 @@ def _normalize_social_url(field_key: str, raw_value: str) -> str:
     elif low_key in {"github", "githubusername", "github_username"}:
         if clean_handle.lower() not in _RESERVED_GITHUB_PATHS and re.match(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$", clean_handle):
             return f"https://github.com/{clean_handle}"
+    elif low_key == "mastodon" and "@" in clean_handle:
+        parts = [p for p in clean_handle.split("@") if p]
+        if len(parts) == 2:
+            return _normalize_social_url("mastodon", f"https://{parts[1]}/@{parts[0]}")
     return ""
+
+
+def _extract_dimensions_from_obj_or_url(ctx_obj: dict[str, Any], url: str) -> tuple[int, int] | None:
+    try:
+        w = int(ctx_obj.get("width") or 0)
+    except (TypeError, ValueError):
+        w = 0
+    try:
+        h = int(ctx_obj.get("height") or 0)
+    except (TypeError, ValueError):
+        h = 0
+    if w > 0 and h > 0:
+        return w, h
+    sources = ctx_obj.get("sources")
+    if isinstance(sources, list):
+        for entry in sources:
+            if not isinstance(entry, dict):
+                continue
+            transforms = entry.get("transforms")
+            fit = transforms.get("fit") if isinstance(transforms, dict) else None
+            if isinstance(fit, list) and len(fit) == 2:
+                try:
+                    fw, fh = int(fit[0]), int(fit[1])
+                    if fw > 0 and fh > 0:
+                        return fw, fh
+                except (TypeError, ValueError):
+                    pass
+    url_dim = re.search(r"[-_](\d{2,4})x(\d{2,4})(?:\.[a-z0-9]+)?(?:[?#].*)?$", url, re.IGNORECASE)
+    if url_dim:
+        uw, uh = int(url_dim.group(1)), int(url_dim.group(2))
+        if uw > 0 and uh > 0:
+            return uw, uh
+    return None
 
 
 def extract_author_hydration_signals_from_html(
@@ -806,16 +1312,29 @@ def extract_author_hydration_signals_from_html(
     if not payloads:
         return empty
 
-    matched_scopes: list[tuple[dict[str, Any], int]] = []
+    matched_scopes: list[tuple[dict[str, Any], int, bool]] = []
     seen_scope_ids: set[int] = set()
     total_nodes = 0
     nested_parses = 0
-    token_hints = [t for t in ([target_tokens[-1]] if target_tokens else []) + ([effective_slug] if effective_slug else []) if len(t) >= 3]
+    token_hints = [
+        t
+        for t in (
+            ([target_tokens[-1]] if target_tokens else [])
+            + ([target_norm_name] if any(ord(ch) > 0x7F for ch in target_norm_name) and len(target_norm_name) >= 2 else [])
+            + ([effective_slug] if effective_slug else [])
+        )
+        if len(t) >= 2
+    ]
 
-    def score_match(obj: dict[str, Any]) -> int:
-        if _is_article_or_post_container(obj) or _node_conflicts_with_target(obj, target_norm_name, effective_slug, page_url):
-            return 0
+    def score_match(obj: dict[str, Any], key_in_parent: str | None) -> tuple[int, bool]:
+        if _is_article_or_post_container(obj, page_url) or _node_conflicts_with_target(
+            obj, target_norm_name, effective_slug, page_url, page_author_path
+        ):
+            return 0, False
         score = 0
+        matched_author_url = False
+        matched_non_byline = False
+        matched_byline = False
         for key in _PERSON_NAME_KEYS:
             val = obj.get(key)
             if not isinstance(val, str) or not val.strip():
@@ -823,8 +1342,12 @@ def extract_author_hydration_signals_from_html(
             if key == "name" and _is_likely_component_tag(val, obj):
                 continue
             if target_norm_name and _fold_person_name(val) == target_norm_name:
-                score += 100
-                break
+                if key.lower() in _BYLINE_ONLY_NAME_KEYS:
+                    matched_byline = True
+                else:
+                    matched_non_byline = True
+                if score == 0:
+                    score += 100
         for key in _AUTHOR_URL_KEYS:
             if key == "slug":
                 continue
@@ -835,38 +1358,80 @@ def extract_author_hydration_signals_from_html(
             if parsed_path:
                 if page_author_path and (parsed_path[0] == page_author_path[0] or parsed_path[1] == page_author_path[1]):
                     score += 85
+                    matched_author_url = True
                     break
                 if effective_slug and parsed_path[1] == effective_slug:
                     score += 80
+                    matched_author_url = True
                     break
         if score == 0 and effective_slug and isinstance(obj.get("slug"), str):
             obj_slug = _fold_person_name(obj["slug"]).replace(" ", "-")
-            has_shape = any(k in obj for k in ("avatar", "headshot", "profileImage", "bio", "longBio", "dangerousBio"))
+            has_shape = any(k in obj for k in ("avatar", "headshot", "profileImage", "bio", "longBio", "dangerousBio")) or (
+                isinstance(obj.get("__typename"), str)
+                and bool(re.search(r"author|person|contributor|profile", obj["__typename"], re.IGNORECASE))
+            )
             if obj_slug == effective_slug and has_shape:
                 score += 80
         if score == 0:
-            return 0
+            return 0, False
+        if (
+            matched_byline
+            and not matched_non_byline
+            and not matched_author_url
+            and not _has_explicit_author_marker(obj, key_in_parent)
+            and ("title" in obj or "lede" in obj)
+        ):
+            return 0, False
         for tk in ("__typename", "type", "contentType"):
             val = obj.get(tk)
             if isinstance(val, str) and re.search(r"(?:author|person|contributor|profile|staff|writer)", val, re.IGNORECASE):
                 score += 20
                 break
-        return score
+        return score, matched_author_url
 
-    def resolve_scope(matched: dict[str, Any], parent: dict[str, Any] | None, key_in_parent: str | None) -> dict[str, Any]:
+    def resolve_scope(
+        matched: dict[str, Any],
+        parent: dict[str, Any] | None,
+        key_in_parent: str | None,
+        parent_key: str | None,
+    ) -> tuple[dict[str, Any], str | None]:
         if not parent or not key_in_parent:
-            return matched
-        if _is_article_or_post_container(parent) or _node_conflicts_with_target(parent, target_norm_name, effective_slug, page_url):
-            return matched
+            return matched, key_in_parent
+        if _is_generic_page_or_article_container(parent, parent_key, page_url) or _node_conflicts_with_target(
+            parent, target_norm_name, effective_slug, page_url, page_author_path
+        ):
+            return matched, key_in_parent
         low = key_in_parent.lower()
-        is_wrapper = low in {"config", "props", "data", "attributes"} and (
-            isinstance(parent.get("children"), list)
-            or any(k in parent for k in ("image", "avatar", "headshot", "lede", "bio"))
-        )
-        is_profile = low in {"header", "profile", "meta", "info", "details"} and len(parent) <= 15
-        return parent if (is_wrapper or is_profile) else matched
+        if low in {"config", "props", "attributes"}:
+            p_name = parent.get("name")
+            is_author_comp = (
+                isinstance(p_name, str)
+                and _is_likely_component_tag(p_name, parent)
+                and bool(re.search(r"(?:author|profile|contributor|bio|writer|byline|staff|person)", p_name, re.IGNORECASE))
+                and (isinstance(parent.get("children"), list) or _has_explicit_author_marker(parent, parent_key))
+            )
+            has_author_wrapper = _has_explicit_author_marker(parent, parent_key) and (
+                isinstance(parent.get("children"), list)
+                or any(k in parent for k in ("image", "avatar", "headshot", "lede", "bio"))
+            )
+            if is_author_comp or has_author_wrapper:
+                return parent, parent_key
+            return matched, key_in_parent
+        if low in {"header", "profile", "meta", "info", "details", "data"}:
+            if len(parent) <= 15 and _has_explicit_author_marker(parent, parent_key):
+                if low in {"meta", "info", "details", "data"} and not _has_strong_author_type_or_key(parent, parent_key):
+                    return matched, key_in_parent
+                return parent, parent_key
+        return matched, key_in_parent
 
-    def search(node: Any, parent: dict[str, Any] | None, key_in_parent: str | None, depth: int, allow_nested: bool) -> None:
+    def search(
+        node: Any,
+        parent: dict[str, Any] | None,
+        key_in_parent: str | None,
+        parent_key: str | None,
+        depth: int,
+        allow_nested: bool,
+    ) -> None:
         nonlocal total_nodes, nested_parses
         if depth > MAX_HYDRATION_JSON_DEPTH or total_nodes >= MAX_HYDRATION_NODES_VISITED or node is None:
             return
@@ -879,7 +1444,7 @@ def extract_author_hydration_signals_from_html(
                         nested_parses += 1
                         nested_obj = _parse_json_with_depth_cap(stripped)
                         if isinstance(nested_obj, (dict, list)):
-                            search(nested_obj, None, None, depth + 1, False)
+                            search(nested_obj, None, None, None, depth + 1, False)
             return
         if not isinstance(node, (dict, list)):
             return
@@ -888,23 +1453,29 @@ def extract_author_hydration_signals_from_html(
             for item in node:
                 if total_nodes >= MAX_HYDRATION_NODES_VISITED:
                     break
-                search(item, None, None, depth + 1, allow_nested)
+                search(item, None, None, None, depth + 1, allow_nested)
             return
-        match_score = score_match(node)
+        match_score, matched_author_url = score_match(node, key_in_parent)
         if match_score >= 80:
-            scope_root = resolve_scope(node, parent, key_in_parent)
+            scope_root, root_key = resolve_scope(node, parent, key_in_parent, parent_key)
             if id(scope_root) not in seen_scope_ids:
                 seen_scope_ids.add(id(scope_root))
-                matched_scopes.append((scope_root, match_score))
+                is_explicit_author_scope = (
+                    matched_author_url
+                    or _has_explicit_author_marker(scope_root, root_key)
+                    or _has_explicit_author_marker(node, key_in_parent)
+                    or bool(page_author_path and not _is_article_or_post_container(scope_root, page_url))
+                )
+                matched_scopes.append((scope_root, match_score, is_explicit_author_scope))
         for k, v in node.items():
             if total_nodes >= MAX_HYDRATION_NODES_VISITED:
                 break
-            search(v, node, k, depth + 1, allow_nested)
+            search(v, node, k, key_in_parent, depth + 1, allow_nested)
 
     for payload in payloads:
         if total_nodes >= MAX_HYDRATION_NODES_VISITED:
             break
-        search(payload, None, None, 0, True)
+        search(payload, None, None, None, 0, True)
 
     if not matched_scopes:
         return empty
@@ -919,6 +1490,14 @@ def extract_author_hydration_signals_from_html(
         safe_url = _resolve_safe_public_image_url(raw_url, page_url)
         if not safe_url or safe_url.lower() in excluded_set or is_likely_logo_or_icon_image_url(safe_url):
             return
+        # Reject obvious HTML/article page links masquerading in generic `url` fields
+        safe_path = urlsplit(safe_url).path or ""
+        if re.search(r"\.html?$", safe_path, re.IGNORECASE) or (
+            re.search(r"/(?:19|20)\d{2}/\d{2}/", safe_path)
+            and not re.search(r"\.(?:jpg|jpeg|png|webp|avif|gif)(?:[?#].*)?$", safe_url, re.IGNORECASE)
+            and not re.search(r"(?:images?|photos?|media|uploads?|cdn|thumbor|imgix|cloudinary)", safe_url, re.IGNORECASE)
+        ):
+            return
         alt_raw = str(ctx_obj.get("alt") or ctx_obj.get("altText") or ctx_obj.get("alt_text") or "").strip().lower()
         if alt_raw and _NON_PORTRAIT_ALT_RE.search(alt_raw):
             return
@@ -926,15 +1505,13 @@ def extract_author_hydration_signals_from_html(
         if aspect is not None and (aspect > 1.75 or aspect < 0.45):
             return
         try:
-            w = int(ctx_obj.get("width") or 0)
+            declared_w = int(ctx_obj.get("width") or 0)
         except (TypeError, ValueError):
-            w = 0
-        try:
-            h = int(ctx_obj.get("height") or 0)
-        except (TypeError, ValueError):
-            h = 0
-        if w > 0 and h <= 0 and aspect is not None:
-            h = max(1, round(w / aspect))
+            declared_w = 0
+        dims = _extract_dimensions_from_obj_or_url(ctx_obj, safe_url)
+        if dims is None and declared_w > 0 and aspect is not None:
+            dims = (declared_w, max(1, round(declared_w / aspect)))
+        w, h = dims if dims is not None else (0, 0)
         if w > 0 and h > 0:
             if w <= 32 or h <= 32:
                 return
@@ -953,11 +1530,19 @@ def extract_author_hydration_signals_from_html(
             or re.search(r"\b(?:portrait|headshot|head\s+shot|avatar|photo)\b", alt_raw)
         ):
             score += 20
+        url_lower = safe_url.lower()
+        basename_lower = url_lower.split("?")[0].rsplit("/", 1)[-1]
+        if re.search(r"(?:book[-_]?cover|banner|illustration|diagram|screenshot|infographic|hero)", basename_lower):
+            score -= 40
+        if target_tokens and any(tok in url_lower for tok in target_tokens):
+            score += 15
         if not key_path.lower().endswith(".srcset") and key_path.lower() != "srcset":
             score += 5
-        eff_w = explicit_w or w
+        eff_w = explicit_w or w or declared_w
         if 180 <= eff_w <= 1200:
             score += 8 + min(6, eff_w // 200)
+        elif 0 < eff_w < 80:
+            score -= 10
         if score >= 55 and (best_avatar is None or score > best_avatar[1]):
             best_avatar = (safe_url, score)
 
@@ -970,7 +1555,16 @@ def extract_author_hydration_signals_from_html(
         if best_bio is None or score > best_bio[1]:
             best_bio = (cleaned, score)
 
-    def inspect_scoped(node: Any, key_path: str, depth: int, m_score: int, visited: list[int], in_img: bool, in_bio: bool) -> None:
+    def inspect_scoped(
+        node: Any,
+        key_path: str,
+        depth: int,
+        m_score: int,
+        visited: list[int],
+        in_img: bool,
+        in_bio: bool,
+        is_explicit_author_scope: bool,
+    ) -> None:
         if depth > _MAX_SCOPED_DEPTH or visited[0] >= _MAX_SCOPED_NODES or not isinstance(node, (dict, list)):
             return
         visited[0] += 1
@@ -978,10 +1572,20 @@ def extract_author_hydration_signals_from_html(
             for item in node[:40]:
                 if visited[0] >= _MAX_SCOPED_NODES:
                     break
-                inspect_scoped(item, key_path, depth + 1, m_score, visited, in_img, in_bio)
+                inspect_scoped(item, key_path, depth + 1, m_score, visited, in_img, in_bio, is_explicit_author_scope)
             return
-        if depth > 0 and (_is_article_or_post_container(node) or _node_conflicts_with_target(node, target_norm_name, effective_slug, page_url)):
-            return
+        if depth > 0:
+            if _is_article_or_post_container(node, page_url) or _node_conflicts_with_target(
+                node, target_norm_name, effective_slug, page_url, page_author_path
+            ):
+                return
+            for sub_key in ("config", "props", "attributes", "header", "meta"):
+                sub = node.get(sub_key)
+                if isinstance(sub, dict) and (
+                    _is_article_or_post_container(sub, page_url)
+                    or _node_conflicts_with_target(sub, target_norm_name, effective_slug, page_url, page_author_path)
+                ):
+                    return
         raw_tag = node.get("name")
         tag = raw_tag.lower() if isinstance(raw_tag, str) and _is_likely_component_tag(raw_tag, node) else ""
         local_img = in_img or tag in {"image", "img", "avatar", "portrait"}
@@ -999,7 +1603,18 @@ def extract_author_hydration_signals_from_html(
             low = k.lower()
             if low in _SKIP_SUBTREE_KEYS or low in _NON_PORTRAIT_IMAGE_KEYS:
                 continue
+            if low == "lede" and not is_explicit_author_scope:
+                continue
             next_path = f"{key_path}.{k}" if key_path else k
+            if low in {"sameas", "same_as"}:
+                entries = v if isinstance(v, list) else ([v] if isinstance(v, str) else [])
+                for entry in entries:
+                    if isinstance(entry, str):
+                        social = _normalize_social_url("sameAs", entry)
+                        if social and social not in seen_same_as:
+                            seen_same_as.add(social)
+                            same_as.append(social)
+                continue
             if isinstance(v, str) and v.strip() and low in {
                 "twitter", "x", "twitterhandle", "twitter_handle",
                 "bluesky", "bsky", "blueskyhandle", "bluesky_handle",
@@ -1020,7 +1635,8 @@ def extract_author_hydration_signals_from_html(
                     consider_bio(_extract_rich_text_bio(v), 80)
                 continue
             if low in _BIO_ROLE_KEYS and isinstance(v, str):
-                consider_bio(v, 40)
+                if low != "title" or (is_explicit_author_scope and len(v.strip()) <= 80 and "?" not in v):
+                    consider_bio(v, 40)
                 continue
             if isinstance(v, str) and v.strip():
                 if low == "srcset" and local_img:
@@ -1052,10 +1668,10 @@ def extract_author_hydration_signals_from_html(
                     continue
             if isinstance(v, (dict, list)):
                 child_img = local_img or low in _IMAGE_CONTAINER_KEYS or bool(_DEDICATED_PORTRAIT_KEY_RE.search(low))
-                inspect_scoped(v, next_path, depth + 1, m_score, visited, child_img, local_bio)
+                inspect_scoped(v, next_path, depth + 1, m_score, visited, child_img, local_bio, is_explicit_author_scope)
 
-    for scope_root, m_score in matched_scopes:
-        inspect_scoped(scope_root, "", 0, m_score, [0], False, False)
+    for scope_root, m_score, is_explicit_author_scope in matched_scopes:
+        inspect_scoped(scope_root, "", 0, m_score, [0], False, False, is_explicit_author_scope)
 
     return {
         "avatar_url": best_avatar[0] if best_avatar else "",

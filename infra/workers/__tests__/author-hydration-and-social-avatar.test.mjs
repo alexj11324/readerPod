@@ -585,6 +585,133 @@ describe("Part A — Generic SPA <script> Hydration JSON Author Extractor", () =
     assert.equal(res.avatarUrl, "https://cdn.magazine.example/headshots/ed-yong.jpg");
     assert.equal(res.bio, "Ed Yong is a former staff writer and Pulitzer Prize-winning science journalist.");
   });
+
+  it("blocks sibling staff cross-contamination (url+image, wrapped staff card, CJK names) and article-page hero/title theft", () => {
+    // 1a-i. Sibling staff with url + image inside shared pageProps wrapper
+    const siblingPageProps = {
+      props: {
+        pageProps: {
+          header: { name: "Casey Crownhart" },
+          relatedStaff: [
+            {
+              name: "Charlotte Jee",
+              url: "/author/charlotte-jee",
+              image: "https://cdn.pub.example/Charlotte-Jee.png",
+            },
+            {
+              name: "staff-card",
+              config: { name: "Jessica Hamzelou", href: "/author/jessica-hamzelou" },
+              children: [
+                { name: "image", config: { src: "https://cdn.pub.example/SA_Jess-frgb-2.png", width: 300, height: 300 } },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const siblingRes = extractAuthorHydrationSignalsFromHtml(
+      `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify(siblingPageProps)}</script>`,
+      "https://www.pub.example/author/casey-crownhart/",
+      "Casey Crownhart"
+    );
+    assert.equal(siblingRes.avatarUrl, null, "Must never steal sibling staff portrait via url+image or pageProps lift");
+
+    // 1a-ii. CJK single-token sibling staff names (张伟 vs 李明)
+    const cjkPayload = {
+      author: {
+        header: { name: "李明" },
+        colleagues: [
+          {
+            name: "张伟",
+            image: "https://cdn.pub.example/zhangwei.jpg",
+            bio: "张伟是资深科技与商业专栏作者，长期关注人工智能与能源转型。",
+          },
+        ],
+      },
+    };
+    const cjkNegative = extractAuthorHydrationSignalsFromHtml(
+      `<script type="application/json">${JSON.stringify(cjkPayload)}</script>`,
+      "https://www.pub.example/author/li-ming/",
+      "李明"
+    );
+    assert.equal(cjkNegative.avatarUrl, null, "Must never steal CJK sibling staff avatar");
+    assert.equal(cjkNegative.bio, null, "Must never steal CJK sibling staff bio");
+
+    const cjkPositivePayload = {
+      author: {
+        header: { name: "李明", url: "/author/li-ming/" },
+        avatar: "https://cdn.pub.example/liming.jpg",
+        bio: "李明是资深科学记者，专注于新能源材料与气候变化深度报道。",
+        colleagues: [
+          {
+            name: "张伟",
+            image: "https://cdn.pub.example/zhangwei.jpg",
+            bio: "张伟是资深科技与商业专栏作者，长期关注人工智能与能源转型。",
+          },
+        ],
+      },
+    };
+    const cjkPositive = extractAuthorHydrationSignalsFromHtml(
+      `<script type="application/json">${JSON.stringify(cjkPositivePayload)}</script>`,
+      "https://www.pub.example/author/li-ming/",
+      "李明"
+    );
+    assert.equal(cjkPositive.avatarUrl, "https://cdn.pub.example/liming.jpg");
+    assert.ok(cjkPositive.bio?.includes("新能源材料"));
+
+    // 1b. Article-page hero image & article title must NEVER be stolen via `meta` lift or flat byline object
+    const articleNestedMeta = {
+      title: "How Next-Gen Battery Factories Are Scaling Up",
+      meta: { authorName: "Casey Crownhart" },
+      lede: { url: "https://cdn.pub.example/battery-factory.jpg", width: 800, height: 600 },
+    };
+    const artNestedRes = extractAuthorHydrationSignalsFromHtml(
+      `<script type="application/json">${JSON.stringify(articleNestedMeta)}</script>`,
+      "https://www.pub.example/2026/12/battery-factories/",
+      "Casey Crownhart"
+    );
+    assert.equal(artNestedRes.avatarUrl, null, "Must never lift article meta to steal 4:3 article lede image");
+    assert.equal(artNestedRes.bio, null, "Must never lift article meta to steal article title as bio");
+
+    const articleFlat = {
+      title: "How Next-Gen Battery Factories Are Scaling Up",
+      authorName: "Casey Crownhart",
+      lede: { url: "https://cdn.pub.example/battery-factory.jpg", width: 800, height: 600 },
+    };
+    const artFlatRes = extractAuthorHydrationSignalsFromHtml(
+      `<script type="application/json">${JSON.stringify(articleFlat)}</script>`,
+      "https://www.pub.example/2026/12/battery-factories/",
+      "Casey Crownhart"
+    );
+    assert.equal(artFlatRes.avatarUrl, null, "Flat article byline object must never yield lede image as portrait");
+    assert.equal(artFlatRes.bio, null, "Flat article byline object must never yield article title as bio");
+  });
+
+  it("extracts single-string sameAs and decodes single-quoted JSON.parse('...') escapes without corrupting \\\\n", () => {
+    const innerJson = JSON.stringify({
+      author: {
+        name: "Casey Crownhart",
+        avatar: "https://cdn.pub.example/casey-portrait.png",
+        bio: "Senior climate reporter.\nCovers grid batteries and O'Connor clean-tech policy.",
+        sameAs: "https://bsky.app/profile/caseycrownhart.bsky.social",
+      },
+    });
+    // Encode as a JS single-quoted string literal (`\` -> `\\`, `'` -> `\'`)
+    const jsSingleQuoted = innerJson.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    const html = `<!doctype html><html><head><script>window.__INITIAL_STATE__ = JSON.parse('${jsSingleQuoted}');</script></head><body></body></html>`;
+    const res = extractAuthorHydrationSignalsFromHtml(
+      html,
+      "https://www.pub.example/author/casey-crownhart/",
+      "Casey Crownhart"
+    );
+    assert.equal(res.avatarUrl, "https://cdn.pub.example/casey-portrait.png");
+    assert.ok(res.bio?.includes("Senior climate reporter."));
+    assert.ok(res.bio?.includes("O'Connor"));
+    assert.ok(
+      res.sameAs.includes("https://bsky.app/profile/caseycrownhart.bsky.social"),
+      `Expected single-string sameAs to be extracted, got: ${JSON.stringify(res.sameAs)}`
+    );
+  });
 });
 
 describe("Part B — Corroborated Public Social Profile Avatar Fallback & SSRF Safety", () => {
@@ -911,6 +1038,102 @@ describe("Part B — Corroborated Public Social Profile Avatar Fallback & SSRF S
       assert.equal(ambigResp.status, 200);
       const ambigData = await ambigResp.json();
       assert.equal(ambigData.avatar_url, null, "Conflicting multiple Bluesky handles MUST fail closed");
+
+      // Finding #2a: 2 explicit Bluesky handles where handle #2 returns 404 MUST STILL fail closed!
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.ambiguous404-news.example/author/taylor-kim/") {
+          return new Response(
+            `<!doctype html><html><head>
+              <link rel="me" href="https://bsky.app/profile/taylorkim1.bsky.social">
+              <link rel="me" href="https://bsky.app/profile/taylorkim2.bsky.social">
+            </head><body></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html" } }
+          );
+        }
+        if (url === "https://www.ambiguous404-news.example/author/taylor-kim/feed/") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>Taylor Kim</title><item><title>Grid Report</title><link>https://www.ambiguous404-news.example/2026/grid/</link><dc:creator>Taylor Kim</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url.includes("actor=taylorkim1.bsky.social")) {
+          return Response.json({
+            handle: "taylorkim1.bsky.social",
+            displayName: "Taylor Kim",
+            description: "Reporter at ambiguous404-news.example",
+            avatar: "https://cdn.bsky.app/img/avatar/plain/did:plc:tk1/a.png",
+          });
+        }
+        if (url.includes("actor=taylorkim2.bsky.social")) {
+          return new Response("Not Found", { status: 404 });
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed")) {
+          return Response.json({ feed: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const ambig404Resp = await handleAuthorResolve(
+        new Request("https://api.readerpod.example/v1/authors/resolve?domain=ambiguous404-news.example&author=Taylor+Kim&refresh=1"),
+        ctx,
+        env
+      );
+      await ctx.flush();
+      assert.equal(ambig404Resp.status, 200);
+      const ambig404Data = await ambig404Resp.json();
+      assert.equal(
+        ambig404Data.avatar_url,
+        null,
+        "Ambiguous 2-handle Bluesky page where handle #2 returns 404 MUST fail closed"
+      );
+
+      // Finding #2b: Domain-substring spoofing ("microsoft.com" vs domain="ft.com") AND free-text bio mention on guessed handle MUST fail closed!
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.ft.com/author/john-smith/" || url === "https://ft.com/author/john-smith/") {
+          return new Response("<!doctype html><html><head><title>John Smith</title></head><body></body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        if (url === "https://www.ft.com/author/john-smith/feed/" || url === "https://ft.com/author/john-smith/feed/") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>John Smith</title><item><title>Markets Brief</title><link>https://www.ft.com/content/markets-1</link><dc:creator>John Smith</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile")) {
+          return Response.json({
+            handle: "johnsmith.bsky.social",
+            displayName: "John Smith",
+            description: "Software engineer at microsoft.com building cloud tools.",
+            avatar: "https://cdn.bsky.app/img/avatar/plain/did:plc:msft/stranger.png",
+          });
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed")) {
+          return Response.json({ feed: [] });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const spoofResp = await handleAuthorResolve(
+        new Request("https://api.readerpod.example/v1/authors/resolve?domain=ft.com&author=John+Smith&refresh=1"),
+        ctx,
+        env
+      );
+      await ctx.flush();
+      assert.equal(spoofResp.status, 200);
+      const spoofData = await spoofResp.json();
+      assert.equal(
+        spoofData.avatar_url,
+        null,
+        'Guessed Bluesky bio mentioning "microsoft.com" MUST NEVER match domain "ft.com"'
+      );
+      assert.ok(
+        !(spoofData.same_as || []).some((u) => String(u).includes("johnsmith.bsky.social")),
+        "Spoofed guessed Bluesky handle MUST NOT enter same_as"
+      );
     } finally {
       globalThis.fetch = origFetch;
     }
