@@ -21,6 +21,7 @@ import {
   DJANGO_AUTHOR_SYNC_FALLBACK_INSTANCE,
   DJANGO_PRIMARY_CONTAINER_INSTANCE,
   fetchDjangoWithCapacityFallback,
+  isUpstreamTimeoutError,
   selectAuthorSyncContainerInstance,
 } from "./django-container";
 import {
@@ -3286,7 +3287,7 @@ export async function saveAuthorRegistryRecord(
   env: AuthorRegistryEnv | undefined,
   record: AuthorRegistryRecord,
   options: {
-    ctx?: ExecutionContext;
+    ctx?: Pick<ExecutionContext, "waitUntil">;
     extraCompositeKeys?: Array<{ domain: string; authorName: string }>;
     aliasAuthorIds?: string[];
   } = {}
@@ -4288,20 +4289,24 @@ export async function disambiguateAuthorIdentityWithJev(
 export function scheduleDjangoAuthorSync(
   env: AuthorRegistryEnv | undefined,
   record: AuthorRegistryRecord,
-  options: { ctx?: ExecutionContext; publicAvatarUrl?: string | null } = {}
-): void {
+  options: { ctx?: Pick<ExecutionContext, "waitUntil">; publicAvatarUrl?: string | null } = {}
+): Promise<void> {
   const hasContainer = Boolean(env?.DJANGO_BACKEND);
   const backendOrigin = (env?.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
-  if (!env || (!hasContainer && !backendOrigin)) return;
+  if (!env || (!hasContainer && !backendOrigin)) return Promise.resolve();
 
-  const task = postDjangoAuthorSync(env, record, options.publicAvatarUrl).catch(async () => {
-    // Retry by id only. Replaying an old pagination slice could delete newer works.
-    if (env?.IMPORT_QUEUE && env.CONTENT_BUCKET) {
-      await env.IMPORT_QUEUE.send({ kind: "author_registry_sync", authorId: record.author_id },
-        { delaySeconds: 120 });
+  const task = postDjangoAuthorSync(env, record, options.publicAvatarUrl).then(
+    () => undefined,
+    async () => {
+      // Retry by id only. Replaying an old pagination slice could delete newer works.
+      if (env?.IMPORT_QUEUE && env.CONTENT_BUCKET) {
+        await env.IMPORT_QUEUE.send({ kind: "author_registry_sync", authorId: record.author_id },
+          { delaySeconds: 120 });
+      }
     }
-  });
+  );
   options.ctx?.waitUntil(task);
+  return task;
 }
 
 export interface AuthorSyncMessage {
@@ -4416,8 +4421,10 @@ async function postDjangoAuthorSync(
           method: "POST",
           headers,
           body,
+          signal: AbortSignal.timeout(DJANGO_SYNC_TIMEOUT_MS),
         }),
       getStub: (name) => getContainer(env.DJANGO_BACKEND as never, name),
+      isTimeoutError: isUpstreamTimeoutError,
     });
   } else {
     throw new Error("author_sync_unconfigured");

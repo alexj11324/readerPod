@@ -921,4 +921,96 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
       );
     }
   });
+
+  it("skips container-unsupported social routes on RSSHUB_CONTAINER while keeping publisher routes", async () => {
+    const bucket = createMemoryR2();
+    const radarRules = {
+      "x.com": {
+        ".": [
+          {
+            title: "Twitter Spaces",
+            source: ["/:user"],
+            target: "/twitter/spaces/:user",
+          },
+        ],
+      },
+      "facebook.com": {
+        www: [
+          {
+            title: "Facebook Page",
+            source: ["/:page"],
+            target: "/facebook/page/:page",
+          },
+        ],
+      },
+      "journal-social.example": {
+        ".": [
+          {
+            title: "Author Feed",
+            source: ["/writers/:slug"],
+            target: "/journal-social/author/:slug",
+          },
+        ],
+      },
+    };
+    await bucket.put(
+      RADAR_CACHE_R2_KEY,
+      JSON.stringify({
+        base_url: RSSHUB_CONTAINER_CACHE_SOURCE,
+        cached_at: Date.now(),
+        rules: radarRules,
+      })
+    );
+
+    const harness = createRssHubTestHarness(async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/journal-social/author/morgan-lin") {
+        return new Response(
+          `<?xml version="1.0"?><rss version="2.0"><channel>
+            <title>Morgan Lin</title>
+            <item><title>Shipping Fast</title><link>https://journal-social.example/shipping-fast</link></item>
+          </channel></rss>`,
+          { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+        );
+      }
+      return new Response("Cookie auth required", { status: 503 });
+    });
+
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+
+      const res = await discoverAuthorViaLayer1(
+        {
+          domain: "journal-social.example",
+          authorName: "Morgan Lin",
+          handle: "morganlin",
+          isPersonalSite: false,
+          profileUrl: "https://journal-social.example/writers/morgan-lin",
+          sameAs: [
+            "https://x.com/morganlin",
+            "https://www.facebook.com/morganlinpage",
+          ],
+        },
+        {
+          RSSHUB_BASE_URL: "",
+          RSSHUB_CONTAINER: harness.binding,
+          CONTENT_BUCKET: bucket,
+        }
+      );
+      await harness.doCtx.flush();
+
+      assert.equal(res.layer, "rsshub");
+      assert.equal(res.rsshubRoute, "/journal-social/author/morgan-lin");
+      const probedPaths = harness.containerFetchCalls.map((c) => c.pathname);
+      assert.deepEqual(probedPaths, ["/journal-social/author/morgan-lin"]);
+      assert.equal(
+        probedPaths.some((p) => p.startsWith("/twitter/") || p.startsWith("/facebook/")),
+        false,
+        "RssHubContainer must skip /twitter/* and /facebook/* social routes that require auth cookies"
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

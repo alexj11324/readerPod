@@ -358,7 +358,7 @@ export function capturePostHogEvent(
   env: PostHogEnv | undefined,
   event: string,
   properties: Record<string, unknown>,
-  ctx?: ExecutionContext
+  ctx?: Pick<ExecutionContext, "waitUntil">
 ): void {
   const token = env?.POSTHOG_PROJECT_TOKEN?.trim();
   if (!token) return;
@@ -7525,7 +7525,7 @@ async function finalizeAndPersistAuthorRecord(
     discoveryTelemetry?: Record<string, unknown>;
   },
   env: AuthorResolveEnv | undefined,
-  ctx: ExecutionContext | undefined,
+  ctx: Pick<ExecutionContext, "waitUntil"> | undefined,
   requestUrl?: string | null
 ): Promise<AuthorResolvePayload> {
   const nowIso = new Date().toISOString();
@@ -8215,7 +8215,7 @@ async function enrichXAuthor(
     seedArticleUrls?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
-  ctx?: ExecutionContext,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
   requestUrl?: string | null
 ): Promise<AuthorResolvePayload> {
   const inlineHandleMatch = params.rawAuthor.match(/@([A-Za-z0-9_]{1,15})\b/);
@@ -9301,7 +9301,7 @@ async function enrichMultiAuthorWriter(
     seedArticleUrls?: ReadonlyArray<string> | null;
   },
   env?: AuthorResolveEnv,
-  ctx?: ExecutionContext,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
   requestUrl?: string | null
 ): Promise<AuthorResolvePayload> {
   const { domain, rawAuthor, rawArticleUrl } = params;
@@ -10805,7 +10805,7 @@ async function enrichPersonalSiteAuthor(
     consumedLedgerTokens?: Set<string>;
   },
   env?: AuthorResolveEnv,
-  ctx?: ExecutionContext,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
   requestUrl?: string | null
 ): Promise<AuthorResolvePayload> {
   const { domain, rawAuthor, safeArticleUrl, homepagePage, articlePage, signals } = params;
@@ -11538,7 +11538,7 @@ export async function enrichAuthorAndPersist(
     deadlineMs?: number | null;
   },
   env?: AuthorResolveEnv,
-  ctx?: ExecutionContext,
+  ctx?: Pick<ExecutionContext, "waitUntil">,
   requestUrl?: string | null
 ): Promise<AuthorResolvePayload> {
   const enrichmentDeadlineMs = typeof params.deadlineMs === "number" ? params.deadlineMs : null;
@@ -13246,6 +13246,13 @@ export async function handleAuthorEnrichQueue(
       if (intentKey && leaseBucket) {
         await leaseBucket.put(intentKey, JSON.stringify({ before: fingerprint }));
       }
+      const pendingSyncTasks: Promise<unknown>[] = [];
+      const queueExecCtx: Pick<ExecutionContext, "waitUntil"> = {
+        waitUntil(promise: Promise<unknown>) {
+          pendingSyncTasks.push(Promise.resolve(promise).catch(() => undefined));
+          execCtx?.waitUntil(promise);
+        },
+      };
       await withAuthorBudget(deadlineMs!, () => enrichAuthorAndPersist(
         {
           domain: msg.domain,
@@ -13261,7 +13268,7 @@ export async function handleAuthorEnrichQueue(
           deadlineMs: typeof deadlineMs === "number" ? deadlineMs : null,
         },
         resolveEnv,
-        execCtx,
+        queueExecCtx,
         resolveEnv.PUBLIC_API_ORIGIN || null
       ), currentLedger);
 
@@ -13279,7 +13286,7 @@ export async function handleAuthorEnrichQueue(
               avatar_enrichment_version: AUTHOR_AVATAR_ENRICHMENT_VERSION,
               updated_at: new Date().toISOString(),
             },
-            { ctx: execCtx }
+            { ctx: queueExecCtx }
           );
         }
         if (record?.next_archive_urls?.length) {
@@ -13341,9 +13348,24 @@ export async function handleAuthorEnrichQueue(
               cached_at: nowIso,
               updated_at: nowIso,
             },
-            { ctx: execCtx }
+            { ctx: queueExecCtx }
           );
         }
+      }
+
+      // Await spawned Django sync tasks inside the queue message within budget so the
+      // Worker does not cancel in-flight container fetches or pile requests onto author-sync.
+      if (pendingSyncTasks.length > 0) {
+        const remainingForSyncMs =
+          typeof deadlineMs === "number" ? Math.max(250, deadlineMs - Date.now()) : 30_000;
+        let syncTimer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled(pendingSyncTasks),
+          new Promise<void>((resolve) => {
+            syncTimer = setTimeout(resolve, remainingForSyncMs);
+          }),
+        ]);
+        if (syncTimer !== undefined) clearTimeout(syncTimer);
       }
     } finally {
       await Promise.all(held.map(async (key) => {

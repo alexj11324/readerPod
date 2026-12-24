@@ -1280,6 +1280,16 @@ export function isXTimelineRssHubRoute(route: string | null | undefined): boolea
   return Boolean(route && /^\/twitter\/user\//i.test(route));
 }
 
+/**
+ * Unauthenticated serverless `RssHubContainer` (`RSSHUB_BASE_URL` unset) lacks upstream
+ * Twitter/X and Facebook session cookies, so probing those social routes on it always
+ * fails with HTTP 503 and destabilizes the container. HTTP `RSSHUB_BASE_URL` transports
+ * keep full support.
+ */
+export function isRssHubContainerUnsupportedSocialRoute(route: string | null | undefined): boolean {
+  return Boolean(route && /^\/(?:twitter|x|facebook)\//i.test(route));
+}
+
 function layer1ArticleDedupKey(url: string): string {
   return canonicalizeArticleUrlForDedup(url) || url.trim().toLowerCase().replace(/\/+$/, "");
 }
@@ -1829,7 +1839,11 @@ async function discoverAuthorViaLayer1FirstHit(
         const seenRadarRoutes = new Set<string>();
         for (const target of targetCandidates) {
           const route = matchRssHubRadarRoute(radarRules, target);
-          if (route && !seenRadarRoutes.has(route)) {
+          if (
+            route &&
+            !seenRadarRoutes.has(route) &&
+            !(transport.kind === "container" && isRssHubContainerUnsupportedSocialRoute(route))
+          ) {
             seenRadarRoutes.add(route);
             radarRouteMatches.push({ route, sourceUrl: target });
           }
@@ -1841,6 +1855,7 @@ async function discoverAuthorViaLayer1FirstHit(
       const seenRouteMatches = new Set<string>();
       const addRouteMatch = (route: string | null, sourceUrl: string | null) => {
         if (!route || seenRouteMatches.has(route)) return;
+        if (transport.kind === "container" && isRssHubContainerUnsupportedSocialRoute(route)) return;
         seenRouteMatches.add(route);
         routeMatches.push({ route, sourceUrl });
       };

@@ -2983,3 +2983,221 @@ def test_author_backfill_converges_after_interruption_and_late_arrivals(monkeypa
         if prior_snapshot is not None:
             assert snapshot == prior_snapshot
         prior_snapshot = snapshot
+
+
+def test_upsert_author_registry_retries_transient_deadlock(author_api_client, monkeypatch):
+    """Transient DB deadlock/lock OperationalError during /authors/upsert retries and succeeds."""
+    from django.db import OperationalError
+
+    from apps.discovery import author_api
+    from apps.discovery.registry import AuthorIdentityConflict
+
+    real_apply = author_api._apply_author_snapshot
+    calls = {"count": 0}
+
+    def flaky_apply(screened):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OperationalError("Deadlock found when trying to get lock; try restarting transaction")
+        return real_apply(screened)
+
+    monkeypatch.setattr(author_api, "_apply_author_snapshot", flaky_apply)
+    monkeypatch.setattr(author_api.time, "sleep", lambda _s: None)
+
+    author_id = str(uuid.uuid4())
+    resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": author_id,
+            "display_name": "Retry Writer",
+            "domain": "retry-lock.example",
+            "articles": [],
+            "same_as": [],
+        },
+    )
+    assert resp.status_code == 200
+    assert calls["count"] == 2
+    assert AuthorProfile.objects.filter(id=author_id, display_name="Retry Writer").exists()
+
+    # Non-transient identity conflicts must fail closed immediately as 409 without retrying.
+    conflict_calls = {"count": 0}
+
+    def conflict_apply(_screened):
+        conflict_calls["count"] += 1
+        raise AuthorIdentityConflict("conflict")
+
+    monkeypatch.setattr(author_api, "_apply_author_snapshot", conflict_apply)
+    conflict_resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(uuid.uuid4()),
+            "display_name": "Retry Writer",
+            "domain": "retry-lock.example",
+            "articles": [],
+            "same_as": [],
+        },
+    )
+    assert conflict_resp.status_code == 409
+    assert conflict_calls["count"] == 1
+
+
+def test_reconcile_author_article_snapshot_ignores_non_bibliography_metadata_items(author_api_client):
+    """Author snapshot reconciliation must only prune orphaned author_bibliography_backfill items."""
+    import hashlib
+
+    domain = "shared-platform.example"
+    feed_source = DiscoverySource.objects.create(
+        feed_url=f"https://{domain}/feed.xml",
+        source_kind=DiscoverySource.SourceKind.RSS,
+        source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+        name="Shared Platform",
+        site_domain=domain,
+        discovery_method="daily_feed",
+    )
+    unrelated_urls = []
+    for idx in range(25):
+        u = f"https://{domain}/posts/unrelated-{idx}"
+        unrelated_urls.append(u)
+        art = CanonicalArticle.objects.create(
+            url_hash=hashlib.sha256(u.encode()).hexdigest()[:64],
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            canonical_url=u,
+            source_domain=domain,
+            title=f"Unrelated {idx}",
+            authors=[],
+            detected_language="und",
+            access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+        )
+        CatalogItem.objects.create(
+            article=art,
+            url_hash=art.url_hash,
+            canonical_url=u,
+            title=f"Unrelated {idx}",
+            authors=[{"name": "Someone Else", "slug": "someone-else"}],
+            content_kind=CatalogItem.ContentKind.ARTICLE,
+            source=feed_source,
+            source_name="Shared Platform",
+            source_domain=domain,
+        )
+
+    author_id = str(uuid.uuid4())
+    kept_url = f"https://{domain}/posts/kept"
+    dropped_url = f"https://{domain}/posts/dropped"
+
+    r1 = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": author_id,
+            "display_name": "Elena Scope",
+            "domain": domain,
+            "articles": [
+                {"title": "Kept", "url": kept_url, "acquisition_layer": "edge_sync"},
+                {"title": "Dropped", "url": dropped_url, "acquisition_layer": "edge_sync"},
+            ],
+            "same_as": [],
+        },
+    )
+    assert r1.status_code == 200
+    assert CatalogItem.objects.filter(
+        canonical_url=dropped_url,
+        discovery_evidence__source__discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD,
+    ).exists()
+
+    # Re-upsert removing dropped_url: only bibliography-backfill item should be cleaned up;
+    # unrelated daily_feed METADATA_ONLY items on the same domain must stay untouched.
+    r2 = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": author_id,
+            "display_name": "Elena Scope",
+            "domain": domain,
+            "articles": [
+                {"title": "Kept", "url": kept_url, "acquisition_layer": "edge_sync"},
+            ],
+            "same_as": [],
+        },
+    )
+    assert r2.status_code == 200
+    assert not CatalogItem.objects.filter(canonical_url=dropped_url).exists()
+    assert CatalogItem.objects.filter(canonical_url__in=unrelated_urls).count() == 25
+
+
+def test_upsert_author_identity_bounds_strings_and_rejects_slug_owner_collision(author_api_client):
+    """Oversized profile/domain/slug values truncate cleanly and cross-author URL claim fails closed as 409."""
+    from apps.discovery.registry import AuthorIdentityConflict
+
+    owner_a = AuthorProfile.objects.create(
+        display_name="Alex First",
+        normalized_name="alex first",
+        primary_domain="slug-collide.example",
+    )
+    owner_b = AuthorProfile.objects.create(
+        display_name="Alex Second",
+        normalized_name="alex second",
+        primary_domain="slug-collide.example",
+    )
+
+    shared_profile_url = "https://slug-collide.example/writers/alex"
+    upsert_author_identity(
+        author=owner_a,
+        domain="slug-collide.example",
+        profile_url=shared_profile_url,
+        profile_slug="alex",
+        platform="web",
+    )
+    upsert_author_identity(
+        author=owner_b,
+        domain="slug-collide.example",
+        profile_url="",
+        profile_slug="alex",
+        platform="web",
+    )
+
+    # Another author claiming owner_a's profile_url (even while matching owner_b's slug row)
+    # must fail closed with AuthorIdentityConflict -> HTTP 409 instead of IntegrityError.
+    with pytest.raises(AuthorIdentityConflict):
+        upsert_author_identity(
+            author=owner_b,
+            domain="slug-collide.example",
+            profile_url=shared_profile_url,
+            profile_slug="alex",
+            platform="web",
+        )
+    conflict_resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(owner_b.id),
+            "display_name": "Alex Second",
+            "domain": "slug-collide.example",
+            "profile_url": shared_profile_url,
+            "profile_slug": "alex",
+            "articles": [],
+            "same_as": [],
+        },
+    )
+    assert conflict_resp.status_code == 409
+
+    long_path = "a" * 1200
+    oversized_resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(uuid.uuid4()),
+            "display_name": "Long Url Writer",
+            "domain": ("long-" + "x" * 280 + ".example"),
+            "profile_url": f"https://long.example/{long_path}",
+            "profile_slug": "s" * 300,
+            "feed_url": f"https://long.example/feed/{long_path}",
+            "articles": [],
+            "same_as": [],
+        },
+    )
+    assert oversized_resp.status_code == 200
+    persisted = AuthorProfile.objects.get(display_name="Long Url Writer")
+    assert len(persisted.primary_domain) <= 255
+    assert len(persisted.feed_url or "") <= 1000
