@@ -6323,12 +6323,12 @@ describe("Discover Jev backlog drain, sourceCategory accuracy, neutral weights &
     const illustratedLowerQuality = {
       ...base,
       id: "illustrated-low",
-      canonical_url: "https://illustrated.example.org/2026/12/23/lower-quality",
+      canonical_url: "https://time.com/article/2026/12/23/lower-quality",
       title: "Lower Quality Illustrated Post",
-      source_slug: "illustrated",
-      source_name: "Illustrated Blog",
-      source_domain: "illustrated.example.org",
-      cover_image_url: "https://illustrated.example.org/img/hero_1200x675.jpg",
+      source_slug: "time-magazine",
+      source_name: "TIME",
+      source_domain: "time.com",
+      cover_image_url: "https://time.com/img/hero_1200x675.jpg",
       cover_image_width: 1200,
       cover_image_height: 675,
       cover_image_probed: true,
@@ -6337,9 +6337,11 @@ describe("Discover Jev backlog drain, sourceCategory accuracy, neutral weights &
     const illustratedSameQuality = {
       ...illustratedLowerQuality,
       id: "illustrated-same",
-      canonical_url: "https://illustrated-same.example.org/2026/12/23/same-quality",
-      source_slug: "illustrated-same",
-      source_domain: "illustrated-same.example.org",
+      canonical_url: "https://cbsnews.com/news/2026-12-23-same-quality",
+      source_slug: "cbs-news",
+      source_name: "CBS News",
+      source_domain: "cbsnews.com",
+      cover_image_url: "https://cbsnews.com/img/hero_1200x675.jpg",
       jev_composite_score: 0.85,
     };
     const ranked = buildSectionItems("top_picks", [illustratedLowerQuality, coverlessHighQuality, illustratedSameQuality], {
