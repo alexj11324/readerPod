@@ -1,4 +1,5 @@
 import { authorFetch } from "./author-budget";
+import { validateSafePublicHttpUrl } from "./url-safety";
 // Bluesky public-API identity evidence provider (Issue #12 v1).
 //
 // Bluesky profiles and author feeds are fully public structured APIs — no auth,
@@ -11,6 +12,7 @@ export interface BlueskyProfile {
   handle: string;
   displayName: string | null;
   description: string | null;
+  avatar: string | null;
   did: string | null;
   createdAt: string | null;
   profileUrl: string;
@@ -52,13 +54,22 @@ export async function fetchBlueskyProfile(
   handle: string,
   fetchImpl?: FetchLike
 ): Promise<BlueskyProfile | null> {
+  const cleanHandle = (handle || "").trim().replace(/^@+/, "");
+  if (!cleanHandle) return null;
   const impl: FetchLike = fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
-  const data = (await bskyGet(`/app.bsky.actor.getProfile?actor=${encodeURIComponent(handle)}`, impl)) as Record<string, unknown> | null;
+  const data = (await bskyGet(`/app.bsky.actor.getProfile?actor=${encodeURIComponent(cleanHandle)}`, impl)) as Record<string, unknown> | null;
   if (!data || typeof data.handle !== "string") return null;
+  // Strictly extract `avatar` (never `banner`) and validate SSRF public HTTP(S) safety.
+  let safeAvatar: string | null = null;
+  if (typeof data.avatar === "string" && data.avatar.trim()) {
+    const validated = validateSafePublicHttpUrl(data.avatar.trim());
+    if (validated.ok) safeAvatar = validated.url.toString();
+  }
   return {
     handle: data.handle,
     displayName: typeof data.displayName === "string" ? data.displayName : null,
     description: typeof data.description === "string" ? data.description : null,
+    avatar: safeAvatar,
     did: typeof data.did === "string" ? data.did : null,
     createdAt: typeof data.createdAt === "string" ? data.createdAt : null,
     profileUrl: `https://bsky.app/profile/${data.handle}`,

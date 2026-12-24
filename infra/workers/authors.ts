@@ -23,6 +23,8 @@ import {
   sanitizeAuthorFeedSourceName,
   sanitizeVerifiedAuthorBio,
 } from "./author-hygiene";
+import { extractAuthorHydrationSignalsFromHtml } from "./author-hydration";
+import { fetchBlueskyProfile } from "./author-bluesky-identity";
 import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
   buildAuthorSlug,
@@ -65,6 +67,7 @@ import {
   isGoogleNewsArticleUrl,
 } from "./google-news";
 import {
+  AUTHOR_AVATAR_ENRICHMENT_VERSION,
   AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
   AUTHOR_REGISTRY_FRESH_TTL_MS,
   AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
@@ -148,8 +151,10 @@ export {
 
 export type AuthorAvatarSource =
   | "json_ld_author_image"
+  | "hydration_json_avatar"
   | "rel_me_github"
   | "rel_me_mastodon"
+  | "bluesky_profile"
   | "json_ld_sameas_github"
   | "rel_me_x"
   | "json_ld_sameas_x"
@@ -324,6 +329,9 @@ interface ExtractedPageSignals {
   mastodonProfileLink: MastodonProfileRef | null;
   htmlAvatarImgUrl: string | null;
   htmlAvatarImgAlt: string | null;
+  hydrationAvatarUrl: string | null;
+  hydrationBio: string | null;
+  hydrationSameAs: string[];
   ogImageUrl: string | null;
   appleTouchIconUrl: string | null;
   feedUrl: string | null;
@@ -1946,6 +1954,13 @@ function extractSignalsFromHtml(
     htmlAvatarImgAlt = portraitMatch.alt;
   }
 
+  const hydrationSignals = extractAuthorHydrationSignalsFromHtml(
+    uncommentedHtml,
+    baseUrl,
+    authorNameHint || jsonLd.authorName || null,
+    [jsonLd.publisherLogoUrl, appleTouchIconUrl]
+  );
+
   const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(uncommentedHtml);
   const title = titleMatch ? cleanPageTitle(titleMatch[1]) : null;
   const displayName = jsonLd.authorName || metaAuthor || ogSiteName || title || null;
@@ -1978,6 +1993,9 @@ function extractSignalsFromHtml(
     mastodonProfileLink,
     htmlAvatarImgUrl,
     htmlAvatarImgAlt,
+    hydrationAvatarUrl: hydrationSignals.avatarUrl,
+    hydrationBio: hydrationSignals.bio,
+    hydrationSameAs: hydrationSignals.sameAs,
     ogImageUrl: ogImageUrl ?? twitterImageUrl,
     appleTouchIconUrl,
     feedUrl,
@@ -2014,6 +2032,9 @@ function emptySignals(): ExtractedPageSignals {
     mastodonProfileLink: null,
     htmlAvatarImgUrl: null,
     htmlAvatarImgAlt: null,
+    hydrationAvatarUrl: null,
+    hydrationBio: null,
+    hydrationSameAs: [],
     ogImageUrl: null,
     appleTouchIconUrl: null,
     feedUrl: null,
@@ -2058,6 +2079,9 @@ function mergeSignals(
     mastodonProfileLink: primary.mastodonProfileLink ?? secondary.mastodonProfileLink,
     htmlAvatarImgUrl: primary.htmlAvatarImgUrl ?? secondary.htmlAvatarImgUrl,
     htmlAvatarImgAlt: primary.htmlAvatarImgAlt ?? secondary.htmlAvatarImgAlt,
+    hydrationAvatarUrl: primary.hydrationAvatarUrl ?? secondary.hydrationAvatarUrl,
+    hydrationBio: primary.hydrationBio ?? secondary.hydrationBio,
+    hydrationSameAs: Array.from(new Set([...primary.hydrationSameAs, ...secondary.hydrationSameAs])),
     ogImageUrl: primary.ogImageUrl ?? secondary.ogImageUrl,
     appleTouchIconUrl: primary.appleTouchIconUrl ?? secondary.appleTouchIconUrl,
     feedUrl: primary.feedUrl ?? secondary.feedUrl,
@@ -2185,6 +2209,31 @@ async function fetchHomepageWithFallback(
   return first || fetchHtmlWithTimeout(preferWww ? apex : www);
 }
 
+async function fetchWithSafeRedirects(
+  targetUrl: string,
+  init: RequestInit,
+  maxHops = 4
+): Promise<Response | null> {
+  let currentUrl = targetUrl;
+  for (let hop = 0; hop < maxHops; hop += 1) {
+    const validated = validateSafePublicHttpUrl(currentUrl);
+    if (!validated.ok) return null;
+    currentUrl = validated.url.toString();
+    const resp = await authorFetch(currentUrl, { ...init, redirect: "manual" });
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get("location");
+      await resp.body?.cancel().catch(() => {});
+      if (!location) return null;
+      const redirected = validateSafePublicHttpUrl(location, currentUrl);
+      if (!redirected.ok) return null;
+      currentUrl = redirected.url.toString();
+      continue;
+    }
+    return resp;
+  }
+  return null;
+}
+
 async function resolveMastodonAvatar(
   profile: MastodonProfileRef
 ): Promise<{ avatarUrl: string; displayName: string | null } | null> {
@@ -2192,16 +2241,15 @@ async function resolveMastodonAvatar(
   const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
   try {
     const lookupUrl = `${profile.origin}/api/v1/accounts/lookup?acct=${encodeURIComponent(profile.username)}`;
-    const resp = await authorFetch(lookupUrl, {
+    const resp = await fetchWithSafeRedirects(lookupUrl, {
       method: "GET",
-      redirect: "follow",
       signal: controller.signal,
       headers: {
         "User-Agent": USER_AGENT,
         Accept: "application/json",
       },
     });
-    if (!resp.ok) return null;
+    if (!resp || !resp.ok) return null;
     const data = (await resp.json()) as {
       avatar?: string;
       avatar_static?: string;
@@ -2210,7 +2258,9 @@ async function resolveMastodonAvatar(
     const avatarRaw = data.avatar_static || data.avatar;
     const avatarUrl = resolveAbsoluteHttpUrl(avatarRaw, profile.origin);
     if (!avatarUrl || avatarUrl.includes("/avatars/original/missing.png")) return null;
-    return { avatarUrl, displayName: (data.display_name || "").trim() || null };
+    const safeAvatar = validateSafePublicHttpUrl(avatarUrl);
+    if (!safeAvatar.ok) return null;
+    return { avatarUrl: safeAvatar.url.toString(), displayName: (data.display_name || "").trim() || null };
   } catch {
     return null;
   } finally {
@@ -2222,29 +2272,29 @@ async function headCheckImageUrl(imageUrl: string, timeoutMs: number): Promise<b
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const resp = await authorFetch(imageUrl, {
+    const resp = await fetchWithSafeRedirects(imageUrl, {
       method: "HEAD",
-      redirect: "follow",
       signal: controller.signal,
       headers: {
         "User-Agent": USER_AGENT,
         Accept: "image/*,*/*;q=0.8",
       },
     });
+    if (!resp) return false;
     if (resp.ok) {
       const contentType = (resp.headers.get("content-type") || "").toLowerCase();
       return contentType.startsWith("image/");
     }
     if (resp.status === 405) {
-      const getResp = await authorFetch(imageUrl, {
+      const getResp = await fetchWithSafeRedirects(imageUrl, {
         method: "GET",
-        redirect: "follow",
         signal: controller.signal,
         headers: {
           "User-Agent": USER_AGENT,
           Accept: "image/*,*/*;q=0.8",
         },
       });
+      if (!getResp) return false;
       const contentType = (getResp.headers.get("content-type") || "").toLowerCase();
       await getResp.body?.cancel().catch(() => {});
       return getResp.ok && contentType.startsWith("image/");
@@ -4436,6 +4486,7 @@ export function namesConflict(a: string, b: string): boolean {
 function inferDefaultAvatarLicense(source: AuthorAvatarSource): AvatarLicense | null {
   switch (source) {
     case "json_ld_author_image":
+    case "hydration_json_avatar":
     case "html_avatar_img":
     case "og_image":
     case "apple_touch_icon":
@@ -4447,6 +4498,7 @@ function inferDefaultAvatarLicense(source: AuthorAvatarSource): AvatarLicense | 
     case "rel_me_github":
     case "json_ld_sameas_github":
     case "rel_me_mastodon":
+    case "bluesky_profile":
     case "rel_me_x":
     case "json_ld_sameas_x":
     case "twitter_creator":
@@ -5503,6 +5555,9 @@ export async function discoverPersonalWebsiteForWriter(
   if (signals.jsonLdAuthorImage) {
     avatarUrl = signals.jsonLdAuthorImage;
     avatarSource = "json_ld_author_image";
+  } else if (signals.hydrationAvatarUrl && !isLikelyLogoOrIconImageUrl(signals.hydrationAvatarUrl, true)) {
+    avatarUrl = signals.hydrationAvatarUrl;
+    avatarSource = "hydration_json_avatar";
   } else if (signals.relMeGithubUser) {
     avatarUrl = `https://github.com/${signals.relMeGithubUser}.png?size=200`;
     avatarSource = "rel_me_github";
@@ -5532,11 +5587,12 @@ export async function discoverPersonalWebsiteForWriter(
     new Set([
       `https://${candidateDomain}`,
       ...signals.jsonLdSameAs,
+      ...signals.hydrationSameAs,
       ...signals.relMeUrls,
       ...(verifiedMastodonUrl ? [verifiedMastodonUrl] : []),
     ])
   );
-  let bio = signals.jsonLdAuthorBio || signals.metaDescription || null;
+  let bio = signals.jsonLdAuthorBio || signals.hydrationBio || signals.metaDescription || null;
   let feedUrl = signals.feedUrl || null;
   let articles: ResolvedAuthorArticle[] = [];
   const fetchedPageUrls: string[] = [page.finalUrl];
@@ -6564,6 +6620,225 @@ function classifyCorroborationIncompleteCause(publisherDomain: string, failureSt
   return "transient_retry_pending";
 }
 
+interface CorroboratedSocialProfile {
+  platform: "bluesky" | "mastodon" | "github";
+  handle: string;
+  profileUrl: string;
+  avatarUrl: string;
+  bio: string | null;
+}
+
+interface CorroboratedSocialFallbackResult {
+  avatarUrl: string;
+  avatarSource: AuthorAvatarSource;
+  avatarLicense: AvatarLicense;
+  bio: string | null;
+  verifiedProfileUrl: string;
+}
+
+/**
+ * Strict hostname-boundary domain matcher for free-text bios.
+ * Evaluates maximal RFC-like hostname tokens so substrings like `"microsoft.com"`
+ * or attacker suffixes like `"ft.com.evil.org"` NEVER match `"ft.com"`.
+ */
+function bioMentionsExactDomainHost(
+  bioText: string | null | undefined,
+  targetDomain: string | null | undefined
+): boolean {
+  const cleanTarget = normalizeRegistryDomain(targetDomain);
+  if (!cleanTarget || !bioText || isSharedHostingApexHost(cleanTarget)) return false;
+  const tokens = bioText.toLowerCase().match(/[a-z0-9_.-]+/g);
+  if (!tokens) return false;
+  for (const rawToken of tokens) {
+    const candidate = rawToken.replace(/^\.+|\.+$/g, "");
+    if (!candidate.includes(".") || candidate.includes("_") || candidate.includes("..")) continue;
+    if (candidate === cleanTarget || candidate.endsWith(`.${cleanTarget}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolves a portrait avatar (and optional fallback bio) from strictly corroborated,
+ * non-conflicting public social profiles (Bluesky, Mastodon, GitHub) when HTML and
+ * hydration JSON yielded no portrait.
+ *
+ * Strictly fail-closed (AGENTS.md D9 / ADR-0012 / ADR-0020):
+ * - NEVER uses guessed handles without verified explicit `same_as` anchor or domain backlink
+ *   or a persisted `corroborated === true` edge from that exact profile URL.
+ * - NEVER runs when `identityConflict === true` or when the social profile's `displayName`
+ *   conflicts with `authorName`.
+ * - Rejects logos, icons, SVGs, banners, and SSRF/private URLs.
+ */
+async function resolveCorroboratedSocialProfileFallback(params: {
+  authorName: string;
+  domain: string;
+  sameAs: ReadonlyArray<string>;
+  observedSameAs?: ReadonlyArray<string>;
+  existingCrossPlatformEvidence?: ReadonlyArray<CrossPlatformEvidenceEdge> | null;
+  identityConflict?: boolean;
+  isBlockedAvatar: (url: string) => boolean;
+}): Promise<CorroboratedSocialFallbackResult | null> {
+  if (params.identityConflict) return null;
+  const targetNormName = normalizedExactPersonName(params.authorName);
+  if (!targetNormName) return null;
+
+  const cleanDomain = normalizeRegistryDomain(params.domain);
+  const bskyCandidates = new Map<
+    string,
+    { isExplicitAnchor: boolean; matchesDomain: boolean }
+  >();
+  const observedBskyHandles = new Set<string>();
+  for (const rawObserved of params.observedSameAs || []) {
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(
+      (rawObserved || "").trim()
+    );
+    if (m) observedBskyHandles.add(m[1].toLowerCase());
+  }
+
+  // Track Bluesky handles that appear on cross-domain `social_bio` evidence edges so legacy
+  // pre-fix records where `saveAuthorRegistryRecord` promoted a cross-domain `social_bio`
+  // `claim_source` into `same_as` cannot bypass fail-closed avatar checks.
+  // Never admit `social_post_link` edges (sharing an article link does not prove profile ownership).
+  const crossDomainOnlySocialBioHandles = new Set<string>();
+  const sameDomainEvidenceHandles = new Set<string>();
+  for (const edge of params.existingCrossPlatformEvidence || []) {
+    if (!edge || typeof edge !== "object" || edge.corroborated !== true) continue;
+    if (edge.kind === "social_post_link") continue;
+    const claimSource = typeof edge.claim_source === "string" ? edge.claim_source.trim() : "";
+    if (!claimSource || claimSource === "bluesky_guessed_candidate") continue;
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(claimSource);
+    if (!m) continue;
+    const handle = m[1].toLowerCase();
+    const edgeDomain = normalizeRegistryDomain(edge.publisher_domain);
+    const domainMatches = Boolean(
+      cleanDomain &&
+        edgeDomain &&
+        (edgeDomain === cleanDomain ||
+          edgeDomain.endsWith(`.${cleanDomain}`) ||
+          cleanDomain.endsWith(`.${edgeDomain}`))
+    );
+    if (domainMatches) {
+      sameDomainEvidenceHandles.add(handle);
+    } else if (edge.kind === "social_bio") {
+      crossDomainOnlySocialBioHandles.add(handle);
+    }
+    const prev = bskyCandidates.get(handle) || {
+      isExplicitAnchor: false,
+      matchesDomain: false,
+    };
+    bskyCandidates.set(handle, {
+      isExplicitAnchor: prev.isExplicitAnchor,
+      matchesDomain: prev.matchesDomain || domainMatches,
+    });
+  }
+
+  for (const rawLink of params.sameAs) {
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(
+      (rawLink || "").trim()
+    );
+    if (m) {
+      const handle = m[1].toLowerCase();
+      const isTaintedLegacyCrossDomainOnly =
+        params.observedSameAs !== undefined &&
+        !observedBskyHandles.has(handle) &&
+        crossDomainOnlySocialBioHandles.has(handle) &&
+        !sameDomainEvidenceHandles.has(handle);
+      const prev = bskyCandidates.get(handle) || {
+        isExplicitAnchor: false,
+        matchesDomain: false,
+      };
+      bskyCandidates.set(handle, {
+        isExplicitAnchor: prev.isExplicitAnchor || !isTaintedLegacyCrossDomainOnly,
+        matchesDomain: prev.matchesDomain,
+      });
+    }
+  }
+
+  // 1. Strictly corroborated Bluesky public API (`app.bsky.actor.getProfile`, free/unauthenticated)
+  // Fail closed when multiple distinct Bluesky handles conflict for the same author, and enforce
+  // the exact same strict corroboration rule as `runCrossPlatformEmployerDiscovery`: explicit same_as
+  // anchor, DNS-verified custom-domain handle, or corroborated same-domain evidence edge.
+  if (bskyCandidates.size === 1) {
+    const [[handle, provenance]] = Array.from(bskyCandidates.entries());
+    try {
+      const profile = await fetchBlueskyProfile(handle);
+      if (profile && profile.avatar && !params.isBlockedAvatar(profile.avatar)) {
+        const profileNameNorm = normalizedExactPersonName(profile.displayName || "");
+        const profileHandleLower = profile.handle.toLowerCase();
+        const handleMatchesDomain = Boolean(
+          cleanDomain &&
+            !isSharedHostingApexHost(cleanDomain) &&
+            (profileHandleLower === cleanDomain || profileHandleLower.endsWith(`.${cleanDomain}`))
+        );
+        if (
+          profileNameNorm &&
+          profileNameNorm === targetNormName &&
+          (provenance.isExplicitAnchor || handleMatchesDomain || provenance.matchesDomain)
+        ) {
+          return {
+            avatarUrl: profile.avatar,
+            avatarSource: "bluesky_profile",
+            avatarLicense: "platform_profile",
+            bio: profile.description,
+            verifiedProfileUrl: profile.profileUrl,
+          };
+        }
+      }
+    } catch {
+      // Fail closed on social API failure
+    }
+  }
+
+  // 2. Explicit corroborated Mastodon profile from author's own same_as (fail closed on multiple distinct accounts)
+  const mastoByKey = new Map<string, MastodonProfileRef>();
+  for (const rawLink of params.sameAs) {
+    const mastoRef = extractMastodonProfileFromUrl(rawLink);
+    if (!mastoRef) continue;
+    mastoByKey.set(`${mastoRef.origin.toLowerCase()}/@${mastoRef.username.toLowerCase()}`, mastoRef);
+  }
+  if (mastoByKey.size === 1) {
+    const [mastoRef] = Array.from(mastoByKey.values());
+    const masto = await resolveMastodonAvatar(mastoRef);
+    if (
+      masto &&
+      !params.isBlockedAvatar(masto.avatarUrl) &&
+      (!masto.displayName || !namesConflict(params.authorName, masto.displayName))
+    ) {
+      return {
+        avatarUrl: masto.avatarUrl,
+        avatarSource: "rel_me_mastodon",
+        avatarLicense: "platform_profile",
+        bio: null,
+        verifiedProfileUrl: `${mastoRef.origin}/@${mastoRef.username}`,
+      };
+    }
+  }
+
+  // 3. Explicit corroborated GitHub profile from author's own same_as (fail closed on multiple distinct accounts)
+  const ghUsers = new Map<string, string>();
+  for (const rawLink of params.sameAs) {
+    const ghUser = extractGithubUsername(rawLink);
+    if (ghUser) ghUsers.set(ghUser.toLowerCase(), ghUser);
+  }
+  if (ghUsers.size === 1) {
+    const [ghUser] = Array.from(ghUsers.values());
+    const candidate = `https://github.com/${ghUser}.png?size=200`;
+    if (!params.isBlockedAvatar(candidate) && (await headCheckImageUrl(candidate, EXTERNAL_CHECK_TIMEOUT_MS))) {
+      return {
+        avatarUrl: candidate,
+        avatarSource: "json_ld_sameas_github",
+        avatarLicense: "platform_profile",
+        bio: null,
+        verifiedProfileUrl: `https://github.com/${ghUser}`,
+      };
+    }
+  }
+
+  return null;
+}
+
 async function runCrossPlatformEmployerDiscovery(options: {
   bio: string | null;
   displayName: string;
@@ -6575,6 +6850,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
   seedSourceFeeds: AuthorSourceFeedReference[];
   fetchedPageUrls: string[];
   nextArchiveUrls: string[];
+  corroboratedSocialProfiles?: CorroboratedSocialProfile[];
   // Checkpoint consumption for the cross-platform X pass: uid-keyed cursors recovered
   // from the prior record continuation ledger. Without this the non-X-first path
   // restarts truncated X enumerations from page 0 on every revalidation wave and the
@@ -6735,18 +7011,24 @@ async function runCrossPlatformEmployerDiscovery(options: {
 
   // Bluesky identity pass (author-controlled social evidence): explicit sameAs handles
   // carry verified profile identity; guessed name-slug handles are candidate-only hints
-  // and must never be promoted into strong same_as identity anchors unless corroborated
-  // by an explicit back-link to this author's own domain.
+  // and must never be promoted into strong same_as identity anchors or avatars without
+  // verified corroboration. Multiple distinct explicit Bluesky handles fail closed.
+  const explicitBskyHandles = new Set<string>();
   const bskyHandles = new Map<string, boolean>();
   for (const link of options.sameAs || []) {
-    const m = /bsky\.app\/profile\/([a-z0-9.-]+)/i.exec(link || "");
-    if (m) bskyHandles.set(m[1].toLowerCase(), true);
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec((link || "").trim());
+    if (m) {
+      const h = m[1].toLowerCase();
+      explicitBskyHandles.add(h);
+      bskyHandles.set(h, true);
+    }
     const tw = /(?:twitter\.com|x\.com)\/(@?[A-Za-z0-9_]{2,30})/i.exec(link || "");
     if (tw) {
       const guessed = `${tw[1].replace(/^@/, "").toLowerCase()}.bsky.social`;
       if (!bskyHandles.has(guessed)) bskyHandles.set(guessed, false);
     }
   }
+  const hasAmbiguousExplicitBsky = explicitBskyHandles.size > 1;
   const slug = displayName.trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
   if (slug.length >= 5) {
     const guessed = `${slug}.bsky.social`;
@@ -6754,18 +7036,14 @@ async function runCrossPlatformEmployerDiscovery(options: {
   }
   for (const [handle, isExplicitBskyAnchor] of bskyHandles.entries()) {
     try {
+      const edgesStartIdx = crossPlatformEvidence.length;
       const { fetchBlueskyProfile, fetchBlueskyAuthorExternalLinks, extractSubstackCandidates, extractPublisherLinkCandidates } = await import("./author-bluesky-identity");
       const profile = await fetchBlueskyProfile(handle);
       if (!profile) continue;
       const nameMatches = (profile.displayName || "").trim().toLowerCase().replace(/\s+/g, " ")
         === displayName.trim().toLowerCase().replace(/\s+/g, " ");
       if (!nameMatches) continue;
-      const bskyBioBacklinksDomain = Boolean(
-        domain &&
-        !isSharedHostingApexHost(domain) &&
-        profile.description &&
-        profile.description.toLowerCase().includes(domain.toLowerCase())
-      );
+      const bskyBioBacklinksDomain = bioMentionsExactDomainHost(profile.description, domain);
       const socialBioClaimSource = isExplicitBskyAnchor || bskyBioBacklinksDomain
         ? profile.profileUrl
         : "bluesky_guessed_candidate";
@@ -7030,6 +7308,40 @@ async function runCrossPlatformEmployerDiscovery(options: {
           } catch {
             // fail closed — single article still corroborated
           }
+        }
+      }
+      if (options.corroboratedSocialProfiles && profile.avatar && !hasAmbiguousExplicitBsky) {
+        const cleanPrimaryDomain = normalizeRegistryDomain(domain);
+        const profileHandleLower = profile.handle.toLowerCase();
+        const handleMatchesDomain = Boolean(
+          cleanPrimaryDomain &&
+            !isSharedHostingApexHost(cleanPrimaryDomain) &&
+            (profileHandleLower === cleanPrimaryDomain ||
+              profileHandleLower.endsWith(`.${cleanPrimaryDomain}`))
+        );
+        const hasCorroboratedSameDomainEdge = crossPlatformEvidence
+          .slice(edgesStartIdx)
+          .some((edge) => {
+            if (edge.corroborated !== true || edge.kind === "social_post_link") return false;
+            const edgeDomain = normalizeRegistryDomain(edge.publisher_domain);
+            return Boolean(
+              cleanPrimaryDomain &&
+                edgeDomain &&
+                (edgeDomain === cleanPrimaryDomain ||
+                  edgeDomain.endsWith(`.${cleanPrimaryDomain}`) ||
+                  cleanPrimaryDomain.endsWith(`.${edgeDomain}`))
+            );
+          });
+        // Never promote a guessed handle's avatar based on free-text bio mention alone:
+        // require an explicit same_as anchor, DNS-verified custom-domain handle, or corroborated same-domain edge.
+        if (isExplicitBskyAnchor || handleMatchesDomain || hasCorroboratedSameDomainEdge) {
+          options.corroboratedSocialProfiles.push({
+            platform: "bluesky",
+            handle: profile.handle,
+            profileUrl: profile.profileUrl,
+            avatarUrl: profile.avatar,
+            bio: profile.description,
+          });
         }
       }
     } catch {
@@ -7686,6 +7998,7 @@ async function finalizeAndPersistAuthorRecord(
     next_archive_urls: mergedLedgers.nextArchiveUrls,
     bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
     bibliography_precision_version: bibliographyPrecisionVersion,
+    avatar_enrichment_version: AUTHOR_AVATAR_ENRICHMENT_VERSION,
     ...(params.xArticleEnumerationComplete !== undefined
       ? { x_articles_enumeration_complete: params.xArticleEnumerationComplete }
       : {}),
@@ -8971,6 +9284,8 @@ async function enrichMultiAuthorWriter(
     existingAuthorId?: string | null;
     existingProfileUrl?: string | null;
     existingSameAs?: ReadonlyArray<string> | null;
+    existingCrossPlatformEvidence?: ReadonlyArray<CrossPlatformEvidenceEdge> | null;
+    existingIdentityConflict?: boolean;
     existingSourceFeeds?: ReadonlyArray<AuthorSourceFeedReference> | null;
     deepwalkResumeCursor?: string | null;
     xResumeCursors?: ReadonlyMap<string, string>;
@@ -9212,6 +9527,13 @@ async function enrichMultiAuthorWriter(
       source = "json_ld_author_image";
     } else if (
       canSetAvatar &&
+      profSignals.hydrationAvatarUrl &&
+      !isBlockedAuthorAvatar(profSignals.hydrationAvatarUrl)
+    ) {
+      avatarUrl = profSignals.hydrationAvatarUrl;
+      source = "hydration_json_avatar";
+    } else if (
+      canSetAvatar &&
       profSignals.htmlAvatarImgUrl &&
       !isBlockedAuthorAvatar(profSignals.htmlAvatarImgUrl)
     ) {
@@ -9245,6 +9567,7 @@ async function enrichMultiAuthorWriter(
       };
       bio =
         sanitizeVerifiedAuthorBio(jsonLdBio, articles, bioOpts) ||
+        sanitizeVerifiedAuthorBio(profSignals.hydrationBio, articles, bioOpts) ||
         sanitizeVerifiedAuthorBio(nonBoilerplateMeta, articles, bioOpts) ||
         sanitizeVerifiedAuthorBio(profileHtmlBio, articles, bioOpts) ||
         null;
@@ -9259,6 +9582,7 @@ async function enrichMultiAuthorWriter(
       feedUrl = profSignals.feedUrl;
     }
     for (const u of profSignals.jsonLdSameAs) addSameAsIdentity(u);
+    for (const u of profSignals.hydrationSameAs) addSameAsIdentity(u);
     for (const u of profSignals.relMeUrls) addSameAsIdentity(u);
     return profSignals;
   };
@@ -9279,13 +9603,22 @@ async function enrichMultiAuthorWriter(
     ) {
       avatarUrl = artSignals.jsonLdAuthorImage;
       source = "json_ld_author_image";
+    } else if (
+      artSignals.hydrationAvatarUrl &&
+      !isBlockedAuthorAvatar(artSignals.hydrationAvatarUrl)
+    ) {
+      avatarUrl = artSignals.hydrationAvatarUrl;
+      source = "hydration_json_avatar";
     }
     if (
       artSignals.jsonLdAuthorBio &&
       (!artSignals.jsonLdAuthorName || !namesConflict(rawAuthor, artSignals.jsonLdAuthorName))
     ) {
       bio = artSignals.jsonLdAuthorBio;
+    } else if (!bio && artSignals.hydrationBio) {
+      bio = artSignals.hydrationBio;
     }
+    for (const u of artSignals.hydrationSameAs) addSameAsIdentity(u);
 
     const exactStructuredAuthor =
       structuredAuthorNameForTarget(artSignals.jsonLdAuthorNames, rawAuthor) ||
@@ -9937,6 +10270,33 @@ async function enrichMultiAuthorWriter(
     });
   }
 
+  // 7c. Free corroborated public social profile portrait fallback (Bluesky / Mastodon / GitHub)
+  //     runs BEFORE paid Firecrawl fallback so missing portraits heal at $0 cost.
+  if (!avatarUrl && !params.existingIdentityConflict) {
+    const socialFallback = await resolveCorroboratedSocialProfileFallback({
+      authorName: rawAuthor,
+      domain,
+      sameAs: Array.from(sameAs),
+      observedSameAs: Array.from(observedSameAs),
+      existingCrossPlatformEvidence: params.existingCrossPlatformEvidence,
+      identityConflict: Boolean(params.existingIdentityConflict),
+      isBlockedAvatar: isBlockedAuthorAvatar,
+    });
+    if (socialFallback) {
+      avatarUrl = socialFallback.avatarUrl;
+      source = socialFallback.avatarSource;
+      avatarLicense = socialFallback.avatarLicense;
+      addSameAsIdentity(socialFallback.verifiedProfileUrl);
+      if (!bio && socialFallback.bio) {
+        bio = sanitizeVerifiedAuthorBio(socialFallback.bio, articles, {
+          authorName: rawAuthor,
+          domain,
+          siteNameHint: profileSiteNameHint,
+        });
+      }
+    }
+  }
+
   // 8. Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 20 textual works
   //    (Skipped completely at $0 cost when Layer 1 + profile HTML already succeeded.)
   let usedFirecrawl = false;
@@ -10239,6 +10599,7 @@ async function enrichMultiAuthorWriter(
   // the personal-site path: bio employer claims -> publisher corroboration -> deep-archive
   // recall. Multi-author writers are exactly the cross-platform population (job-changers,
   // multi-media publishers), so the loop must fire here too.
+  const corroboratedSocialProfiles: CorroboratedSocialProfile[] = [];
   const crossPlatformEvidence = await runCrossPlatformEmployerDiscovery({
     bio,
     displayName: rawAuthor,
@@ -10246,6 +10607,7 @@ async function enrichMultiAuthorWriter(
     homepageFinalUrl: null,
     deadlineMs: params.deadlineMs,
     sameAs: Array.from(observedSameAs),
+    corroboratedSocialProfiles,
     xResumeCursors: params.xResumeCursors,
     xPriorCountedIds: params.xPriorCountedIds,
     deepwalkResumeCursors: params.deepwalkResumeCursors,
@@ -10263,6 +10625,21 @@ async function enrichMultiAuthorWriter(
     fetchedPageUrls,
     nextArchiveUrls,
   });
+
+  if (!avatarUrl && !params.existingIdentityConflict && corroboratedSocialProfiles.length === 1) {
+    const corroborated = corroboratedSocialProfiles.find(
+      (profile) => profile.avatarUrl && !isBlockedAuthorAvatar(profile.avatarUrl)
+    );
+    if (corroborated) {
+      avatarUrl = corroborated.avatarUrl;
+      source = "bluesky_profile";
+      avatarLicense = "platform_profile";
+      addSameAsIdentity(corroborated.profileUrl);
+      if (!bio && corroborated.bio) {
+        bio = sanitizeVerifiedAuthorBio(corroborated.bio, finalArticles, multiAuthorBioOpts);
+      }
+    }
+  }
 
   // Primary-publisher capability dispatch: the cross-platform loop intentionally skips
   // the seed domain, so publisher adapters never run for an author's OWN primary
@@ -10363,8 +10740,8 @@ async function enrichMultiAuthorWriter(
       displayName: rawAuthor,
       isPersonalSite: false,
       avatarSourceUrl: avatarUrl,
-      avatarSource: finalSource,
-      avatarLicense,
+      avatarSource: avatarUrl ? source : finalSource,
+      avatarLicense: avatarLicense ?? inferDefaultAvatarLicense(avatarUrl ? source : finalSource),
       avatarAttribution,
       feedUrl,
       profileUrl: publisherAuthorProfileUrl,
@@ -10413,6 +10790,7 @@ async function enrichPersonalSiteAuthor(
     articlePage: { html: string; finalUrl: string } | null;
     signals: ExtractedPageSignals;
     existingAuthorId?: string | null;
+    existingCrossPlatformEvidence?: ReadonlyArray<CrossPlatformEvidenceEdge> | null;
     seedProfileUrl?: string | null;
     seedHomepageUrl?: string | null;
     seedFeedUrl?: string | null;
@@ -10500,6 +10878,9 @@ async function enrichPersonalSiteAuthor(
   if (signals.jsonLdAuthorImage) {
     avatarUrl = signals.jsonLdAuthorImage;
     source = "json_ld_author_image";
+  } else if (signals.hydrationAvatarUrl && !isLikelyLogoOrIconImageUrl(signals.hydrationAvatarUrl, true)) {
+    avatarUrl = signals.hydrationAvatarUrl;
+    source = "hydration_json_avatar";
   } else if (signals.relMeGithubUser) {
     avatarUrl = `https://github.com/${signals.relMeGithubUser}.png?size=200`;
     source = "rel_me_github";
@@ -10636,6 +11017,7 @@ async function enrichPersonalSiteAuthor(
   const sameAs = new Set<string>([
     ...(signals.jsonLdAuthorUrl ? [signals.jsonLdAuthorUrl] : []),
     ...signals.jsonLdSameAs,
+    ...signals.hydrationSameAs,
     ...signals.relMeUrls,
     ...(verifiedMastodonUrl ? [verifiedMastodonUrl] : []),
     ...(wikipediaPageUrl ? [wikipediaPageUrl] : []),
@@ -10673,7 +11055,7 @@ async function enrichPersonalSiteAuthor(
     for (const identityUrl of wikidataIdentity.sameAs) sameAs.add(identityUrl);
   }
 
-  let bio = signals.jsonLdAuthorBio || wikipediaBio || signals.metaDescription || null;
+  let bio = signals.jsonLdAuthorBio || signals.hydrationBio || wikipediaBio || signals.metaDescription || null;
   let feedUrl = signals.feedUrl;
   let rsshubRoute: string | null = null;
   const { articles, append: appendArticle } = createArticleAppender(MAX_RESOLVED_ARTICLES, {
@@ -10855,6 +11237,32 @@ async function enrichPersonalSiteAuthor(
   // Append verified free Apple iTunes podcast episodes
   for (const ep of personalPodcasts) appendArticle(ep);
 
+  // Free corroborated public social profile portrait fallback (Bluesky / Mastodon / GitHub)
+  // before paid Firecrawl fallback when personal site HTML had no portrait.
+  if (!avatarUrl && !identityConflict) {
+    const socialFallback = await resolveCorroboratedSocialProfileFallback({
+      authorName: displayName,
+      domain,
+      sameAs: Array.from(sameAs),
+      existingCrossPlatformEvidence: params.existingCrossPlatformEvidence,
+      identityConflict,
+      isBlockedAvatar: (url) => isLikelyLogoOrIconImageUrl(url, true),
+    });
+    if (socialFallback) {
+      avatarUrl = socialFallback.avatarUrl;
+      source = socialFallback.avatarSource;
+      avatarLicense = socialFallback.avatarLicense;
+      sameAs.add(socialFallback.verifiedProfileUrl);
+      if (!bio && socialFallback.bio) {
+        bio = sanitizeVerifiedAuthorBio(socialFallback.bio, articles, {
+          authorName: displayName,
+          domain,
+          siteNameHint: signals.ogSiteName || signals.jsonLdPublisherName,
+        });
+      }
+    }
+  }
+
   // Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 20 textual works (0 credits when the textual bibliography already reaches 20 + avatar)
   const personalLayer1Complete =
     layer1.layer !== "none" && Boolean(avatarUrl) && countEditorialBibliographyWorks(articles) >= FIRECRAWL_TRIGGER_MIN_ARTICLES;
@@ -10947,6 +11355,7 @@ async function enrichPersonalSiteAuthor(
   // Cross-platform identity discovery MUST run before finalArticles materialization:
   // appendArticle mutates `articles`, and works discovered after the array is snapshotted
   // would silently drop from persistence — fragmenting one natural person by seed path.
+  const personalCorroboratedSocialProfiles: CorroboratedSocialProfile[] = [];
   const crossPlatformEvidence = await runCrossPlatformEmployerDiscovery({
     bio,
     displayName,
@@ -10954,6 +11363,7 @@ async function enrichPersonalSiteAuthor(
     deadlineMs: params.deadlineMs ?? null,
     homepageFinalUrl: homepagePage?.finalUrl || null,
     sameAs: Array.from(sameAs),
+    corroboratedSocialProfiles: personalCorroboratedSocialProfiles,
     appendArticle,
     seedSourceFeeds,
     fetchedPageUrls,
@@ -10965,6 +11375,21 @@ async function enrichPersonalSiteAuthor(
     deepwalkTokenByDomain: params.deepwalkTokenByDomain,
     consumedLedgerTokens: params.consumedLedgerTokens,
   });
+
+  if (!avatarUrl && !identityConflict && personalCorroboratedSocialProfiles.length === 1) {
+    const corroborated = personalCorroboratedSocialProfiles.find(
+      (profile) => profile.avatarUrl && !isLikelyLogoOrIconImageUrl(profile.avatarUrl, true)
+    );
+    if (corroborated) {
+      avatarUrl = corroborated.avatarUrl;
+      source = "bluesky_profile";
+      avatarLicense = "platform_profile";
+      sameAs.add(corroborated.profileUrl);
+      if (!bio && corroborated.bio) {
+        bio = sanitizeVerifiedAuthorBio(corroborated.bio, articles, personalBioOpts);
+      }
+    }
+  }
 
   // Bounded `<head>` `og:image` / `twitter:image` cover thumbnail backfill for text-only feeds
   const finalArticles = await backfillMissingArticleCovers(articles, {
@@ -11230,6 +11655,8 @@ export async function enrichAuthorAndPersist(
         existingAuthorId: params.existingAuthorId,
         existingProfileUrl: existingUgcRegistryRecord?.profile_url || null,
         existingSameAs: existingUgcRegistryRecord?.same_as || [],
+        existingCrossPlatformEvidence: existingUgcRegistryRecord?.cross_platform_evidence as CrossPlatformEvidenceEdge[] | undefined,
+        existingIdentityConflict: Boolean(existingUgcRegistryRecord?.identity_conflict),
         existingSourceFeeds: existingUgcRegistryRecord?.source_feeds || [],
         seedProfileUrl: params.profileUrl || null,
         seedHomepageUrl: params.homepageUrl || null,
@@ -11311,6 +11738,8 @@ export async function enrichAuthorAndPersist(
         existingAuthorId: params.existingAuthorId,
         existingProfileUrl,
         existingSameAs,
+        existingCrossPlatformEvidence: existingRegistryRecord?.cross_platform_evidence as CrossPlatformEvidenceEdge[] | undefined,
+        existingIdentityConflict: Boolean(existingRegistryRecord?.identity_conflict),
         existingSourceFeeds: existingRegistryRecord?.source_feeds || [],
         seedProfileUrl: params.profileUrl || null,
         seedHomepageUrl: params.homepageUrl || null,
@@ -11395,6 +11824,8 @@ export async function enrichAuthorAndPersist(
         existingAuthorId: params.existingAuthorId,
         existingProfileUrl,
         existingSameAs,
+        existingCrossPlatformEvidence: existingRegistryRecord?.cross_platform_evidence as CrossPlatformEvidenceEdge[] | undefined,
+        existingIdentityConflict: Boolean(existingRegistryRecord?.identity_conflict),
         existingSourceFeeds: existingRegistryRecord?.source_feeds || [],
         seedProfileUrl: params.profileUrl || null,
         seedHomepageUrl: params.homepageUrl || null,
@@ -11426,6 +11857,7 @@ export async function enrichAuthorAndPersist(
       articlePage,
       signals,
       existingAuthorId: params.existingAuthorId,
+      existingCrossPlatformEvidence: existingRegistryRecord?.cross_platform_evidence as CrossPlatformEvidenceEdge[] | undefined,
       seedProfileUrl: params.profileUrl || null,
       seedHomepageUrl: params.homepageUrl || null,
       seedFeedUrl: params.feedUrl || null,

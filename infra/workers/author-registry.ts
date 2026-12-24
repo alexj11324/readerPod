@@ -31,6 +31,7 @@ import {
 import { isExcludedAuthorWork, isRetiredSubstackArchive, sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
 import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
 import {  sha256Hex } from "./r2-cache";
+import { validateSafePublicHttpUrl } from "./url-safety";
 
 export {
   sanitizeAuthorDisplayName,
@@ -86,6 +87,10 @@ export const AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION = 6 as const;
 // counting as deterministic acceptance or destructive rejection; v3 covered fail-closed
 // structured wrong-author evidence, and v2 revalidated the fail-open v1 attribution pass.
 export const AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION = 5 as const;
+// v2 marks records enriched after generic SPA hydration JSON and corroborated social
+// profile portrait fallbacks landed, allowing legacy null-avatar records with a profile
+// URL or corroborated social evidence to self-heal once without looping on portraitless authors.
+export const AUTHOR_AVATAR_ENRICHMENT_VERSION = 2 as const;
 
 export type AuthorContentKind = "article" | "book" | "podcast" | "newsletter" | "x_article" | "video" | "discussion" | "qanda" | "excluded_non_article";
 export type AuthorContentKindFilter = "all" | AuthorContentKind;
@@ -235,6 +240,8 @@ export interface AuthorRegistryRecord {
   bibliography_exhausted?: boolean;
   bibliography_discovery_version?: number;
   bibliography_precision_version?: number;
+  /** Portrait-strategy version stamped when hydration-JSON + corroborated social fallbacks ran. */
+  avatar_enrichment_version?: number;
   /** Cost guard for bottom-scroll cross-web continuation: catalog size before the last paid attempt. */
   bibliography_continuation_article_count?: number;
   /** Cost guard for bottom-scroll cross-web continuation: last paid attempt start time. */
@@ -1478,6 +1485,61 @@ function needsAuthorBibliographyPrecisionHeal(record: Pick<AuthorRegistryRecord,
   return (record.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION;
 }
 
+export function hasHealableAvatarSignal(
+  record: Pick<AuthorRegistryRecord, "domain" | "profile_url" | "same_as" | "cross_platform_evidence">
+): boolean {
+  if (typeof record.profile_url === "string" && /^https?:\/\//i.test(record.profile_url.trim())) {
+    return true;
+  }
+  if (Array.isArray(record.same_as)) {
+    for (const raw of record.same_as) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (!/^https?:\/\//i.test(trimmed)) continue;
+      if (
+        /^https?:\/\/(?:www\.)?bsky\.app\/profile\/[a-z0-9._:-]+\/?$/i.test(trimmed) ||
+        /^https?:\/\/(?:www\.)?github\.com\/[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?\/?$/i.test(trimmed) ||
+        /^https:\/\/[^/?#]+\/@[a-z0-9_.-]{1,64}\/?$/i.test(trimmed)
+      ) {
+        return true;
+      }
+    }
+  }
+  if (Array.isArray(record.cross_platform_evidence)) {
+    const cleanRecordDomain = normalizeRegistryDomain(record.domain);
+    for (const edge of record.cross_platform_evidence) {
+      if (!edge || typeof edge !== "object") continue;
+      if (edge.corroborated !== true || edge.kind === "social_post_link") continue;
+      const src = typeof edge.claim_source === "string" ? edge.claim_source.trim() : "";
+      const bskyMatch =
+        src && src !== "bluesky_guessed_candidate"
+          ? /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(src)
+          : null;
+      if (!bskyMatch) continue;
+      const handle = bskyMatch[1].toLowerCase();
+      const edgeDomain = normalizeRegistryDomain(
+        typeof edge.publisher_domain === "string" ? edge.publisher_domain : null
+      );
+      const domainMatches = Boolean(
+        cleanRecordDomain &&
+          edgeDomain &&
+          (edgeDomain === cleanRecordDomain ||
+            edgeDomain.endsWith(`.${cleanRecordDomain}`) ||
+            cleanRecordDomain.endsWith(`.${edgeDomain}`))
+      );
+      const handleMatchesDomain = Boolean(
+        cleanRecordDomain &&
+          !isSharedHostingApexHost(cleanRecordDomain) &&
+          (handle === cleanRecordDomain || handle.endsWith(`.${cleanRecordDomain}`))
+      );
+      if (domainMatches || handleMatchesDomain) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
   if (isAuthorSubstackRssOnlyRecord(record)) return false;
   if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
@@ -1496,6 +1558,14 @@ export function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRec
     if (edge.corroborated === false) return true;
     if (cause) return true;
     if (edge.recall_exhausted !== true) return true;
+  }
+  if (
+    !record.avatar_r2_key &&
+    !record.avatar_source_url &&
+    (record.avatar_enrichment_version ?? 0) < AUTHOR_AVATAR_ENRICHMENT_VERSION &&
+    hasHealableAvatarSignal(record)
+  ) {
+    return true;
   }
   if (record.bibliography_exhausted === true &&
       (record.bibliography_discovery_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION) return false;
@@ -3008,6 +3078,8 @@ function mergeAuthorRecordsForReconciliation(
     bio: pickRicher(loserVerifiedBio, winnerVerifiedBio),
     avatar_source_url: pickRicher(loserRecord.avatar_source_url, winnerRecord.avatar_source_url),
     avatar_r2_key: pickRicher(loserRecord.avatar_r2_key, winnerRecord.avatar_r2_key),
+    avatar_enrichment_version:
+      Math.max(winnerRecord.avatar_enrichment_version ?? 0, loserRecord.avatar_enrichment_version ?? 0) || undefined,
     feed_url: pickRicher(loserRecord.feed_url, winnerRecord.feed_url),
     profile_url: pickRicher(loserRecord.profile_url, winnerRecord.profile_url),
     exhaustion_evidence: pickRicher(loserRecord.exhaustion_evidence, winnerRecord.exhaustion_evidence) ?? undefined,
@@ -3218,10 +3290,36 @@ export async function saveAuthorRegistryRecord(
   if (!bucket) return record;
 
   // Verified social profile anchors from CORROBORATED non-post cross-platform evidence
-  // (never uncorroborated edges, never social post URLs, never bare publisher links)
-  // are indexed into same_as so cross-site identity reconciliation can hit.
+  // (never uncorroborated edges, never social post URLs, never bare publisher links,
+  // and never unanchored cross-domain `social_bio` guesses whose publisher_domain and
+  // handle do not belong to `record.domain`) are indexed into same_as.
+  const recordCleanDomain = normalizeRegistryDomain(record.domain);
   const evidenceAnchors = (record.cross_platform_evidence || [])
-    .filter((edge) => edge?.corroborated === true && edge.kind !== "social_post_link")
+    .filter((edge) => {
+      if (edge?.corroborated !== true || edge.kind === "social_post_link") return false;
+      if (edge.kind === "social_bio") {
+        const edgeDomain = normalizeRegistryDomain(edge.publisher_domain);
+        const domainMatches = Boolean(
+          recordCleanDomain &&
+            edgeDomain &&
+            (edgeDomain === recordCleanDomain ||
+              edgeDomain.endsWith(`.${recordCleanDomain}`) ||
+              recordCleanDomain.endsWith(`.${edgeDomain}`))
+        );
+        const bskyMatch = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)\/?$/i.exec(
+          String(edge.claim_source || "").trim()
+        );
+        const handle = bskyMatch ? bskyMatch[1].toLowerCase() : "";
+        const handleMatchesDomain = Boolean(
+          recordCleanDomain &&
+            handle &&
+            !isSharedHostingApexHost(recordCleanDomain) &&
+            (handle === recordCleanDomain || handle.endsWith(`.${recordCleanDomain}`))
+        );
+        return domainMatches || handleMatchesDomain;
+      }
+      return true;
+    })
     .map((edge) => canonicalizeIdentityUrl(edge.claim_source))
     .filter((url): url is string => Boolean(url && isVerifiedSocialProfileAnchorUrl(url)));
   if (evidenceAnchors.length > 0) {
@@ -3627,9 +3725,47 @@ function contentTypeForAvatarExt(ext: string): string {
   }
 }
 
+async function readBoundedImageBuffer(
+  resp: Response,
+  maxBytes: number
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; byteLength: number; reason: "empty_body" | "exceeds_max_bytes" }> {
+  const body = resp.body;
+  if (!body || typeof body.getReader !== "function") {
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength === 0) return { ok: false, byteLength: 0, reason: "empty_body" };
+    if (buf.byteLength > maxBytes) return { ok: false, byteLength: buf.byteLength, reason: "exceeds_max_bytes" };
+    return { ok: true, bytes: new Uint8Array(buf) };
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, byteLength: total, reason: "exceeds_max_bytes" };
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (total === 0) return { ok: false, byteLength: 0, reason: "empty_body" };
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes: merged };
+}
+
 /**
- * Downloads, validates (Content-Type + magic bytes + <= 2MB cap), and mirrors an author portrait
- * into R2 at `authors/avatars/<sha256>.<ext>`.
+ * Downloads, validates (SSRF + manual redirects + Content-Type + magic bytes + <= 2MB cap),
+ * and mirrors an author portrait into R2 at `authors/avatars/<sha256>.<ext>`.
  */
 export async function mirrorAuthorAvatarToR2(
   env: AuthorRegistryEnv | undefined,
@@ -3649,20 +3785,89 @@ export async function mirrorAuthorAvatarToR2(
     };
   }
 
+  const initialValidation = validateSafePublicHttpUrl(cleanUrl);
+  if (!initialValidation.ok) {
+    return {
+      mirrored: false,
+      r2Key: null,
+      avatarKey: null,
+      contentType: null,
+      byteLength: 0,
+      reason: "unsafe_url",
+    };
+  }
+
   const hash = await sha256Hex(cleanUrl);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? AVATAR_FETCH_TIMEOUT_MS);
 
   try {
-    const resp = await authorFetch(cleanUrl, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Accept: "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1",
-      },
-    });
+    let currentUrl = initialValidation.url.toString();
+    let resp: Response | null = null;
+    for (let hop = 0; hop < 4; hop += 1) {
+      const checked = validateSafePublicHttpUrl(currentUrl);
+      if (!checked.ok) {
+        return {
+          mirrored: false,
+          r2Key: null,
+          avatarKey: null,
+          contentType: null,
+          byteLength: 0,
+          reason: "unsafe_url",
+        };
+      }
+      currentUrl = checked.url.toString();
+      const candidateResp = await authorFetch(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers: {
+          "User-Agent": USER_AGENT,
+          Accept: "image/avif,image/webp,image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1",
+        },
+      });
+      if (candidateResp.status >= 300 && candidateResp.status < 400) {
+        const location = candidateResp.headers.get("location");
+        await candidateResp.body?.cancel().catch(() => {});
+        if (!location) {
+          return {
+            mirrored: false,
+            r2Key: null,
+            avatarKey: null,
+            contentType: null,
+            byteLength: 0,
+            reason: `http_${candidateResp.status}`,
+          };
+        }
+        const redirected = validateSafePublicHttpUrl(location, currentUrl);
+        if (!redirected.ok) {
+          return {
+            mirrored: false,
+            r2Key: null,
+            avatarKey: null,
+            contentType: null,
+            byteLength: 0,
+            reason: "unsafe_url",
+          };
+        }
+        currentUrl = redirected.url.toString();
+        continue;
+      }
+      resp = candidateResp;
+      break;
+    }
+
+    if (!resp) {
+      return {
+        mirrored: false,
+        r2Key: null,
+        avatarKey: null,
+        contentType: null,
+        byteLength: 0,
+        reason: "too_many_redirects",
+      };
+    }
+
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       return {
@@ -3701,26 +3906,27 @@ export async function mirrorAuthorAvatarToR2(
       };
     }
 
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength === 0 || buf.byteLength > AUTHOR_AVATAR_MAX_BYTES) {
+    const bounded = await readBoundedImageBuffer(resp, AUTHOR_AVATAR_MAX_BYTES);
+    if (!bounded.ok) {
       return {
         mirrored: false,
         r2Key: null,
         avatarKey: null,
         contentType: headerType,
-        byteLength: buf.byteLength,
-        reason: buf.byteLength === 0 ? "empty_body" : "exceeds_max_bytes",
+        byteLength: bounded.byteLength,
+        reason: bounded.reason,
       };
     }
+    const imageBytes = bounded.bytes;
 
-    const detected = detectImageMagicBytes(new Uint8Array(buf));
+    const detected = detectImageMagicBytes(imageBytes);
     if (!detected) {
       return {
         mirrored: false,
         r2Key: null,
         avatarKey: null,
         contentType: headerType,
-        byteLength: buf.byteLength,
+        byteLength: imageBytes.byteLength,
         reason: "invalid_magic_bytes",
       };
     }
@@ -3728,7 +3934,7 @@ export async function mirrorAuthorAvatarToR2(
     const avatarKey = `${hash}.${detected.ext}`;
     const r2Key = `authors/avatars/${avatarKey}`;
 
-    await bucket.put(r2Key, buf, {
+    await bucket.put(r2Key, imageBytes, {
       httpMetadata: {
         contentType: detected.contentType,
         cacheControl: AUTHOR_AVATAR_CACHE_CONTROL,
@@ -3743,7 +3949,7 @@ export async function mirrorAuthorAvatarToR2(
       r2Key,
       avatarKey,
       contentType: detected.contentType,
-      byteLength: buf.byteLength,
+      byteLength: imageBytes.byteLength,
     };
   } catch (err) {
     return {
