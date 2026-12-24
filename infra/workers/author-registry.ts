@@ -294,15 +294,15 @@ export function authorResolveEnvironmentForQueueTrigger<
   trigger?: string,
   options?: { disablePaidFallback?: boolean }
 ): TEnv {
-  if (trigger !== "cold_start" && options?.disablePaidFallback !== true) {
+  if (trigger !== "cold_start" && trigger !== "avatar_backfill" && options?.disablePaidFallback !== true) {
     // Keep Jev and the free profile sources available without spending article credits.
     return env.AUTHOR_QUEUE_FIRECRAWL_ENABLED === "false"
       ? { ...env, FIRECRAWL_API_KEY: "", CF_AIG_FIRECRAWL_PROVIDER: "" } : env;
   }
   const sanitized = { ...env, FIRECRAWL_API_KEY: "", CF_AIG_TOKEN: "", CF_AIG_FIRECRAWL_PROVIDER: "" };
   // Ordinary cold-start excludes paid scraping. Explicit free-only validation
-  // also removes both Jev transports from this job's isolated environment.
-  if (options?.disablePaidFallback === true) {
+  // and cloud avatar backfill also remove both Jev transports from this job's isolated environment.
+  if (options?.disablePaidFallback === true || trigger === "avatar_backfill") {
     delete sanitized.AI;
     delete sanitized.TYPESAFE_API_KEY;
   }
@@ -331,7 +331,12 @@ export interface AuthorEnrichQueueMessage {
     | "manual_enrich"
     | "incomplete_revalidate"
     | "cold_start"
+    | "avatar_backfill"
     | "deadline_continuation";
+  /** Optional structured reason tag for version-gated cloud backfill sweeps (e.g. `avatar_backfill_v2`). */
+  reason?: string;
+  /** Optional phase tag distinguishing Discover-priority vs full-registry cloud avatar backfill messages. */
+  backfillPhase?: "discover_priority" | "full_registry";
   /** Exact resumable checkpoint fingerprint for internally generated deadline-continuation messages. */
   continuationCheckpoint?: string;
   /** Chain depth for deadline continuation: bounds hot-chain cadence for permanently
@@ -4480,6 +4485,8 @@ export async function enqueueAuthorEnrichJob(
     seedFeedUrls?: string[] | null;
     seedArticleUrls?: string[] | null;
     trigger: AuthorEnrichQueueMessage["trigger"];
+    reason?: string;
+    backfillPhase?: AuthorEnrichQueueMessage["backfillPhase"];
     continuationCheckpoint?: string;
     continuationDepth?: number;
     forceRefresh?: boolean;
@@ -4532,7 +4539,10 @@ export async function enqueueAuthorEnrichJob(
 
   const nowIso = new Date().toISOString();
   const hourBucket = nowIso.slice(0, 13);
-  const idempotencyKey = `author-enrich:${cleanDomain}:${normalizeAuthorKeySlug(cleanName || job.handle || "")}:${hourBucket}`;
+  const idempotencyKey =
+    job.trigger === "avatar_backfill" && job.reason
+      ? `author-enrich:${job.reason}:${cleanDomain}:${normalizeAuthorKeySlug(cleanName || job.handle || "")}:${hourBucket}`
+      : `author-enrich:${cleanDomain}:${normalizeAuthorKeySlug(cleanName || job.handle || "")}:${hourBucket}`;
   const message: AuthorEnrichQueueMessage = {
     kind: "author_enrich",
     ...(job.authorId ? { authorId: job.authorId } : {}),
@@ -4546,6 +4556,8 @@ export async function enqueueAuthorEnrichJob(
     ...(Array.isArray(job.seedFeedUrls) && job.seedFeedUrls.length > 0 ? { seedFeedUrls: Array.from(new Set(job.seedFeedUrls.map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5) } : {}),
     ...(Array.isArray(job.seedArticleUrls) && job.seedArticleUrls.length > 0 ? { seedArticleUrls: Array.from(new Set(job.seedArticleUrls.map((url) => String(url || "").trim()).filter(Boolean))).slice(0, 5) } : {}),
     trigger: job.trigger,
+    ...(job.reason ? { reason: job.reason } : {}),
+    ...(job.backfillPhase ? { backfillPhase: job.backfillPhase } : {}),
     ...(job.continuationCheckpoint ? { continuationCheckpoint: job.continuationCheckpoint } : {}),
     ...(typeof job.continuationDepth === "number" ? { continuationDepth: job.continuationDepth } : {}),
     ...(job.disablePaidFallback ? { disablePaidFallback: true } : {}),

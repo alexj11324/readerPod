@@ -13127,12 +13127,12 @@ export async function handleAuthorEnrichQueue(
   options?: { wallClockBudgetMs?: number; startReserveMs?: number; chunkStopReserveMs?: number; onMessageElapsed?: (body: AuthorEnrichQueueMessage, ms: number) => void }
 ): Promise<{ processed: number; succeeded: number; retried: number; dropped: number }> {
   return processAuthorEnrichQueueBatch(messages, env, ctx, async (msg, regEnv, execCtx, deadlineMs, messageId) => {
-    if (msg.trigger === "discover_refresh" || msg.trigger === "discover_feed") {
+    if (msg.trigger === "discover_refresh" || msg.trigger === "discover_feed" || msg.trigger === "avatar_backfill") {
       const facts = await rssOnlyOrigins(regEnv.CONTENT_BUCKET);
       if (rssOnly(msg.domain, facts) || (msg.articleUrl && rssOnly(msg.articleUrl, facts))) return;
     }
     const resolveEnv = authorResolveEnvironmentForQueueTrigger(regEnv as AuthorResolveEnv, msg.trigger, {
-      disablePaidFallback: msg.disablePaidFallback === true,
+      disablePaidFallback: msg.disablePaidFallback === true || msg.trigger === "avatar_backfill",
     });
     // Same-author in-flight lease backed by R2 CAS (create-if-absent / etagMatches, same
     // primitive as discover-metadata task records). Pre-enqueued initial + delayed revalidate
@@ -13177,7 +13177,7 @@ export async function handleAuthorEnrichQueue(
         feedUrl: msg.feedUrl ?? null,
         seedFeedUrls: msg.seedFeedUrls ?? null,
         seedArticleUrls: msg.seedArticleUrls ?? null,
-        disablePaidFallback: msg.trigger === "cold_start" || msg.disablePaidFallback === true,
+        disablePaidFallback: msg.trigger === "cold_start" || msg.trigger === "avatar_backfill" || msg.disablePaidFallback === true,
         checkpointFingerprint,
         delaySeconds: archiveContinuationDelay(ledger),
       });
@@ -13214,7 +13214,19 @@ export async function handleAuthorEnrichQueue(
         }
       }
       if (msg.trigger === "deadline_continuation" && fingerprint !== msg.continuationCheckpoint) return;
-      if (msg.trigger !== "deadline_continuation" && (!msg.forceRefresh || msg.trigger === "incomplete_revalidate") && existing?.hit && existing.isFresh && existing.record) {
+      if (msg.trigger === "avatar_backfill") {
+        if (existing?.hit && existing.record) {
+          if (existing.record.identity_conflict) return;
+          const hasMirroredAvatar =
+            typeof existing.record.avatar_r2_key === "string" && existing.record.avatar_r2_key.trim().length > 0;
+          if (
+            hasMirroredAvatar ||
+            (existing.record.avatar_enrichment_version ?? 0) >= AUTHOR_AVATAR_ENRICHMENT_VERSION
+          ) {
+            return;
+          }
+        }
+      } else if (msg.trigger !== "deadline_continuation" && (!msg.forceRefresh || msg.trigger === "incomplete_revalidate") && existing?.hit && existing.isFresh && existing.record) {
         const needsIncompleteBackfill = shouldRevalidateIncompleteAuthorRecord(existing.record);
         if (msg.trigger === "incomplete_revalidate") {
           if (!needsIncompleteBackfill) {
@@ -13253,6 +13265,21 @@ export async function handleAuthorEnrichQueue(
 
       if (leaseBucket) {
         const record = (await lookup()).record;
+        if (
+          msg.trigger === "avatar_backfill" &&
+          record &&
+          (record.avatar_enrichment_version ?? 0) < AUTHOR_AVATAR_ENRICHMENT_VERSION
+        ) {
+          await saveAuthorRegistryRecord(
+            resolveEnv,
+            {
+              ...record,
+              avatar_enrichment_version: AUTHOR_AVATAR_ENRICHMENT_VERSION,
+              updated_at: new Date().toISOString(),
+            },
+            { ctx: execCtx }
+          );
+        }
         if (record?.next_archive_urls?.length) {
           const checkpoint = await continuationLedgerFingerprint(record.next_archive_urls);
           if (checkpoint !== msg.continuationCheckpoint) await dispatch(record.author_id, checkpoint, record.next_archive_urls);
@@ -13308,6 +13335,7 @@ export async function handleAuthorEnrichQueue(
               enrichment_status: "failed",
               identity_conflict: false,
               bibliography_exhausted: false,
+              avatar_enrichment_version: AUTHOR_AVATAR_ENRICHMENT_VERSION,
               cached_at: nowIso,
               updated_at: nowIso,
             },
