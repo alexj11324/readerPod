@@ -31,10 +31,12 @@ jobs:
           fetch-depth: 0
       - id: filter
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
             if [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "0000000000000000000000000000000000000000" ]; then
               echo "web_changed=true" >> "$GITHUB_OUTPUT"
               echo "ext_changed=true" >> "$GITHUB_OUTPUT"
@@ -62,8 +64,8 @@ jobs:
             exit 0
           fi
 
-          git fetch --no-tags origin "${{ github.base_ref }}" || true
-          CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
+          git fetch --no-tags origin -- "$BASE_REF" || true
+          CHANGED="$(git diff --name-only "origin/${BASE_REF}...HEAD" || git diff --name-only HEAD~1 HEAD)"
           if grep -qE '^(web/|\.github/workflows/web-ci\.yml$)' <<< "$CHANGED"; then
             echo "web_changed=true" >> "$GITHUB_OUTPUT"
           else
@@ -146,23 +148,29 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Evaluate Web & Extension CI Gate
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WEB_CHANGED: ${{ needs.changes.outputs.web_changed }}
+          EXT_CHANGED: ${{ needs.changes.outputs.ext_changed }}
+          WEB_TEST_RESULT: ${{ needs.web-test.result }}
+          EXT_TEST_RESULT: ${{ needs.extension-test.result }}
         run: |
           set -euo pipefail
-          if [ "${{ needs.changes.result }}" != "success" ]; then
-            echo "::error::Change detection failed (${{ needs.changes.result }})."
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::Change detection failed (${CHANGES_RESULT})."
             exit 1
           fi
-          if [ "${{ needs.changes.outputs.web_changed }}" != "true" ] && [ "${{ needs.changes.outputs.ext_changed }}" != "true" ]; then
+          if [ "$WEB_CHANGED" != "true" ] && [ "$EXT_CHANGED" != "true" ]; then
             echo "PASS: No web/ or extension files changed — skipping safely."
             echo "### Web & Extension CI Gate — Skipped (No web/extension changes)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [ "${{ needs.changes.outputs.web_changed }}" = "true" ] && [ "${{ needs.web-test.result }}" != "success" ]; then
-            echo "::error::Web test/build job failed (${{ needs.web-test.result }})."
+          if [ "$WEB_CHANGED" = "true" ] && [ "$WEB_TEST_RESULT" != "success" ]; then
+            echo "::error::Web test/build job failed (${WEB_TEST_RESULT})."
             exit 1
           fi
-          if [ "${{ needs.changes.outputs.ext_changed }}" = "true" ] && [ "${{ needs.extension-test.result }}" != "success" ]; then
-            echo "::error::Extension test/manifest job failed (${{ needs.extension-test.result }})."
+          if [ "$EXT_CHANGED" = "true" ] && [ "$EXT_TEST_RESULT" != "success" ]; then
+            echo "::error::Extension test/manifest job failed (${EXT_TEST_RESULT})."
             exit 1
           fi
           echo "PASS: Web & Extension CI Gate green."
@@ -216,8 +224,8 @@ jobs:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY }}
         run: |
           set -euo pipefail
-          if [[ ! "$VITE_CLERK_PUBLISHABLE_KEY" =~ ^pk_live_ ]]; then
-            echo "::error::READERPOD_PROD_CLERK_PUBLISHABLE_KEY must be set to a live Clerk publishable key (pk_live_*)."
+          if [[ ! "$VITE_CLERK_PUBLISHABLE_KEY" =~ ^pk_live_[A-Za-z0-9+/=_-]{16,}$ ]]; then
+            echo "::error::READERPOD_PROD_CLERK_PUBLISHABLE_KEY must be set to a valid live Clerk publishable key (pk_live_*)."
             exit 1
           fi
           npm run build
@@ -226,7 +234,7 @@ jobs:
             echo "::error::Local preview auth leaked into production dist/"
             exit 1
           fi
-          if ! grep -rq 'pk_live_' dist/assets/; then
+          if ! grep -rqF -- "$VITE_CLERK_PUBLISHABLE_KEY" dist/assets/; then
             echo "::error::Production Clerk publishable key was not embedded into dist/assets/"
             exit 1
           fi
