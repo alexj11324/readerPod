@@ -1,7 +1,7 @@
 import { bodyAuthority, canCheckTogether, servingAuthority, wholeWindowAuthority } from "./serving-authority";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain, type IndexCaptureContinuation } from "./publication-index";
-import { capturePostHogEvent, shouldRevalidateIncompleteAuthorRecord, type PostHogEnv } from "./authors";
+import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observability";
 import {
   computeCompositeAuthorId,
@@ -10,17 +10,31 @@ import {
   lookupAuthorRegistryBatch,
   normalizeAuthorKeySlug,
   normalizeRegistryDomain,
+  readCachedAuthorCardSummaryEntries,
   resetAuthorCardCacheForTests,
   resolvePublicAvatarUrl,
+  seedAuthorCardSummariesIntoCache,
+  shouldRevalidateIncompleteAuthorRecord,
+  type AuthorCardSummaryLookupResult,
 } from "./author-registry";
+import {
+  inflatePublisherBrandRecordFromChrome,
+  isFreshChromeMiss,
+  loadDiscoverCardChrome,
+  resetDiscoverCardChromeCacheForTests,
+  scheduleDiscoverCardChromeBackfill,
+} from "./discover-card-chrome";
 import {
   enqueuePublisherBrandEnrichJob,
   isPublisherBrandEnrichmentConfigured,
   lookupPublisherBrandBatch,
   needsPublisherBrandEnrichment,
   normalizePublisherDomain,
+  readCachedPublisherBrands,
   resetPublisherBrandCacheForTests,
   resolvePublisherBrandSummaryForCard,
+  seedPublisherBrandsIntoCache,
+  type PublisherBrandRecord,
 } from "./publisher-brand";
 import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
 import { INDEPENDENT_DISCOVER_SOURCES } from "./independent-blogs";
@@ -2912,6 +2926,7 @@ export function resetDiscoverCacheForTests(): void {
   editionIndexCache = new WeakMap();
   resetAuthorCardCacheForTests();
   resetPublisherBrandCacheForTests();
+  resetDiscoverCardChromeCacheForTests();
   resetPublishedReadingCacheForTests();
   resetRssOnlyCacheForTests();
   invalidateServingActiveReadingSourcesCache();
@@ -6710,7 +6725,7 @@ function isEnrichableDiscoverAuthor(authorName: string | null | undefined, domai
   return true;
 }
 
-async function hydrateDiscoverCardsWithAuthorRegistry(
+export async function hydrateDiscoverCardsWithAuthorRegistry(
   cards: DiscoverCard[],
   env: DiscoverEnv,
   requestUrl: string,
@@ -6719,19 +6734,77 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
     enqueueMissing?: boolean;
     maxEnqueue?: number;
     deferredTasks?: Array<() => Promise<unknown>>;
+    requestCache?: DiscoverRequestProofCache;
   } = {}
 ): Promise<void> {
   if (cards.length === 0) return;
 
-  const pairs = cards
+  const rawPairs = cards
     .filter((c) => Boolean(c.author_name?.trim()) && Boolean(c.source_domain?.trim()))
     .map((c) => ({ domain: c.source_domain, authorName: c.author_name }));
 
-  const batchMap = env.CONTENT_BUCKET
-    ? await lookupAuthorCardSummariesBatch(env, pairs, {
-        computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
-      })
-    : new Map();
+  const dedupedPairs: Array<{ mapKey: string; domain: string; authorName: string }> = [];
+  const seenKeys = new Set<string>();
+  for (const pair of rawPairs) {
+    const dom = normalizeRegistryDomain(pair.domain);
+    const slug = normalizeAuthorKeySlug(pair.authorName);
+    if (!dom || !slug) continue;
+    const mapKey = `${dom}::${slug}`;
+    if (seenKeys.has(mapKey)) continue;
+    seenKeys.add(mapKey);
+    dedupedPairs.push({ mapKey, domain: dom, authorName: pair.authorName });
+  }
+
+  let batchMap = new Map<string, AuthorCardSummaryLookupResult>();
+  if (env.CONTENT_BUCKET && dedupedPairs.length > 0) {
+    // 1. Fresh per-isolate cache entries take precedence over any shared bundle.
+    batchMap = readCachedAuthorCardSummaryEntries(env.CONTENT_BUCKET, dedupedPairs);
+    const uncachedPairs = dedupedPairs.filter((entry) => !batchMap.has(entry.mapKey));
+    if (uncachedPairs.length > 0) {
+      // 2. Single ETag-cached `card-chrome.json` bundle shared with brand hydration.
+      const chrome = await loadDiscoverCardChrome(env.CONTENT_BUCKET, options.requestCache);
+      let unresolvedPairs = uncachedPairs;
+      if (chrome) {
+        const nowMs = Date.now();
+        const seeded = new Map<string, AuthorCardSummaryLookupResult>();
+        unresolvedPairs = [];
+        for (const entry of uncachedPairs) {
+          const chromeSummary = chrome.authors[entry.mapKey];
+          if (chromeSummary) {
+            const outcome: AuthorCardSummaryLookupResult = { hit: true, summary: chromeSummary };
+            batchMap.set(entry.mapKey, outcome);
+            seeded.set(entry.mapKey, outcome);
+          } else if (isFreshChromeMiss(chrome.author_misses?.[entry.mapKey], nowMs)) {
+            const outcome: AuthorCardSummaryLookupResult = { hit: false, summary: null };
+            batchMap.set(entry.mapKey, outcome);
+            seeded.set(entry.mapKey, outcome);
+          } else {
+            unresolvedPairs.push(entry);
+          }
+        }
+        if (seeded.size > 0) {
+          seedAuthorCardSummariesIntoCache(env.CONTENT_BUCKET, seeded, nowMs);
+        }
+      }
+      // 3. Fallback to compact `authors/by-summary/*` (then legacy `by-key/*`) only for unbundled misses.
+      if (unresolvedPairs.length > 0) {
+        const fetched = await lookupAuthorCardSummariesBatch(env, unresolvedPairs, {
+          computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
+        });
+        for (const [k, v] of fetched) {
+          batchMap.set(k, v);
+        }
+        if (fetched.size > 0) {
+          scheduleDiscoverCardChromeBackfill(
+            env.CONTENT_BUCKET,
+            ctx,
+            { authors: fetched },
+            options.deferredTasks
+          );
+        }
+      }
+    }
+  }
   const pendingEnrichJobs: Array<{
     authorId: string;
     domain: string;
@@ -6823,6 +6896,7 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
     enqueueMissing?: boolean;
     maxEnqueue?: number;
     deferredTasks?: Array<() => Promise<unknown>>;
+    requestCache?: DiscoverRequestProofCache;
   } = {}
 ): Promise<void> {
   if (cards.length === 0) return;
@@ -6837,9 +6911,59 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
   }
   if (domainSiteNames.size === 0) return;
 
-  const brandMap = env.CONTENT_BUCKET
-    ? await lookupPublisherBrandBatch(env, Array.from(domainSiteNames.keys()), ctx)
-    : new Map();
+  const allDomains = Array.from(domainSiteNames.keys());
+  const brandMap = new Map<string, PublisherBrandRecord>();
+  if (env.CONTENT_BUCKET && allDomains.length > 0) {
+    // 1. Fresh per-isolate cache entries (including negative misses) win over shared bundle.
+    const cachedBrands = readCachedPublisherBrands(env.CONTENT_BUCKET, allDomains);
+    const uncachedDomains: string[] = [];
+    for (const dom of allDomains) {
+      if (cachedBrands.has(dom)) {
+        const hit = cachedBrands.get(dom);
+        if (hit) brandMap.set(dom, hit);
+      } else {
+        uncachedDomains.push(dom);
+      }
+    }
+    if (uncachedDomains.length > 0) {
+      // 2. Shared ETag-cached `card-chrome.json` bundle (deduped per request with author hydration).
+      const chrome = await loadDiscoverCardChrome(env.CONTENT_BUCKET, options.requestCache);
+      let unresolvedDomains = uncachedDomains;
+      if (chrome) {
+        const nowMs = Date.now();
+        const seeded = new Map<string, PublisherBrandRecord | null>();
+        unresolvedDomains = [];
+        for (const dom of uncachedDomains) {
+          const chromeBrand = chrome.brands[dom];
+          const inflated = chromeBrand ? inflatePublisherBrandRecordFromChrome(dom, chromeBrand) : null;
+          if (inflated) {
+            brandMap.set(dom, inflated);
+            seeded.set(dom, inflated);
+          } else if (isFreshChromeMiss(chrome.brand_misses?.[dom], nowMs)) {
+            seeded.set(dom, null);
+          } else {
+            unresolvedDomains.push(dom);
+          }
+        }
+        if (seeded.size > 0) {
+          seedPublisherBrandsIntoCache(env.CONTENT_BUCKET, seeded, nowMs);
+        }
+      }
+      // 3. Per-key R2 fallback + non-blocking backfill for unbundled domains.
+      if (unresolvedDomains.length > 0) {
+        const fetched = await lookupPublisherBrandBatch(env, unresolvedDomains, ctx);
+        for (const [dom, rec] of fetched) {
+          brandMap.set(dom, rec);
+        }
+        scheduleDiscoverCardChromeBackfill(
+          env.CONTENT_BUCKET,
+          ctx,
+          { brands: fetched, checkedBrandDomains: unresolvedDomains },
+          options.deferredTasks
+        );
+      }
+    }
+  }
 
   const pendingBrandDomains: Array<{ domain: string; siteName: string | null }> = [];
   const seenPending = new Set<string>();
@@ -8956,11 +9080,13 @@ export async function handleDiscoverFeed(
         enqueueMissing: canDeferEnrich,
         maxEnqueue: 8,
         deferredTasks: deferredEnrichTasks,
+        requestCache,
       }),
       hydrateDiscoverCardsWithPublisherBrandRegistry(finalVisibleCards, env, request.url, ctx, {
         enqueueMissing: canDeferEnrich,
         maxEnqueue: 12,
         deferredTasks: deferredEnrichTasks,
+        requestCache,
       }),
     ]));
   }
@@ -9369,11 +9495,13 @@ export async function handleDiscoverSectionPage(
       enqueueMissing: canDeferSectionEnrich,
       maxEnqueue: 6,
       deferredTasks: deferredSectionEnrichTasks,
+      requestCache,
     }),
     hydrateDiscoverCardsWithPublisherBrandRegistry(cards, env, request.url, ctx, {
       enqueueMissing: canDeferSectionEnrich,
       maxEnqueue: 8,
       deferredTasks: deferredSectionEnrichTasks,
+      requestCache,
     }),
   ]);
 
@@ -9725,9 +9853,11 @@ export async function handleDiscoverRelated(
   await Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(relatedCards, env, request.url, ctx, {
       enqueueMissing: false,
+      requestCache,
     }),
     hydrateDiscoverCardsWithPublisherBrandRegistry(relatedCards, env, request.url, ctx, {
       enqueueMissing: false,
+      requestCache,
     }),
   ]);
 

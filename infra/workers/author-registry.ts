@@ -1396,19 +1396,111 @@ export async function deduplicateAndMergeArticles(
   return { merged, addedCount };
 }
 
+export const AUTHOR_COMPOSITE_KEY_PREFIX = "authors/by-key/" as const;
+export const AUTHOR_SUMMARY_KEY_PREFIX = "authors/by-summary/" as const;
+const AUTHOR_SUMMARY_SCHEMA_VERSION = 1 as const;
+
 export function authorRegistryByIdKey(authorId: string): string {
   return `authors/by-id/${authorId.trim().toLowerCase()}.json`;
 }
 
-export function authorRegistryByCompositeKey(domain: string, authorName: string): string {
+function compositeAuthorKeyFileName(domain: string, authorName: string): string {
   const cleanDomain = normalizeRegistryDomain(domain);
   const slug = normalizeAuthorKeySlug(authorName);
-  return `authors/by-key/${cleanDomain}::${slug || "__site__"}.json`;
+  return `${cleanDomain}::${slug || "__site__"}.json`;
+}
+
+export function authorRegistryByCompositeKey(domain: string, authorName: string): string {
+  return `${AUTHOR_COMPOSITE_KEY_PREFIX}${compositeAuthorKeyFileName(domain, authorName)}`;
+}
+
+export function authorRegistrySummaryByCompositeKey(domain: string, authorName: string): string {
+  return `${AUTHOR_SUMMARY_KEY_PREFIX}${compositeAuthorKeyFileName(domain, authorName)}`;
+}
+
+export function authorSummaryKeyForCompositeKey(compositeKey: string): string | null {
+  if (!compositeKey.startsWith(AUTHOR_COMPOSITE_KEY_PREFIX) || !compositeKey.endsWith(".json")) {
+    return null;
+  }
+  return `${AUTHOR_SUMMARY_KEY_PREFIX}${compositeKey.slice(AUTHOR_COMPOSITE_KEY_PREFIX.length)}`;
 }
 
 export function authorRegistryPersonalSiteKey(domain: string): string {
   const cleanDomain = normalizeRegistryDomain(domain);
-  return `authors/by-key/${cleanDomain}::__site__.json`;
+  return `${AUTHOR_COMPOSITE_KEY_PREFIX}${cleanDomain}::__site__.json`;
+}
+
+export function hasVerifiedXArticleEvidence(article: { x_article_verified?: boolean; x_article_id?: string }): boolean {
+  return article.x_article_verified === true && typeof article.x_article_id === "string" && article.x_article_id.length > 0;
+}
+
+export function countEditorialBibliographyWorks(
+  articles:
+    | ReadonlyArray<{
+        title: string;
+        url: string;
+        content_kind?: AuthorContentKind;
+        audio_url?: string | null;
+        x_article_verified?: boolean;
+        x_article_id?: string;
+        kind_authoritative?: boolean;
+        published_at?: string | null;
+        summary?: string | null;
+      }>
+    | undefined,
+  stopAt = Number.POSITIVE_INFINITY,
+): number {
+  if (!Array.isArray(articles)) return 0;
+  let count = 0;
+  for (const article of articles) {
+    if (!isCleanAuthorWorkItem(article, { isPersonalSite: true })) continue;
+    const kind = normalizeAuthorContentKind(article.content_kind, {
+      url: article.url,
+      title: article.title,
+      audioUrl: article.audio_url,
+      authoritative: article.kind_authoritative === true,
+    });
+    if (kind === "article" || kind === "newsletter" || (kind === "x_article" && hasVerifiedXArticleEvidence(article))) {
+      count++;
+      if (count >= stopAt) break;
+    }
+  }
+  return count;
+}
+
+function isAuthorSubstackRssOnlyRecord(record: Pick<AuthorRegistryRecord, "substack_rss_only" | "domain">): boolean {
+  if (record.substack_rss_only === true) return true;
+  const host = normalizeRegistryDomain(record.domain);
+  return host === "substack.com" || host.endsWith(".substack.com");
+}
+
+function needsAuthorBibliographyPrecisionHeal(record: Pick<AuthorRegistryRecord, "bibliography_precision_version">): boolean {
+  return (record.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION;
+}
+
+export function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
+  if (isAuthorSubstackRssOnlyRecord(record)) return false;
+  if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
+  if (needsAuthorBibliographyPrecisionHeal(record)) return true;
+  if (record.unresolved_direct_article_url) return true;
+  if (Array.isArray(record.next_archive_urls) && record.next_archive_urls.length > 0) return true;
+  const edges = Array.isArray((record as { cross_platform_evidence?: unknown[] }).cross_platform_evidence)
+    ? ((record as { cross_platform_evidence?: unknown[] }).cross_platform_evidence as Array<Record<string, unknown>>)
+    : [];
+  for (const edge of edges) {
+    if (!edge || typeof edge !== "object") continue;
+    const cause = typeof edge.incomplete_cause === "string" ? edge.incomplete_cause : "";
+    if (cause === "structurally_unsupported") continue;
+    const disposition = typeof edge.disposition === "string" ? edge.disposition : "";
+    if (disposition === "negative_verified" || disposition === "excluded_non_bibliographic") continue;
+    if (edge.corroborated === false) return true;
+    if (cause) return true;
+    if (edge.recall_exhausted !== true) return true;
+  }
+  if (record.bibliography_exhausted === true &&
+      (record.bibliography_discovery_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION) return false;
+  return (!record.avatar_r2_key && !record.avatar_source_url) ||
+    countEditorialBibliographyWorks(record.articles, DEFAULT_AUTHOR_PAGE_SIZE) < DEFAULT_AUTHOR_PAGE_SIZE;
 }
 
 async function authorRegistrySameAsKey(canonicalUrl: string): Promise<string> {
@@ -2394,7 +2486,7 @@ function readCachedAuthorCardSummary(
   return entry.result;
 }
 
-function writeCachedAuthorCardSummary(
+export function writeCachedAuthorCardSummary(
   bucket: R2Bucket,
   mapKey: string,
   result: AuthorCardSummaryLookupResult,
@@ -2413,8 +2505,91 @@ function writeCachedAuthorCardSummary(
   cache.set(mapKey, { expiresAt: nowMs + ttlMs, result });
 }
 
+export function readCachedAuthorCardSummaryEntries(
+  bucket: R2Bucket | undefined,
+  pairs: ReadonlyArray<{ domain: string; authorName: string }>,
+  nowMs: number = Date.now()
+): Map<string, AuthorCardSummaryLookupResult> {
+  const results = new Map<string, AuthorCardSummaryLookupResult>();
+  if (!bucket || pairs.length === 0) return results;
+  for (const p of pairs) {
+    const dom = normalizeRegistryDomain(p.domain);
+    const slug = normalizeAuthorKeySlug(p.authorName);
+    if (!dom || !slug) continue;
+    const mapKey = `${dom}::${slug}`;
+    if (results.has(mapKey)) continue;
+    const cached = readCachedAuthorCardSummary(bucket, mapKey, nowMs);
+    if (cached !== undefined) {
+      results.set(mapKey, cached);
+    }
+  }
+  return results;
+}
+
+export function seedAuthorCardSummariesIntoCache(
+  bucket: R2Bucket | undefined,
+  entries: ReadonlyMap<string, AuthorCardSummaryLookupResult>,
+  nowMs: number = Date.now()
+): void {
+  if (!bucket || entries.size === 0) return;
+  for (const [mapKey, result] of entries) {
+    writeCachedAuthorCardSummary(bucket, mapKey, result, nowMs);
+  }
+}
+
+export interface AuthorCardSummaryObject {
+  schema_version: typeof AUTHOR_SUMMARY_SCHEMA_VERSION;
+  author_id: string;
+  domain: string;
+  display_name: string;
+  normalized_name: string;
+  avatar_r2_key: string | null;
+  avatar_source_url: string | null;
+  needs_revalidation: boolean;
+  updated_at: string;
+}
+
+function buildAuthorCardSummaryObject(record: AuthorRegistryRecord): AuthorCardSummaryObject {
+  return {
+    schema_version: AUTHOR_SUMMARY_SCHEMA_VERSION,
+    author_id: record.author_id,
+    domain: record.domain,
+    display_name: record.display_name,
+    normalized_name: record.normalized_name,
+    avatar_r2_key: record.avatar_r2_key ?? null,
+    avatar_source_url: record.avatar_source_url ?? null,
+    needs_revalidation: shouldRevalidateIncompleteAuthorRecord(record),
+    updated_at: record.updated_at,
+  };
+}
+
+function stripRetiredSubstackLinksForSummary(record: AuthorRegistryRecord): AuthorRegistryRecord {
+  const pending = Array.isArray(record.next_archive_urls) ? record.next_archive_urls : [];
+  if (pending.length === 0 && !record.substack_rss_only) return record;
+  const native = normalizeRegistryDomain(record.domain).endsWith(".substack.com");
+  const sources = new Set<string>();
+  if (native || record.substack_rss_only) {
+    sources.add(normalizeRegistryDomain(record.domain));
+    if (record.feed_url && (native || normalizeRegistryDomain(record.feed_url) === normalizeRegistryDomain(record.domain))) {
+      sources.add(normalizeRegistryDomain(record.feed_url));
+    }
+  }
+  for (const entry of pending) {
+    if (isRetiredSubstackArchive(entry)) sources.add(normalizeRegistryDomain(entry));
+  }
+  const rssOnly = native || record.substack_rss_only || sources.has(normalizeRegistryDomain(record.domain));
+  if (!rssOnly && pending.length === 0) return record;
+  const active = pending.filter((entry) => !/^https?:\/\//i.test(entry) || !sources.has(normalizeRegistryDomain(entry)));
+  if (!rssOnly && active.length === pending.length) return record;
+  return {
+    ...record,
+    ...(rssOnly ? { substack_rss_only: true, bibliography_exhausted: false } : {}),
+    next_archive_urls: active,
+  };
+}
+
 function compositeKeyToMapKey(compositeKey: string): string | null {
-  const prefix = "authors/by-key/";
+  const prefix = AUTHOR_COMPOSITE_KEY_PREFIX;
   const suffix = ".json";
   if (!compositeKey.startsWith(prefix) || !compositeKey.endsWith(suffix)) return null;
   const raw = compositeKey.slice(prefix.length, -suffix.length);
@@ -2464,8 +2639,13 @@ async function readAuthorCardSummaryFromR2(
     return { status: "ok", result: { hit: false, summary: null } };
   }
 
+  const summaryCandidates: string[] = [authorRegistrySummaryByCompositeKey(cleanDomain, cleanName)];
   const compositeCandidates: string[] = [authorRegistryByCompositeKey(cleanDomain, cleanName)];
   if (rawName && rawName !== cleanName) {
+    const rawSummaryKey = authorRegistrySummaryByCompositeKey(cleanDomain, rawName);
+    if (!summaryCandidates.includes(rawSummaryKey)) {
+      summaryCandidates.push(rawSummaryKey);
+    }
     const rawKey = authorRegistryByCompositeKey(cleanDomain, rawName);
     if (!compositeCandidates.includes(rawKey)) {
       compositeCandidates.push(rawKey);
@@ -2473,6 +2653,37 @@ async function readAuthorCardSummaryFromR2(
   }
 
   let sawReadError = false;
+  // 1. Fast path: tiny ~200B `authors/by-summary/*` object (zero `articles[]` parsing).
+  for (const summaryKey of summaryCandidates) {
+    try {
+      const obj = await bucket.get(summaryKey);
+      if (!obj) continue;
+      const parsed = (await obj.json()) as Partial<AuthorCardSummaryObject>;
+      if (!parsed || typeof parsed.author_id !== "string" || !parsed.author_id) continue;
+      const parsedCleanName = parsed.display_name
+        ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
+        : "";
+      if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
+        continue;
+      }
+      return {
+        status: "ok",
+        result: {
+          hit: true,
+          summary: {
+            author_id: parsed.author_id,
+            avatar_r2_key: parsed.avatar_r2_key ?? null,
+            avatar_source_url: parsed.avatar_source_url ?? null,
+            needs_revalidation: Boolean(parsed.needs_revalidation),
+          },
+        },
+      };
+    } catch {
+      sawReadError = true;
+    }
+  }
+
+  // 2. Legacy fallback: read `authors/by-key/*` directly without rebuilding all `articles[]`.
   for (const key of compositeCandidates) {
     try {
       const obj = await bucket.get(key);
@@ -2485,18 +2696,18 @@ async function readAuthorCardSummaryFromR2(
       if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
         continue;
       }
-      const healed = healAuthorRegistryRecord(parsed as AuthorRegistryRecord);
+      const needsRevalidation = computeNeedsRevalidation
+        ? computeNeedsRevalidation(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord))
+        : shouldRevalidateIncompleteAuthorRecord(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord));
       return {
         status: "ok",
         result: {
           hit: true,
           summary: {
-            author_id: healed.record.author_id,
-            avatar_r2_key: healed.record.avatar_r2_key ?? null,
-            avatar_source_url: healed.record.avatar_source_url ?? null,
-            needs_revalidation: computeNeedsRevalidation
-              ? computeNeedsRevalidation(healed.record)
-              : false,
+            author_id: parsed.author_id,
+            avatar_r2_key: parsed.avatar_r2_key ?? null,
+            avatar_source_url: parsed.avatar_source_url ?? null,
+            needs_revalidation: needsRevalidation,
           },
         },
       };
@@ -3100,19 +3311,28 @@ export async function saveAuthorRegistryRecord(
   finalRecord.works_reconcile_revision = reconcileRevision;
 
   const serialized = JSON.stringify(finalRecord);
+  const summarySerialized = JSON.stringify(buildAuthorCardSummaryObject(finalRecord));
   const jsonMeta = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
   const writes: Array<Promise<unknown>> = [];
+
+  const pushCompositeWithSummary = (compositeKey: string): void => {
+    writes.push(bucket.put(compositeKey, serialized, jsonMeta));
+    const summaryKey = authorSummaryKeyForCompositeKey(compositeKey);
+    if (summaryKey) {
+      writes.push(bucket.put(summaryKey, summarySerialized, jsonMeta));
+    }
+  };
 
   // 1. Canonical by-id record (stable winner id after reconciliation)
   writes.push(bucket.put(authorRegistryByIdKey(finalRecord.author_id), serialized, jsonMeta));
 
-  // 2. Primary composite key (`authors/by-key/<domain>::<normalized_name>.json`) — winner domain
+  // 2. Primary composite key (`authors/by-key/<domain>::<normalized_name>.json` + compact `by-summary`)
   const primaryCompositeKey = authorRegistryByCompositeKey(
     finalRecord.domain,
     finalRecord.normalized_name || finalRecord.display_name
   );
   const writtenCompositeKeys = new Set<string>([primaryCompositeKey]);
-  writes.push(bucket.put(primaryCompositeKey, serialized, jsonMeta));
+  pushCompositeWithSummary(primaryCompositeKey);
 
   // 3. Extra composite keys (e.g. caller requested domain/name alias or X handle)
   for (const extra of [...(options.extraCompositeKeys || []), ...publisherKeys]) {
@@ -3123,7 +3343,7 @@ export async function saveAuthorRegistryRecord(
     const extraKey = authorRegistryByCompositeKey(extraDomain, cleanExtraAuthor);
     if (writtenCompositeKeys.has(extraKey)) continue;
     writtenCompositeKeys.add(extraKey);
-    writes.push(bucket.put(extraKey, serialized, jsonMeta));
+    pushCompositeWithSummary(extraKey);
   }
 
   // 4. Bare personal-site key ONLY when explicitly verified as personal site (NEVER for multi-author or shared UGC apex hosts!)
@@ -3131,7 +3351,7 @@ export async function saveAuthorRegistryRecord(
   if (finalRecord.is_personal_site === true && !bareSiteKeySuppressed) {
     const siteKey = authorRegistryPersonalSiteKey(finalRecord.domain);
     if (!writtenCompositeKeys.has(siteKey)) {
-      writes.push(bucket.put(siteKey, serialized, jsonMeta));
+      pushCompositeWithSummary(siteKey);
     }
   }
 
@@ -3247,6 +3467,7 @@ export async function saveAuthorRegistryRecord(
       mergedWinner.works_reconcile_revision = destructive ? baseRev + 1 : baseRev;
 
       const winnerSerialized = JSON.stringify(mergedWinner);
+      const winnerSummarySerialized = JSON.stringify(buildAuthorCardSummaryObject(mergedWinner));
       const tombstone = JSON.stringify({ alias_of: mergedWinner.author_id, updated_at: finalRecord.updated_at } satisfies AuthorIdAliasPointer);
       const convergeWrites: Array<Promise<unknown>> = [
         bucket.put(authorRegistryByIdKey(mergedWinner.author_id), winnerSerialized, jsonMeta),
@@ -3254,6 +3475,10 @@ export async function saveAuthorRegistryRecord(
       ];
       for (const compositeKey of writtenCompositeKeys) {
         convergeWrites.push(bucket.put(compositeKey, winnerSerialized, jsonMeta));
+        const summaryKey = authorSummaryKeyForCompositeKey(compositeKey);
+        if (summaryKey) {
+          convergeWrites.push(bucket.put(summaryKey, winnerSummarySerialized, jsonMeta));
+        }
       }
       await Promise.all(convergeWrites);
       invalidateAuthorCardSummaryCache(bucket, writtenCompositeKeys);
@@ -4614,7 +4839,9 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
       mergedWinner.works_reconcile_revision = destructive ? maxRev + 1 : maxRev;
       // 6. Persist: winner by-id + tombstones + rewrite loser edge bindings + primary composite.
       const winnerSerialized = JSON.stringify(mergedWinner);
+      const winnerSummarySerialized = JSON.stringify(buildAuthorCardSummaryObject(mergedWinner));
       const writes: Array<Promise<unknown>> = [bucket.put(authorRegistryByIdKey(mergedWinner.author_id), winnerSerialized, jsonMeta)];
+      const touchedCompositeKeys: string[] = [];
       for (const loserId of loserIds) {
         const loser = live.get(loserId)!;
         writes.push(bucket.put(
@@ -4637,7 +4864,12 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
           const dom = typeof ev?.publisher_domain === "string" ? ev.publisher_domain : "";
           if (dom) compositeKeys.add(authorRegistryByCompositeKey(dom, loserName));
         }
-        for (const ck of compositeKeys) writes.push(bucket.put(ck, winnerSerialized, jsonMeta));
+        for (const ck of compositeKeys) {
+          writes.push(bucket.put(ck, winnerSerialized, jsonMeta));
+          const sk = authorSummaryKeyForCompositeKey(ck);
+          if (sk) writes.push(bucket.put(sk, winnerSummarySerialized, jsonMeta));
+          touchedCompositeKeys.push(ck);
+        }
       }
       // Bounded by-key sweep: inference cannot cover caller-supplied alias composite keys,
       // so scan the by-key namespace (bounded) and rewrite any object that concretely embeds
@@ -4659,6 +4891,9 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
             const parsed = (await objBody.json()) as { author_id?: string };
             if (typeof parsed.author_id === "string" && mergedIds.has(parsed.author_id.toLowerCase())) {
               writes.push(bucket.put(obj.key, winnerSerialized, jsonMeta));
+              const sk = authorSummaryKeyForCompositeKey(obj.key);
+              if (sk) writes.push(bucket.put(sk, winnerSummarySerialized, jsonMeta));
+              touchedCompositeKeys.push(obj.key);
             }
           }
           if (!page?.truncated || !page.cursor || !any || scanned >= scanCap) break;
@@ -4666,6 +4901,7 @@ export async function reconcilePublisherEdgeDuplicateIdentities(
         }
       } catch { /* scan failure must not fail the merge — inference writes already cover the common case */ }
       await Promise.all(writes);
+      invalidateAuthorCardSummaryCache(bucket, touchedCompositeKeys);
       metrics.merged_groups += 1;
     } catch {
       metrics.failed_groups += 1;

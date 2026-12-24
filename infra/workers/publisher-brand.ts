@@ -1748,6 +1748,68 @@ async function healUnstyledSvgLogosIfNeeded(
   return record;
 }
 
+export function normalizePublisherBrandRecord(
+  cleanDomain: string,
+  parsed: Partial<PublisherBrandRecord> | null | undefined
+): PublisherBrandRecord | null {
+  if (!parsed || typeof parsed.domain !== "string") return null;
+  return {
+    schema_version: 1,
+    domain: cleanDomain,
+    site_name: parsed.site_name ?? null,
+    brand_color_hex: parsed.brand_color_hex ?? null,
+    brand_color_source: parsed.brand_color_source || "none",
+    brand_colors: Array.isArray(parsed.brand_colors) ? parsed.brand_colors : [],
+    logo_light_r2_key: parsed.logo_light_r2_key ?? null,
+    logo_dark_r2_key: parsed.logo_dark_r2_key ?? null,
+    logo_light_svg_r2_key: parsed.logo_light_svg_r2_key ?? null,
+    logo_dark_svg_r2_key: parsed.logo_dark_svg_r2_key ?? null,
+    symbol_svg_r2_key: parsed.symbol_svg_r2_key ?? null,
+    icon_r2_key: parsed.icon_r2_key ?? null,
+    logo_source: parsed.logo_source || "none",
+    brand_description: parsed.brand_description ?? null,
+    brand_industry: parsed.brand_industry ?? null,
+    social_links: Array.isArray(parsed.social_links) ? parsed.social_links : [],
+    status: parsed.status || computePublisherBrandStatus(parsed),
+    firecrawl_used: Boolean(parsed.firecrawl_used),
+    firecrawl_attempted_at: parsed.firecrawl_attempted_at ?? null,
+    svg_style_verified: Boolean(parsed.svg_style_verified),
+    updated_at: parsed.updated_at || new Date().toISOString(),
+  };
+}
+
+export function readCachedPublisherBrands(
+  bucket: R2Bucket | undefined,
+  domains: ReadonlyArray<string>,
+  nowMs: number = Date.now()
+): Map<string, PublisherBrandRecord | null> {
+  const results = new Map<string, PublisherBrandRecord | null>();
+  if (!bucket || domains.length === 0) return results;
+  for (const raw of domains) {
+    const norm = normalizePublisherDomain(raw);
+    if (!norm || results.has(norm)) continue;
+    const cached = readCachedPublisherBrand(bucket, norm, nowMs);
+    if (cached.hit) {
+      results.set(norm, cached.record);
+    }
+  }
+  return results;
+}
+
+export function seedPublisherBrandsIntoCache(
+  bucket: R2Bucket | undefined,
+  records: ReadonlyMap<string, PublisherBrandRecord | null>,
+  nowMs: number = Date.now()
+): void {
+  if (!bucket || records.size === 0) return;
+  for (const [dom, record] of records) {
+    const norm = normalizePublisherDomain(dom);
+    if (norm) {
+      writeCachedPublisherBrand(bucket, norm, record, nowMs);
+    }
+  }
+}
+
 async function readPublisherBrandFromR2(
   bucket: R2Bucket,
   cleanDomain: string
@@ -1760,30 +1822,8 @@ async function readPublisherBrandFromR2(
     const obj = await bucket.get(publisherBrandByDomainKey(cleanDomain));
     if (!obj) return { status: "miss" };
     const parsed = (await obj.json()) as Partial<PublisherBrandRecord>;
-    if (!parsed || typeof parsed.domain !== "string") return { status: "miss" };
-    const record: PublisherBrandRecord = {
-      schema_version: 1,
-      domain: cleanDomain,
-      site_name: parsed.site_name ?? null,
-      brand_color_hex: parsed.brand_color_hex ?? null,
-      brand_color_source: parsed.brand_color_source || "none",
-      brand_colors: Array.isArray(parsed.brand_colors) ? parsed.brand_colors : [],
-      logo_light_r2_key: parsed.logo_light_r2_key ?? null,
-      logo_dark_r2_key: parsed.logo_dark_r2_key ?? null,
-      logo_light_svg_r2_key: parsed.logo_light_svg_r2_key ?? null,
-      logo_dark_svg_r2_key: parsed.logo_dark_svg_r2_key ?? null,
-      symbol_svg_r2_key: parsed.symbol_svg_r2_key ?? null,
-      icon_r2_key: parsed.icon_r2_key ?? null,
-      logo_source: parsed.logo_source || "none",
-      brand_description: parsed.brand_description ?? null,
-      brand_industry: parsed.brand_industry ?? null,
-      social_links: Array.isArray(parsed.social_links) ? parsed.social_links : [],
-      status: parsed.status || computePublisherBrandStatus(parsed),
-      firecrawl_used: Boolean(parsed.firecrawl_used),
-      firecrawl_attempted_at: parsed.firecrawl_attempted_at ?? null,
-      svg_style_verified: Boolean(parsed.svg_style_verified),
-      updated_at: parsed.updated_at || new Date().toISOString(),
-    };
+    const record = normalizePublisherBrandRecord(cleanDomain, parsed);
+    if (!record) return { status: "miss" };
     return { status: "hit", record };
   } catch {
     return { status: "error" };

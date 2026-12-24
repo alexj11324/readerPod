@@ -366,6 +366,7 @@ export interface DiscoverRequestProofCache {
   rssOnlyFacts?: Promise<ReadonlySet<string>>;
   activeSources?: Promise<ActiveReadingSourcesCheck | null>;
   dailyCatalog: Map<string, Promise<DiscoverCatalogSnapshot>>;
+  cardChrome?: Promise<unknown>;
 }
 
 export function createDiscoverRequestProofCache(): DiscoverRequestProofCache {

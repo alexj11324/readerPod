@@ -24,8 +24,12 @@ from apps.core.perf_middleware import (
     PerformanceTelemetryMiddleware,
     format_server_timing,
 )
-from apps.discovery.models import CatalogItem
-from apps.discovery.service import build_discover_feed
+from apps.discovery.models import CatalogItem, UserPreference, UserSignal
+from apps.discovery.service import (
+    _assemble_section_candidates,
+    _SuppressionFilter,
+    build_discover_feed,
+)
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.sync.models import Highlight
 
@@ -481,3 +485,71 @@ def test_postgres_explain_verifies_index_usage_on_catalog_library_and_threads(db
     assert thread_nodes & index_node_types, (
         f"Expected index scan on CoReaderThread(user, library_item, deleted_at), got: {thread_nodes}"
     )
+
+
+@pytest.mark.django_db
+def test_recency_cache_reuses_strict_subset_queries(db):
+    user = UserProfile.objects.create(
+        clerk_user_id="user_recency_subset",
+        email="recency-subset@example.com",
+    )
+    UserPreference.objects.create(user=user, preferred_topics=["engineering"])
+    items = _seed_catalog_items(count=25, prefix="subset")
+    anchor = items[0]
+    signal = UserSignal.objects.create(
+        user=user,
+        catalog_item=anchor,
+        event_type=UserSignal.EventType.VALID_READ,
+    )
+
+    suppression = _SuppressionFilter(articles=set(), authors=set(), sources=set(), topics=set())
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+
+    # First populate recency_cache for frozenset() (e.g. from a superset/unfiltered scan),
+    # then assemble `because_you_read` which excludes `{anchor.id}` (`frozenset() <= {anchor.id}`).
+    recency_cache: dict = {}
+    _assemble_section_candidates(
+        "for_you",
+        user=user,
+        pref=user.discovery_preference,
+        recent_signals=[],
+        suppression=suppression,
+        now=now,
+        preferred_topics_override=["engineering"],
+        recency_cache=recency_cache,
+    )
+    assert frozenset() in recency_cache
+
+    with CaptureQueriesContext(connection) as reuse_ctx:
+        because_rows, _ = _assemble_section_candidates(
+            "because_you_read",
+            user=user,
+            pref=user.discovery_preference,
+            recent_signals=[signal],
+            suppression=suppression,
+            now=now,
+            recency_cache=recency_cache,
+        )
+
+    assert len(because_rows) > 0
+    assert all(item.id != anchor.id for item, _ in because_rows)
+    # `_sql_bounded_candidate_recall` filters by `triage_action` and orders by `-published_at`.
+    # Reusing the cached `frozenset()` scan must skip executing a duplicate CatalogItem recency scan.
+    recency_sql_queries = [
+        q["sql"]
+        for q in reuse_ctx
+        if "discovery_catalog_item" in q["sql"] and "ORDER BY" in q["sql"] and "LIMIT" in q["sql"]
+    ]
+    assert len(recency_sql_queries) == 0, f"Expected 0 duplicate recency SQL queries, got: {recency_sql_queries}"
+
+    # Verify exact parity with uncached `because_you_read` execution
+    fresh_rows, _ = _assemble_section_candidates(
+        "because_you_read",
+        user=user,
+        pref=user.discovery_preference,
+        recent_signals=[signal],
+        suppression=suppression,
+        now=now,
+        recency_cache={},
+    )
+    assert [item.id for item, _ in because_rows] == [item.id for item, _ in fresh_rows]

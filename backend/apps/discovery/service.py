@@ -1739,8 +1739,22 @@ def _assemble_section_candidates(
         # Bound to a single build, same user, suppression, timestamp and SQL limit.
         # BM25, structured channels and ranking remain per-section.
         key = frozenset(excluded)
-        if recency_cache is not None and key in recency_cache:
-            return recency_cache[key]
+        if recency_cache is not None:
+            if key in recency_cache:
+                return recency_cache[key]
+            # Exact SQL subset reuse: if a prior cached scan in this request excluded a strict subset
+            # of `key` and either exhausted the catalog (< limit) or none of the extra excluded IDs
+            # appeared in its top `SQL_BOUNDED_RECALL_LIMIT` rows, filtering in memory yields the
+            # mathematically identical top-N result with zero extra Postgres queries.
+            for cached_key, cached_rows in recency_cache.items():
+                if cached_key.issubset(key):
+                    extra_excluded = key - cached_key
+                    if len(cached_rows) < SQL_BOUNDED_RECALL_LIMIT or all(
+                        row.id not in extra_excluded for row in cached_rows
+                    ):
+                        filtered = [row for row in cached_rows if row.id not in extra_excluded]
+                        recency_cache[key] = filtered
+                        return filtered
         rows = _sql_bounded_candidate_recall(
             base_qs=base_qs,
             exclude_ids=excluded,

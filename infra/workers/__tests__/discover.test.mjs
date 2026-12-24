@@ -5427,6 +5427,7 @@ describe("Discover Feed Hot-Path R2 Cache & Conditional ETag Guard", () => {
     const {
       authorRegistryByCompositeKey,
       authorRegistryByIdKey,
+      authorSummaryKeyForCompositeKey,
       saveAuthorRegistryRecord,
     } = await import("../author-registry.ts");
     const { savePublisherBrandRecord } = await import("../publisher-brand.ts");
@@ -5544,9 +5545,14 @@ describe("Discover Feed Hot-Path R2 Cache & Conditional ETag Guard", () => {
     assert.equal(card3.author_avatar_url, "https://cdn.example.org/avatar-v2.jpg");
     assert.equal(card3.publisher_brand_color, "#654321");
     assert.deepEqual(
-      gets.filter((k) => k.startsWith("authors/by-key/")),
-      [compositeKey],
-      "only the invalidated author key should be re-read after saveAuthorRegistryRecord"
+      gets.filter((k) => k.startsWith("authors/by-summary/")),
+      [authorSummaryKeyForCompositeKey(compositeKey)],
+      "only the invalidated author by-summary sidecar should be re-read after saveAuthorRegistryRecord"
+    );
+    assert.deepEqual(
+      gets.filter((k) => k.startsWith("authors/by-key/") || k.startsWith("authors/by-id/")),
+      [],
+      "warm follow-up must not re-read bloated by-key or by-id author records when by-summary sidecar exists"
     );
     assert.deepEqual(
       gets.filter((k) => k.startsWith("publishers/by-domain/")),
