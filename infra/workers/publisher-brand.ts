@@ -33,6 +33,7 @@ import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import { resolveFirecrawlTransport, type FirecrawlEnv } from "./author-firecrawl";
 import { detectImageMagicBytes } from "./author-registry";
+import { drainContainerResponseBody } from "./django-container";
 import { scheduleR2Write } from "./r2-cache";
 import { IsolateSingleFlightCoordinator } from "./single-flight";
 
@@ -2000,7 +2001,7 @@ export function scheduleDjangoPublisherSync(
           headers,
           body: JSON.stringify(payload),
         });
-        await resp.body?.cancel().catch(() => {});
+        await drainContainerResponseBody(resp);
         return;
       }
 
@@ -2008,11 +2009,12 @@ export function scheduleDjangoPublisherSync(
         const container = getContainer(env.DJANGO_BACKEND as never, "primary");
         const req = new Request("https://django.readerpod.internal/v1/publishers/upsert", {
           method: "POST",
+          signal: controller.signal,
           headers,
           body: JSON.stringify(payload),
         });
         const resp = await container.fetch(req);
-        await resp.body?.cancel().catch(() => {});
+        await drainContainerResponseBody(resp);
       }
     } catch {
       // Best-effort sync only; never fail or stall Edge Worker responses

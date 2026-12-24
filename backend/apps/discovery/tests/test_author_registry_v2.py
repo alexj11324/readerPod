@@ -2640,6 +2640,88 @@ def test_merge_identity_overlap_duplicates_dedupes_shared_articles():
     assert AuthorArticle.objects.filter(url_hash="duphash").count() == 1
 
 
+@pytest.mark.django_db
+def test_merge_identity_overlap_duplicates_bulk_reassigns_many_works_in_constant_queries(
+    django_assert_num_queries,
+):
+    from apps.discovery.registry import merge_identity_overlap_duplicates
+
+    winner = AuthorProfile.objects.create(
+        display_name="Bulk Merge Author",
+        normalized_name="bulk merge author",
+        primary_domain="bulk-winner.example",
+        same_as_urls=["https://x.com/bulkmergeauthor", "https://bulk-winner.substack.com"],
+    )
+    winner_identity = AuthorIdentity.objects.create(
+        author=winner,
+        domain="bulk-winner.example",
+        profile_url="https://bulk-winner.example/author",
+        profile_url_hash="hash_winner_profile",
+    )
+    AuthorArticle.objects.create(
+        author=winner,
+        canonical_url="https://bulk-winner.example/shared-work",
+        url_hash="shared_hash",
+        title="Shared Work",
+        source_domain="bulk-winner.example",
+    )
+
+    candidates = []
+    for c_idx in range(2):
+        stale = AuthorProfile.objects.create(
+            display_name="Bulk Merge Author",
+            normalized_name="bulk merge author",
+            primary_domain=f"stale-{c_idx}.example",
+            same_as_urls=["https://x.com/bulkmergeauthor"],
+        )
+        AuthorIdentity.objects.create(
+            author=stale,
+            domain="bulk-winner.example",
+            profile_url="",
+            profile_url_hash="",
+        )
+        AuthorArticle.objects.create(
+            author=stale,
+            canonical_url="https://bulk-winner.example/shared-work",
+            url_hash="shared_hash",
+            title="Shared Work Duplicate",
+            source_domain="bulk-winner.example",
+        )
+        AuthorArticle.objects.create(
+            author=stale,
+            canonical_url="https://bulk-winner.example/cross-candidate",
+            url_hash="cross_candidate_hash",
+            title="Cross Candidate Work",
+            source_domain="bulk-winner.example",
+        )
+        for art_idx in range(15):
+            AuthorArticle.objects.create(
+                author=stale,
+                canonical_url=f"https://stale-{c_idx}.example/post-{art_idx}",
+                url_hash=f"hash_c{c_idx}_a{art_idx}",
+                title=f"Post {c_idx}-{art_idx}",
+                source_domain=f"stale-{c_idx}.example",
+            )
+        candidates.append(stale)
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    # Set-based merge must not execute per-article EXISTS/SAVE queries; even with 30+ works
+    # across two merged candidates, total SQL queries stay strictly bounded.
+    with CaptureQueriesContext(connection) as queries:
+        merged = merge_identity_overlap_duplicates(winner)
+
+    assert len(queries) <= 40
+    assert set(merged) == {c.id for c in candidates}
+    assert AuthorProfile.objects.filter(id__in=[c.id for c in candidates]).count() == 0
+    assert AuthorIdentity.objects.filter(author=winner).count() == 3
+    assert winner_identity.author_id == winner.id
+    assert AuthorArticle.objects.filter(author=winner).count() == 32
+    winner.refresh_from_db()
+    assert winner.article_count == 32
+
+
 def test_multi_author_host_namesakes_never_merge_without_person_level_evidence():
     """Alex review gate: same name + same multi-author host is NOT the same person.
 

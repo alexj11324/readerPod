@@ -63,10 +63,75 @@ export function isContainerCapacityError(error: unknown): boolean {
 }
 
 export function isUpstreamTimeoutError(error: unknown): boolean {
+  if (error instanceof Error) {
+    const msg = error.message.toLowerCase();
+    return (
+      error.name === "TimeoutError" ||
+      error.name === "AbortError" ||
+      msg.includes("abort") ||
+      msg.includes("timeout")
+    );
+  }
+  if (typeof DOMException !== "undefined" && error instanceof DOMException) {
+    return error.name === "AbortError" || error.name === "TimeoutError";
+  }
+  return false;
+}
+
+const STREAMING_CONTENT_TYPE_PREFIXES = ["audio/", "video/"] as const;
+const STREAMING_CONTENT_TYPE_SUBSTRINGS = [
+  "text/event-stream",
+  "application/octet-stream",
+  "application/pdf",
+] as const;
+
+export function isStreamingContainerResponse(upstream: Response): boolean {
+  if (upstream.status === 101) {
+    return true;
+  }
+  const contentType = (upstream.headers.get("content-type") || "").toLowerCase();
+  if (!contentType) {
+    return false;
+  }
   return (
-    error instanceof Error &&
-    (error.name === "TimeoutError" || error.name === "AbortError")
+    STREAMING_CONTENT_TYPE_PREFIXES.some((prefix) => contentType.startsWith(prefix)) ||
+    STREAMING_CONTENT_TYPE_SUBSTRINGS.some((sub) => contentType.includes(sub))
   );
+}
+
+/**
+ * Buffers non-streaming container responses inside the DO before returning across RPC
+ * so `@cloudflare/containers`' internal `IdentityTransformStream` `pipeTo()` finishes
+ * cleanly and `decrementInflight()` fires synchronously.
+ */
+export async function bufferContainerProxyResponse(
+  upstream: Response,
+  options: { preserveStreaming?: boolean } = {}
+): Promise<Response> {
+  if (options.preserveStreaming && isStreamingContainerResponse(upstream)) {
+    return upstream;
+  }
+  const body = await upstream.arrayBuffer();
+  const responseHeaders = new Headers(upstream.headers);
+  responseHeaders.delete("transfer-encoding");
+  const isNullBodyStatus =
+    upstream.status === 204 || upstream.status === 205 || upstream.status === 304;
+  return new Response(isNullBodyStatus ? null : body, {
+    status: upstream.status,
+    statusText: upstream.statusText,
+    headers: responseHeaders,
+  });
+}
+
+/**
+ * Drains a small control/sync response body without canceling the RPC stream prematurely,
+ * preventing spurious `outcome: "canceled"` events on container Durable Objects.
+ */
+export async function drainContainerResponseBody(response: Response): Promise<void> {
+  if (!response.body) {
+    return;
+  }
+  await response.arrayBuffer().catch(() => undefined);
 }
 
 /**
@@ -163,7 +228,7 @@ export async function warmDjangoInteractivePool(
         signal: AbortSignal.timeout(timeoutMs),
       });
       const resp = await getDjangoContainerStub(binding, instanceName).fetch(req);
-      await resp.body?.cancel().catch(() => {});
+      await drainContainerResponseBody(resp);
       if (!resp.ok) {
         throw new Error(`django_warm_http_${resp.status}`);
       }

@@ -20,6 +20,7 @@ import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-fi
 import {
   DJANGO_AUTHOR_SYNC_FALLBACK_INSTANCE,
   DJANGO_PRIMARY_CONTAINER_INSTANCE,
+  drainContainerResponseBody,
   fetchDjangoWithCapacityFallback,
   isUpstreamTimeoutError,
   selectAuthorSyncContainerInstance,
@@ -4443,7 +4444,7 @@ async function postDjangoAuthorSync(
       return "quarantined";
     }
   }
-  await response.body?.cancel().catch(() => {});
+  await drainContainerResponseBody(response);
   if (!response.ok) throw new Error("author_sync_http_" + response.status);
   return "synced";
 }
@@ -4620,8 +4621,9 @@ async function writeAuthorEnrichDedupStatus(
   }
 }
 
-/** Cloudflare Queue consumer invocations have a hard 15-minute wall-clock limit. */
-export const AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS = 15 * 60 * 1000;
+/** Soft queue batch wall-clock ceiling inside Cloudflare's hard 15-minute limit,
+ *  reserving headroom for Django sync awaits, R2 chrome merges, container stop, and sibling handlers. */
+export const AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS = 11 * 60 * 1000;
 /** Reserve enough time for a chunk to persist its checkpoint and exit cleanly. */
 export const AUTHOR_ENRICH_BATCH_START_RESERVE_MS = 90 * 1000;
 /** Per-chunk deadline reserve: enrichment must stop starting new page work this far

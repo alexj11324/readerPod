@@ -83,6 +83,7 @@ import {
 } from "./publisher-brand";
 import { mergeDiscoverCardChromeEntries } from "./discover-card-chrome";
 import {
+  AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS,
   lookupAuthorCardSummariesBatch,
   shouldRevalidateIncompleteAuthorRecord,
 } from "./author-registry";
@@ -279,6 +280,7 @@ import {
   isStagingEnvironment,
 } from "./staging-r2-overlay";
 import {
+  bufferContainerProxyResponse,
   DJANGO_INTERACTIVE_POOL,
   DJANGO_PRIMARY_CONTAINER_INSTANCE,
   fetchDjangoWithCapacityFallback,
@@ -7431,11 +7433,43 @@ export class DjangoBackendContainer extends Container<Env> {
   pingEndpoint = "localhost/v1/health";
   sleepAfter = "16m";
 
-  override fetch(request: Request) {
+  override async fetch(request: Request): Promise<Response> {
+    if (request.signal?.aborted) {
+      return Response.json(
+        {
+          code: "DJANGO_CONTAINER_TIMEOUT",
+          message: "Django container request aborted before dispatch.",
+        },
+        { status: 504, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    const forwardContainer = async (): Promise<Response> => {
+      try {
+        const upstream = await super.fetch(request);
+        return await bufferContainerProxyResponse(upstream, { preserveStreaming: true });
+      } catch (error) {
+        const aborted = request.signal?.aborted || isUpstreamTimeoutError(error);
+        return Response.json(
+          {
+            code: aborted ? "DJANGO_CONTAINER_TIMEOUT" : "DJANGO_CONTAINER_UNAVAILABLE",
+            message: aborted
+              ? "Django container request timed out or was aborted."
+              : "Django container proxy error.",
+          },
+          {
+            status: aborted ? 504 : 502,
+            headers: {
+              "Cache-Control": "no-store",
+              "X-ReaderPod-Container-Error": aborted ? "timeout" : "unavailable",
+            },
+          }
+        );
+      }
+    };
     const trace = readingVerifyTrace(request);
     return trace
-      ? observeReadingVerify(trace, "container", request, () => super.fetch(request))
-      : super.fetch(request);
+      ? observeReadingVerify(trace, "container", request, forwardContainer)
+      : forwardContainer();
   }
 
   async nativeReleaseFetch(readiness: boolean, nonce: string, workerServiceSecret: string): Promise<Response> {
@@ -9256,7 +9290,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-    const authorDeadline = Date.now() + 900_000;
+    const authorDeadline = Date.now() + AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS;
     const prewarmMessages: Message<DiscoverPrewarmQueueMessage>[] = [];
     const authorEnrichMessages: Message<AuthorEnrichQueueMessage>[] = [];
     const authorColdStartMessages: Message<AuthorColdStartQueueMessage>[] = [];

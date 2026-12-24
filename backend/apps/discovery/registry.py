@@ -925,6 +925,15 @@ def merge_identity_overlap_duplicates(winner: AuthorProfile) -> list[UUID]:
     if not winner_strong_keys:
         return []
     merged_ids: list[UUID] = []
+    now = timezone.now()
+    winner_identity_keys = set(
+        AuthorIdentity.objects.filter(author=winner)
+        .exclude(profile_url_hash="")
+        .values_list("domain", "profile_url_hash")
+    )
+    winner_article_hashes = set(
+        AuthorArticle.objects.filter(author=winner).values_list("url_hash", flat=True)
+    )
     duplicates = (
         AuthorProfile.objects.filter(normalized_name=winner.normalized_name)
         .exclude(id=winner.id)
@@ -933,27 +942,40 @@ def merge_identity_overlap_duplicates(winner: AuthorProfile) -> list[UUID]:
     for candidate in duplicates:
         if not _identity_overlap_with_winner(candidate, winner_same_as_raw, winner_strong_keys):
             continue
-        for identity in AuthorIdentity.objects.filter(author=candidate):
-            clash = (
-                AuthorIdentity.objects.filter(
-                    author=winner,
-                    domain=identity.domain,
-                    profile_url_hash=identity.profile_url_hash,
-                ).exists()
-                if identity.profile_url_hash
-                else False
+        clash_identity_ids: list[UUID] = []
+        move_identity_ids: list[UUID] = []
+        for identity_id, dom, url_hash in AuthorIdentity.objects.filter(author=candidate).values_list(
+            "id", "domain", "profile_url_hash"
+        ):
+            key = (dom, url_hash)
+            if url_hash and key in winner_identity_keys:
+                clash_identity_ids.append(identity_id)
+            else:
+                if url_hash:
+                    winner_identity_keys.add(key)
+                move_identity_ids.append(identity_id)
+        if clash_identity_ids:
+            AuthorIdentity.objects.filter(id__in=clash_identity_ids).delete()
+        if move_identity_ids:
+            AuthorIdentity.objects.filter(id__in=move_identity_ids).update(
+                author=winner, updated_at=now
             )
-            if clash:
-                identity.delete()
+
+        dup_article_ids: list[UUID] = []
+        move_article_ids: list[UUID] = []
+        for article_id, url_hash in AuthorArticle.objects.filter(author=candidate).values_list(
+            "id", "url_hash"
+        ):
+            if url_hash in winner_article_hashes:
+                dup_article_ids.append(article_id)
             else:
-                identity.author = winner
-                identity.save(update_fields=["author", "updated_at"])
-        for article in AuthorArticle.objects.filter(author=candidate):
-            if AuthorArticle.objects.filter(author=winner, url_hash=article.url_hash).exists():
-                article.delete()
-            else:
-                article.author = winner
-                article.save(update_fields=["author"])
+                winner_article_hashes.add(url_hash)
+                move_article_ids.append(article_id)
+        if dup_article_ids:
+            AuthorArticle.objects.filter(id__in=dup_article_ids).delete()
+        if move_article_ids:
+            AuthorArticle.objects.filter(id__in=move_article_ids).update(author=winner)
+
         AuthorEnrichmentJob.objects.filter(author=candidate).update(author=winner)
         merged_ids.append(candidate.id)
         candidate.delete()
