@@ -69,6 +69,7 @@ import {
   type AuthorEnrichQueueMessage,
 } from "./authors";
 import { handleAuthorColdStartQueue, handleAuthorColdStartRun, type AuthorColdStartQueueMessage } from "./author-cold-start";
+import { maybeRunAuthorAvatarBackfill } from "./author-avatar-backfill";
 import { normalizeRssHubBaseUrl, resolveRssHubTransport } from "./author-rsshub";
 import { RssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import { isRssHubUrl, parseSafeRssHubUrl } from "./rsshub-route";
@@ -9214,6 +9215,21 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         // Non-fatal: never interrupt Inbox RSS polling or Discover collection
       }
     }
+
+    // 6. Automated version-gated 2-pass cloud author avatar backfill sweep (ADR-0296 zero new
+    //    Crons; ADR-0014/0020 zero paid Firecrawl/AI spend; 1 R2 GET idle fast path once complete).
+    if (
+      !isStagingEnvironment(env) &&
+      !isEdgeCostKillSwitchActive(env) &&
+      env.CONTENT_BUCKET &&
+      env.IMPORT_QUEUE
+    ) {
+      try {
+        await maybeRunAuthorAvatarBackfill(env, scheduledDate, ctx);
+      } catch {
+        // Non-fatal: never interrupt Inbox RSS polling, Discover collection, canary, or directory sync
+      }
+    }
   },
 
   async queue(
@@ -9386,16 +9402,33 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       try {
         const authorQueueRes = await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx, { wallClockBudgetMs: authorDeadline - Date.now() });
         if (authorQueueRes.succeeded > 0 && env.CONTENT_BUCKET) {
-          const pairs = authorEnrichMessages
+          const validBodies = authorEnrichMessages
             .map((m) => m.body)
-            .filter((b) => Boolean(b?.domain) && Boolean(b?.authorName))
+            .filter((b) => Boolean(b?.domain) && Boolean(b?.authorName));
+          const standardPairs = validBodies
+            .filter((b) => b.backfillPhase !== "full_registry")
             .map((b) => ({ domain: b.domain, authorName: b.authorName, handle: b.handle ?? null }));
-          if (pairs.length > 0) {
-            const refreshed = await lookupAuthorCardSummariesBatch(env, pairs, {
+          const fullRegistryBackfillPairs = validBodies
+            .filter((b) => b.backfillPhase === "full_registry")
+            .map((b) => ({ domain: b.domain, authorName: b.authorName, handle: b.handle ?? null }));
+          if (standardPairs.length > 0) {
+            const refreshed = await lookupAuthorCardSummariesBatch(env, standardPairs, {
               computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
             });
             if (refreshed.size > 0) {
               await mergeDiscoverCardChromeEntries(env.CONTENT_BUCKET, { authors: refreshed }, { requireExisting: true }).catch(() => false);
+            }
+          }
+          if (fullRegistryBackfillPairs.length > 0) {
+            const refreshed = await lookupAuthorCardSummariesBatch(env, fullRegistryBackfillPairs, {
+              computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
+            });
+            if (refreshed.size > 0) {
+              await mergeDiscoverCardChromeEntries(
+                env.CONTENT_BUCKET,
+                { authors: refreshed },
+                { requireExisting: true, onlyExistingAuthorKeys: true }
+              ).catch(() => false);
             }
           }
         }

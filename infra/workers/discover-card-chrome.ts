@@ -432,7 +432,7 @@ function mergeDeltas(
 export async function mergeDiscoverCardChromeEntries(
   bucket: R2Bucket | undefined,
   delta: DiscoverCardChromeBackfillDelta,
-  options?: { requireExisting?: boolean; maxAttempts?: number; nowMs?: number }
+  options?: { requireExisting?: boolean; onlyExistingAuthorKeys?: boolean; maxAttempts?: number; nowMs?: number }
 ): Promise<boolean> {
   if (!bucket || typeof bucket.get !== "function" || typeof bucket.put !== "function") return false;
   const nowMs = options?.nowMs ?? Date.now();
@@ -440,12 +440,32 @@ export async function mergeDiscoverCardChromeEntries(
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const obj = await bucket.get(DISCOVER_CARD_CHROME_KEY).catch(() => null);
-    if (!obj && options?.requireExisting) return false;
+    if (!obj && (options?.requireExisting || options?.onlyExistingAuthorKeys)) return false;
     let current: DiscoverCardChromeSnapshot | null = null;
     if (obj && "json" in obj) {
       current = parseChromeSnapshot(await obj.json().catch(() => null));
     }
-    const updated = applyDeltaToChromeSnapshot(current, delta, nowMs);
+    let effectiveDelta = delta;
+    if (options?.onlyExistingAuthorKeys && delta.authors) {
+      const filteredAuthors = new Map<string, AuthorCardSummaryLookupResult>();
+      for (const [mapKey, outcome] of delta.authors) {
+        if (
+          current &&
+          (Object.prototype.hasOwnProperty.call(current.authors, mapKey) ||
+            (current.author_misses && Object.prototype.hasOwnProperty.call(current.author_misses, mapKey)))
+        ) {
+          filteredAuthors.set(mapKey, outcome);
+        }
+      }
+      const hasBrandWork =
+        (delta.brands && delta.brands.size > 0) ||
+        (delta.checkedBrandDomains && delta.checkedBrandDomains.length > 0);
+      if (filteredAuthors.size === 0 && !hasBrandWork) {
+        return false;
+      }
+      effectiveDelta = { ...delta, authors: filteredAuthors };
+    }
+    const updated = applyDeltaToChromeSnapshot(current, effectiveDelta, nowMs);
     const written = (await bucket
       .put(DISCOVER_CARD_CHROME_KEY, JSON.stringify(updated), {
         httpMetadata: { contentType: "application/json; charset=utf-8" },
@@ -465,11 +485,11 @@ export async function mergeDiscoverCardChromeEntries(
         absentUntilMs: 0,
       });
       // Seed per-isolate caches as well so subsequent checks avoid stale misses.
-      if (delta.authors && delta.authors.size > 0) {
-        seedAuthorCardSummariesIntoCache(bucket, delta.authors, nowMs);
+      if (effectiveDelta.authors && effectiveDelta.authors.size > 0) {
+        seedAuthorCardSummariesIntoCache(bucket, effectiveDelta.authors, nowMs);
       }
-      if (delta.brands && delta.brands.size > 0) {
-        seedPublisherBrandsIntoCache(bucket, delta.brands, nowMs);
+      if (effectiveDelta.brands && effectiveDelta.brands.size > 0) {
+        seedPublisherBrandsIntoCache(bucket, effectiveDelta.brands, nowMs);
       }
       return true;
     }
