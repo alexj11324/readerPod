@@ -138,7 +138,7 @@ function enabled(env: RecoveryEnv): env is DailyEnv {
     env.DISCOVER_PUBLIC_READING === "true");
 }
 
-function classificationUnavailable(catalog: DiscoverCatalogSnapshot) {
+export function classificationUnavailable(catalog: DiscoverCatalogSnapshot) {
   return !catalog.feed_review_pending && !!catalog.jev_last_error && catalog.items.some(i => i.content_kind === "article") &&
     !catalog.items.some(i => i.content_kind === "article" && i.jev_assessed && isRecentAssessment(i));
 }
@@ -752,7 +752,7 @@ async function finish(
   await discardExpiredWork(env, day).catch(() => console.warn("discover_cleanup_failed", day));
 }
 
-async function publicationFinished(env: DailyEnv, day: string) {
+export async function publicationFinished(env: DailyEnv, day: string) {
   const marker = await env.CONTENT_BUCKET.get(prefix(day) + "complete.json");
   if (marker && marker.customMetadata?.barrier !== HOLD) return true;
   if (marker && await marker.text() !== JSON.stringify(hold(day))) throw Error("publication_changed");
