@@ -1379,7 +1379,8 @@ public enum LiveWebArticleExtractor {
                                 imageURLs: [],
                                 videoURL: nil,
                                 videoPosterURL: nil,
-                                tweetURL: "https://x.com/i/status/\(tid)"
+                                tweetURL: "https://x.com/i/status/\(tid)",
+                                schemaVersion: 3
                             )
                             appendBlock(
                                 type: "tweet",
@@ -1524,7 +1525,8 @@ public enum LiveWebArticleExtractor {
                 imageURLs: (quote.media?.photos ?? []).compactMap(\.url),
                 videoURL: quote.media?.videos?.first?.url,
                 videoPosterURL: quote.media?.videos?.first?.thumbnail_url,
-                tweetURL: quote.url ?? "https://x.com/\(qHandle)/status/\(qID)"
+                tweetURL: quote.url ?? "https://x.com/\(qHandle)/status/\(qID)",
+                schemaVersion: 3
             )
             let pos = blocks.count
             blocks.append(

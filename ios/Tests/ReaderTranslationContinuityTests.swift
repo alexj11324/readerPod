@@ -2258,3 +2258,332 @@ struct ReaderToolbarTranslateIsolationTests {
         #expect(store.undoSnapshot == nil)
     }
 }
+
+@Suite("X article re-extraction loop & cloud sync dedupe invariants")
+@MainActor
+struct ReaderSyncAndReextractionLoopTests {
+    private func makeArticleItem(
+        id: String = "item-1",
+        articleID: String = "art-x-thread",
+        canonicalURL: String = "https://x.com/founder/status/100",
+        blockCount: Int = 20
+    ) -> LibraryItemViewModel {
+        let blocks = (0..<blockCount).map { idx in
+            ContentBlock(
+                locatorID: "blk_\(idx)",
+                position: idx,
+                blockType: "paragraph",
+                plainText: "Paragraph \(idx): I did not get smarter in nine days, I just gave the post a second chance."
+            )
+        }
+        return LibraryItemViewModel(
+            id: id,
+            articleID: articleID,
+            sourceType: .web,
+            canonicalURL: canonicalURL,
+            sourceDomain: "x.com",
+            title: "How I Grew From 100 To 136K Followers",
+            authors: ["Founder"],
+            summary: "A real field report on writing consistently.",
+            state: .queue,
+            queueOrder: 1.0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 4,
+            publishedAt: Date(),
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+    }
+
+    @Test("Re-extracting an already-full X article with equivalent blocks never bumps contentVersion or loops")
+    func xArticleEquivalentReextractionNeverBumpsContentVersionOrLoops() async throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let existingBlocks = [
+            ContentBlock(locatorID: "existing_0", position: 0, blockType: "paragraph", plainText: "First point with a colon:"),
+            ContentBlock(locatorID: "existing_1", position: 1, blockType: "paragraph", plainText: "Detailed explanation of interface ergonomics across reading surfaces."),
+            ContentBlock(locatorID: "existing_2", position: 2, blockType: "paragraph", plainText: "Second section with a colon:"),
+            ContentBlock(locatorID: "existing_3", position: 3, blockType: "paragraph", plainText: "Closing thoughts with sufficient prose length to count as a verified full body.")
+        ]
+        var xItem = makeArticleItem(
+            id: "x-art-loop-1",
+            articleID: "art-x-loop-1",
+            canonicalURL: "https://x.com/writer/article/2133864530132214094",
+            blockCount: 4
+        )
+        xItem.sourceType = .xArticle
+        xItem.sourceDomain = "x.com"
+        xItem.title = "How I unslop design"
+        xItem.authors = ["Writer"]
+        xItem.blocks = existingBlocks
+        xItem.bodyCompleteness = .unknown
+        xItem.contentVersion = 2
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [xItem],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+
+        // First open detects legacy self-heal trigger (no tweet blocks + >=2 colon paragraphs).
+        let firstPlan = try #require(store.openExtractionPlan(for: xItem.id))
+        #expect(firstPlan.needsExtraction == true)
+        #expect(firstPlan.hasLegacySelfHealTrigger == true)
+
+        // Simulated equivalent re-extraction must normalize bodyCompleteness -> .full without
+        // bumping contentVersion or swapping existing locatorIDs.
+        let extractedBlocks = existingBlocks.enumerated().map { idx, blk in
+            ContentBlock(
+                locatorID: "reextracted_\(idx)",
+                position: idx,
+                blockType: blk.blockType,
+                level: blk.level,
+                plainText: blk.plainText,
+                mediaRef: blk.mediaRef,
+                richSpans: blk.richSpans
+            )
+        }
+        let extracted = ExtractedWebArticle(
+            title: "How I unslop design",
+            authors: ["Writer"],
+            summary: "Detailed explanation of interface ergonomics across reading surfaces.",
+            heroImageURL: nil,
+            blocks: extractedBlocks,
+            estimatedReadingMinutes: 2,
+            audioStreamURL: nil,
+            isPodcast: false
+        )
+        store.applyExtractedWebArticle(extracted, targetID: xItem.id, fallbackLocalID: xItem.id)
+
+        let updated = try #require(store.items.first(where: { $0.id == xItem.id }))
+        #expect(updated.bodyCompleteness == .full)
+        #expect(updated.contentVersion == 2, "Equivalent full body must preserve contentVersion instead of bumping on every open")
+        #expect(updated.blocks.map(\.locatorID) == existingBlocks.map(\.locatorID))
+
+        // Once legacyHealAttemptedItemIDs records a self-heal attempt for an already-full item,
+        // reopening it within the same session must not schedule another extraction.
+        store.legacyHealAttemptedItemIDs.insert(updated.id)
+        let afterHealPlan = try #require(store.openExtractionPlan(for: updated.id))
+        #expect(afterHealPlan.needsExtraction == false)
+        await store.ensureExtractedIfPlaceholder(for: updated.id)
+        #expect(store.items.first(where: { $0.id == updated.id })?.contentVersion == 2)
+
+        // Genuine placeholder/empty items remain retryable even if legacyHealAttemptedItemIDs contains their ID.
+        var emptyRetryItem = makeArticleItem(
+            id: "x-art-empty-retry",
+            articleID: updated.articleID,
+            canonicalURL: updated.canonicalURL,
+            blockCount: 0
+        )
+        emptyRetryItem.sourceType = .xArticle
+        emptyRetryItem.sourceDomain = "x.com"
+        emptyRetryItem.bodyCompleteness = .empty
+        emptyRetryItem.importStatus = "queued"
+        store.items = [updated, emptyRetryItem]
+        store.legacyHealAttemptedItemIDs.insert(emptyRetryItem.id)
+        let emptyRetryPlan = try #require(store.openExtractionPlan(for: emptyRetryItem.id))
+        #expect(emptyRetryPlan.needsExtraction == true)
+
+        // Even with a fresh session (empty legacyHealAttemptedItemIDs), a v3 tweet payload block
+        // clears isXArticleMissingEmbeddedTweets so needsExtraction stays false.
+        store.legacyHealAttemptedItemIDs.removeAll()
+        let v3TweetPayload = EmbeddedTweetPayload(
+            tweetID: "2011765818841850248",
+            authorName: "Writer",
+            screenName: "writer",
+            text: "Real tweet text",
+            tweetURL: "https://x.com/writer/status/2011765818841850248",
+            schemaVersion: 3
+        )
+        var v3TweetItem = updated
+        v3TweetItem.blocks.append(
+            ContentBlock(
+                locatorID: "blk_tweet",
+                position: 4,
+                blockType: "tweet",
+                plainText: v3TweetPayload.text,
+                mediaRef: v3TweetPayload.encodedJSONString()
+            )
+        )
+        store.items = [v3TweetItem]
+        let v3Plan = try #require(store.openExtractionPlan(for: v3TweetItem.id))
+        #expect(v3Plan.needsExtraction == false)
+    }
+
+    @Test("Cloud sync preserves non-web bodyCompleteness/contentVersion, migrates local draft IDs without duplicates, and isolates Zone C items")
+    func cloudSyncPreservesNonWebCompletenessAndMatchesWithoutDuplicates() throws {
+        final class RecordingSink: ReliabilityTelemetrySink {
+            private let lock = OSAllocatedUnfairLock<[(String, [String: ReliabilityPropertyValue])]>(initialState: [])
+            func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
+                lock.withLock { $0.append((event, properties)) }
+            }
+            var events: [(String, [String: ReliabilityPropertyValue])] {
+                lock.withLock { $0 }
+            }
+        }
+
+        let now = Date()
+        let db = try ReaderPodDatabase.inMemory()
+        var existing = makeArticleItem(
+            id: "local-draft-1",
+            articleID: "art-nonweb-1",
+            canonicalURL: "https://x.com/writer/article/2133864530132214094",
+            blockCount: 10
+        )
+        existing.originalURL = "https://t.co/shortlink123"
+        existing.sourceType = .xArticle
+        existing.sourceDomain = "x.com"
+        existing.bodyCompleteness = .full
+        existing.contentVersion = 5
+
+        // Zone C authorized item sharing the exact same canonicalURL & originalURL as a remote public DTO
+        var zoneCItem = makeArticleItem(
+            id: "zone-c-item-1",
+            articleID: "art-zone-c-1",
+            canonicalURL: "https://publisher.example/shared-url",
+            blockCount: 6
+        )
+        zoneCItem.originalURL = "https://publisher.example/original-shared-url"
+        zoneCItem.accessState = .authorizedFull
+        zoneCItem.savedVia = .authorizedWeb
+        zoneCItem.bodyCompleteness = .full
+        zoneCItem.contentVersion = 3
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [existing, zoneCItem],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.selectedArticleID = existing.id
+        store.annotations = [
+            ReaderAnnotation(
+                itemID: existing.id,
+                articleID: existing.articleID,
+                articleTitle: existing.title,
+                sourceDomain: existing.sourceDomain,
+                locatorID: "blk_0",
+                quotedText: "Important excerpt"
+            )
+        ]
+
+        let remoteXDTO = LibraryItemDTO(
+            id: "11111111-1111-4111-8111-111111111111",
+            articleID: "art-remote-shortlink",
+            state: .queue,
+            savedVia: .manual,
+            importStatus: .ready,
+            savedAt: now,
+            article: ArticleSummaryDTO(
+                id: "art-remote-shortlink",
+                sourceType: .xArticle,
+                canonicalURL: "https://t.co/shortlink123",
+                sourceDomain: "t.co",
+                title: "How I Grew From 100 To 136K Followers",
+                authors: ["Writer"],
+                publishedAt: now,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 500,
+                contentVersion: 1
+            )
+        )
+        let remotePublicCollidingZoneCDTO = LibraryItemDTO(
+            id: "22222222-2222-4222-8222-222222222222",
+            articleID: "art-public-colliding",
+            state: .inbox,
+            savedVia: .manual,
+            importStatus: .ready,
+            savedAt: now,
+            article: ArticleSummaryDTO(
+                id: "art-public-colliding",
+                sourceType: .xArticle,
+                canonicalURL: "https://publisher.example/shared-url",
+                sourceDomain: "publisher.example",
+                title: "Public mirror",
+                authors: ["Publisher"],
+                publishedAt: now,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 100,
+                contentVersion: 1
+            )
+        )
+
+        let remotePublicIDCollidingZoneCDTO = LibraryItemDTO(
+            id: zoneCItem.id,
+            articleID: "art-public-id-colliding",
+            state: .inbox,
+            savedVia: .manual,
+            importStatus: .ready,
+            savedAt: now,
+            article: ArticleSummaryDTO(
+                id: "art-public-id-colliding",
+                sourceType: .xArticle,
+                canonicalURL: "https://other.example/public-id-collision",
+                sourceDomain: "other.example",
+                title: "Public ID collision",
+                authors: ["Publisher"],
+                publishedAt: now,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 100,
+                contentVersion: 1
+            )
+        )
+
+        let sink = RecordingSink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: true)
+        )
+        var backgroundQueue: [LibraryItemDTO] = []
+        let didMerge = store.applyFetchedCloudLibraryDTOs(
+            [remoteXDTO, remotePublicCollidingZoneCDTO, remotePublicIDCollidingZoneCDTO],
+            dtosNeedingBackgroundContent: &backgroundQueue,
+            telemetry: emitter
+        )
+
+        #expect(didMerge == true)
+        #expect(sink.events.isEmpty, "Cloud sync must merge local originalURL/draft items cleanly without emitting library_duplicate_detected")
+
+        // 1. Clean .xArticle synced via full hydration path (keepLocalContent == false when blocks
+        //    were pre-populated) must preserve .full completeness, contentVersion, originalURL, and domain.
+        let syncedX = try #require(store.items.first(where: { $0.id == remoteXDTO.id }))
+        #expect(store.items.contains(where: { $0.id == existing.id }) == false)
+        #expect(syncedX.bodyCompleteness == .full)
+        #expect(syncedX.contentVersion == 5)
+        #expect(syncedX.blocks.count == 10)
+        #expect(syncedX.originalURL == "https://t.co/shortlink123")
+        #expect(syncedX.canonicalURL == "https://x.com/writer/article/2133864530132214094")
+        #expect(syncedX.sourceDomain == "x.com")
+        #expect(store.selectedArticleID == remoteXDTO.id)
+        #expect(store.annotations.first?.itemID == remoteXDTO.id)
+        #expect(store.annotations.first?.articleID == remoteXDTO.articleID)
+        let replacedRow = try db.fetchItem(id: existing.id)
+        #expect(replacedRow == nil, "Replaced local draft ID must be deleted from GRDB")
+        #expect(try db.fetchItem(id: remoteXDTO.id) != nil)
+
+        // 2. Zone C authorized item must remain isolated even on exact URL or ID collision with a public remote DTO.
+        let preservedZoneC = try #require(store.items.first(where: { $0.id == zoneCItem.id && $0.savedVia == .authorizedWeb }))
+        #expect(preservedZoneC.accessState == .authorizedFull)
+        #expect(preservedZoneC.savedVia == .authorizedWeb)
+        #expect(preservedZoneC.blocks.count == 6)
+
+        let publicSibling = try #require(store.items.first(where: { $0.id == remotePublicCollidingZoneCDTO.id }))
+        #expect(publicSibling.blocks.isEmpty, "Public remote item must NEVER borrow blocks from a Zone C item sharing its URL")
+
+        let publicIDCollidingSibling = try #require(store.items.first(where: { $0.id == remotePublicIDCollidingZoneCDTO.id && $0.savedVia == .manual }))
+        #expect(publicIDCollidingSibling.blocks.isEmpty, "Public remote item must NEVER borrow blocks from a Zone C item colliding on ID")
+    }
+}

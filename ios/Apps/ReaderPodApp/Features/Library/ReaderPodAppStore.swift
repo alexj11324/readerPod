@@ -467,6 +467,7 @@ public final class ReaderPodAppStore {
     private var isHealingIncompleteQueueItems: Bool = false
     private var healQueueAttemptedItemIDs: Set<String> = []
     private var mediaHealAttemptedItemIDs: Set<String> = []
+    internal var legacyHealAttemptedItemIDs: Set<String> = []
     private var avatarHydrationAttemptedItemIDs: Set<String> = []
     private var podcastArtworkAttemptedItemIDs: Set<String> = []
 
@@ -1178,172 +1179,12 @@ public final class ReaderPodAppStore {
             await privateRowsTask
             guard LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled else { return }
 
-            var existingByID: [String: LibraryItemViewModel] = [:]
-            var existingByURL: [String: LibraryItemViewModel] = [:]
-            existingByID.reserveCapacity(items.count)
-            existingByURL.reserveCapacity(items.count)
-            for existing in items {
-                existingByID[existing.id] = existing
-                let urlKey = Self.normalizedCanonicalURLKey(existing.canonicalURL)
-                if !urlKey.isEmpty {
-                    existingByURL[urlKey] = existing
-                }
-            }
-
-            var hydrated: [LibraryItemViewModel] = []
-            hydrated.reserveCapacity(remoteDTOs.count)
             var dtosNeedingBackgroundContent: [LibraryItemDTO] = []
-            for dto in remoteDTOs {
-                guard !Task.isCancelled else { return }
-                // Owned file records use their independently authenticated typed pages.
-                if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
-                let dtoURLKey = Self.normalizedCanonicalURLKey(dto.article.canonicalURL)
-                let existing = existingByID[dto.id] ?? (dtoURLKey.isEmpty ? nil : existingByURL[dtoURLKey])
-                let existingHasHydratedBlocks: Bool = {
-                    if dto.article.sourceType == .web {
-                        guard let existing else { return false }
-                        return existing.canReuseWebBody(for: dto) && existing.contentVersion == dto.article.contentVersion
-                    }
-                    guard let existing, !existing.blocks.isEmpty else { return false }
-                    let firstPlain = existing.blocks.first?.plainText ?? ""
-                    let isPlaceholder = firstPlain.hasPrefix("Queued for extraction")
-                        || firstPlain.hasPrefix("Extraction failed")
-                    let hasSubstantialBody = existing.bodyCompleteness == .full || existing.blocks.count >= 3
-                    return !isPlaceholder && hasSubstantialBody && existing.contentVersion >= dto.article.contentVersion
-                }()
-                let blocks: [ContentBlock]
-                if existingHasHydratedBlocks, let existing {
-                    blocks = existing.blocks
-                } else {
-                    if dtosNeedingBackgroundContent.count < Self.cloudRefreshMaxEagerContentFetches {
-                        dtosNeedingBackgroundContent.append(dto)
-                    }
-                    blocks = (dto.article.sourceType != .web ? existing?.blocks : nil) ?? []
-                }
-                let vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
-                hydrated.append(vm)
-            }
-            guard LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled else { return }
-            if !hydrated.isEmpty {
-                var merged = items
-                var failedWebInvalidations: Set<String> = []
-                for remote in hydrated {
-                    if Self.isPoisonedGmailLoginItem(remote) {
-                        continue
-                    }
-                    let remoteURLKey = Self.normalizedCanonicalURLKey(remote.canonicalURL)
-                    if let idx = merged.firstIndex(where: {
-                        $0.id == remote.id
-                            || (!remoteURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == remoteURLKey)
-                    }) {
-                        let existing = merged[idx]
-                        let isDirtyRemoteX = (remote.sourceDomain.contains("x.com") || remote.sourceDomain.contains("twitter.com"))
-                            && (remote.title.hasSuffix(" / X")
-                                || remote.authorsDisplay.hasPrefix("http")
-                                || remote.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
-                                || remote.blocks.first?.mediaRef?.contains("profile_images") == true)
-                        let existingHasCover = existing.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-                        let remoteHasCover = remote.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-                        let existingImageCount = existing.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                        let remoteImageCount = remote.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
-                        let keepLocalContent = isDirtyRemoteX
-                            || existing.sourceType == .podcast
-                            || existing.sourceType == .youtube
-                            || (existingHasCover && !remoteHasCover && existing.blocks.count > 3)
-                            || (existingImageCount > remoteImageCount && existing.blocks.count > 3)
-                            || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
-
-                        var updated = remote
-                        if remote.sourceType == .web {
-                            updated.keepPreviousWebBody(existing)
-                        } else if keepLocalContent {
-                            updated.title = existing.title
-                            updated.authors = existing.authors
-                            updated.summary = existing.summary
-                            updated.blocks = existing.blocks
-                            updated.transcriptSegments = existing.transcriptSegments
-                            updated.transcriptMetadata = existing.transcriptMetadata
-                            updated.estimatedMinutes = existing.estimatedMinutes
-                            updated.sourceType = existing.sourceType
-                            updated.canonicalURL = existing.canonicalURL
-                            updated.accessState = existing.accessState
-                            updated.fallbackReason = existing.fallbackReason
-                            updated.importStatus = existing.importStatus
-                        } else {
-                            if updated.blocks.isEmpty && !existing.blocks.isEmpty {
-                                updated.blocks = existing.blocks
-                            }
-                            if TranscriptReusePolicy.shouldPreserveExistingTranscript(
-                                existingSegmentCount: existing.transcriptSegments.count
-                            ) {
-                                updated.transcriptSegments = existing.transcriptSegments
-                                if let existingMetadata = existing.transcriptMetadata {
-                                    updated.transcriptMetadata = existingMetadata
-                                }
-                            }
-                            if updated.estimatedMinutes == 0 && existing.bodyCompleteness == .full && existing.estimatedMinutes > 0 {
-                                updated.estimatedMinutes = existing.estimatedMinutes
-                            }
-                            if (updated.authors.isEmpty || updated.authorsDisplay.hasPrefix("http")) && !existing.authors.isEmpty {
-                                updated.authors = existing.authors
-                            }
-                        }
-                        if remote.sourceType != .web && updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
-                            updated.accessState = .publicFull
-                            updated.fallbackReason = nil
-                        }
-                        // Preserve local tags (union with remote) and local user metadata so cloud refresh never wipes tags
-                        var seenTags = Set<String>()
-                        let mergedTags = (existing.tags + updated.tags)
-                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                            .filter { !$0.isEmpty && seenTags.insert($0).inserted }
-                        let shouldPushLocalTags = !existing.tags.isEmpty && remote.tags.isEmpty
-                        updated.tags = mergedTags
-                        updated.isFavorite = existing.isFavorite || updated.isFavorite
-                        updated.isPinned = existing.isPinned || updated.isPinned
-                        if !existing.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && updated.note.isEmpty {
-                            updated.note = existing.note
-                        }
-                        if existing.progressRatio > updated.progressRatio {
-                            updated.progressRatio = existing.progressRatio
-                            updated.progressLocatorID = existing.progressLocatorID
-                        }
-                        updated.queueOrder = existing.queueOrder
-                        updated.savedAt = max(updated.savedAt, existing.savedAt)
-                        if remote.sourceType == .web, updated.blocks.isEmpty, existing.articleID == remote.articleID,
-                           existing.id != remote.id || existing.accessState != remote.accessState
-                            || existing.savedVia != remote.savedVia {
-                            // An access change cannot leave an older readable body on disk under the new row.
-                            do {
-                                try libraryStore?.database.saveLibraryEdition(updated.toLocalRecord, blocks: [], document: nil)
-                            } catch {
-                                failedWebInvalidations.insert(existing.id)
-                                var unresolved = existing
-                                unresolved.blocks = []
-                                merged[idx] = unresolved
-                                continue
-                            }
-                        }
-                        merged[idx] = updated
-                        if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id) {
-                            let itemID = updated.id
-                            Task { [contentClient] in
-                                _ = try? await contentClient.updateLibraryItem(
-                                    itemID: itemID,
-                                    patch: UpdateLibraryItemPatch(tags: mergedTags)
-                                )
-                            }
-                        }
-                    } else {
-                        merged.append(remote)
-                    }
-                }
-                items = merged
-                deduplicateLibraryItems(trigger: "cloud_sync")
-                for item in items where !failedWebInvalidations.contains(item.id) {
-                    persist(item, includeContent: item.sourceType != .web && !item.blocks.isEmpty)
-                }
-            }
+            let didMerge = applyFetchedCloudLibraryDTOs(
+                remoteDTOs,
+                dtosNeedingBackgroundContent: &dtosNeedingBackgroundContent
+            )
+            _ = didMerge
 
             // Launch eager body hydration and queue healing strictly off the blocking `.refreshable` path.
             scheduleBackgroundQueueHydration(
@@ -1355,6 +1196,229 @@ public final class ReaderPodAppStore {
             await privateRowsTask
             // Stay gracefully on local cache when offline, cancelled, or unauthenticated
         }
+    }
+
+    @discardableResult
+    internal func applyFetchedCloudLibraryDTOs(
+        _ remoteDTOs: [LibraryItemDTO],
+        dtosNeedingBackgroundContent: inout [LibraryItemDTO],
+        telemetry: ReliabilityTelemetryEmitter = LiveServicesManager.reliabilityTelemetry
+    ) -> Bool {
+        var existingByID: [String: LibraryItemViewModel] = [:]
+        var existingByArticleID: [String: LibraryItemViewModel] = [:]
+        var existingByURL: [String: LibraryItemViewModel] = [:]
+        existingByID.reserveCapacity(items.count)
+        existingByArticleID.reserveCapacity(items.count)
+        existingByURL.reserveCapacity(items.count)
+        for existing in items {
+            existingByID[existing.id] = existing
+            // Never index Zone C / private newsletter / file-import rows into URL or articleID maps
+            // so public DTOs cannot borrow protected bodies or overwrite protected entries.
+            guard !Self.isProtectedPrivateOrAuthorizedItem(existing) else { continue }
+            if !existing.articleID.isEmpty, existingByArticleID[existing.articleID] == nil {
+                existingByArticleID[existing.articleID] = existing
+            }
+            let urlKey = Self.normalizedCanonicalURLKey(existing.canonicalURL)
+            if !urlKey.isEmpty, existingByURL[urlKey] == nil {
+                existingByURL[urlKey] = existing
+            }
+            if let orig = existing.originalURL {
+                let origKey = Self.normalizedCanonicalURLKey(orig)
+                if !origKey.isEmpty, existingByURL[origKey] == nil {
+                    existingByURL[origKey] = existing
+                }
+            }
+        }
+
+        var hydrated: [LibraryItemViewModel] = []
+        hydrated.reserveCapacity(remoteDTOs.count)
+        for dto in remoteDTOs {
+            if Task.isCancelled { return false }
+            // Owned file records use their independently authenticated typed pages.
+            if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
+            let dtoIsProtected = dto.savedVia == .authorizedWeb
+                || dto.article.accessState == .authorizedFull
+                || dto.savedVia == .fileImport
+                || FeedSubscriptionArticleMatcher.isEmailNewsletterItem(
+                    itemID: dto.id,
+                    articleID: dto.articleID,
+                    sourceDomain: dto.article.sourceDomain,
+                    canonicalURL: dto.article.canonicalURL
+                )
+            let dtoURLKey = Self.normalizedCanonicalURLKey(dto.article.canonicalURL)
+            let existing: LibraryItemViewModel? = {
+                if let exact = existingByID[dto.id] {
+                    return Self.canMatchProtectedBoundary(
+                        existing: exact,
+                        incomingProtected: dtoIsProtected,
+                        incomingSavedVia: dto.savedVia
+                    ) ? exact : nil
+                }
+                guard !dtoIsProtected else { return nil }
+                if !dtoURLKey.isEmpty, let byURL = existingByURL[dtoURLKey] {
+                    return byURL
+                }
+                return existingByArticleID[dto.articleID].flatMap { candidate in
+                    candidate.savedVia == dto.savedVia && candidate.accessState == dto.article.accessState
+                        ? candidate
+                        : nil
+                }
+            }()
+            let existingHasHydratedBlocks: Bool = {
+                if dto.article.sourceType == .web {
+                    guard let existing else { return false }
+                    return existing.canReuseWebBody(for: dto) && existing.contentVersion == dto.article.contentVersion
+                }
+                guard let existing, !existing.blocks.isEmpty else { return false }
+                let firstPlain = existing.blocks.first?.plainText ?? ""
+                let isPlaceholder = firstPlain.hasPrefix("Queued for extraction")
+                    || firstPlain.hasPrefix("Extraction failed")
+                let hasSubstantialBody = existing.bodyCompleteness == .full || existing.blocks.count >= 3
+                return !isPlaceholder && hasSubstantialBody && existing.contentVersion >= dto.article.contentVersion
+            }()
+            let blocks: [ContentBlock]
+            if existingHasHydratedBlocks, let existing {
+                blocks = existing.blocks
+            } else {
+                if dtosNeedingBackgroundContent.count < Self.cloudRefreshMaxEagerContentFetches {
+                    dtosNeedingBackgroundContent.append(dto)
+                }
+                blocks = (dto.article.sourceType != .web ? existing?.blocks : nil) ?? []
+            }
+            var vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
+            if dto.article.sourceType != .web, let existing, !blocks.isEmpty {
+                vm.bodyCompleteness = Self.resolvedStoredOrInferredCompleteness(for: existing)
+                vm.contentVersion = max(vm.contentVersion, existing.contentVersion)
+            }
+            hydrated.append(vm)
+        }
+        guard !hydrated.isEmpty else { return false }
+
+        var merged = items
+        var failedWebInvalidations: Set<String> = []
+        var replacedLocalIDsToDelete: [String] = []
+        var replacedSpotlightCandidates: [String] = []
+        let tagSyncClient = apiClient
+        for remote in hydrated {
+            if Self.isPoisonedGmailLoginItem(remote) {
+                continue
+            }
+            if let idx = Self.findCloudSyncMergeMatchIndex(for: remote, in: merged) {
+                let existing = merged[idx]
+                let isDirtyRemoteX = (remote.sourceDomain.contains("x.com") || remote.sourceDomain.contains("twitter.com"))
+                    && (remote.title.hasSuffix(" / X")
+                        || remote.authorsDisplay.hasPrefix("http")
+                        || remote.authorsDisplay.localizedCaseInsensitiveContains("formerly Twitter")
+                        || remote.blocks.first?.mediaRef?.contains("profile_images") == true)
+                let existingHasCover = existing.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                let remoteHasCover = remote.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+                let existingImageCount = existing.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                let remoteImageCount = remote.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                let keepLocalContent = isDirtyRemoteX
+                    || existing.sourceType == .podcast
+                    || existing.sourceType == .youtube
+                    || (existingHasCover && !remoteHasCover && existing.blocks.count > 3)
+                    || (existingImageCount > remoteImageCount && existing.blocks.count > 3)
+                    || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
+
+                var updated = remote
+                if updated.originalURL == nil {
+                    updated.originalURL = existing.originalURL
+                }
+                if remote.sourceType == .web {
+                    updated.keepPreviousWebBody(existing)
+                } else {
+                    Self.applyNonWebCloudContentMerge(
+                        existing: existing,
+                        into: &updated,
+                        keepLocalContent: keepLocalContent
+                    )
+                }
+                if remote.sourceType != .web,
+                   !Self.isProtectedPrivateOrAuthorizedItem(existing),
+                   updated.accessState != .authorizedFull,
+                   updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
+                    updated.accessState = .publicFull
+                    updated.fallbackReason = nil
+                }
+                // Preserve local tags (union with remote) and local user metadata so cloud refresh never wipes tags
+                var seenTags = Set<String>()
+                let mergedTags = (existing.tags + updated.tags)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty && seenTags.insert($0).inserted }
+                let shouldPushLocalTags = !existing.tags.isEmpty && remote.tags.isEmpty
+                updated.tags = mergedTags
+                updated.isFavorite = existing.isFavorite || updated.isFavorite
+                updated.isPinned = existing.isPinned || updated.isPinned
+                if !existing.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && updated.note.isEmpty {
+                    updated.note = existing.note
+                }
+                if existing.progressRatio > updated.progressRatio {
+                    updated.progressRatio = existing.progressRatio
+                    updated.progressLocatorID = existing.progressLocatorID
+                }
+                updated.queueOrder = existing.queueOrder
+                updated.savedAt = max(updated.savedAt, existing.savedAt)
+                if remote.sourceType == .web, updated.blocks.isEmpty, existing.articleID == remote.articleID,
+                   existing.id != remote.id || existing.accessState != remote.accessState
+                    || existing.savedVia != remote.savedVia {
+                    // An access change cannot leave an older readable body on disk under the new row.
+                    do {
+                        try libraryStore?.database.saveLibraryEdition(updated.toLocalRecord, blocks: [], document: nil)
+                    } catch {
+                        failedWebInvalidations.insert(existing.id)
+                        var unresolved = existing
+                        unresolved.blocks = []
+                        merged[idx] = unresolved
+                        continue
+                    }
+                }
+                if existing.id != updated.id {
+                    if selectedArticleID == existing.id {
+                        selectedArticleID = updated.id
+                    }
+                    syncReadingStateAndProgress(from: existing, into: &updated)
+                    rekeyAnnotations(
+                        fromItemID: existing.id,
+                        oldArticleID: existing.articleID,
+                        toItemID: updated.id,
+                        newArticleID: updated.articleID,
+                        title: updated.title,
+                        sourceDomain: updated.sourceDomain
+                    )
+                    replacedLocalIDsToDelete.append(existing.id)
+                    replacedSpotlightCandidates.append(contentsOf: [existing.id, existing.articleID])
+                }
+                merged[idx] = updated
+                if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id), let tagSyncClient {
+                    let itemID = updated.id
+                    Task {
+                        _ = try? await tagSyncClient.updateLibraryItem(
+                            itemID: itemID,
+                            patch: UpdateLibraryItemPatch(tags: mergedTags)
+                        )
+                    }
+                }
+            } else {
+                merged.append(remote)
+            }
+        }
+        items = merged
+        for staleLocalID in replacedLocalIDsToDelete {
+            deletePersistedItem(id: staleLocalID)
+        }
+        if !replacedSpotlightCandidates.isEmpty {
+            let keptIDs = Set(items.flatMap { [$0.id, $0.articleID] })
+            let staleSpotlightIDs = replacedSpotlightCandidates.filter { !keptIDs.contains($0) }
+            if !staleSpotlightIDs.isEmpty {
+                scheduleSpotlightDelete(canonicalIDs: staleSpotlightIDs)
+            }
+        }
+        deduplicateLibraryItems(trigger: "cloud_sync", telemetry: telemetry)
+        for item in items where !failedWebInvalidations.contains(item.id) {
+            persist(item, includeContent: item.sourceType != .web && !item.blocks.isEmpty)
+        }
+        return true
     }
 
     private func scheduleBackgroundQueueHydration(
@@ -2589,6 +2653,171 @@ public final class ReaderPodAppStore {
         }
     }
 
+    internal static func normalizedURLKeys(for item: LibraryItemViewModel) -> Set<String> {
+        var keys: Set<String> = []
+        let canonicalKey = normalizedCanonicalURLKey(item.canonicalURL)
+        if !canonicalKey.isEmpty { keys.insert(canonicalKey) }
+        if let orig = item.originalURL {
+            let origKey = normalizedCanonicalURLKey(orig)
+            if !origKey.isEmpty { keys.insert(origKey) }
+        }
+        return keys
+    }
+
+    private static func canMatchProtectedBoundary(
+        existing: LibraryItemViewModel,
+        incomingProtected: Bool,
+        incomingSavedVia: SavedVia
+    ) -> Bool {
+        let existingProtected = isProtectedPrivateOrAuthorizedItem(existing)
+        if existingProtected || incomingProtected {
+            return existingProtected == incomingProtected && existing.savedVia == incomingSavedVia
+        }
+        return true
+    }
+
+    internal static func findCloudSyncMergeMatchIndex(
+        for remote: LibraryItemViewModel,
+        in candidates: [LibraryItemViewModel]
+    ) -> Int? {
+        let remoteProtected = isProtectedPrivateOrAuthorizedItem(remote)
+        if let exactIDIdx = candidates.firstIndex(where: { candidate in
+            candidate.id == remote.id && canMatchProtectedBoundary(
+                existing: candidate,
+                incomingProtected: remoteProtected,
+                incomingSavedVia: remote.savedVia
+            )
+        }) {
+            return exactIDIdx
+        }
+        guard !remoteProtected else { return nil }
+        let remoteURLKeys = normalizedURLKeys(for: remote)
+        if !remoteURLKeys.isEmpty,
+           let urlIdx = candidates.firstIndex(where: {
+               !isProtectedPrivateOrAuthorizedItem($0)
+                   && !normalizedURLKeys(for: $0).isDisjoint(with: remoteURLKeys)
+           }) {
+            return urlIdx
+        }
+        if !remote.articleID.isEmpty,
+           let articleIdx = candidates.firstIndex(where: {
+               !isProtectedPrivateOrAuthorizedItem($0)
+                   && $0.articleID == remote.articleID
+                   && $0.savedVia == remote.savedVia
+                   && $0.accessState == remote.accessState
+           }) {
+            return articleIdx
+        }
+        if let remoteTitleKey = normalizedTitleDedupKey(
+               title: remote.title,
+               domain: remote.sourceDomain,
+               sourceType: remote.sourceType
+           ),
+           let localTitleIdx = candidates.firstIndex(where: { candidate in
+               guard !isCloudLibraryItemID(candidate.id),
+                     !isProtectedPrivateOrAuthorizedItem(candidate),
+                     let candidateTitleKey = normalizedTitleDedupKey(
+                         title: candidate.title,
+                         domain: candidate.sourceDomain,
+                         sourceType: candidate.sourceType
+                     ) else {
+                   return false
+               }
+               return candidateTitleKey == remoteTitleKey
+                   && areDatesWithinTitleDedupWindow(
+                       lhsPublishedAt: remote.publishedAt,
+                       lhsFallbackDate: remote.savedAt,
+                       rhsPublishedAt: candidate.publishedAt,
+                       rhsFallbackDate: candidate.savedAt
+                   )
+           }) {
+            return localTitleIdx
+        }
+        return nil
+    }
+
+    private static func resolvedStoredOrInferredCompleteness(for item: LibraryItemViewModel) -> BodyCompleteness {
+        if item.bodyCompleteness != .unknown {
+            return item.bodyCompleteness
+        }
+        return BodyCompletenessPolicy.inferLegacyCompleteness(
+            accessState: item.accessState,
+            importStatus: item.importStatus,
+            blocks: item.blocks,
+            savedVia: item.savedVia.rawValue
+        )
+    }
+
+    internal static func areContentBlocksEquivalent(
+        _ lhs: [ContentBlock],
+        _ rhs: [ContentBlock]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        return zip(lhs, rhs).allSatisfy { left, right in
+            left.blockType == right.blockType
+                && left.level == right.level
+                && left.plainText == right.plainText
+                && left.mediaRef == right.mediaRef
+                && left.richSpans == right.richSpans
+        }
+    }
+
+    internal static func applyNonWebCloudContentMerge(
+        existing: LibraryItemViewModel,
+        into updated: inout LibraryItemViewModel,
+        keepLocalContent: Bool
+    ) {
+        let resolvedExistingCompleteness = resolvedStoredOrInferredCompleteness(for: existing)
+        if keepLocalContent {
+            updated.title = existing.title
+            updated.authors = existing.authors
+            updated.summary = existing.summary
+            updated.blocks = existing.blocks
+            updated.transcriptSegments = existing.transcriptSegments
+            updated.transcriptMetadata = existing.transcriptMetadata
+            updated.estimatedMinutes = existing.estimatedMinutes
+            updated.sourceType = existing.sourceType
+            updated.canonicalURL = existing.canonicalURL
+            updated.sourceDomain = existing.sourceDomain
+            updated.originalURL = updated.originalURL ?? existing.originalURL
+            updated.accessState = existing.accessState
+            updated.fallbackReason = existing.fallbackReason
+            updated.importStatus = existing.importStatus
+            updated.bodyCompleteness = resolvedExistingCompleteness
+            updated.contentVersion = max(updated.contentVersion, existing.contentVersion)
+            return
+        }
+        if updated.blocks.isEmpty && !existing.blocks.isEmpty {
+            updated.blocks = existing.blocks
+        }
+        if let existingOrig = existing.originalURL,
+           normalizedCanonicalURLKey(existingOrig) == normalizedCanonicalURLKey(updated.canonicalURL),
+           normalizedCanonicalURLKey(existing.canonicalURL) != normalizedCanonicalURLKey(updated.canonicalURL) {
+            updated.canonicalURL = existing.canonicalURL
+            updated.sourceDomain = existing.sourceDomain
+        }
+        if !existing.blocks.isEmpty && areContentBlocksEquivalent(updated.blocks, existing.blocks) {
+            if updated.bodyCompleteness == .unknown || resolvedExistingCompleteness == .full {
+                updated.bodyCompleteness = resolvedExistingCompleteness
+            }
+            updated.contentVersion = max(updated.contentVersion, existing.contentVersion)
+        }
+        if TranscriptReusePolicy.shouldPreserveExistingTranscript(
+            existingSegmentCount: existing.transcriptSegments.count
+        ) {
+            updated.transcriptSegments = existing.transcriptSegments
+            if let existingMetadata = existing.transcriptMetadata {
+                updated.transcriptMetadata = existingMetadata
+            }
+        }
+        if updated.estimatedMinutes == 0 && resolvedExistingCompleteness == .full && existing.estimatedMinutes > 0 {
+            updated.estimatedMinutes = existing.estimatedMinutes
+        }
+        if (updated.authors.isEmpty || updated.authorsDisplay.hasPrefix("http")) && !existing.authors.isEmpty {
+            updated.authors = existing.authors
+        }
+    }
+
     /// Returns `true` for Gmail or forwarded newsletter items (`gmail-`, `fwd-`, `mail.google.com`,
     /// `accounts.google.com`, `readerpod-mail://`) that MUST NEVER be scraped via `LiveWebArticleExtractor`
     /// (scraping `mail.google.com` redirects to `accounts.google.com` and poisons the item with Google's
@@ -2771,10 +3000,22 @@ public final class ReaderPodAppStore {
         // Intentionally empty: server classification endpoint was permanently retired (HTTP 410).
     }
 
-    public func ensureExtractedIfPlaceholder(for itemID: String) async {
-        guard let item = items.first(where: { $0.id == itemID }) else { return }
+    internal struct OpenExtractionPlan {
+        let needsExtraction: Bool
+        let isLegacyPaywallNeedingHeal: Bool
+        let hasLegacySelfHealTrigger: Bool
+        let targetURL: URL?
+    }
+
+    internal func openExtractionPlan(for itemID: String) -> OpenExtractionPlan? {
+        guard let item = items.first(where: { $0.id == itemID }) else { return nil }
         if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
-            return
+            return OpenExtractionPlan(
+                needsExtraction: false,
+                isLegacyPaywallNeedingHeal: false,
+                hasLegacySelfHealTrigger: false,
+                targetURL: nil
+            )
         }
         let totalTextLength = item.blocks.reduce(0) { $0 + $1.plainText.count }
         let hasSubstantialContent = item.blocks.count > 3 && totalTextLength >= 600
@@ -2806,6 +3047,94 @@ public final class ReaderPodAppStore {
                 || item.blocks.contains(where: { $0.blockType == "paragraph" && $0.plainText.contains(/[\p{Han}]\s+[\p{Han}]/) }))
         let isVideoArticleMissingVideoBlock = ArticleHeroVideoDescriptor.isKnownVideoArticleURL(item.canonicalURL)
             && ArticleHeroVideoDescriptor.resolve(for: item) == nil
+
+        let hasLegacyInterstitialBlocks = item.blocks.contains(where: {
+            LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
+        })
+        let canonicalHost = URL(string: item.canonicalURL)?.host ?? item.sourceDomain
+        let isUnresolvedAppleNewsWrapper = LiveWebArticleExtractor.isAggregatorWrapperHost(canonicalHost)
+        let isLegacyPaywallNeedingHeal = item.accessState == .paywallPreview
+            && !mediaHealAttemptedItemIDs.contains(itemID)
+            && (
+                hasLegacyInterstitialBlocks
+                    || isUnresolvedAppleNewsWrapper
+                    || LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(item.title)
+                    || (ArticleEditorialMetadata.heroImageURL(for: item) == nil
+                        && LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(item.summary))
+            )
+        let isReadyPaywallHandoff = item.accessState == .paywallPreview
+            && item.importStatus == "ready"
+            && !isLegacyPaywallNeedingHeal
+        let proseBlockCount = item.blocks.filter {
+            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.hasPrefix("Queued for extraction")
+        }.count
+        let effectiveBodyCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: item.bodyCompleteness,
+            accessState: item.accessState,
+            importStatus: item.importStatus,
+            blocks: item.blocks,
+            savedVia: item.savedVia.rawValue
+        )
+        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: item.accessState,
+            bodyCompleteness: effectiveBodyCompleteness,
+            importStatus: item.importStatus,
+            proseBlockCount: proseBlockCount,
+            isTranscriptOrMedia: item.isTranscriptItem,
+            transcriptSegmentCount: item.transcriptSegments.count
+        )
+        let isMediaOrTranscript = item.sourceType == .podcast
+            || item.sourceType == .youtube
+            || item.isTranscriptItem
+        let hasCompletedTranscript = isMediaOrTranscript
+            && TranscriptReusePolicy.hasCompletedTranscript(
+                segmentCount: item.transcriptSegments.count
+            )
+        let needsPodcastTranscript = TranscriptReusePolicy.shouldRefetchOriginOnOpen(
+            isMediaOrTranscript: item.sourceType == .podcast
+                || item.sourceType == .youtube,
+            existingSegmentCount: item.transcriptSegments.count,
+            openAction: openAction,
+            hasSubstantialContent: hasSubstantialContent
+        )
+        // Issue #7 & #49: NEVER refetch origin for completed transcripts or solely for missing inline images.
+        // Additionally, once an already-readable item has attempted a legacy/X self-heal in this session,
+        // do not repeatedly re-extract it on every reopen.
+        let hasLegacySelfHealTrigger = isLegacyPaywallNeedingHeal
+            || isLegacyXScrape
+            || isXArticleMissingEmbeddedTweets
+            || isLegacyWeChatScrape
+            || hasNoiseAvatarBlock
+            || isVideoArticleMissingVideoBlock
+            || hasNumericFallbackTitle
+        let allowLegacySelfHeal = openAction == .showSkeletonAndFetchFull || !legacyHealAttemptedItemIDs.contains(itemID)
+        let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
+            openAction == .showSkeletonAndFetchFull
+                || needsPodcastTranscript
+                || (allowLegacySelfHeal && hasLegacySelfHealTrigger)
+        )
+        let rawTarget = isLegacyPaywallNeedingHeal
+            ? (item.appleNewsURL ?? URL(string: item.canonicalURL))
+            : URL(string: item.canonicalURL)
+        let targetURL: URL? = if let rawTarget, let scheme = rawTarget.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+            rawTarget
+        } else {
+            nil
+        }
+        return OpenExtractionPlan(
+            needsExtraction: needsExtraction,
+            isLegacyPaywallNeedingHeal: isLegacyPaywallNeedingHeal,
+            hasLegacySelfHealTrigger: hasLegacySelfHealTrigger,
+            targetURL: targetURL
+        )
+    }
+
+    public func ensureExtractedIfPlaceholder(for itemID: String) async {
+        guard let item = items.first(where: { $0.id == itemID }) else { return }
+        if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
+            return
+        }
         // Backfill structured transcriptSegments immediately when an existing YouTube/podcast item
         // already has timestamped `[MM:SS]` blocks from an earlier extraction.
         if (item.sourceType == .youtube || item.sourceType == .podcast),
@@ -2829,77 +3158,14 @@ public final class ReaderPodAppStore {
             }
         }
 
-        let refreshedItemForCheck = items.first(where: { $0.id == itemID }) ?? item
-        let hasLegacyInterstitialBlocks = refreshedItemForCheck.blocks.contains(where: {
-            LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-        })
-        let canonicalHost = URL(string: refreshedItemForCheck.canonicalURL)?.host ?? refreshedItemForCheck.sourceDomain
-        let isUnresolvedAppleNewsWrapper = LiveWebArticleExtractor.isAggregatorWrapperHost(canonicalHost)
-        let isLegacyPaywallNeedingHeal = refreshedItemForCheck.accessState == .paywallPreview
-            && !mediaHealAttemptedItemIDs.contains(itemID)
-            && (
-                hasLegacyInterstitialBlocks
-                    || isUnresolvedAppleNewsWrapper
-                    || LiveWebArticleExtractor.hasOpaqueTrailingSlugHash(refreshedItemForCheck.title)
-                    || (ArticleEditorialMetadata.heroImageURL(for: refreshedItemForCheck) == nil
-                        && LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(refreshedItemForCheck.summary))
-            )
-        let isReadyPaywallHandoff = refreshedItemForCheck.accessState == .paywallPreview
-            && refreshedItemForCheck.importStatus == "ready"
-            && !isLegacyPaywallNeedingHeal
-        let proseBlockCount = refreshedItemForCheck.blocks.filter {
-            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                && !$0.plainText.hasPrefix("Queued for extraction")
-        }.count
-        let effectiveBodyCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
-            stored: refreshedItemForCheck.bodyCompleteness,
-            accessState: refreshedItemForCheck.accessState,
-            importStatus: refreshedItemForCheck.importStatus,
-            blocks: refreshedItemForCheck.blocks,
-            savedVia: refreshedItemForCheck.savedVia.rawValue
-        )
-        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-            accessState: refreshedItemForCheck.accessState,
-            bodyCompleteness: effectiveBodyCompleteness,
-            importStatus: refreshedItemForCheck.importStatus,
-            proseBlockCount: proseBlockCount,
-            isTranscriptOrMedia: refreshedItemForCheck.isTranscriptItem,
-            transcriptSegmentCount: refreshedItemForCheck.transcriptSegments.count
-        )
-        let isMediaOrTranscript = refreshedItemForCheck.sourceType == .podcast
-            || refreshedItemForCheck.sourceType == .youtube
-            || refreshedItemForCheck.isTranscriptItem
-        let hasCompletedTranscript = isMediaOrTranscript
-            && TranscriptReusePolicy.hasCompletedTranscript(
-                segmentCount: refreshedItemForCheck.transcriptSegments.count
-            )
-        let needsPodcastTranscript = TranscriptReusePolicy.shouldRefetchOriginOnOpen(
-            isMediaOrTranscript: refreshedItemForCheck.sourceType == .podcast
-                || refreshedItemForCheck.sourceType == .youtube,
-            existingSegmentCount: refreshedItemForCheck.transcriptSegments.count,
-            openAction: openAction,
-            hasSubstantialContent: hasSubstantialContent
-        )
-        // Issue #7 & #49: NEVER refetch origin for completed transcripts or solely for missing inline images.
-        let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
-            openAction == .showSkeletonAndFetchFull
-                || isLegacyPaywallNeedingHeal
-                || isLegacyXScrape
-                || isXArticleMissingEmbeddedTweets
-                || isLegacyWeChatScrape
-                || hasNoiseAvatarBlock
-                || isVideoArticleMissingVideoBlock
-                || hasNumericFallbackTitle
-                || needsPodcastTranscript
-        )
-        if needsExtraction,
-           let targetURL = isLegacyPaywallNeedingHeal
-            ? (refreshedItemForCheck.appleNewsURL ?? URL(string: item.canonicalURL))
-            : URL(string: item.canonicalURL),
-           let scheme = targetURL.scheme?.lowercased(),
-           scheme == "http" || scheme == "https" {
-            if isLegacyPaywallNeedingHeal {
+        if let plan = openExtractionPlan(for: itemID),
+           plan.needsExtraction,
+           let targetURL = plan.targetURL {
+            if plan.isLegacyPaywallNeedingHeal {
                 mediaHealAttemptedItemIDs.insert(itemID)
+            }
+            if plan.hasLegacySelfHealTrigger {
+                legacyHealAttemptedItemIDs.insert(itemID)
             }
             switch await LiveWebArticleExtractor.fetchAndExtractResult(url: targetURL) {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview || extracted.accessState == .fetchFailed:
@@ -3193,6 +3459,13 @@ public final class ReaderPodAppStore {
         let previousChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
         let extractedTextBlocks = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover" }
         let extractedChars = extractedTextBlocks.reduce(0) { $0 + $1.plainText.count }
+        let effectiveCurrentCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: updated.bodyCompleteness,
+            accessState: updated.accessState,
+            importStatus: updated.importStatus,
+            blocks: updated.blocks,
+            savedVia: updated.savedVia.rawValue
+        )
         let incomingCompleteness: BodyCompleteness = {
             if isPaywallHandoff { return .partial }
             if extracted.accessState == .fetchFailed { return .empty }
@@ -3202,12 +3475,19 @@ public final class ReaderPodAppStore {
             }
             return extractedTextBlocks.isEmpty ? .empty : .partial
         }()
+        let hasEquivalentFullBody = effectiveCurrentCompleteness == .full
+            && !updated.blocks.isEmpty
+            && !isPaywallHandoff
+            && extracted.accessState != .fetchFailed
+            && extracted.accessState != .partialExtraction
+            && incomingCompleteness == .full
+            && Self.areContentBlocksEquivalent(updated.blocks, extracted.blocks)
         let updateDecision = BodyCompletenessPolicy.evaluateUpdate(
-            currentCompleteness: updated.bodyCompleteness,
+            currentCompleteness: effectiveCurrentCompleteness,
             currentBlockCount: updated.blocks.count,
             currentCharCount: previousChars,
             currentContentVersion: updated.contentVersion,
-            hasRenderedNonPlaceholderBody: updated.bodyCompleteness == .full && previousTextCount > 0,
+            hasRenderedNonPlaceholderBody: effectiveCurrentCompleteness == .full && previousTextCount > 0,
             incomingCompleteness: incomingCompleteness,
             incomingBlockCount: extracted.blocks.count,
             incomingCharCount: extractedChars,
@@ -3263,22 +3543,28 @@ public final class ReaderPodAppStore {
             updated.contentVersion = updateDecision.nextContentVersion
         } else {
             if !extracted.blocks.isEmpty {
-                updated.blocks = extracted.blocks
-                updated.bodyCompleteness = updateDecision.nextCompleteness
-                updated.contentVersion = updateDecision.nextContentVersion
-                ArticleDocumentProjectionCache.shared.cacheExtracted(
-                    articleID: updated.articleID,
-                    blocks: extracted.blocks,
-                    markdownBody: extracted.markdownBody,
-                    contentSha256: extracted.contentSha256,
-                    tables: extracted.projectedTables,
-                    codeLanguages: extracted.projectedCodeLanguages,
-                    locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
-                )
-                persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
-                if previousTextCount <= 2 && updated.progressRatio >= 0.95 {
-                    updated.progressRatio = 0
-                    updated.progressLocatorID = nil
+                if hasEquivalentFullBody {
+                    // Self-heal extraction returned an identical body for an already-full item:
+                    // normalize completeness without replacing blocks or bumping contentVersion.
+                    updated.bodyCompleteness = .full
+                } else {
+                    updated.blocks = extracted.blocks
+                    updated.bodyCompleteness = updateDecision.nextCompleteness
+                    updated.contentVersion = updateDecision.nextContentVersion
+                    ArticleDocumentProjectionCache.shared.cacheExtracted(
+                        articleID: updated.articleID,
+                        blocks: extracted.blocks,
+                        markdownBody: extracted.markdownBody,
+                        contentSha256: extracted.contentSha256,
+                        tables: extracted.projectedTables,
+                        codeLanguages: extracted.projectedCodeLanguages,
+                        locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
+                    )
+                    persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
+                    if previousTextCount <= 2 && updated.progressRatio >= 0.95 {
+                        updated.progressRatio = 0
+                        updated.progressLocatorID = nil
+                    }
                 }
             }
             if !extracted.blocks.isEmpty {
