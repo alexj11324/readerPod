@@ -140,7 +140,9 @@ test("/robots.txt allows search and AI crawlers, blocks /v1/ and /admin/, and ad
     "OAI-SearchBot",
     "GPTBot",
     "ChatGPT-User",
+    "Claude-SearchBot",
     "ClaudeBot",
+    "Claude-User",
     "PerplexityBot",
     "Twitterbot",
     "facebookexternalhit",
@@ -365,6 +367,24 @@ test("enrichHomepageHtml injects SoftwareApplication + Organization JSON-LD and 
 
   // Safe no-op when </head> is absent
   assert.equal(enrichHomepageHtml("<div>fragment</div>"), "<div>fragment</div>");
+
+  // Injects Web App CTA bar before <astro-island> and SEO directory after </astro-island>
+  // without mutating inside the Astro/React island, linking every canonical SEO/GEO route + Web App.
+  const astroHome = `<!doctype html><html lang="en"><head><title>ReaderPod</title></head><body><astro-island uid="abc"><main>Hero</main></astro-island></body></html>`;
+  const enrichedAstro = enrichHomepageHtml(astroHome);
+  assert.equal(enrichHomepageHtml(enrichedAstro), enrichedAstro, "astro homepage enrichment must be idempotent");
+  assertBalancedHtmlTags("enriched-astro-homepage", enrichedAstro);
+  assert.ok(enrichedAstro.includes('<astro-island uid="abc"><main>Hero</main></astro-island>'), "must never mutate inside astro-island");
+  assert.ok(enrichedAstro.indexOf('id="readerpod-web-bar"') < enrichedAstro.indexOf("<astro-island"));
+  assert.ok(enrichedAstro.indexOf('id="readerpod-seo-links"') > enrichedAstro.indexOf("</astro-island>"));
+  assert.ok(enrichedAstro.includes('href="https://app.getreaderpod.app"'));
+  assert.doesNotMatch(enrichedAstro.replace(/<head>[\s\S]*?<\/head>/i, ""), /producthunt/i);
+  for (const page of ALL_SEO_PAGES) {
+    assert.ok(
+      enrichedAstro.includes(`href="${page.path}"`),
+      `enriched homepage must link directly to ${page.path} at crawl depth 1`
+    );
+  }
 });
 
 test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated types, and all required links", async () => {

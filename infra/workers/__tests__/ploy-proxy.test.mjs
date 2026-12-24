@@ -390,3 +390,26 @@ test("handlePloySiteProxy only enriches 200 text/html homepage responses and lea
   assert.doesNotMatch(otherHtml, /id="readerpod-seo-jsonld"/);
   assert.doesNotMatch(otherHtml, /hreflang="zh-Hans"/);
 });
+
+test("handlePloySiteProxy strips upstream X-Robots-Tag so Ploy origin noindex never leaks onto getreaderpod.app", async () => {
+  const mockFetch = async () =>
+    new Response("<html><head><title>ReaderPod</title></head><body><main>Home</main></body></html>", {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "x-robots-tag": "noindex, nofollow",
+      },
+    });
+
+  const res = await handlePloySiteProxy(
+    new Request("https://getreaderpod.app/"),
+    DEFAULT_PLOY_SITE_ORIGIN,
+    mockFetch
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("x-robots-tag"), null);
+  const body = await res.text();
+  assert.match(body, /id="readerpod-web-bar"/);
+  assert.match(body, /href="https:\/\/app\.getreaderpod\.app"/);
+  assert.match(body, /id="readerpod-seo-links"/);
+});

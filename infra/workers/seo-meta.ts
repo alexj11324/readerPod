@@ -23,7 +23,9 @@ const ALLOWED_CRAWLERS = [
   "OAI-SearchBot",
   "GPTBot",
   "ChatGPT-User",
+  "Claude-SearchBot",
   "ClaudeBot",
+  "Claude-User",
   "PerplexityBot",
   "Twitterbot",
   "facebookexternalhit",
@@ -450,13 +452,37 @@ USD base pricing (regional App Store pricing shown at checkout governs). Eligibl
   });
 }
 
+const HOMEPAGE_CHROME_STYLE = `<style id="readerpod-seo-chrome-style">
+#readerpod-web-bar{background:var(--ploy-background-secondary,#f6f6f7);border-bottom:1px solid var(--ploy-border-primary,#e5e5e8);color:var(--ploy-text-secondary,#64646c);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;font-size:13px;line-height:1.4}
+#readerpod-web-bar .rp-bar-inner{max-width:65rem;margin:0 auto;padding:8px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#readerpod-web-bar .rp-bar-lead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#readerpod-web-bar .rp-bar-cta{display:inline-flex;align-items:center;gap:5px;padding:4px 11px;border-radius:9999px;background:var(--ploy-button-primary-background,#18181b);color:var(--ploy-button-primary-text,#ffffff);font-size:12.5px;font-weight:600;text-decoration:none;transition:opacity 160ms ease}
+#readerpod-web-bar .rp-bar-cta:hover{opacity:.86}
+#readerpod-web-bar .rp-bar-links{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+#readerpod-web-bar .rp-bar-links a{color:var(--ploy-text-secondary,#64646c);text-decoration:none;font-weight:500;transition:color 160ms ease}
+#readerpod-web-bar .rp-bar-links a:hover{color:var(--ploy-text-primary,#18181b);text-decoration:underline;text-underline-offset:4px}
+#readerpod-seo-links{background:var(--ploy-background-secondary,#f6f6f7);color:var(--ploy-text-secondary,#64646c);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;padding:0 0 40px}
+#readerpod-seo-links .rp-seo-inner{max-width:65rem;margin:0 auto;padding:28px 20px 0;border-top:1px solid var(--ploy-border-primary,#e5e5e8);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px}
+#readerpod-seo-links h2{margin:0 0 10px;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ploy-text-primary,#18181b)}
+#readerpod-seo-links ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+#readerpod-seo-links a{color:var(--ploy-text-secondary,#64646c);font-size:13.5px;line-height:1.45;text-decoration:none;transition:color 160ms ease}
+#readerpod-seo-links a:hover{color:var(--ploy-text-primary,#18181b);text-decoration:underline;text-underline-offset:4px}
+@media (min-width:640px){#readerpod-web-bar .rp-bar-inner,#readerpod-seo-links .rp-seo-inner{padding-left:32px;padding-right:32px}}
+@media (max-width:639px){#readerpod-web-bar .rp-bar-prompt{display:none}}
+@media (max-width:767px){#readerpod-seo-links .rp-seo-inner{grid-template-columns:1fr;gap:20px}}
+</style>`;
+
+const HOMEPAGE_WEB_BAR_HTML = `<div id="readerpod-web-bar" role="region" aria-label="ReaderPod Web App and Guides"><div class="rp-bar-inner"><div class="rp-bar-lead"><span class="rp-bar-prompt">Reading on desktop?</span><a class="rp-bar-cta" href="${WEB_APP_URL}">Open Web App &rarr;</a></div><nav class="rp-bar-links" aria-label="Quick links"><a href="/guides">Guides</a><a href="/alternatives/pocket">Compare</a><a href="/zh" lang="zh-Hans">中文</a></nav></div></div>`;
+
+const HOMEPAGE_SEO_DIRECTORY_HTML = `<section id="readerpod-seo-links" aria-label="Guides, comparisons and web app"><div class="rp-seo-inner"><div><h2>Guides</h2><ul><li><a href="/guides">All Guides</a></li><li><a href="/bilingual-reading">Bilingual Reading</a></li><li><a href="/listen-to-articles">Listen to Articles</a></li><li><a href="/guides/rss-newsletter-reader-iphone">RSS &amp; Newsletters</a></li><li><a href="/guides/ai-reading-assistant-folio">Folio AI Assistant</a></li></ul></div><div><h2>Comparisons</h2><ul><li><a href="/alternatives/pocket">Best Pocket Alternative</a></li><li><a href="/alternatives/omnivore">Best Omnivore Alternative</a></li><li><a href="/compare/readwise-reader">ReaderPod vs Readwise Reader</a></li><li><a href="/compare/matter">ReaderPod vs Matter</a></li></ul></div><div><h2>Apps &amp; 中文</h2><ul><li><a href="${WEB_APP_URL}">Open ReaderPod Web App</a></li><li><a href="${APP_STORE_URL}">Download for iPhone &amp; iPad</a></li><li><a href="/zh" lang="zh-Hans">ReaderPod 中文主页</a></li><li><a href="/zh/bilingual-reading" lang="zh-Hans">双语对照阅读指南</a></li><li><a href="/zh/listen-to-articles" lang="zh-Hans">AI 听文章指南</a></li><li><a href="/zh/pocket-alternative" lang="zh-Hans">Pocket 替代方案对比</a></li></ul></div></div></section>`;
+
 export function enrichHomepageHtml(html: string): string {
   const headCloseMatch = /<\/head>/i.exec(html);
   if (!headCloseMatch || headCloseMatch.index === undefined) {
     return html;
   }
 
-  const injections: string[] = [];
+  const headInjections: string[] = [];
 
   // Inject missing bidirectional hreflang links idempotently.
   for (const alt of HOMEPAGE_ALTERNATES) {
@@ -466,7 +492,7 @@ export function enrichHomepageHtml(html: string): string {
       "i"
     ).test(html);
     if (!hasHreflang) {
-      injections.push(`<link rel="alternate" hreflang="${alt.hreflang}" href="${alt.href}" />`);
+      headInjections.push(`<link rel="alternate" hreflang="${alt.hreflang}" href="${alt.href}" />`);
     }
   }
 
@@ -479,17 +505,45 @@ export function enrichHomepageHtml(html: string): string {
       "@context": "https://schema.org",
       "@graph": [buildOrganizationSchema(), buildSoftwareApplicationSchema()],
     };
-    injections.push(
+    headInjections.push(
       `<script id="readerpod-seo-jsonld" type="application/ld+json">${escapeJsonLd(graph)}</script>`
     );
   }
 
-  if (injections.length === 0) {
-    return html;
+  const bodyOpenMatch = /<body\b[^>]*>/i.exec(html);
+  const bodyCloseMatch = /<\/body>/i.exec(html);
+  const needsWebBar = Boolean(bodyOpenMatch) && !html.includes('id="readerpod-web-bar"');
+  const needsSeoDirectory = Boolean(bodyCloseMatch) && !html.includes('id="readerpod-seo-links"');
+
+  if ((needsWebBar || needsSeoDirectory) && !html.includes('id="readerpod-seo-chrome-style"')) {
+    headInjections.push(HOMEPAGE_CHROME_STYLE);
   }
 
-  const insertAt = headCloseMatch.index;
-  return `${html.slice(0, insertAt)}${injections.join("\n")}\n${html.slice(insertAt)}`;
+  let result = html;
+  if (headInjections.length > 0) {
+    const insertAt = headCloseMatch.index;
+    result = `${result.slice(0, insertAt)}${headInjections.join("\n")}\n${result.slice(insertAt)}`;
+  }
+
+  // Inject outside Astro/React <astro-island> boundaries (directly inside <body>)
+  // so client hydration never encounters mismatched DOM nodes.
+  if (needsWebBar) {
+    const freshBodyOpen = /<body\b[^>]*>/i.exec(result);
+    if (freshBodyOpen && freshBodyOpen.index !== undefined) {
+      const insertAt = freshBodyOpen.index + freshBodyOpen[0].length;
+      result = `${result.slice(0, insertAt)}\n${HOMEPAGE_WEB_BAR_HTML}\n${result.slice(insertAt)}`;
+    }
+  }
+
+  if (needsSeoDirectory) {
+    const freshBodyClose = /<\/body>/i.exec(result);
+    if (freshBodyClose && freshBodyClose.index !== undefined) {
+      const insertAt = freshBodyClose.index;
+      result = `${result.slice(0, insertAt)}\n${HOMEPAGE_SEO_DIRECTORY_HTML}\n${result.slice(insertAt)}`;
+    }
+  }
+
+  return result;
 }
 
 export function handleSeoMetaRoute(

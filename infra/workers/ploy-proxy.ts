@@ -212,11 +212,13 @@ export async function handlePloySiteProxy(
 
   upstreamResponse.headers.forEach((value, key) => {
     const lowerKey = key.toLowerCase();
-    // Skip hop-by-hop and upstream-domain cookies (e.g. Cloudflare __cf_bm for ploy.build)
+    // Skip hop-by-hop headers, upstream-domain cookies, and upstream X-Robots-Tag
+    // (so disabling indexing on the Ploy origin subdomain never leaks noindex onto getreaderpod.app).
     if (
       lowerKey === "transfer-encoding" ||
       lowerKey === "content-length" ||
-      lowerKey === "content-encoding"
+      lowerKey === "content-encoding" ||
+      lowerKey === "x-robots-tag"
     ) {
       return;
     }
