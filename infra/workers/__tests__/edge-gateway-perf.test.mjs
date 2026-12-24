@@ -19,8 +19,17 @@ import {
   DJANGO_ALL_CONTAINER_INSTANCES,
   DJANGO_AUTHOR_SYNC_CONTAINER_INSTANCE,
   DJANGO_INTERACTIVE_POOL,
+  resetWorkflowDjangoContainerPoolCursorForTests,
   selectAuthorSyncContainerInstance,
 } from "../django-container.ts";
+import { postReadingCatalog } from "../reading-catalog.ts";
+import {
+  fetchDiscoverCatalogSourceDirectory,
+  fetchDiscoverOperatingPolicy,
+  handleDiscoverUserSignalQueue,
+  postBatchToDjango,
+} from "../discover-catalog-sync.ts";
+import { DEFAULT_DISCOVER_OPERATING_POLICY } from "../discover-operating-policy.ts";
 import { verifyClerkJWT } from "../integrations.ts";
 import {
   isAccountErasureOrRevocationRoute,
@@ -1685,5 +1694,159 @@ describe("P1-7: extract.ts DOM reuse preserves exact raw_img_count and extractio
     const headlessHtml = `<html><meta property="og:title" content="Headless Essay"><article><h1>Headless Essay</h1><p>Body prose here for verification.</p></article></html>`;
     const meta = extractOriginMetadataFromHtml(headlessHtml, "https://example.org/essays/headless");
     assert.equal(meta.title, "Headless Essay");
+  });
+});
+
+describe("Catalog sync & author-arrivals container pool distribution and DB connection budget", () => {
+  it("distributes reading-catalog and discover-catalog-sync calls across DJANGO_INTERACTIVE_POOL with capacity fallback and respects staging single-instance pinning", async (t) => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+    for (const rel of ["infra/workers/reading-catalog.ts", "infra/workers/discover-catalog-sync.ts"]) {
+      const src = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+      assert.doesNotMatch(
+        src,
+        /\bgetContainer\s*\([^,]+,\s*["']primary["']\s*\)/,
+        `${rel} must never hardcode the single "primary" container instance`
+      );
+    }
+
+    // Gunicorn default thread count * prod max_instances must stay strictly below PlanetScale max_connections (25)
+    const entrypoint = fs.readFileSync(path.join(repoRoot, "infra/containers/entrypoint.sh"), "utf8");
+    const threadMatch = entrypoint.match(/--threads "\$\{GUNICORN_THREADS:-(\d+)\}"/);
+    assert.ok(threadMatch, "entrypoint.sh must configure default GUNICORN_THREADS");
+    const defaultThreads = Number(threadMatch[1]);
+    const prodWrangler = JSON.parse(
+      fs
+        .readFileSync(path.join(repoRoot, "infra/wrangler.jsonc"), "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/^\s*\/\/.*$/gm, "")
+    );
+    const prodMax = prodWrangler.containers.find((c) => c.class_name === "DjangoBackendContainer")?.max_instances;
+    assert.ok(
+      defaultThreads * prodMax <= 20,
+      `defaultThreads (${defaultThreads}) * prodMax (${prodMax}) = ${defaultThreads * prodMax} must leave Postgres connection headroom below 25`
+    );
+
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    t.after(() => resetWorkflowDjangoContainerPoolCursorForTests());
+
+    const calls = [];
+    const env = {
+      WORKER_SHARED_SECRET: "worker-secret-pool",
+      DJANGO_BACKEND: {
+        __getContainer(instanceName) {
+          return {
+            async fetch(req) {
+              const pathname = new URL(req.url).pathname;
+              const bodyText = req.method === "POST" ? await req.text() : "";
+              calls.push({ instanceName, method: req.method, pathname, bodyText });
+              // Simulate capacity 500 on replica-1 for POST author-arrivals to prove fallback with intact JSON body
+              if (instanceName === "replica-1" && pathname.endsWith("/author-arrivals")) {
+                return new Response(
+                  "Failed to start container: Maximum number of running container instances exceeded.",
+                  { status: 500 }
+                );
+              }
+              if (pathname.endsWith("/operating-policy")) {
+                return Response.json(
+                  DEFAULT_DISCOVER_OPERATING_POLICY,
+                  { headers: { "Cache-Control": "private, no-store" } }
+                );
+              }
+              if (pathname.endsWith("/source-directory")) {
+                return Response.json({ ok: true, sources: [] });
+              }
+              if (pathname.endsWith("/upsert-batch")) {
+                return Response.json({
+                  ok: true,
+                  sync_key: "pool-sync-1",
+                  run_date: "2026-12-24",
+                  skipped_items: 0,
+                  items_upserted: 0,
+                  blocked_items: 0,
+                });
+              }
+              if (pathname.endsWith("/signals")) {
+                return Response.json({ accepted: true });
+              }
+              return Response.json({ accepted: 1, skipped: 0 });
+            },
+          };
+        },
+      },
+    };
+
+    const r1 = await postReadingCatalog(env, "author-arrivals", { a: 1 });
+    assert.equal(r1.status, 200);
+    const r2 = await postReadingCatalog(env, "author-arrivals", { a: 2 });
+    assert.equal(r2.status, 200);
+    const r3 = await postReadingCatalog(env, "author-arrivals", { a: 3 });
+    assert.equal(r3.status, 200);
+    await fetchDiscoverCatalogSourceDirectory(env);
+    await fetchDiscoverOperatingPolicy(env);
+    await postBatchToDjango(env, { sync_key: "pool-sync-1", run_date: "2026-12-24", run: {}, items: [] });
+    await handleDiscoverUserSignalQueue(
+      [
+        {
+          id: "sig-1",
+          timestamp: new Date("2026-12-24T00:00:00Z"),
+          attempts: 1,
+          body: {
+            kind: "discover_user_signal",
+            api_user_id: "user_1",
+            item_url: "https://example.org/essay-1",
+            signal: "dismiss",
+            queued_at: "2026-12-24T00:00:00Z",
+          },
+          ack() {},
+          retry() {},
+        },
+      ],
+      env
+    );
+
+    assert.deepEqual(
+      calls.map((c) => [c.instanceName, c.pathname]),
+      [
+        ["primary", "/v1/discover/catalog/author-arrivals"],
+        ["replica-1", "/v1/discover/catalog/author-arrivals"],
+        ["primary", "/v1/discover/catalog/author-arrivals"], // capacity fallback preserved body & succeeded
+        ["replica-2", "/v1/discover/catalog/author-arrivals"],
+        ["primary", "/v1/discover/catalog/source-directory"],
+        ["replica-1", "/v1/discover/catalog/operating-policy"],
+        ["replica-2", "/v1/discover/catalog/upsert-batch"],
+        ["primary", "/v1/discover/signals"],
+      ]
+    );
+    assert.equal(calls[2].bodyText, JSON.stringify({ a: 2 }));
+
+    // Staging (max_instances: 1) must keep every call pinned to "primary"
+    const stagingCalls = [];
+    const stagingEnv = {
+      ...env,
+      READERPOD_ENVIRONMENT: "staging",
+      DJANGO_BACKEND: {
+        __getContainer(instanceName) {
+          return {
+            async fetch(req) {
+              stagingCalls.push(instanceName);
+              if (new URL(req.url).pathname.endsWith("/upsert-batch")) {
+                return Response.json({
+                  ok: true,
+                  sync_key: "pool-sync-1",
+                  run_date: "2026-12-24",
+                  skipped_items: 0,
+                  items_upserted: 0,
+                  blocked_items: 0,
+                });
+              }
+              return Response.json({ accepted: 1, skipped: 0 });
+            },
+          };
+        },
+      },
+    };
+    await postReadingCatalog(stagingEnv, "author-arrivals", { s: 1 });
+    await postBatchToDjango(stagingEnv, { sync_key: "pool-sync-1", run_date: "2026-12-24", run: {}, items: [] });
+    assert.deepEqual(stagingCalls, ["primary", "primary"]);
   });
 });

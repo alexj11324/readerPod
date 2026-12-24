@@ -656,3 +656,59 @@ def test_trusted_former_roster_author_feed_allows_metadata_not_body(client, doma
         ).status_code
         == 409
     )
+
+
+def test_target_revalidation_avoids_cursors_and_unrelated_withdrawals_while_enforcing_parent_withdrawal(
+    client,
+):
+    from apps.discovery.author_arrivals import author_feed_directory
+
+    profile = author("sub.writer.example", name="Ada Sub", feed="https://sub.writer.example/feed")
+    source = provenance(profile)
+    for idx in range(5):
+        DiscoverySource.objects.create(
+            name=f"Unrelated Withdrawn {idx}",
+            site_domain=f"withdrawn-{idx}.example",
+            feed_url=f"https://withdrawn-{idx}.example/rss",
+            is_withdrawn=True,
+        )
+
+    batch = AuthorArrivalBatch(
+        **payload(
+            profile,
+            source,
+            item(canonical_url="https://sub.writer.example/essay-1", author_name="Ada Sub"),
+        )
+    )
+    with CaptureQueriesContext(connection) as directory_queries:
+        directory = author_feed_directory(batch)
+    assert [row.feed_url for row in directory.feeds] == [profile.feed_url]
+    assert len(directory_queries) <= 4
+    for entry in directory_queries:
+        upper_sql = entry["sql"].upper()
+        assert "DECLARE " not in upper_sql
+        assert "FETCH FORWARD" not in upper_sql
+
+    with CaptureQueriesContext(connection) as arrival_queries:
+        result = append_author_arrivals(batch)
+    assert result is not None and result.accepted == 1 and result.skipped == 0
+    for entry in arrival_queries:
+        upper_sql = entry["sql"].upper()
+        assert "DECLARE " not in upper_sql
+        assert "FETCH FORWARD" not in upper_sql
+
+    # A withdrawn parent domain must still reject subdomain arrivals cleanly.
+    DiscoverySource.objects.create(
+        name="Withdrawn Parent Domain",
+        site_domain="writer.example",
+        feed_url="https://writer.example/rss",
+        is_withdrawn=True,
+    )
+    blocked_batch = AuthorArrivalBatch(
+        **payload(
+            profile,
+            source,
+            item(canonical_url="https://sub.writer.example/essay-2", author_name="Ada Sub"),
+        )
+    )
+    assert append_author_arrivals(blocked_batch) is None

@@ -1,4 +1,9 @@
-import { getContainer } from "@cloudflare/containers";
+import {
+  fetchDjangoWithCapacityFallback,
+  getDjangoContainerStub,
+  isUpstreamTimeoutError,
+  selectWorkflowDjangoContainerPool,
+} from "./django-container";
 import { rssOnly, rssOnlyOrigins } from "./rss-only";
 import { directoryFeedKey } from "./article-identity";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot, DiscoverSignalType, DiscoverSourceDef } from "./discover";
@@ -19,6 +24,7 @@ export const DJANGO_SYNC_MAX_CHUNKS_PER_INVOCATION = 16;
 const DJANGO_SYNC_PROGRESS_FLUSH_EVERY_CHUNKS = 4;
 
 export interface DiscoverCatalogPgSyncEnv extends OperatingPolicyEnv {
+  READERPOD_ENVIRONMENT?: string;
   CONTENT_BUCKET?: R2Bucket;
   IMPORT_QUEUE?: Queue<unknown>;
   DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
@@ -736,6 +742,22 @@ export interface DiscoverCatalogSourceLifecycleState {
   is_withdrawn: boolean;
 }
 
+function fetchDjangoCatalogContainer(
+  env: DiscoverCatalogPgSyncEnv,
+  makeRequest: () => Request,
+  allowNonCapacityGetFallback = false
+): Promise<Response> {
+  const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+  return fetchDjangoWithCapacityFallback({
+    primaryInstance,
+    fallbackInstance,
+    makeRequest,
+    getStub: (name) => getDjangoContainerStub(env.DJANGO_BACKEND!, name),
+    allowNonCapacityGetFallback,
+    isTimeoutError: isUpstreamTimeoutError,
+  });
+}
+
 export async function fetchDiscoverCatalogGetJson(
   env: DiscoverCatalogPgSyncEnv,
   path: string,
@@ -762,13 +784,15 @@ export async function fetchDiscoverCatalogGetJson(
         headers,
       });
     } else if (env.DJANGO_BACKEND) {
-      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-      resp = await container.fetch(
-        new Request(`https://django.readerpod.internal/v1/discover${path}`, {
-          method: "GET", ...policy,
-          signal: controller.signal,
-          headers,
-        })
+      resp = await fetchDjangoCatalogContainer(
+        env,
+        () =>
+          new Request(`https://django.readerpod.internal/v1/discover${path}`, {
+            method: "GET", ...policy,
+            signal: controller.signal,
+            headers,
+          }),
+        true
       );
     } else {
       return null;
@@ -844,9 +868,10 @@ export async function fetchDiscoverOperatingPolicy(
     if (backendOrigin) {
       resp = await fetch(`${backendOrigin}/v1/discover/catalog/operating-policy`, init);
     } else if (env.DJANGO_BACKEND) {
-      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-      resp = await container.fetch(
-        new Request("https://django.readerpod.internal/v1/discover/catalog/operating-policy", init)
+      resp = await fetchDjangoCatalogContainer(
+        env,
+        () => new Request("https://django.readerpod.internal/v1/discover/catalog/operating-policy", init),
+        true
       );
     } else {
       return DEFAULT_DISCOVER_OPERATING_POLICY;
@@ -949,14 +974,15 @@ export async function postBatchToDjango(
         body: JSON.stringify(payload),
       });
     } else if (env.DJANGO_BACKEND) {
-      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-      resp = await container.fetch(
-        new Request("https://django.readerpod.internal/v1/discover/catalog/upsert-batch", {
-          method: "POST",
-          signal: controller.signal,
-          headers,
-          body: JSON.stringify(payload),
-        })
+      resp = await fetchDjangoCatalogContainer(
+        env,
+        () =>
+          new Request("https://django.readerpod.internal/v1/discover/catalog/upsert-batch", {
+            method: "POST",
+            signal: controller.signal,
+            headers,
+            body: JSON.stringify(payload),
+          })
       );
     } else {
       return "replicated";
@@ -1202,14 +1228,15 @@ async function postUserSignalToDjango(
         body: JSON.stringify(payload),
       });
     } else if (env.DJANGO_BACKEND) {
-      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-      resp = await container.fetch(
-        new Request("https://django.readerpod.internal/v1/discover/signals", {
-          method: "POST",
-          signal: controller.signal,
-          headers,
-          body: JSON.stringify(payload),
-        })
+      resp = await fetchDjangoCatalogContainer(
+        env,
+        () =>
+          new Request("https://django.readerpod.internal/v1/discover/signals", {
+            method: "POST",
+            signal: controller.signal,
+            headers,
+            body: JSON.stringify(payload),
+          })
       );
     } else {
       throw new Error("missing_django_backend");

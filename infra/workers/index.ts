@@ -281,6 +281,7 @@ import {
   DJANGO_INTERACTIVE_POOL,
   DJANGO_PRIMARY_CONTAINER_INSTANCE,
   fetchDjangoWithCapacityFallback,
+  isUpstreamTimeoutError,
   warmDjangoInteractivePool,
 } from "./django-container";
 import {
@@ -558,13 +559,6 @@ function withInteractiveContainerTimeout(request: Request): Request {
   return new Request(request, {
     signal: composeBoundedSignal(timeoutMs, request.signal),
   });
-}
-
-function isUpstreamTimeoutError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error.name === "TimeoutError" || error.name === "AbortError")
-  );
 }
 
 let djangoPoolCursor = 0;

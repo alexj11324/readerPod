@@ -62,6 +62,13 @@ export function isContainerCapacityError(error: unknown): boolean {
   return error instanceof Error && isContainerCapacityText(error.message);
 }
 
+export function isUpstreamTimeoutError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError")
+  );
+}
+
 /**
  * `@cloudflare/containers` `Container.containerFetch()` catches container startup
  * failures (e.g. `max_instances` exceeded or `no container instance`) and returns

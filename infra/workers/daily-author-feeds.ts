@@ -282,7 +282,7 @@ async function collect(env: DailyEnv, job: AuthorFeedJob, feed: Feed, attempt: n
     });
     if (resp.status === 409) return finish({ outcome: namespace ? "catalog_rejected" : "inactive" });
     if (!resp.ok) throw new Error("author_intake_http_" + resp.status);
-    const ack = await resp.json<{ accepted: number; skipped: number }>();
+    const ack = (await resp.json()) as { accepted: number; skipped: number };
     if (![ack?.accepted, ack?.skipped].every(n => Number.isSafeInteger(n) && n >= 0) ||
         ack.accepted + ack.skipped !== items.length) throw new Error("invalid_author_ack");
     const accepted = snapshot.accepted + ack.accepted, skipped = snapshot.skipped + ack.skipped;
