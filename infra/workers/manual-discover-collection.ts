@@ -1,4 +1,17 @@
-import { ManualIdentityUnavailable, verifyManualDiscoverIdentity } from "./manual-discover-identity";
+import {
+  MANUAL_COLLECTION_QUEUE,
+  ManualIdentityUnavailable,
+  deterministicManualRunID,
+  isManualAdmissionOpen,
+  isManualDispatchWellFormed,
+  isValidManualDay,
+  isValidManualRunId,
+  manualOwnerProofRetryDelay,
+  sameManualDispatchJob,
+  verifyManualDiscoverIdentity,
+  type ManualCollectionConfig,
+  type ManualDiscoverDispatchBase,
+} from "./manual-discover-identity";
 import type { IndexCaptureContinuation } from "./publication-index";
 import { captureManualDiscoverSource, currentManualDiscoverSources, type DiscoverCatalogArticle } from "./discover";
 import { collectManualAuthorStep, currentManualAuthorRefs } from "./daily-author-feeds";
@@ -7,25 +20,11 @@ import { PUBLISHED_READING_KEY } from "./public-reading";
 import { createOnce, objectOptions, read, stamp, type DailyEnv } from "./reading-store";
 
 const ROOT = "discover/manual-collection/v1/";
-const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const OPERATOR = /^[1-9][0-9]{0,19}$/;
-const SHA = /^[0-9a-f]{40}$/;
 const LEASE_SECONDS = 120;
-const REPOSITORY = "alexj11324/readerpod";
-export const MANUAL_COLLECTION_QUEUE = "readerpod-import-jobs";
-
-export interface ManualCollectionConfig {
-  DISCOVER_MANUAL_COLLECTION_ENABLED?: string;
-}
+export { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, type ManualCollectionConfig };
 type Env = DailyEnv & ManualCollectionConfig;
-export interface ManualDiscoverCollectionJob {
+export interface ManualDiscoverCollectionJob extends ManualDiscoverDispatchBase {
   kind: "discover_manual_collect";
-  run_id: string;
-  day: string;
-  actor_id: string;
-  workflow_run_id: string;
-  issued_at: string;
-  head_sha: string;
 }
 export type ManualDiscoverCollectionMessage = ManualDiscoverCollectionJob & { proof?: string };
 type Entry = { kind: "source" | "author"; reference: string };
@@ -58,31 +57,17 @@ type StopCheckpoint = {
 };
 const syncKey = (run: string, cursor: string, offset: number) => "free-refresh:manual:" + run + ":" + cursor + ":" + offset;
 const ACTIVE_KEY = ROOT + "active.json";
-const ADMIT_MS = 15 * 60_000;
 const RESUME_MS = 6 * 60 * 60_000;
-const admissionOpen = (job: ManualDiscoverCollectionJob) => Date.now() - Date.parse(job.issued_at) < ADMIT_MS;
+const admissionOpen = (job: ManualDiscoverCollectionJob) => isManualAdmissionOpen(job);
 const resumeOpen = (job: ManualDiscoverCollectionJob) => Date.now() - Date.parse(job.issued_at) < RESUME_MS;
 const runKey = (job: ManualDiscoverCollectionJob) => ROOT + job.day + "/" + job.run_id + "/";
-const encoder = new TextEncoder();
-
-function same(a: ManualDiscoverCollectionJob, b: ManualDiscoverCollectionJob) {
-  return a.run_id === b.run_id && a.actor_id === b.actor_id && a.workflow_run_id === b.workflow_run_id &&
-    a.day === b.day && a.issued_at === b.issued_at && a.head_sha === b.head_sha && a.kind === b.kind;
-}
-
-async function deterministicRunID(id: string) {
-  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(REPOSITORY + ":" + id))).slice(0, 16);
-  bytes[6] = (bytes[6] & 15) | 64;
-  bytes[8] = (bytes[8] & 63) | 128;
-  const hex = [...bytes].map(byte => byte.toString(16).padStart(2,"0")).join("");
-  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join("-");
-}
+const same = sameManualDispatchJob<"discover_manual_collect">;
 
 export function observeManualIntakeAdmission(
   job: ManualDiscoverCollectionJob, attempt: number,
   outcome: "denied" | "transient_retry" | "retry_window_closed" | "retrying_failure" | "terminal_checkpoint_pending",
 ) {
-  if (!ID.test(job.run_id) || !/^\d{4}-\d\d-\d\d$/.test(job.day) ||
+  if (!isValidManualRunId(job.run_id) || !isValidManualDay(job.day) ||
       !Number.isSafeInteger(attempt) || attempt < 1) return;
   // Run UUID only correlates this producer receipt; do not emit actor/workflow IDs,
   // upstream data, source endpoints, response headers, exceptions or credentials.
@@ -91,19 +76,7 @@ export function observeManualIntakeAdmission(
 
 function wellFormed(env: Env, job: ManualDiscoverCollectionJob) {
   return env.DISCOVER_MANUAL_COLLECTION_ENABLED === "true" &&
-    job && typeof job === "object" && Object.keys(job).sort().join(",") ===
-      "actor_id,day,head_sha,issued_at,kind,run_id,workflow_run_id" &&
-    job.kind === "discover_manual_collect" && Object.values(job).every(v => typeof v === "string") &&
-    ID.test(job.run_id) && OPERATOR.test(job.actor_id) &&
-    OPERATOR.test(job.workflow_run_id) && SHA.test(job.head_sha) &&
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(job.issued_at) &&
-    job.issued_at.slice(0,10) === job.day && Number.isFinite(Date.parse(job.issued_at)) &&
-    Date.parse(job.issued_at) <= Date.now() + 30_000;
-}
-
-export { ManualIdentityUnavailable };
-export function manualOwnerProofRetryDelay(job: ManualDiscoverCollectionJob, error: ManualIdentityUnavailable) {
-  return Math.min(Date.parse(job.issued_at) + ADMIT_MS, error.expiresAt) - Date.now() > 45_000 ? 45 : null;
+    isManualDispatchWellFormed(job, "discover_manual_collect");
 }
 
 async function acquireLease(env: Env, key: string) {
@@ -321,7 +294,7 @@ export async function runManualDiscoverCollection(env: Env, input: ManualDiscove
   // The only record allowed to repair a lost write of request.json is the
   // exact singleton owner CAS. Past partitions are never moved or renewed.
   if (!(active && same(active, job)) && (bound || !admissionOpen(job) ||
-      await deterministicRunID(job.workflow_run_id) !== job.run_id || !await verifyManualDiscoverIdentity(job, proof))) return "denied";
+      await deterministicManualRunID(job.workflow_run_id) !== job.run_id || !await verifyManualDiscoverIdentity(job, proof))) return "denied";
   if (!await claimActive(env, job)) return "denied";
   if (!bound && !await bucket.put(prefix + "request.json", JSON.stringify(job), createOnce)) {
     const winning = await read<ManualDiscoverCollectionJob>(env, prefix + "request.json");

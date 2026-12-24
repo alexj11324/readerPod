@@ -12,7 +12,9 @@ export async function read<T>(env: DailyEnv, key: string) {
   return (await env.CONTENT_BUCKET.get(key))?.json<T>();
 }
 
-async function tryClaim(env: DailyEnv, day: string, stage: string, seconds: number) {
+export type ClaimLease = { key: string; etag?: string };
+
+export async function tryClaim(env: DailyEnv, day: string, stage: string, seconds: number): Promise<ClaimLease | null> {
   const key = prefix(day) + "claims/" + stage;
   const previous = await env.CONTENT_BUCKET.get(key);
   if (previous && (!previous.etag || (previous.customMetadata?.released !== "true" &&
@@ -33,7 +35,7 @@ export async function claim(env: DailyEnv, day: string, stage: string, seconds: 
 const APPROVAL_WAKE = "publication-wake";
 export const PROJECTION_WAKE_DELAY_SECONDS = 15;
 
-async function releaseClaim(bucket: R2Bucket, claim: {key: string; etag?: string}) {
+export async function releaseClaim(bucket: R2Bucket, claim: ClaimLease) {
   if (!claim.etag) return;
   await bucket.put(claim.key, crypto.randomUUID(), {
     onlyIf: { etagMatches: claim.etag }, customMetadata: { released: "true" },

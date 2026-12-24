@@ -4899,6 +4899,7 @@ export async function refreshDiscoverCatalog(
     maxWallClockMsPerInvocation?: number;
     checkpointFlushEverySources?: number;
     domainConcurrency?: number;
+    skipYieldCycleEnqueue?: boolean;
   }
 ): Promise<DiscoverCatalogSnapshot> {
   const startedAt = Date.now();
@@ -5222,7 +5223,7 @@ export async function refreshDiscoverCatalog(
       await flushIncrementalCheckpoint(true).catch(() => undefined);
       await checkpointWriteChain;
       if (checkpointWriteError) throw checkpointWriteError;
-      if (env.IMPORT_QUEUE) {
+      if (env.IMPORT_QUEUE && !options?.skipYieldCycleEnqueue) {
         await env.IMPORT_QUEUE.send({ kind: "discover_cycle", day: runDateUtc });
       }
       const partialSynced = settled.filter(r => r.ok).length;

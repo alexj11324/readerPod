@@ -9,6 +9,7 @@ import {
   revenueCatV2Enabled, verifiedRevenueCatMembership, type MembershipSnapshot,
 } from "./revenuecat-membership";
 import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
+import { observeManualPublishAdmission, resumeManualDiscoverPublish, runManualDiscoverPublish, type ManualDiscoverPublishMessage } from "./manual-discover-publish";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
 } from "./daily-reading";
@@ -318,6 +319,7 @@ export interface Env
     | DiscoverCatalogPgSyncQueueMessage
     | DiscoverUserSignalQueueMessage
     | ManualDiscoverCollectionMessage
+    | ManualDiscoverPublishMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
   RELEASE_VERIFY_HOST?: string;
@@ -9120,6 +9122,16 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       await resumeManualDiscoverCollection({ ...env, IMPORT_QUEUE: env.IMPORT_QUEUE }).catch(() =>
         console.warn("manual_discover_resume_unavailable")
       );
+      if (env.CONTENT_BUCKET) {
+        await resumeManualDiscoverPublish(
+          {
+            ...env,
+            CONTENT_BUCKET: env.CONTENT_BUCKET,
+            IMPORT_QUEUE: env.IMPORT_QUEUE,
+          },
+          scheduledDate,
+        ).catch(() => console.warn("manual_discover_publish_resume_unavailable"));
+      }
     }
     if (env.DISCOVER_AUTOMATIC_READING === "true") {
       // The quarter-hour poll also repairs missed and partially completed days.
@@ -9207,6 +9219,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       | ReadingJob
       | DailyReadingJob
       | ManualDiscoverCollectionMessage
+      | ManualDiscoverPublishMessage
       | FirecrawlOperatorJob
       | EditorialBackfillMessage
       | AuthorSyncMessage
@@ -9281,6 +9294,35 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             observeManualIntakeAdmission(job, message.attempts,
               error instanceof Error && error.message === "manual_terminal_checkpoint_unverified"
                 ? "terminal_checkpoint_pending" : "retrying_failure");
+            message.retry({ delaySeconds: 45 });
+          }
+        }
+      } else if (body?.kind === "discover_manual_publish") {
+        if (batch.queue !== MANUAL_COLLECTION_QUEUE || !env.IMPORT_QUEUE || !env.CONTENT_BUCKET) {
+          message.ack();
+          continue;
+        }
+        const job = message.body as ManualDiscoverPublishMessage;
+        try {
+          const outcome = await runManualDiscoverPublish(
+            { ...env, CONTENT_BUCKET: env.CONTENT_BUCKET, IMPORT_QUEUE: env.IMPORT_QUEUE },
+            job,
+            ctx,
+          );
+          observeManualPublishAdmission(job, message.attempts, outcome);
+          message.ack();
+        } catch (error) {
+          if (error instanceof ManualIdentityUnavailable) {
+            const delay = manualOwnerProofRetryDelay(job, error);
+            if (delay === null) {
+              observeManualPublishAdmission(job, message.attempts, "retry_window_closed");
+              message.ack();
+            } else {
+              observeManualPublishAdmission(job, message.attempts, "transient_retry");
+              message.retry({ delaySeconds: delay });
+            }
+          } else {
+            observeManualPublishAdmission(job, message.attempts, "retrying_failure");
             message.retry({ delaySeconds: 45 });
           }
         }
