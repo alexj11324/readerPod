@@ -74,6 +74,23 @@ end
 abort failures.join("\n") unless failures.empty?
 puts "Verified #{checks} merge policy variations against the live CI guard."
 
+# Ensure cross-surface SSOT files overlap every dependent scope so Mergify Direct Merge
+# cannot bypass combined verification across ios, edge, and backend.
+scope_files = policy.dig("scopes", "source", "files") || {}
+match_scopes = lambda do |path|
+  flags = File::FNM_PATHNAME | File::FNM_EXTGLOB
+  scope_files.each_with_object([]) do |(name, cfg), matched|
+    inc = Array(cfg["include"]).any? { |pat| File.fnmatch?(pat, path, flags) }
+    exc = Array(cfg["exclude"]).any? { |pat| File.fnmatch?(pat, path, flags) }
+    matched << name if inc && !exc
+  end.sort
+end
+telemetry_scopes = match_scopes.call("shared/telemetry-registry.json")
+abort "shared/telemetry-registry.json must match ios, edge, and backend scopes (got #{telemetry_scopes.inspect})" unless %w[backend edge ios].all? { |s| telemetry_scopes.include?(s) }
+web_scopes = match_scopes.call("web/src/App.tsx")
+abort "web/src/App.tsx must match disjoint web scope (got #{web_scopes.inspect})" unless web_scopes == ["web"]
+puts "Verified cross-surface scope coverage (shared/telemetry-registry.json -> #{telemetry_scopes.join(", ")}, web -> #{web_scopes.join(", ")})."
+
 # Replay the closed PR cancellation step (#108) with only jq on PATH and no inherited credentials.
 workflow = YAML.safe_load_file(File.join(root, ".github/workflows/cancel-closed-pr-runs.yml"))
 step = workflow.dig("jobs", "cancel-orphaned-runs", "steps", 0).fetch("run")
