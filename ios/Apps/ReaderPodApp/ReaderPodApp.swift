@@ -1059,11 +1059,9 @@ struct ReaderPodApp: App {
     }
 }
 
-private struct AdaptiveRootView: View {
+private struct RootBannerToastOverlay: View {
     @Bindable var store: ReaderPodAppStore
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.requestReview) private var requestReview
     @State private var isDraggingBannerMessage: Bool = false
     @State private var lastBannerDragEndedAt: ContinuousClock.Instant? = nil
 
@@ -1072,32 +1070,8 @@ private struct AdaptiveRootView: View {
         let isDragging: Bool
     }
 
-    #if DEBUG
-    @State private var debugRoute: String? = {
-        let args = ProcessInfo.processInfo.arguments
-        if let idx = args.firstIndex(of: "--acceptance-screen"), idx + 1 < args.count {
-            return args[idx + 1]
-        }
-        return nil
-    }()
-    @State private var debugShowsLoadingReader = true
-    @State private var debugEmail: String = "e2e+clerk_test@example.com"
-    #endif
-
     var body: some View {
-        Group {
-            #if DEBUG
-            if let screen = debugRoute {
-                debugAcceptanceView(for: screen)
-                    .id(screen)
-            } else {
-                standardRootView
-            }
-            #else
-            standardRootView
-            #endif
-        }
-        .overlay(alignment: .bottom) {
+        ZStack(alignment: .bottom) {
             if let banner = store.bannerMessage,
                store.undoSnapshot == nil,
                !store.isAddingArticleToastVisible {
@@ -1155,13 +1129,6 @@ private struct AdaptiveRootView: View {
             }
         }
         .animation(.smooth(duration: 0.22), value: store.bannerMessage)
-        .onChange(of: colorScheme) { _, newScheme in
-            store.syncThemeForSystemColorScheme(newScheme)
-        }
-        .onChange(of: store.growthCoordinator.reviewRequestNonce) { oldValue, newValue in
-            guard newValue > oldValue else { return }
-            requestReview()
-        }
         .task(id: BannerAutoDismissKey(message: store.bannerMessage, isDragging: isDraggingBannerMessage)) {
             guard let message = store.bannerMessage, !isDraggingBannerMessage else { return }
             try? await Task.sleep(for: .seconds(3))
@@ -1171,6 +1138,50 @@ private struct AdaptiveRootView: View {
                     store.bannerMessage = nil
                 }
             }
+        }
+    }
+}
+
+private struct AdaptiveRootView: View {
+    @Bindable var store: ReaderPodAppStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.requestReview) private var requestReview
+
+    #if DEBUG
+    @State private var debugRoute: String? = {
+        let args = ProcessInfo.processInfo.arguments
+        if let idx = args.firstIndex(of: "--acceptance-screen"), idx + 1 < args.count {
+            return args[idx + 1]
+        }
+        return nil
+    }()
+    @State private var debugShowsLoadingReader = true
+    @State private var debugEmail: String = "e2e+clerk_test@example.com"
+    #endif
+
+    var body: some View {
+        Group {
+            #if DEBUG
+            if let screen = debugRoute {
+                debugAcceptanceView(for: screen)
+                    .id(screen)
+            } else {
+                standardRootView
+            }
+            #else
+            standardRootView
+            #endif
+        }
+        .overlay(alignment: .bottom) {
+            RootBannerToastOverlay(store: store)
+        }
+        .onChange(of: colorScheme) { _, newScheme in
+            store.syncThemeForSystemColorScheme(newScheme)
+        }
+        .onChange(of: store.growthCoordinator.reviewRequestNonce) { oldValue, newValue in
+            guard newValue > oldValue else { return }
+            requestReview()
         }
         #if DEBUG
         .onAppear {

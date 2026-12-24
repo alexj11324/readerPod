@@ -1147,7 +1147,6 @@ extension ArticleReaderView {
         }
     }
 
-
     var nextQueueArticle: LibraryItemViewModel? {
         let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
         if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
@@ -1160,7 +1159,7 @@ extension ArticleReaderView {
 
     func openNextArticle() {
         if let nextItem = nextQueueArticle {
-            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedReaderArticle = nextItem }
+            if store.isSameReconciledItem(store.selectedArticleID, liveItem.id) { store.selectedArticleID = nextItem.id } else { pushedReaderArticle = nextItem }
         } else if let firstSimilar = similarCandidates.first {
             pushedReaderArticle = store.openDiscoverCardPreview(firstSimilar, section: "related")
         } else {
@@ -1183,7 +1182,12 @@ extension ArticleReaderView {
     var appearanceLayoutKey: String {
         "\(store.appearance.fontFamily.rawValue)-\(store.appearance.chineseFontFamily.rawValue)-\(store.appearance.fontSize)-\(store.appearance.lineSpacing)-\(store.appearance.marginWidth.rawValue)"
     }
-    var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
+    var readerArticleTaskKey: String {
+        if !stableArticleSessionKey.isEmpty {
+            return stableArticleSessionKey
+        }
+        return liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID
+    }
     var translationRequestTaskKey: String {
         "\(readerArticleTaskKey)|\(languageMode.rawValue)|\(targetLanguage.rawValue)|\(translationGenerationApprovedTargetLanguage?.rawValue ?? "none")|\(displayBlocks.count)|\(hasCompletedExtractionCheck)"
     }

@@ -105,8 +105,10 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         let previousSnapshot = self.snapshot
         self.snapshot = nextSnapshot
 
-        let articleChanged = previousSnapshot.articleKey != nextSnapshot.articleKey
-            || previousSnapshot.item.id != nextSnapshot.item.id
+        let articleChanged = !nextSnapshot.store.isSameReconciledArticle(
+            previousSnapshot.item,
+            nextSnapshot.item
+        )
         let visualStyleChanged = forceRebuild || lastVisualStyleSignature != nextSnapshot.visualStyleSignature
         let layoutMetricsChanged = forceRebuild || lastLayoutMetricsSignature != nextSnapshot.layoutMetricsSignature
         if visualStyleChanged {

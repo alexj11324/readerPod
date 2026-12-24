@@ -98,41 +98,11 @@ public struct iPadRootSplitView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if store.isOfflineMode {
-                HStack(spacing: 6) {
-                    Image(systemName: "wifi.slash")
-                        .font(.caption.weight(.semibold))
-                    Text("Offline — Reading cached library")
-                        .font(.caption.weight(.medium))
-                }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
-                )
-                .padding(.top, 4)
-                .padding(.bottom, 2)
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .accessibilityElement(children: .combine)
-            }
+            iPadOfflineStatusPillInset(store: store)
         }
-        .animation(.smooth(duration: 0.25), value: store.isOfflineMode)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if store.audioPlayer.hasActiveSession && store.selectedArticleID == nil {
-                AudioMiniPlayerView(controller: store.audioPlayer) {
-                    store.isPresentingRootAudioSheet = true
-                }
-                .frame(maxWidth: 460)
-                .padding(.horizontal, 20)
-                .padding(.top, 6)
-                .padding(.bottom, 10)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            iPadRootMiniPlayerInset(store: store)
         }
-        .animation(.snappy, value: store.audioPlayer.hasActiveSession && store.selectedArticleID == nil)
         .sheet(isPresented: $store.isPresentingRootAudioSheet) {
             FullAudioPlayerSheet(
                 controller: store.audioPlayer,
@@ -164,7 +134,9 @@ public struct iPadRootSplitView: View {
             }
         }
         .onChange(of: store.selectedArticleID) { _, id in
-            if playingArticlePreview?.id != id { playingArticlePreview = nil }
+            if let preview = playingArticlePreview, !store.isSameReconciledItem(preview.id, id) {
+                playingArticlePreview = nil
+            }
         }
         .onChange(of: store.selectedSidebarDestination) { _, newValue in
             if case .primary(let destination) = newValue, store.selectedPrimaryTab != destination {
@@ -226,14 +198,17 @@ public struct iPadRootSplitView: View {
 
     @ViewBuilder
     private var detailColumn: some View {
-        let selectedPlaybackItem = playingArticlePreview.flatMap { $0.id == store.selectedArticleID ? $0 : nil }
+        let selectedPlaybackItem = playingArticlePreview.flatMap {
+            store.isSameReconciledItem($0.id, store.selectedArticleID) ? $0 : nil
+        }
         if let selectedItem = store.item(for: store.selectedArticleID) ?? selectedPlaybackItem {
+            let readerIdentity = store.selectedReaderSession.map { AnyHashable($0.id) } ?? AnyHashable(selectedItem.id)
             if selectedItem.isTranscriptItem {
                 TranscriptReaderView(item: selectedItem, store: store)
-                    .id(selectedItem.id)
+                    .id(readerIdentity)
             } else {
                 ArticleReaderView(item: selectedItem, store: store)
-                    .id(selectedItem.id)
+                    .id(readerIdentity)
             }
         } else {
             ContentUnavailableView {
@@ -255,6 +230,69 @@ public struct iPadRootSplitView: View {
                 .buttonStyle(.plain)
             }
         }
+    }
+}
+
+private struct iPadOfflineStatusPillInset: View {
+    @Bindable var store: ReaderPodAppStore
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        ZStack {
+            if store.isOfflineMode {
+                HStack(spacing: 6) {
+                    Image(systemName: "wifi.slash")
+                        .font(.caption.weight(.semibold))
+                    Text("Offline — Reading cached library")
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background {
+                    if reduceTransparency {
+                        Capsule()
+                            .fill(DesignTokens.Colors.elevatedSurface)
+                    } else {
+                        Capsule()
+                            .fill(.ultraThinMaterial)
+                    }
+                }
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                )
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .animation(.smooth(duration: 0.25), value: store.isOfflineMode)
+    }
+}
+
+private struct iPadRootMiniPlayerInset: View {
+    @Bindable var store: ReaderPodAppStore
+
+    private var showsMiniPlayer: Bool {
+        store.audioPlayer.hasActiveSession && store.selectedArticleID == nil
+    }
+
+    var body: some View {
+        ZStack {
+            if showsMiniPlayer {
+                AudioMiniPlayerView(controller: store.audioPlayer) {
+                    store.isPresentingRootAudioSheet = true
+                }
+                .frame(maxWidth: 460)
+                .padding(.horizontal, 20)
+                .padding(.top, 6)
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.snappy, value: showsMiniPlayer)
     }
 }
 

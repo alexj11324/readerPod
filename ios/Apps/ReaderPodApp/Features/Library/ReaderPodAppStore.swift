@@ -199,10 +199,64 @@ public final class ReaderPodAppStore {
     }
     public var shuffleSeed: UInt64 = 1
 
+    /// Stable navigation identity for a Reader presentation session so reconciling a provisional
+    /// local item ID to its canonical cloud ID updates `selectedArticleID` without tearing down
+    /// SwiftUI's `ArticleReaderView` / `TranscriptReaderView` view tree.
+    public struct ReaderNavigationSession: Identifiable, Hashable, Sendable {
+        public let id: UUID
+        public let initialItemID: String
+
+        public init(id: UUID = UUID(), initialItemID: String) {
+            self.id = id
+            self.initialItemID = initialItemID
+        }
+
+        public func hash(into hasher: inout Hasher) {
+            hasher.combine(id)
+        }
+
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id
+        }
+    }
+
+    internal struct OpenReaderSessionRecord {
+        var itemID: String
+        var articleID: String
+        var canonicalURLKey: String
+    }
+
     public var selectedPrimaryTab: PrimaryDestination = .queue
     public var activeReaderDepth: Int = 0
     public var selectedSidebarDestination: SidebarDestination? = .primary(.queue)
-    public var selectedArticleID: String? = nil
+    public internal(set) var selectedReaderSession: ReaderNavigationSession? = nil
+    public var selectedArticleID: String? = nil {
+        didSet {
+            guard let newID = selectedArticleID else {
+                selectedReaderSession = nil
+                return
+            }
+            if isReconcilingSelectedArticleID {
+                if selectedReaderSession == nil {
+                    selectedReaderSession = ReaderNavigationSession(initialItemID: newID)
+                }
+                return
+            }
+            if let oldID = oldValue, isSameReconciledItem(oldID, newID) {
+                if selectedReaderSession == nil {
+                    selectedReaderSession = ReaderNavigationSession(initialItemID: newID)
+                }
+                return
+            }
+            selectedReaderSession = ReaderNavigationSession(initialItemID: newID)
+        }
+    }
+    @ObservationIgnored internal var reconciledItemIDAliases: [String: String] = [:]
+    @ObservationIgnored internal var reconciledArticleIDAliases: [String: String] = [:]
+    @ObservationIgnored internal var isReconcilingSelectedArticleID: Bool = false
+    @ObservationIgnored internal var inFlightSaveURLKeys: Set<String> = []
+    @ObservationIgnored internal var provisionalLocalItemIDs: Set<String> = []
+    @ObservationIgnored internal var openReaderSessionsByLease: [UUID: OpenReaderSessionRecord] = [:]
     /// Incremented whenever background artwork backfill updates `PodcastArtworkCache` so rows refresh immediately.
     public var artworkRevision: Int = 0
 
@@ -808,6 +862,11 @@ public final class ReaderPodAppStore {
         personalizationEnabled = true
         discoverService.clearCachedFeed()
         selectedArticleID = nil
+        reconciledItemIDAliases.removeAll()
+        reconciledArticleIDAliases.removeAll()
+        inFlightSaveURLKeys.removeAll()
+        provisionalLocalItemIDs.removeAll()
+        openReaderSessionsByLease.removeAll()
         userKindleEmail = ""
 
         let credentialKeys: [IntegrationCredentialKey] = [
@@ -885,6 +944,11 @@ public final class ReaderPodAppStore {
         Self.clearLegacyDiscoverFeedbackDefaults(in: UserDefaults.standard)
         lastReadTimestamps.removeAll()
         selectedArticleID = nil
+        reconciledItemIDAliases.removeAll()
+        reconciledArticleIDAliases.removeAll()
+        inFlightSaveURLKeys.removeAll()
+        provisionalLocalItemIDs.removeAll()
+        openReaderSessionsByLease.removeAll()
         appearance = ReaderAppearanceSettings()
         var resetLangPrefs = LanguageAudioPreferences()
         let defaultLang = LanguagePreferences.defaultPreferredLanguage()
@@ -1009,6 +1073,12 @@ public final class ReaderPodAppStore {
         if dto.savedVia == .fileImport {
             vm.bodyCompleteness = blocks.contains { !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
                 ? .full : .empty
+        } else if (art.accessState == .publicFull || art.accessState == .authorizedFull),
+                  Self.hasSubstantialBlocks(blocks) {
+            vm.bodyCompleteness = .full
+        } else if (art.accessState == .partialExtraction || art.accessState == .paywallPreview),
+                  !blocks.isEmpty {
+            vm.bodyCompleteness = .partial
         }
         return normalizeAuthors(for: vm)
     }
@@ -1296,6 +1366,7 @@ public final class ReaderPodAppStore {
 
         var merged = items
         var failedWebInvalidations: Set<String> = []
+        var reconciledWebContentItemIDs: Set<String> = []
         var replacedLocalIDsToDelete: [String] = []
         var replacedSpotlightCandidates: [String] = []
         let tagSyncClient = apiClient
@@ -1327,6 +1398,32 @@ public final class ReaderPodAppStore {
                 }
                 if remote.sourceType == .web {
                     updated.keepPreviousWebBody(existing)
+                    // When reconciling a currently-open or provisional local unsynced item (`localID -> serverID`)
+                    // that already has a client-extracted full public body before background hydration finishes,
+                    // preserve its readable body so an active Reader does not wipe back to skeleton.
+                    if updated.blocks.isEmpty,
+                       existing.id != updated.id,
+                       (isArticleCurrentlyOpen(id: existing.id, articleID: existing.articleID, canonicalURL: existing.canonicalURL)
+                           || provisionalLocalItemIDs.contains(existing.id)
+                           || !Self.isCloudLibraryItemID(existing.id)),
+                        !Self.isProtectedPrivateOrAuthorizedItem(existing),
+                        !Self.isProtectedPrivateOrAuthorizedItem(updated),
+                        Self.canMatchProtectedBoundary(
+                            existing: existing,
+                            incomingProtected: Self.isProtectedPrivateOrAuthorizedItem(updated),
+                            incomingSavedVia: updated.savedVia
+                        ),
+                        existing.sourceType == .web,
+                        existing.accessState == .publicFull,
+                       updated.accessState == .publicFull,
+                       Self.hasSubstantialExtractedBody(existing) {
+                        updated.blocks = existing.blocks
+                        updated.bodyCompleteness = .full
+                        reconciledWebContentItemIDs.insert(updated.id)
+                    }
+                    if !updated.blocks.isEmpty, existing.id != updated.id || existing.articleID != updated.articleID {
+                        reconciledWebContentItemIDs.insert(updated.id)
+                    }
                 } else {
                     Self.applyNonWebCloudContentMerge(
                         existing: existing,
@@ -1373,21 +1470,12 @@ public final class ReaderPodAppStore {
                         continue
                     }
                 }
-                if existing.id != updated.id {
-                    if selectedArticleID == existing.id {
-                        selectedArticleID = updated.id
+                if existing.id != updated.id || existing.articleID != updated.articleID || existing.canonicalURL != updated.canonicalURL {
+                    reconcileItemIdentity(from: existing, to: &updated)
+                    if existing.id != updated.id {
+                        replacedLocalIDsToDelete.append(existing.id)
+                        replacedSpotlightCandidates.append(contentsOf: [existing.id, existing.articleID])
                     }
-                    syncReadingStateAndProgress(from: existing, into: &updated)
-                    rekeyAnnotations(
-                        fromItemID: existing.id,
-                        oldArticleID: existing.articleID,
-                        toItemID: updated.id,
-                        newArticleID: updated.articleID,
-                        title: updated.title,
-                        sourceDomain: updated.sourceDomain
-                    )
-                    replacedLocalIDsToDelete.append(existing.id)
-                    replacedSpotlightCandidates.append(contentsOf: [existing.id, existing.articleID])
                 }
                 merged[idx] = updated
                 if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id), let tagSyncClient {
@@ -1415,8 +1503,11 @@ public final class ReaderPodAppStore {
             }
         }
         deduplicateLibraryItems(trigger: "cloud_sync", telemetry: telemetry)
+        let canonicalReconciledWebIDs = Set(reconciledWebContentItemIDs.map { canonicalItemID(for: $0) })
         for item in items where !failedWebInvalidations.contains(item.id) {
-            persist(item, includeContent: item.sourceType != .web && !item.blocks.isEmpty)
+            let shouldPersistReconciledWebBody = item.sourceType == .web
+                && (reconciledWebContentItemIDs.contains(item.id) || canonicalReconciledWebIDs.contains(item.id))
+            persist(item, includeContent: (item.sourceType != .web || shouldPersistReconciledWebBody) && !item.blocks.isEmpty)
         }
         return true
     }
@@ -1477,28 +1568,65 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private func applyBackgroundHydratedContent(
+    internal func applyBackgroundHydratedContent(
         _ content: ArticleContentPayload,
         for dto: LibraryItemDTO,
         preferMarkdown: Bool
     ) {
         guard let idx = items.firstIndex(where: { $0.id == dto.id }) else { return }
+        let existing = items[idx]
+        let dtoIsProtected = dto.savedVia == .authorizedWeb
+            || dto.article.accessState == .authorizedFull
+            || dto.savedVia == .fileImport
+            || FeedSubscriptionArticleMatcher.isEmailNewsletterItem(
+                itemID: dto.id,
+                articleID: dto.articleID,
+                sourceDomain: dto.article.sourceDomain,
+                canonicalURL: dto.article.canonicalURL
+            )
+        // Constitution IV/V (Zone C): never overwrite or downgrade a protected/authorized row.
+        guard Self.canMatchProtectedBoundary(
+            existing: existing,
+            incomingProtected: dtoIsProtected,
+            incomingSavedVia: dto.savedVia
+        ) else {
+            return
+        }
+        let existingHasFullBody = Self.hasSubstantialExtractedBody(existing)
+        if existing.accessState == .authorizedFull && existingHasFullBody && dto.article.accessState != .authorizedFull {
+            return
+        }
+        let isCurrentlyOpen = isArticleCurrentlyOpen(
+            id: existing.id,
+            articleID: existing.articleID,
+            canonicalURL: existing.canonicalURL
+        )
+        // Protect a substantial full body from being wiped while open, or downgraded by a stale
+        // non-publicFull hydration DTO (.partialExtraction/.paywallPreview/.fetchFailed).
+        if existingHasFullBody {
+            if isCurrentlyOpen {
+                return
+            }
+            if dto.article.accessState != .authorizedFull && dto.article.accessState != .publicFull {
+                return
+            }
+        }
         if dto.article.sourceType == .web {
             guard content.articleID == dto.articleID,
                   content.contentVersion == dto.article.contentVersion else {
                 return
             }
-            let existing = items[idx]
             if existing.articleID == dto.articleID
                 && existing.accessState == dto.article.accessState
                 && existing.contentVersion > dto.article.contentVersion {
                 return
             }
+            let readOnlyProjected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
+            guard LibraryItemViewModel.hasReadableWebBody(readOnlyProjected.blocks) else { return }
             let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
                 payload: content,
                 preferMarkdown: preferMarkdown
             )
-            guard LibraryItemViewModel.hasReadableWebBody(projected.blocks) else { return }
             var updated = existing
             updated.blocks = projected.blocks
             updated.contentVersion = dto.article.contentVersion
@@ -1510,17 +1638,20 @@ public final class ReaderPodAppStore {
                 // Keep previous body intact on persistence failure
             }
         } else {
-            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                payload: content,
-                preferMarkdown: preferMarkdown
-            )
-            guard !projected.blocks.isEmpty else { return }
-            persistArticleDocumentIfMarkdown(content)
-            var updated = items[idx]
-            if updated.blocks.count < projected.blocks.count {
+            let readOnlyProjected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
+            guard !readOnlyProjected.blocks.isEmpty else { return }
+            var updated = existing
+            if updated.blocks.count < readOnlyProjected.blocks.count {
+                let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                    payload: content,
+                    preferMarkdown: preferMarkdown
+                )
+                persistArticleDocumentIfMarkdown(content)
                 updated.blocks = projected.blocks
                 updated.contentVersion = max(updated.contentVersion, dto.article.contentVersion)
-                if updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
+                if !Self.isProtectedPrivateOrAuthorizedItem(existing),
+                   updated.accessState != .authorizedFull,
+                   updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
                     updated.accessState = .publicFull
                     updated.fallbackReason = nil
                 }
@@ -2147,7 +2278,14 @@ public final class ReaderPodAppStore {
 
     public func item(for id: String?) -> LibraryItemViewModel? {
         guard let id else { return nil }
-        return items.first(where: { $0.id == id })
+        if let direct = items.first(where: { $0.id == id }) {
+            return direct
+        }
+        let canonical = canonicalItemID(for: id)
+        if canonical != id {
+            return items.first(where: { $0.id == canonical })
+        }
+        return nil
     }
 
     // MARK: - Save & Import
@@ -2209,11 +2347,20 @@ public final class ReaderPodAppStore {
                     for: updated.id
                 )
             }
-            let needsReExtract = Self.shouldAnonymouslyReExtractDuplicate(updated)
+            let isAlreadyInFlight = !normalizedURLKey.isEmpty && inFlightSaveURLKeys.contains(normalizedURLKey)
+            let needsReExtract = !isAlreadyInFlight && Self.shouldAnonymouslyReExtractDuplicate(updated)
             if needsReExtract {
                 let targetID = updated.id
+                if !normalizedURLKey.isEmpty {
+                    inFlightSaveURLKeys.insert(normalizedURLKey)
+                }
                 Task { [weak self] in
                     guard let self else { return }
+                    defer {
+                        if !normalizedURLKey.isEmpty {
+                            self.inFlightSaveURLKeys.remove(normalizedURLKey)
+                        }
+                    }
                     switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: targetID, fallbackLocalID: targetID, showSavedBanner: true)
@@ -2280,14 +2427,23 @@ public final class ReaderPodAppStore {
         persist(newItem, includeContent: true)
         growthCoordinator.recordArticleSaved()
         let localID = newItem.id
+        provisionalLocalItemIDs.insert(localID)
         activeSaveCount += 1
+        if !normalizedURLKey.isEmpty {
+            inFlightSaveURLKeys.insert(normalizedURLKey)
+        }
         let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
             ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
         }
         if let apiClient {
             Task { [weak self] in
                 guard let self else { return }
-                defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
+                defer {
+                    self.activeSaveCount = max(0, self.activeSaveCount - 1)
+                    if !normalizedURLKey.isEmpty {
+                        self.inFlightSaveURLKeys.remove(normalizedURLKey)
+                    }
+                }
                 do {
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
@@ -2302,93 +2458,33 @@ public final class ReaderPodAppStore {
                     let dto = response.libraryItem
                     let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
                     let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
-                    let backendBlocks: [ContentBlock]
-                    if let content {
-                        let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                            payload: content,
-                            preferMarkdown: preferMarkdown
-                        )
-                        backendBlocks = projected.blocks
-                        self.persistArticleDocumentIfMarkdown(content)
-                    } else {
-                        backendBlocks = []
-                    }
-                    let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
-                    let remoteURLKey = Self.normalizedCanonicalURLKey(dto.article.canonicalURL)
-                    let existingIdx = self.items.firstIndex(where: {
-                        $0.id == localID
-                            || $0.id == dto.id
-                            || (!remoteURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == remoteURLKey)
-                    })
-                    let existingItem = existingIdx.map { self.items[$0] }
-                    let oldArticleID = existingItem?.articleID ?? newItem.articleID
-                    var synced = self.makeViewModel(
-                        from: dto,
-                        blocks: backendBlocks.isEmpty ? (existingItem?.blocks ?? newItem.blocks) : backendBlocks,
-                        fallbackSummary: existingItem?.summary ?? newItem.summary
+                    let applied = self.applyImportedCloudLibraryItem(
+                        dto: dto,
+                        content: content,
+                        localID: localID,
+                        fallbackItem: newItem,
+                        preferMarkdown: preferMarkdown
                     )
-                    if let idx = existingIdx, let existing = existingItem {
-                        synced.isFavorite = synced.isFavorite || existing.isFavorite
-                        synced.isPinned = synced.isPinned || existing.isPinned
-                        synced.state = existing.state == .archive ? .archive : synced.state
-                        var seenTags = Set<String>()
-                        synced.tags = (synced.tags + existing.tags).filter { seenTags.insert($0).inserted }
-                        if !existing.note.isEmpty {
-                            synced.note = existing.note
-                        }
-                        self.items[idx] = synced
-                    } else {
-                        self.items.insert(synced, at: 0)
-                    }
-                    if synced.id != localID || synced.articleID != oldArticleID {
-                        self.rekeyAnnotations(
-                            fromItemID: localID,
-                            oldArticleID: oldArticleID,
-                            toItemID: synced.id,
-                            newArticleID: synced.articleID,
-                            title: synced.title,
-                            sourceDomain: synced.sourceDomain
-                        )
-                        if self.selectedArticleID == localID {
-                            self.selectedArticleID = synced.id
-                        }
-                    }
-                    if synced.id != localID {
-                        try? self.libraryStore?.deleteItem(id: localID)
-                    }
-                    var replacedSpotlightIDs: [String] = []
-                    if synced.id != localID && synced.articleID != localID {
-                        replacedSpotlightIDs.append(localID)
-                    }
-                    if synced.articleID != oldArticleID && synced.id != oldArticleID {
-                        replacedSpotlightIDs.append(oldArticleID)
-                    }
-                    if !replacedSpotlightIDs.isEmpty {
-                        self.scheduleSpotlightDelete(canonicalIDs: replacedSpotlightIDs)
-                    }
-                    self.persist(synced, includeContent: true)
-                    self.bannerMessage = String(localized: "Saved: \(synced.title)")
-
-                    let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
-                    let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+                    let synced = applied.synced
                     let syncedNeedsAccessUpgrade = synced.accessState != .publicFull && synced.accessState != .authorizedFull
-                    if Self.shouldAnonymouslySupplementSyncedItem(
-                        synced,
-                        backendTextCount: backendTextCount,
-                        backendHasCover: backendHasCover
-                    ) {
+                    if !applied.preservedExistingBody,
+                       Self.shouldAnonymouslySupplementSyncedItem(
+                           synced,
+                           backendTextCount: applied.backendTextCount,
+                           backendHasCover: applied.backendHasCover
+                       ) {
                         switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                         case .success(let extracted):
                             let extractedHasCover = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                             let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
                             let extractedTextCount = extracted.blocks.filter { $0.blockType != "image" && $0.blockType != "cover" && $0.blockType != "video" }.count
-                            let improvesMedia = (extractedHasCover && !backendHasCover)
-                                || (extractedImageCount > backendImageCount && extractedTextCount >= max(2, backendTextCount / 2))
-                            if backendTextCount < 2 || syncedNeedsAccessUpgrade || improvesMedia {
+                            let improvesMedia = (extractedHasCover && !applied.backendHasCover)
+                                || (extractedImageCount > applied.backendImageCount && extractedTextCount >= max(2, applied.backendTextCount / 2))
+                            if applied.backendTextCount < 2 || syncedNeedsAccessUpgrade || improvesMedia {
                                 self.applyExtractedWebArticle(extracted, targetID: synced.id, fallbackLocalID: localID, showSavedBanner: true)
                             }
                         case .failure(let error):
-                            if backendTextCount == 0 {
+                            if applied.backendTextCount == 0 {
                                 self.markExtractionFailed(targetID: synced.id, fallbackLocalID: localID, error: error, showBanner: true)
                             }
                         }
@@ -2424,7 +2520,12 @@ public final class ReaderPodAppStore {
             }
             Task { [weak self] in
                 guard let self else { return }
-                defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
+                defer {
+                    self.activeSaveCount = max(0, self.activeSaveCount - 1)
+                    if !normalizedURLKey.isEmpty {
+                        self.inFlightSaveURLKeys.remove(normalizedURLKey)
+                    }
+                }
                 switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
                 case .success(let extracted):
                     self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
@@ -2590,18 +2691,7 @@ public final class ReaderPodAppStore {
                 if let art = ArticleEditorialMetadata.heroImageURL(for: loser) {
                     PodcastArtworkCache.store(url: art, itemID: merged.id, canonicalURL: merged.canonicalURL, title: merged.title)
                 }
-                if selectedArticleID == loser.id {
-                    selectedArticleID = merged.id
-                }
-                syncReadingStateAndProgress(from: loser, into: &merged)
-                rekeyAnnotations(
-                    fromItemID: loser.id,
-                    oldArticleID: loser.articleID,
-                    toItemID: merged.id,
-                    newArticleID: merged.articleID,
-                    title: merged.title,
-                    sourceDomain: merged.sourceDomain
-                )
+                reconcileItemIdentity(from: loser, to: &merged)
                 kept[idx] = merged
                 modifiedWinnerIDs.insert(merged.id)
                 deletedIDs.append(loser.id)
@@ -2664,7 +2754,7 @@ public final class ReaderPodAppStore {
         return keys
     }
 
-    private static func canMatchProtectedBoundary(
+    internal static func canMatchProtectedBoundary(
         existing: LibraryItemViewModel,
         incomingProtected: Bool,
         incomingSavedVia: SavedVia
@@ -2885,6 +2975,10 @@ public final class ReaderPodAppStore {
         let candidates = items.filter { item in
             guard !Self.isEmailNewsletterItem(item) else { return false }
             guard !healQueueAttemptedItemIDs.contains(item.id) else { return false }
+            if isArticleCurrentlyOpen(id: item.id, articleID: item.articleID, canonicalURL: item.canonicalURL),
+               Self.hasSubstantialExtractedBody(item) {
+                return false
+            }
             let hasNumericTitle = item.title.lowercased().hasPrefix("id")
                 && item.title.count > 2
                 && item.title.dropFirst(2).allSatisfy(\.isNumber)
@@ -3007,8 +3101,20 @@ public final class ReaderPodAppStore {
         let targetURL: URL?
     }
 
+    internal func itemIndex(matching id: String) -> Int? {
+        if let exact = items.firstIndex(where: { $0.id == id }) {
+            return exact
+        }
+        let canonical = canonicalItemID(for: id)
+        if canonical != id, let aliased = items.firstIndex(where: { $0.id == canonical }) {
+            return aliased
+        }
+        return items.firstIndex(where: { isSameReconciledItem($0.id, id) })
+    }
+
     internal func openExtractionPlan(for itemID: String) -> OpenExtractionPlan? {
-        guard let item = items.first(where: { $0.id == itemID }) else { return nil }
+        guard let idx = itemIndex(matching: itemID) else { return nil }
+        let item = items[idx]
         if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
             return OpenExtractionPlan(
                 needsExtraction: false,
@@ -3053,8 +3159,10 @@ public final class ReaderPodAppStore {
         })
         let canonicalHost = URL(string: item.canonicalURL)?.host ?? item.sourceDomain
         let isUnresolvedAppleNewsWrapper = LiveWebArticleExtractor.isAggregatorWrapperHost(canonicalHost)
+        let hasAttemptedMediaHeal = mediaHealAttemptedItemIDs.contains(itemID)
+            || mediaHealAttemptedItemIDs.contains(item.id)
         let isLegacyPaywallNeedingHeal = item.accessState == .paywallPreview
-            && !mediaHealAttemptedItemIDs.contains(itemID)
+            && !hasAttemptedMediaHeal
             && (
                 hasLegacyInterstitialBlocks
                     || isUnresolvedAppleNewsWrapper
@@ -3108,7 +3216,9 @@ public final class ReaderPodAppStore {
             || hasNoiseAvatarBlock
             || isVideoArticleMissingVideoBlock
             || hasNumericFallbackTitle
-        let allowLegacySelfHeal = openAction == .showSkeletonAndFetchFull || !legacyHealAttemptedItemIDs.contains(itemID)
+        let hasAttemptedLegacyHeal = legacyHealAttemptedItemIDs.contains(itemID)
+            || legacyHealAttemptedItemIDs.contains(item.id)
+        let allowLegacySelfHeal = openAction == .showSkeletonAndFetchFull || !hasAttemptedLegacyHeal
         let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
             openAction == .showSkeletonAndFetchFull
                 || needsPodcastTranscript
@@ -3131,7 +3241,8 @@ public final class ReaderPodAppStore {
     }
 
     public func ensureExtractedIfPlaceholder(for itemID: String) async {
-        guard let item = items.first(where: { $0.id == itemID }) else { return }
+        guard let initialIdx = itemIndex(matching: itemID) else { return }
+        let item = items[initialIdx]
         if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
             return
         }
@@ -3141,7 +3252,7 @@ public final class ReaderPodAppStore {
            item.transcriptSegments.isEmpty {
             let parsedExisting = Self.parseTranscriptSegments(from: item.blocks)
             if !parsedExisting.isEmpty,
-               let idx = items.firstIndex(where: { $0.id == itemID }) {
+               let idx = itemIndex(matching: itemID) {
                 var updated = items[idx]
                 updated.transcriptSegments = parsedExisting
                 if updated.transcriptMetadata == nil {
@@ -3161,29 +3272,36 @@ public final class ReaderPodAppStore {
         if let plan = openExtractionPlan(for: itemID),
            plan.needsExtraction,
            let targetURL = plan.targetURL {
+            let currentID = itemIndex(matching: itemID).map { items[$0].id } ?? canonicalItemID(for: itemID)
             if plan.isLegacyPaywallNeedingHeal {
                 mediaHealAttemptedItemIDs.insert(itemID)
+                mediaHealAttemptedItemIDs.insert(currentID)
             }
             if plan.hasLegacySelfHealTrigger {
                 legacyHealAttemptedItemIDs.insert(itemID)
+                legacyHealAttemptedItemIDs.insert(currentID)
             }
             switch await LiveWebArticleExtractor.fetchAndExtractResult(url: targetURL) {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview || extracted.accessState == .fetchFailed:
-                applyExtractedWebArticle(extracted, targetID: itemID, fallbackLocalID: itemID, showSavedBanner: false)
+                let resolvedTargetID = itemIndex(matching: itemID).map { items[$0].id } ?? canonicalItemID(for: itemID)
+                applyExtractedWebArticle(extracted, targetID: resolvedTargetID, fallbackLocalID: itemID, showSavedBanner: false)
             case .success:
-                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
+                let resolvedTargetID = itemIndex(matching: itemID).map { items[$0].id } ?? canonicalItemID(for: itemID)
+                markExtractionFailed(targetID: resolvedTargetID, fallbackLocalID: itemID, error: .unreadableContent, showBanner: false)
             case .failure(let error):
-                markExtractionFailed(targetID: itemID, fallbackLocalID: itemID, error: error, showBanner: false)
+                let resolvedTargetID = itemIndex(matching: itemID).map { items[$0].id } ?? canonicalItemID(for: itemID)
+                markExtractionFailed(targetID: resolvedTargetID, fallbackLocalID: itemID, error: error, showBanner: false)
             }
         }
 
         // Self-healing re-hydration for already-saved articles whose embedded X tweet blocks fell
         // back to the "View post on X" placeholder (e.g. from prior unthrottled bursts).
-        if let currentItem = items.first(where: { $0.id == itemID }),
-           LiveWebArticleExtractor.hasPlaceholderTweetBlocks(currentItem.blocks) {
+        if let currentIdx = itemIndex(matching: itemID),
+           LiveWebArticleExtractor.hasPlaceholderTweetBlocks(items[currentIdx].blocks) {
+            let currentItem = items[currentIdx]
             let healedBlocks = await LiveWebArticleExtractor.rehydratePlaceholderTweetBlocks(currentItem.blocks)
             if healedBlocks != currentItem.blocks,
-               let idx = items.firstIndex(where: { $0.id == itemID }) {
+               let idx = itemIndex(matching: itemID) {
                 var updated = items[idx]
                 updated.blocks = healedBlocks
                 items[idx] = updated
@@ -3194,43 +3312,46 @@ public final class ReaderPodAppStore {
         // If a podcast episode still only has a short iTunes summary, pull only the official RSS
         // <podcast:transcript>. Automatic save/open/refresh/sync self-healing MUST NEVER invoke Cloud STT;
         // users can still explicitly request transcription inside Reader/Audio controls.
-        if let refreshedPod = items.first(where: { $0.id == itemID }),
-           refreshedPod.sourceType == .podcast,
-           refreshedPod.transcriptSegments.isEmpty,
-           refreshedPod.blocks.count <= 3 || refreshedPod.blocks.reduce(0, { $0 + $1.plainText.count }) < 600 {
-            let transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
-                title: refreshedPod.title,
-                author: refreshedPod.authorsDisplay
-            )
-            if !transcriptBlocks.isEmpty,
-               let idx = items.firstIndex(where: { $0.id == itemID }) {
-                var updated = items[idx]
-                updated.blocks = transcriptBlocks
-                let parsedSegments = Self.parseTranscriptSegments(
-                    from: transcriptBlocks,
-                    synthesizeIfPlainText: false
+        if let podIdx = itemIndex(matching: itemID) {
+            let refreshedPod = items[podIdx]
+            if refreshedPod.sourceType == .podcast,
+               refreshedPod.transcriptSegments.isEmpty,
+               refreshedPod.blocks.count <= 3 || refreshedPod.blocks.reduce(0, { $0 + $1.plainText.count }) < 600 {
+                let transcriptBlocks = await LiveWebArticleExtractor.fetchPodcastTranscriptBySearch(
+                    title: refreshedPod.title,
+                    author: refreshedPod.authorsDisplay
                 )
-                if !parsedSegments.isEmpty {
-                    updated.transcriptSegments = parsedSegments
-                    if updated.transcriptMetadata == nil {
-                        let detectedLang = LanguagePreferences.detectArticleLanguage(title: updated.title, blocks: transcriptBlocks)
-                        updated.transcriptMetadata = TranscriptMetadata(
-                            audioLanguage: detectedLang,
-                            transcriptLanguage: detectedLang,
-                            sourceKind: .rssTranscript,
-                            isTranslatedTrack: false
-                        )
+                if !transcriptBlocks.isEmpty,
+                   let idx = itemIndex(matching: itemID) {
+                    var updated = items[idx]
+                    updated.blocks = transcriptBlocks
+                    let parsedSegments = Self.parseTranscriptSegments(
+                        from: transcriptBlocks,
+                        synthesizeIfPlainText: false
+                    )
+                    if !parsedSegments.isEmpty {
+                        updated.transcriptSegments = parsedSegments
+                        if updated.transcriptMetadata == nil {
+                            let detectedLang = LanguagePreferences.detectArticleLanguage(title: updated.title, blocks: transcriptBlocks)
+                            updated.transcriptMetadata = TranscriptMetadata(
+                                audioLanguage: detectedLang,
+                                transcriptLanguage: detectedLang,
+                                sourceKind: .rssTranscript,
+                                isTranslatedTrack: false
+                            )
+                        }
                     }
+                    updated.accessState = .publicFull
+                    updated.fallbackReason = nil
+                    items[idx] = updated
+                    persist(updated, includeContent: true)
                 }
-                updated.accessState = .publicFull
-                updated.fallbackReason = nil
-                items[idx] = updated
-                persist(updated, includeContent: true)
             }
         }
 
         // Also resolve raw-domain authors (e.g. "oliverburkeman.com") via AuthorDirectory + Edge /v1/authors/resolve
-        guard let refreshed = items.first(where: { $0.id == itemID }) else { return }
+        guard let refreshedIdx = itemIndex(matching: itemID) else { return }
+        let refreshed = items[refreshedIdx]
         let rawAuthor = refreshed.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         let domain = AuthorDirectory.normalizedDomain(from: refreshed.sourceDomain)
         if !domain.isEmpty,
@@ -3247,7 +3368,7 @@ public final class ReaderPodAppStore {
             if let resolved,
                resolved.isPersonalSite || AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: resolved.displayName, domain: domain),
                !resolved.displayName.isEmpty,
-               let idx = items.firstIndex(where: { $0.id == itemID }) {
+               let idx = itemIndex(matching: itemID) {
                 var updated = items[idx]
                 updated.authors = [resolved.displayName]
                 if updated.authorID == nil { updated.authorID = resolved.authorID }
@@ -3258,13 +3379,13 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private func markExtractionFailed(
+    internal func markExtractionFailed(
         targetID: String,
         fallbackLocalID: String,
         error: ExtractionError,
         showBanner: Bool
     ) {
-        guard let idx = items.firstIndex(where: { $0.id == targetID || $0.id == fallbackLocalID }) else {
+        guard let idx = itemIndex(matching: targetID) ?? itemIndex(matching: fallbackLocalID) else {
             return
         }
         var updated = items[idx]
@@ -3324,10 +3445,11 @@ public final class ReaderPodAppStore {
         fallbackLocalID: String,
         showSavedBanner: Bool = false
     ) {
-        guard let idx = items.firstIndex(where: { $0.id == targetID || $0.id == fallbackLocalID }) else {
+        guard let idx = itemIndex(matching: targetID) ?? itemIndex(matching: fallbackLocalID) else {
             return
         }
-        var updated = items[idx]
+        let previousItemSnapshot = items[idx]
+        var updated = previousItemSnapshot
         // Constitution IV/V (Zone C): never allow an anonymous extraction (.paywallPreview, .fetchFailed,
         // .partialExtraction, or anonymous .publicFull) to strip/downgrade an existing .authorizedFull item
         // or mutate its authors / AuthorDirectory metadata.
@@ -3508,6 +3630,13 @@ public final class ReaderPodAppStore {
             )
             return
         }
+        let isOpenWithFullBodyDuringBackgroundSave = showSavedBanner
+            && isArticleCurrentlyOpen(id: updated.id, articleID: updated.articleID, canonicalURL: updated.canonicalURL)
+            && effectiveCurrentCompleteness == .full
+            && previousTextCount > 0
+            && !isPaywallHandoff
+            && extracted.accessState != .fetchFailed
+            && extracted.accessState != .partialExtraction
         if isPaywallHandoff {
             let existingCover = updated.blocks.first(where: { $0.blockType == "cover" })
             let existingCleanPreview = updated.blocks.filter {
@@ -3543,9 +3672,10 @@ public final class ReaderPodAppStore {
             updated.contentVersion = updateDecision.nextContentVersion
         } else {
             if !extracted.blocks.isEmpty {
-                if hasEquivalentFullBody {
-                    // Self-heal extraction returned an identical body for an already-full item:
-                    // normalize completeness without replacing blocks or bumping contentVersion.
+                if hasEquivalentFullBody || isOpenWithFullBodyDuringBackgroundSave {
+                    // Self-heal extraction returned an equivalent body, or a background save/supplement
+                    // completed while the user is actively reading/translating an already-full article:
+                    // preserve existing rendered blocks, locators, and contentVersion untouched.
                     updated.bodyCompleteness = .full
                 } else {
                     updated.blocks = extracted.blocks
@@ -3633,6 +3763,9 @@ public final class ReaderPodAppStore {
                 title: updated.title
             )
             artworkRevision &+= 1
+        }
+        if previousItemSnapshot.canonicalURL != updated.canonicalURL {
+            reconcileItemIdentity(from: previousItemSnapshot, to: &updated)
         }
         items[idx] = updated
         persist(updated, includeContent: true)
@@ -3840,23 +3973,50 @@ public final class ReaderPodAppStore {
 
     public func deleteItem(_ id: String) {
         recordUndo(actionLabel: String(localized: "Deleted item"))
-        pendingProgressSyncTasks.removeValue(forKey: id)?.cancel()
-        pendingNoteSyncTasks.removeValue(forKey: id)?.cancel()
-        let removedArticleID = items.first(where: { $0.id == id })?.articleID
-        items.removeAll { $0.id == id }
-        lastReadTimestamps.removeValue(forKey: id)
-        if let removedArticleID {
-            lastReadTimestamps.removeValue(forKey: removedArticleID)
+        let matchedItem = itemIndex(matching: id).map { items[$0] }
+        let resolvedID = matchedItem?.id ?? canonicalItemID(for: id)
+        let targetItemIDs = Array(Set([id, resolvedID].filter { !$0.isEmpty }))
+        let removedArticleID = matchedItem?.articleID
+        for targetID in targetItemIDs {
+            pendingProgressSyncTasks.removeValue(forKey: targetID)?.cancel()
+            pendingNoteSyncTasks.removeValue(forKey: targetID)?.cancel()
+            lastReadTimestamps.removeValue(forKey: targetID)
+            folioThreads.removeValue(forKey: targetID)
         }
-        annotations.removeAll { $0.itemID == id || (removedArticleID != nil && $0.articleID == removedArticleID) }
-        if selectedArticleID == id {
+        items.removeAll { item in
+            targetItemIDs.contains(item.id) || isSameReconciledItem(item.id, id)
+        }
+        if let removedArticleID, !removedArticleID.isEmpty {
+            lastReadTimestamps.removeValue(forKey: removedArticleID)
+            let canonicalArt = canonicalArticleID(for: removedArticleID)
+            if canonicalArt != removedArticleID {
+                lastReadTimestamps.removeValue(forKey: canonicalArt)
+            }
+        }
+        let canonicalRemovedArticleID = removedArticleID.flatMap { $0.isEmpty ? nil : canonicalArticleID(for: $0) }
+        annotations.removeAll { annotation in
+            targetItemIDs.contains(annotation.itemID)
+                || isSameReconciledItem(annotation.itemID, id)
+                || (canonicalRemovedArticleID != nil
+                    && !annotation.articleID.isEmpty
+                    && canonicalArticleID(for: annotation.articleID) == canonicalRemovedArticleID)
+        }
+        if let selected = selectedArticleID, isSameReconciledItem(selected, id) {
             selectedArticleID = nil
         }
-        try? libraryStore?.deleteItem(id: id)
-        scheduleSpotlightDelete(canonicalIDs: [id, removedArticleID].compactMap { $0 })
-        if let apiClient, Self.isCloudLibraryItemID(id) {
-            Task {
-                try? await apiClient.deleteLibraryItem(itemID: id)
+        for targetID in targetItemIDs {
+            try? libraryStore?.deleteItem(id: targetID)
+        }
+        scheduleSpotlightDelete(canonicalIDs: targetItemIDs + [removedArticleID].compactMap { $0 })
+        if let apiClient {
+            let cloudIDs = targetItemIDs.filter { Self.isCloudLibraryItemID($0) }
+            let serverDeleteID = Self.isCloudLibraryItemID(resolvedID) && !provisionalLocalItemIDs.contains(resolvedID)
+                ? resolvedID
+                : cloudIDs.first(where: { !provisionalLocalItemIDs.contains($0) }) ?? cloudIDs.first
+            if let serverDeleteID {
+                Task {
+                    try? await apiClient.deleteLibraryItem(itemID: serverDeleteID)
+                }
             }
         }
     }
@@ -4229,25 +4389,44 @@ public final class ReaderPodAppStore {
     public func bulkDelete(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
         recordUndo(actionLabel: String(localized: "Deleted \(ids.count) items"))
-        for id in ids {
-            pendingProgressSyncTasks.removeValue(forKey: id)?.cancel()
-            pendingNoteSyncTasks.removeValue(forKey: id)?.cancel()
+        var resolvedIDs = Set<String>()
+        var allTargetIDs = Set<String>()
+        for id in ids where !id.isEmpty {
+            allTargetIDs.insert(id)
+            let resolved = itemIndex(matching: id).map { items[$0].id } ?? canonicalItemID(for: id)
+            if !resolved.isEmpty {
+                allTargetIDs.insert(resolved)
+                resolvedIDs.insert(resolved)
+            }
         }
-        let removedArticleIDs = Set(items.filter { ids.contains($0.id) }.map(\.articleID))
-        items.removeAll { ids.contains($0.id) }
-        for id in ids {
-            lastReadTimestamps.removeValue(forKey: id)
+        for targetID in allTargetIDs {
+            pendingProgressSyncTasks.removeValue(forKey: targetID)?.cancel()
+            pendingNoteSyncTasks.removeValue(forKey: targetID)?.cancel()
+            lastReadTimestamps.removeValue(forKey: targetID)
+            folioThreads.removeValue(forKey: targetID)
         }
-        for articleID in removedArticleIDs {
+        let matchedItems = items.filter { item in
+            allTargetIDs.contains(item.id) || ids.contains(where: { isSameReconciledItem(item.id, $0) })
+        }
+        let removedArticleIDs = Set(matchedItems.map(\.articleID).filter { !$0.isEmpty })
+        let removedCanonicalArticleIDs = Set(removedArticleIDs.map { canonicalArticleID(for: $0) })
+        items.removeAll { item in
+            allTargetIDs.contains(item.id) || ids.contains(where: { isSameReconciledItem(item.id, $0) })
+        }
+        for articleID in removedArticleIDs.union(removedCanonicalArticleIDs) {
             lastReadTimestamps.removeValue(forKey: articleID)
         }
-        annotations.removeAll { ids.contains($0.itemID) || removedArticleIDs.contains($0.articleID) }
-        if let selected = selectedArticleID, ids.contains(selected) {
+        annotations.removeAll { annotation in
+            allTargetIDs.contains(annotation.itemID)
+                || ids.contains(where: { isSameReconciledItem(annotation.itemID, $0) })
+                || (!annotation.articleID.isEmpty && removedCanonicalArticleIDs.contains(canonicalArticleID(for: annotation.articleID)))
+        }
+        if let selected = selectedArticleID, ids.contains(where: { isSameReconciledItem(selected, $0) }) {
             selectedArticleID = nil
         }
-        _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(ids))
-        scheduleSpotlightDelete(canonicalIDs: Array(ids) + Array(removedArticleIDs))
-        syncBulkLibraryAction(.delete, itemIDs: ids)
+        _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(allTargetIDs))
+        scheduleSpotlightDelete(canonicalIDs: Array(allTargetIDs) + Array(removedArticleIDs))
+        syncBulkLibraryAction(.delete, itemIDs: resolvedIDs.isEmpty ? ids : resolvedIDs)
     }
 
     public func performUndo() {
@@ -5148,11 +5327,64 @@ public final class ReaderPodAppStore {
     public func reloadFromDatabase() {
         guard let store = libraryStore,
               let persisted = try? store.fetchItems(sort: .manual) else { return }
-        self.items = persisted.map { record in
+        let previousItems = self.items
+        var reloaded: [LibraryItemViewModel] = persisted.map { record in
             let blocks = hydrateBlocksFromLocalStore(store: store, articleID: record.articleID)
             let segments = (try? store.fetchTranscriptSegments(articleID: record.articleID)) ?? []
             return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
         }
+        let reloadedIDs = Set(reloaded.map(\.id))
+        var reconciledAnyBody = false
+        for oldItem in previousItems where !reloadedIDs.contains(oldItem.id) {
+            let oldURLKeys = Self.normalizedURLKeys(for: oldItem)
+            let oldIsProtected = Self.isProtectedPrivateOrAuthorizedItem(oldItem)
+            guard let matchIdx = reloaded.firstIndex(where: { candidate in
+                guard Self.canMatchProtectedBoundary(
+                    existing: candidate,
+                    incomingProtected: oldIsProtected,
+                    incomingSavedVia: oldItem.savedVia
+                ) else {
+                    return false
+                }
+                if !oldItem.articleID.isEmpty && candidate.articleID == oldItem.articleID {
+                    return oldItem.accessState == candidate.accessState
+                }
+                guard !oldIsProtected, !Self.isProtectedPrivateOrAuthorizedItem(candidate) else {
+                    return false
+                }
+                return !oldURLKeys.isDisjoint(with: Self.normalizedURLKeys(for: candidate))
+            }) else {
+                continue
+            }
+            var target = reloaded[matchIdx]
+            let shouldPreserveOpenBody = Self.hasSubstantialExtractedBody(oldItem)
+                && oldItem.accessState == target.accessState
+                && Self.canMatchProtectedBoundary(
+                    existing: target,
+                    incomingProtected: oldIsProtected,
+                    incomingSavedVia: oldItem.savedVia
+                )
+                && (
+                    target.blocks.isEmpty
+                        || isArticleCurrentlyOpen(id: oldItem.id, articleID: oldItem.articleID, canonicalURL: oldItem.canonicalURL)
+                )
+            if shouldPreserveOpenBody {
+                target.blocks = oldItem.blocks
+                if target.accessState == .publicFull || target.accessState == .authorizedFull {
+                    target.bodyCompleteness = oldItem.bodyCompleteness == .unknown ? .full : oldItem.bodyCompleteness
+                } else {
+                    target.bodyCompleteness = oldItem.bodyCompleteness == .unknown ? .partial : oldItem.bodyCompleteness
+                }
+                reconciledAnyBody = true
+            }
+            reconcileItemIdentity(from: oldItem, to: &target)
+            reloaded[matchIdx] = target
+            if shouldPreserveOpenBody {
+                persist(target, includeContent: true)
+            }
+        }
+        _ = reconciledAnyBody
+        self.items = reloaded
         normalizePersistedAuthors()
         deduplicateLibraryItems(trigger: "database_reload")
     }
@@ -5178,7 +5410,7 @@ public final class ReaderPodAppStore {
         return storedBlocks
     }
 
-    private func persistArticleDocumentIfMarkdown(_ content: ArticleContentPayload) {
+    internal func persistArticleDocumentIfMarkdown(_ content: ArticleContentPayload) {
         guard let store = libraryStore,
               content.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
               let mdBody = content.markdownBody,
@@ -5193,6 +5425,36 @@ public final class ReaderPodAppStore {
             contentSha256: content.contentSha256,
             sidecar: content.sidecar
         )
+    }
+
+    /// Migrates a preserved client markdown document from `sourceArticleID` to `synced.articleID`,
+    /// or clears any stale pre-existing markdown document under `synced.articleID` so preserved
+    /// client-extracted `content_blocks` are never shadowed on cold restart.
+    internal func migrateOrClearPersistedArticleDocument(
+        from sourceArticleID: String,
+        to synced: LibraryItemViewModel
+    ) {
+        guard let store = libraryStore,
+              !sourceArticleID.isEmpty,
+              !synced.articleID.isEmpty,
+              sourceArticleID != synced.articleID else {
+            return
+        }
+        if let existingDoc = try? store.fetchArticleDocument(articleID: sourceArticleID),
+           existingDoc.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
+           let mdBody = existingDoc.markdownBody,
+           !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? store.saveArticleDocument(
+                articleID: synced.articleID,
+                contentVersion: synced.contentVersion,
+                contentFormat: existingDoc.contentFormat,
+                markdownBody: mdBody,
+                contentSha256: existingDoc.contentSha256,
+                sidecar: existingDoc.decodedSidecar()
+            )
+        } else {
+            try? store.database.saveLibraryEdition(synced.toLocalRecord, blocks: synced.blocks, document: nil)
+        }
     }
 
     internal func persistExtractedMarkdownDocument(

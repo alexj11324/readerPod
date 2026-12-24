@@ -12,6 +12,7 @@ import UIKit
 struct InlineArticleSummaryCard: View {
     let item: LibraryItemViewModel
     let store: ReaderPodAppStore
+    let sessionArticleKey: String
     let onCollapse: () -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
@@ -28,10 +29,12 @@ struct InlineArticleSummaryCard: View {
     init(
         item: LibraryItemViewModel,
         store: ReaderPodAppStore,
+        sessionArticleKey: String? = nil,
         onCollapse: @escaping () -> Void
     ) {
         self.item = item
         self.store = store
+        self.sessionArticleKey = sessionArticleKey ?? (item.articleID.isEmpty ? item.id : item.articleID)
         self.onCollapse = onCollapse
         let prefs = LanguagePreferences.shared
         let detected = LanguagePreferences.detectArticleLanguage(title: item.title, blocks: item.blocks)
@@ -133,7 +136,7 @@ struct InlineArticleSummaryCard: View {
                     lineWidth: 0.5
                 )
         )
-        .task(id: ArticleAISummaryCache.cacheKey(for: item, language: targetLanguage)) {
+        .task(id: "\(sessionArticleKey)::\(targetLanguage.rawValue)") {
             loadSummary(force: false)
         }
         .onDisappear {
@@ -248,11 +251,21 @@ struct InlineArticleSummaryCard: View {
                     } else {
                         summaryText = pure
                     }
+                    let resolvedTarget = store.resolvedLibraryItem(for: targetItem)
                     ArticleAISummaryCache.shared.set(
                         .init(text: pure),
-                        for: targetItem,
+                        for: resolvedTarget,
                         language: lang
                     )
+                    if resolvedTarget.canonicalURL != targetItem.canonicalURL
+                        || resolvedTarget.articleID != targetItem.articleID
+                        || resolvedTarget.id != targetItem.id {
+                        ArticleAISummaryCache.shared.set(
+                            .init(text: pure),
+                            for: targetItem,
+                            language: lang
+                        )
+                    }
                 } else {
                     errorMessage = String(localized: "Could not generate summary right now.")
                 }

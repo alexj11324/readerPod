@@ -186,9 +186,17 @@ struct ReaderArticleCollectionSnapshot {
     let initialRestoreLocatorID: String?
     let stackBaseSpacing: CGFloat
     let blockSpacingByID: [String: ReaderBlockSpacing]
+    var sessionArticleKeyOverride: String? = nil
 
     var articleKey: String {
         item.articleID.isEmpty ? item.id : item.articleID
+    }
+
+    var sessionArticleKey: String {
+        if let override = sessionArticleKeyOverride, !override.isEmpty {
+            return override
+        }
+        return articleKey
     }
 
     var isDarkSurface: Bool {
@@ -399,22 +407,22 @@ extension ReaderArticleCollectionCoordinator {
         case .masthead:
             return "masthead|\(snapshot.mastheadDomain)|\(snapshot.item.sourceType.rawValue)|\(snapshot.mastheadTitle)|\(snapshot.visualStyleSignature)"
         case .loadingSkeleton:
-            return "loading|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|\(snapshot.showBrandMasthead)"
+            return "loading|\(snapshot.sessionArticleKey)|\(snapshot.visualStyleSignature)|\(snapshot.showBrandMasthead)"
         case .header:
             let profileSig = "\(snapshot.resolvedAuthorProfile?.displayName ?? "")|\(snapshot.resolvedAuthorProfile?.avatarURL ?? "")|\(snapshot.resolvedAuthorProfile?.isPersonalSite ?? false)|\(snapshot.resolvedAuthorID ?? "")|\(snapshot.resolvedAuthorAvatarURL?.absoluteString ?? "")"
-            return "header|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|sum:\(snapshot.isSummaryExpanded)|tr:\(snapshot.isActivelyTranslating)|av:\(snapshot.authorAvatarRefreshToken)|prof:\(profileSig)|pw:\(snapshot.isPaywallHandoff)|mh:\(snapshot.showBrandMasthead)|\(snapshot.mastheadTitle)"
+            return "header|\(snapshot.sessionArticleKey)|\(snapshot.visualStyleSignature)|sum:\(snapshot.isSummaryExpanded)|tr:\(snapshot.isActivelyTranslating)|av:\(snapshot.authorAvatarRefreshToken)|prof:\(profileSig)|pw:\(snapshot.isPaywallHandoff)|mh:\(snapshot.showBrandMasthead)|\(snapshot.mastheadTitle)"
         case .summary:
-            return "summary|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)"
+            return "summary|\(snapshot.sessionArticleKey)|\(snapshot.visualStyleSignature)"
         case .hero:
             return "hero|\(snapshot.heroVideo?.locatorID ?? "none")|\(snapshot.heroBannerURL?.absoluteString ?? "none")|\(snapshot.heroLoadFailed)|\(snapshot.visualStyleSignature)"
         case .translationBanner:
-            return "trbanner|\(snapshot.articleKey)|\(snapshot.targetLanguage.rawValue)|\(snapshot.isDeviceOffline)|\(snapshot.visualStyleSignature)"
+            return "trbanner|\(snapshot.sessionArticleKey)|\(snapshot.targetLanguage.rawValue)|\(snapshot.isDeviceOffline)|\(snapshot.visualStyleSignature)"
         case .accessBanner:
             return "access|\(snapshot.item.accessState.rawValue)|\(snapshot.item.fallbackReason ?? "")|\(snapshot.visualStyleSignature)"
         case .unavailableFallback:
             return "unavail|\(snapshot.visualStyleSignature)"
         case .paywallHandoff:
-            return "paywall|\(snapshot.articleKey)|\(snapshot.previewTextBlocks.count)|\(snapshot.visualStyleSignature)"
+            return "paywall|\(snapshot.sessionArticleKey)|\(snapshot.previewTextBlocks.count)|\(snapshot.visualStyleSignature)"
         case .block(let block):
             let isAudio = snapshot.resolvedAudioLocator == block.locatorID
             let isFlash = snapshot.citationFlashLocatorID == block.locatorID
@@ -504,6 +512,7 @@ extension ReaderArticleCollectionCoordinator {
             InlineArticleSummaryCard(
                 item: snap.item,
                 store: snap.store,
+                sessionArticleKey: snap.sessionArticleKey,
                 onCollapse: cbs.onCollapseSummary
             )
 
@@ -673,7 +682,7 @@ extension ReaderArticleCollectionCoordinator {
             ? "0"
             : "\(snap.blocks.count):\(snap.blocks.first?.locatorID ?? ""):\(snap.blocks.last?.locatorID ?? "")"
         let itemIDs = items.prefix(12).map(\.id).joined(separator: ",")
-        return "\(snap.articleKey)|v\(snap.articleContentVersion)|\(snap.isAwaitingExtraction)|\(snap.isPaywallHandoff)|\(snap.showBrandMasthead)|\(snap.isSummaryExpanded)|\(snap.heroLoadFailed)|\(snap.showsTranslationBanner)|\(snap.showsAccessBanner)|\(blockFingerprint)|\(itemIDs)"
+        return "\(snap.sessionArticleKey)|v\(snap.articleContentVersion)|\(snap.isAwaitingExtraction)|\(snap.isPaywallHandoff)|\(snap.showBrandMasthead)|\(snap.isSummaryExpanded)|\(snap.heroLoadFailed)|\(snap.showsTranslationBanner)|\(snap.showsAccessBanner)|\(blockFingerprint)|\(itemIDs)"
     }
 }
 

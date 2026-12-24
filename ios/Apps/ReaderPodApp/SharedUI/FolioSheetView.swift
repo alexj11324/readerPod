@@ -762,7 +762,7 @@ public struct FolioSheetView: View {
 
         let submittedBlock = activeSelectedBlock
         lastSubmittedBlock = submittedBlock
-        var priorHistory = store.folioThreads[item.id] ?? []
+        var priorHistory = store.folioMessages(for: item.id)
         if priorHistory.last?.isUser == true {
             priorHistory.removeLast()
         }
@@ -774,7 +774,7 @@ public struct FolioSheetView: View {
                 selectedQuote: submittedBlock.map { String($0.plainText.prefix(120)) }
             )
         )
-        store.folioThreads[item.id] = history
+        store.setFolioMessages(history, for: item.id)
         activeSelectedBlock = nil
         sendToBackend(prompt: clean, priorHistory: priorHistory, selectedBlock: submittedBlock)
     }
@@ -783,7 +783,7 @@ public struct FolioSheetView: View {
         guard let prompt = failedPrompt, !store.isOfflineMode, !isSending else { return }
         errorMessage = nil
         failedPrompt = nil
-        let existing = store.folioThreads[item.id] ?? []
+        let existing = store.folioMessages(for: item.id)
         let priorHistory = existing.last?.isUser == true ? Array(existing.dropLast()) : existing
         sendToBackend(prompt: prompt, priorHistory: priorHistory, selectedBlock: lastSubmittedBlock ?? activeSelectedBlock)
     }
@@ -795,11 +795,11 @@ public struct FolioSheetView: View {
         activeSendTask?.cancel()
         activeSendTask = nil
         if let streamID = streamingMessageID {
-            var updated = store.folioThreads[item.id] ?? []
+            var updated = store.folioMessages(for: item.id)
             if let idx = updated.lastIndex(where: { $0.id == streamID }),
                updated[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 updated.remove(at: idx)
-                store.folioThreads[item.id] = updated
+                store.setFolioMessages(updated, for: item.id)
             }
         }
         streamingMessageID = nil
@@ -835,7 +835,7 @@ public struct FolioSheetView: View {
                 onDelta: { partial in
                     guard activeRequestID == requestID, !Task.isCancelled else { return }
                     guard !partial.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                    var updated = store.folioThreads[targetItem.id] ?? []
+                    var updated = store.folioMessages(for: targetItem.id)
                     if let streamID = streamingMessageID,
                        let idx = updated.lastIndex(where: { $0.id == streamID }) {
                         let existingCreatedAt = updated[idx].createdAt
@@ -858,7 +858,7 @@ public struct FolioSheetView: View {
                             )
                         )
                     }
-                    store.folioThreads[targetItem.id] = updated
+                    store.setFolioMessages(updated, for: targetItem.id)
                 }
             )
 
@@ -875,7 +875,7 @@ public struct FolioSheetView: View {
             switch result {
             case .success(let liveResult):
                 activeBackendThreadID = liveResult.threadID
-                var updated = store.folioThreads[targetItem.id] ?? []
+                var updated = store.folioMessages(for: targetItem.id)
                 if let streamID = streamingMessageID,
                    let idx = updated.lastIndex(where: { $0.id == streamID }) {
                     let existingCreatedAt = updated[idx].createdAt
@@ -895,14 +895,14 @@ public struct FolioSheetView: View {
                 } else {
                     updated.append(liveResult.message)
                 }
-                store.folioThreads[targetItem.id] = updated
+                store.setFolioMessages(updated, for: targetItem.id)
             case .failure(let error):
                 if let streamID = streamingMessageID {
-                    var updated = store.folioThreads[targetItem.id] ?? []
+                    var updated = store.folioMessages(for: targetItem.id)
                     if let idx = updated.lastIndex(where: { $0.id == streamID }),
                        updated[idx].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         updated.remove(at: idx)
-                        store.folioThreads[targetItem.id] = updated
+                        store.setFolioMessages(updated, for: targetItem.id)
                     }
                 }
                 if error != .cancelled {

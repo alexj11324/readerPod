@@ -8,7 +8,7 @@ extension ArticleReaderView {
         let current = liveItem
         let authorKey = current.authorID ?? current.authors.joined(separator: ",")
         let tagsKey = current.tags.joined(separator: ",")
-        return "\(current.id)|\(current.articleID)|b\(displayBlocks.count)|a\(store.annotationsRevision)|t\(tagsKey)|au\(authorKey)|d\(isRelatedNotesDismissed)"
+        return "\(readerArticleTaskKey)|b\(displayBlocks.count)|a\(store.annotationsRevision)|t\(tagsKey)|au\(authorKey)|d\(isRelatedNotesDismissed)"
     }
 
     static func cleanRecallAuthorName(for item: LibraryItemViewModel) -> String? {
