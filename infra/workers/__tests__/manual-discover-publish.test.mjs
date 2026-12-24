@@ -1222,6 +1222,151 @@ test("regression: transient R2 failure in releaseClaim before collection_continu
   assert.ok(queued.some((entry) => entry.body?.kind === "discover_cycle" && entry.body?.day === fixedDay));
 });
 
+test("regression: watchdog tick at 00:15:00Z and duplicate at-least-once delivery never fork continuation chains during 14m lease wait, while genuinely dropped messages rescue after staleness grace", async (t) => {
+  const fixedDay = "2026-12-24";
+  const crashAt = Date.parse(`${fixedDay}T00:14:00Z`);
+  const admitAt = Date.parse(`${fixedDay}T00:14:30Z`);
+  const watchdogAt = Date.parse(`${fixedDay}T00:15:00Z`);
+  const dupAt = Date.parse(`${fixedDay}T00:15:05Z`);
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(crashAt) });
+
+  const { bucket, queued, env } = createFixture();
+  const site = "no-fork-recovery.example.org";
+  const feedUrl = `https://${site}/rss.xml`;
+  const directoryRow = {
+    domain: site,
+    slug: "no-fork-recovery",
+    name: "No Fork Press",
+    feed_url: feedUrl,
+    is_active: true,
+    is_withdrawn: false,
+    kind: "publisher",
+    adapter: "rss",
+  };
+
+  t.mock.method(globalThis, "fetch", async (input, init = {}) => {
+    const url = String(input.url || input);
+    const jwks = jwksResponse(url);
+    if (jwks) return jwks;
+    if (
+      url.startsWith("https://backend.example/v1/discover/catalog/source-directory") ||
+      url.startsWith("https://backend.example/v1/discover/catalog/source-states")
+    ) {
+      return Response.json({ sources: [directoryRow] });
+    }
+    if (url === "https://backend.example/v1/discover/catalog/upsert-batch") {
+      const payload = JSON.parse(init.body);
+      return Response.json({ ok: true, sync_key: payload.sync_key, items_upserted: payload.items?.length ?? 0, blocked_items: 0, skipped_items: 0 });
+    }
+    if (url === feedUrl) {
+      const pubDate = new Date(crashAt - 1800_000).toUTCString();
+      return new Response(
+        `<?xml version="1.0"?><rss version="2.0"><channel><title>No Fork Press</title><item><title>Single Chain Essay</title><link>https://${site}/articles/single-chain</link><description>Detailed report verifying single-chain recovery.</description><pubDate>${pubDate}</pubDate></item></channel></rss>`,
+        { status: 200, headers: { "content-type": "application/rss+xml" } },
+      );
+    }
+    assert.fail(`unexpected fetch: ${url}`);
+  });
+
+  // 1. Crashed isolate holds unreleased claims/collection at 00:14:00Z (expires at 00:28:00Z)
+  await bucket.put(`discover/acquisition/v1/${fixedDay}/claims/collection`, "crashed-lease");
+
+  // 2. Owner run admitted at 00:14:30Z -> hits contention -> hops=1, scheduled_for=00:15:30Z
+  t.mock.timers.setTime(admitAt);
+  const job = buildPublishJob("3080");
+  const runPrefix = `discover/manual-publish/v1/${fixedDay}/${job.run_id}/`;
+
+  // Priority-queue event loop ordered by dueAt to track real queueDepth
+  const pending = [{ dueAt: admitAt, body: signProof(job) }];
+  let maxQueueDepth = 1;
+  let watchdogChecked = false;
+  let duplicateInjected = false;
+  let finalOutcome = "";
+
+  const enqueueSent = (nowMs) => {
+    while (queued.length) {
+      const msg = queued.shift();
+      if (msg.body?.kind === "discover_manual_publish") {
+        pending.push({ dueAt: nowMs + (msg.delaySeconds ?? 0) * 1000, body: msg.body });
+      }
+    }
+    maxQueueDepth = Math.max(maxQueueDepth, pending.length);
+  };
+
+  while (pending.length > 0) {
+    pending.sort((a, b) => a.dueAt - b.dueAt);
+    const next = pending.shift();
+    t.mock.timers.setTime(next.dueAt);
+
+    finalOutcome = await runManualDiscoverPublish(env, next.body, CONTEXT);
+    enqueueSent(next.dueAt);
+
+    if (!watchdogChecked && next.dueAt === admitAt) {
+      watchdogChecked = true;
+      const progressAfterHop1 = await (await bucket.get(`${runPrefix}progress.json`)).json();
+      assert.equal(progressAfterHop1.hops, 1);
+      assert.equal(progressAfterHop1.scheduled_for, "2026-12-24T00:15:30.000Z");
+
+      // 3. Production */15 watchdog fires at 00:15:00Z while continuation is scheduled for 00:15:30Z
+      t.mock.timers.setTime(watchdogAt);
+      await resumeManualDiscoverPublish(env, new Date(watchdogAt));
+      assert.equal(queued.length, 0, "watchdog must NOT enqueue while scheduled_for + 2m grace has not elapsed");
+
+      // 4. Duplicate Cloudflare Queues at-least-once delivery arrives early at 00:15:05Z
+      duplicateInjected = true;
+      t.mock.timers.setTime(dupAt);
+      const dupOutcome = await runManualDiscoverPublish(env, job, CONTEXT);
+      assert.equal(dupOutcome, "continuing");
+      assert.equal(queued.length, 0, "early duplicate delivery must be absorbed without enqueueing another continuation");
+      const progressAfterDup = await (await bucket.get(`${runPrefix}progress.json`)).json();
+      assert.equal(progressAfterDup.hops, 1, "early duplicate delivery must NOT burn a continuation hop");
+    }
+
+    if (finalOutcome !== "continuing") break;
+  }
+
+  assert.equal(watchdogChecked, true);
+  assert.equal(duplicateInjected, true);
+  assert.equal(maxQueueDepth, 1, "continuation chain must NEVER fork (maxQueueDepth <= 1)");
+  assert.equal(finalOutcome, "dispatched_discover_cycle", "must recover at 00:28:00Z once 14m lease expires");
+  const receipt = await (await bucket.get(`${runPrefix}receipt.json`)).json();
+  assert.equal(receipt.status, "dispatched_discover_cycle");
+  assert.equal(receipt.catalog_item_count, 1);
+  assert.ok(receipt.hops <= 16, `expected <= 16 hops with zero forking, got ${receipt.hops}`);
+
+  // 5. Separately verify genuine dropped-message rescue once scheduled_for + 2m staleness grace elapses
+  const droppedAt = Date.parse(`${fixedDay}T01:00:00Z`);
+  t.mock.timers.setTime(droppedAt);
+  const droppedJob = buildPublishJob("3081", { issued_at: isoSecond(new Date(droppedAt)) });
+  const droppedPrefix = `discover/manual-publish/v1/${fixedDay}/${droppedJob.run_id}/`;
+  await bucket.put("discover/manual-publish/v1/active.json", JSON.stringify(droppedJob));
+  await bucket.put(`${droppedPrefix}request.json`, JSON.stringify(droppedJob));
+  await bucket.put(
+    `${droppedPrefix}progress.json`,
+    JSON.stringify({
+      hops: 1,
+      updated_at: isoSecond(new Date(droppedAt)),
+      scheduled_for: new Date(droppedAt + 60_000).toISOString(),
+    }),
+  );
+
+  // Inside 2-min staleness grace (01:02:59Z < 01:03:00Z) -> no rescue yet
+  queued.length = 0;
+  await resumeManualDiscoverPublish(env, new Date(droppedAt + 179_000));
+  assert.equal(queued.length, 0);
+
+  // Active stepLease also prevents duplicate rescue even past grace
+  t.mock.timers.setTime(droppedAt + 200_000);
+  await bucket.put(`${droppedPrefix}lease`, "in-flight-step");
+  await resumeManualDiscoverPublish(env, new Date(droppedAt + 200_000));
+  assert.equal(queued.length, 0, "active stepLease must block watchdog enqueue");
+
+  // Once stepLease is released and scheduled_for + 2m has elapsed -> watchdog rescues dropped message!
+  await bucket.put(`${droppedPrefix}lease`, "", { customMetadata: { released: "true" } });
+  await resumeManualDiscoverPublish(env, new Date(droppedAt + 200_000));
+  assert.deepEqual(queued.map((m) => m.body), [droppedJob]);
+});
+
 test("static & embedded producer guard: readerpod-manual-discover-publish.yml preserves exact owner/main/Backend-CI/queue/OIDC invariants", () => {
   const workflowPath = path.join(REPO_ROOT, ".github/workflows/readerpod-manual-discover-publish.yml");
   const raw = fs.readFileSync(workflowPath, "utf8");

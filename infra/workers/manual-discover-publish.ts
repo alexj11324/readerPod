@@ -33,6 +33,8 @@ const MAX_LIFETIME_MS = 2 * 60 * 60_000;
 const MAX_CONTINUATION_HOPS = 24;
 const CONTINUATION_DELAY_SECONDS = 15;
 const LEASE_CONTENTION_DELAY_SECONDS = 60;
+const CONTINUATION_EARLY_ABSORB_MS = 5_000;
+const WATCHDOG_STALENESS_GRACE_MS = 2 * 60_000;
 const COLLECTION_LEASE_SECONDS = 14 * 60;
 const STEP_LEASE_SECONDS = 120;
 
@@ -79,7 +81,7 @@ export type ManualPublishReceipt =
       hops: number;
     };
 
-type PublishProgress = { hops: number; updated_at: string };
+type PublishProgress = { hops: number; updated_at: string; scheduled_for?: string };
 
 const same = sameManualDispatchJob<"discover_manual_publish">;
 const runKey = (job: Pick<ManualDiscoverPublishJob, "day" | "run_id">) => ROOT + job.day + "/" + job.run_id + "/";
@@ -268,7 +270,14 @@ export async function runManualDiscoverPublish(
 
     const progressKey = prefix + "progress.json";
     const storedProgress = await bucket.get(progressKey);
+    let progressEtag = storedProgress?.etag;
     const previousProgress = await storedProgress?.json<PublishProgress>().catch(() => undefined);
+    const scheduledForMs = previousProgress?.scheduled_for ? Date.parse(previousProgress.scheduled_for) : Number.NaN;
+    if (Number.isFinite(scheduledForMs) && scheduledForMs - Date.now() > CONTINUATION_EARLY_ABSORB_MS) {
+      // Absorb early watchdog overlaps and Cloudflare Queues at-least-once duplicates
+      // while a delayed continuation is already durably scheduled in the future.
+      return "continuing";
+    }
     const currentHops = previousProgress?.hops ?? 0;
     const nextHop = currentHops + 1;
     if (nextHop > MAX_CONTINUATION_HOPS) {
@@ -283,16 +292,33 @@ export async function runManualDiscoverPublish(
       return saved.status;
     }
 
-    const recordHop = async () => {
-      const wrote = await bucket.put(
-        progressKey,
-        JSON.stringify({ hops: nextHop, updated_at: stamp() } satisfies PublishProgress),
-        {
-          ...objectOptions,
-          onlyIf: storedProgress ? { etagMatches: storedProgress.etag } : { etagDoesNotMatch: "*" },
-        },
-      );
+    const writeProgress = async (next: PublishProgress) => {
+      const wrote = await bucket.put(progressKey, JSON.stringify(next), {
+        ...objectOptions,
+        onlyIf: progressEtag ? { etagMatches: progressEtag } : { etagDoesNotMatch: "*" },
+      }) as { etag?: string } | null;
       if (!wrote) throw new Error("manual_publish_progress_race");
+      progressEtag = wrote.etag;
+    };
+
+    const scheduleContinuation = async (delaySeconds: number): Promise<ManualPublishOutcome> => {
+      if (job.day !== today() || !isPublishResumeOpen(job)) {
+        const saved = await writeReceiptOnce(env, prefix, {
+          status: "expired",
+          reason: job.day !== today() ? "utc_day_rolled_over" : "max_lifetime_exceeded",
+          day: job.day,
+          run_id: job.run_id,
+          completed_at: stamp(),
+          hops: currentHops,
+        });
+        return saved.status;
+      }
+      await env.IMPORT_QUEUE.send(job, { delaySeconds });
+      // Persist hops + scheduled_for ONLY after IMPORT_QUEUE.send succeeds while
+      // still holding stepLease so failed sends retry immediately without burning hops.
+      const scheduledFor = new Date(Date.now() + delaySeconds * 1000).toISOString();
+      await writeProgress({ hops: nextHop, updated_at: stamp(), scheduled_for: scheduledFor });
+      return "continuing";
     };
 
     invalidateServingActiveReadingSourcesCache(env);
@@ -321,20 +347,7 @@ export async function runManualDiscoverPublish(
     if (!current || classificationUnavailable(current)) {
       const collectionLease = await tryClaim(env, job.day, "collection", COLLECTION_LEASE_SECONDS);
       if (!collectionLease) {
-        await recordHop();
-        if (job.day !== today() || !isPublishResumeOpen(job)) {
-          const saved = await writeReceiptOnce(env, prefix, {
-            status: "expired",
-            reason: job.day !== today() ? "utc_day_rolled_over" : "max_lifetime_exceeded",
-            day: job.day,
-            run_id: job.run_id,
-            completed_at: stamp(),
-            hops: nextHop,
-          });
-          return saved.status;
-        }
-        await env.IMPORT_QUEUE.send(job, { delaySeconds: LEASE_CONTENTION_DELAY_SECONDS });
-        return "continuing";
+        return scheduleContinuation(LEASE_CONTENTION_DELAY_SECONDS);
       }
 
       let collectionReleased = false;
@@ -359,24 +372,11 @@ export async function runManualDiscoverPublish(
           skipYieldCycleEnqueue: true,
         });
         if (catalog.collection_continuation_pending) {
-          // Release the shared `collection` lease strictly BEFORE recording/scheduling
+          // Release the shared `collection` lease strictly BEFORE scheduling/recording
           // the next hop. Propagate any R2 release error so queue retry recovers instead
           // of silently stranding an unreleased 14-minute lease.
           await releaseCollectionStrict();
-          await recordHop();
-          if (job.day !== today() || !isPublishResumeOpen(job)) {
-            const saved = await writeReceiptOnce(env, prefix, {
-              status: "expired",
-              reason: job.day !== today() ? "utc_day_rolled_over" : "max_lifetime_exceeded",
-              day: job.day,
-              run_id: job.run_id,
-              completed_at: stamp(),
-              hops: nextHop,
-            });
-            return saved.status;
-          }
-          await env.IMPORT_QUEUE.send(job, { delaySeconds: CONTINUATION_DELAY_SECONDS });
-          return "continuing";
+          return scheduleContinuation(CONTINUATION_DELAY_SECONDS);
         }
         await releaseCollectionStrict();
 
@@ -461,11 +461,24 @@ export async function resumeManualDiscoverPublish(env: Env, at: Date = new Date(
   const job = await read<ManualDiscoverPublishJob>(env, ACTIVE_KEY);
   if (!job || !isManualDispatchWellFormed(job, "discover_manual_publish") ||
       job.day !== today() || !isPublishResumeOpen(job)) return;
-  const bound = await read<ManualDiscoverPublishJob>(env, runKey(job) + "request.json");
+  const prefix = runKey(job);
+  const bound = await read<ManualDiscoverPublishJob>(env, prefix + "request.json");
   if (!bound || !same(bound, job)) return;
   if (await publicationFinished(env, job.day)) return;
-  const receipt = await read<ManualPublishReceipt>(env, runKey(job) + "receipt.json");
+  const receipt = await read<ManualPublishReceipt>(env, prefix + "receipt.json");
   if (!receipt) {
+    const lease = await env.CONTENT_BUCKET.get(prefix + "lease");
+    const leaseActive = Boolean(
+      lease &&
+      lease.customMetadata?.released !== "true" &&
+      at.getTime() - lease.uploaded.getTime() < STEP_LEASE_SECONDS * 1000,
+    );
+    if (leaseActive) return;
+    const progress = await read<PublishProgress>(env, prefix + "progress.json");
+    const dueAtMs = Date.parse(progress?.scheduled_for ?? progress?.updated_at ?? job.issued_at);
+    if (Number.isFinite(dueAtMs) && at.getTime() < dueAtMs + WATCHDOG_STALENESS_GRACE_MS) {
+      return;
+    }
     await env.IMPORT_QUEUE.send(job);
   } else if (receipt.status === "dispatched_discover_cycle") {
     await env.IMPORT_QUEUE.send({ kind: "discover_cycle", day: job.day } satisfies DailyReadingJob);
