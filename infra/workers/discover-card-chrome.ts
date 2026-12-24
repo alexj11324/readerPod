@@ -13,6 +13,7 @@ import {
   lookupPublisherBrandBatch,
   normalizePublisherBrandRecord,
   normalizePublisherDomain,
+  readCachedPublisherBrands,
   seedPublisherBrandsIntoCache,
   type PublisherBrandEnv,
   type PublisherBrandRecord,
@@ -67,11 +68,17 @@ interface CachedChromeEntry {
 }
 
 let chromeCacheByBucket = new WeakMap<R2Bucket, CachedChromeEntry>();
-const pendingBackfillByBucket = new WeakMap<R2Bucket, DiscoverCardChromeBackfillDelta>();
-const flushingBackfillBuckets = new WeakSet<R2Bucket>();
+let pendingBackfillByBucket = new WeakMap<R2Bucket, DiscoverCardChromeBackfillDelta>();
+let flushingBackfillBuckets = new WeakSet<R2Bucket>();
+let queuedWaitUntilBuckets = new WeakSet<R2Bucket>();
+let scheduledDeferredTasks = new WeakMap<Array<() => Promise<unknown>>, WeakSet<R2Bucket>>();
 
 export function resetDiscoverCardChromeCacheForTests(): void {
   chromeCacheByBucket = new WeakMap();
+  pendingBackfillByBucket = new WeakMap();
+  flushingBackfillBuckets = new WeakSet();
+  queuedWaitUntilBuckets = new WeakSet();
+  scheduledDeferredTasks = new WeakMap();
 }
 
 export function projectPublisherBrandChromeSummary(
@@ -299,6 +306,8 @@ export async function buildAndWriteDiscoverCardChrome(
       : Promise.resolve(new Map<string, PublisherBrandRecord>()),
   ]);
 
+  const postBrandCache = domains.length > 0 ? readCachedPublisherBrands(bucket, domains, nowMs) : new Map();
+
   const authors: Record<string, AuthorCardSummary> = Object.create(null);
   const authorMisses: Record<string, string> = Object.create(null);
   let authorMissCount = 0;
@@ -306,7 +315,7 @@ export async function buildAndWriteDiscoverCardChrome(
     const res = authorResults.get(key);
     if (res?.hit && res.summary) {
       authors[key] = res.summary;
-    } else {
+    } else if (res?.missConfirmed) {
       authorMisses[key] = nowIso;
       authorMissCount += 1;
     }
@@ -319,7 +328,7 @@ export async function buildAndWriteDiscoverCardChrome(
     const rec = brandResults.get(dom);
     if (rec) {
       brands[dom] = projectPublisherBrandChromeSummary(rec);
-    } else {
+    } else if (postBrandCache.get(dom) === null) {
       brandMisses[dom] = nowIso;
       brandMissCount += 1;
     }
@@ -369,7 +378,7 @@ function applyDeltaToChromeSnapshot(
       if (outcome.hit && outcome.summary) {
         authors[mapKey] = outcome.summary;
         delete authorMisses[mapKey];
-      } else {
+      } else if (outcome.missConfirmed) {
         delete authors[mapKey];
         authorMisses[mapKey] = nowIso;
       }
@@ -475,6 +484,8 @@ export function scheduleDiscoverCardChromeBackfill(
   deferredTasks?: Array<() => Promise<unknown>>
 ): void {
   if (!bucket || typeof bucket.put !== "function") return;
+  if (!deferredTasks && (!ctx || typeof ctx.waitUntil !== "function")) return;
+
   const hasWork =
     (delta.authors && delta.authors.size > 0) ||
     (delta.brands && delta.brands.size > 0) ||
@@ -485,6 +496,7 @@ export function scheduleDiscoverCardChromeBackfill(
   pendingBackfillByBucket.set(bucket, existingDelta ? mergeDeltas(existingDelta, delta) : delta);
 
   const flush = async () => {
+    queuedWaitUntilBuckets.delete(bucket);
     if (flushingBackfillBuckets.has(bucket)) return;
     flushingBackfillBuckets.add(bucket);
     try {
@@ -499,12 +511,20 @@ export function scheduleDiscoverCardChromeBackfill(
     }
   };
 
-  if (flushingBackfillBuckets.has(bucket) || existingDelta) {
-    return;
-  }
   if (deferredTasks) {
-    deferredTasks.push(flush);
+    let bucketSet = scheduledDeferredTasks.get(deferredTasks);
+    if (!bucketSet) {
+      bucketSet = new WeakSet<R2Bucket>();
+      scheduledDeferredTasks.set(deferredTasks, bucketSet);
+    }
+    if (!bucketSet.has(bucket)) {
+      bucketSet.add(bucket);
+      deferredTasks.push(flush);
+    }
   } else if (ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(Promise.resolve().then(flush));
+    if (!queuedWaitUntilBuckets.has(bucket) && !flushingBackfillBuckets.has(bucket)) {
+      queuedWaitUntilBuckets.add(bucket);
+      ctx.waitUntil(Promise.resolve().then(flush));
+    }
   }
 }

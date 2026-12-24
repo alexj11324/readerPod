@@ -2445,6 +2445,7 @@ export interface AuthorCardSummary {
 export interface AuthorCardSummaryLookupResult {
   hit: boolean;
   summary: AuthorCardSummary | null;
+  missConfirmed?: boolean;
 }
 
 interface CachedAuthorCardSummaryEntry {
@@ -2455,8 +2456,11 @@ interface CachedAuthorCardSummaryEntry {
 export const AUTHOR_CARD_CACHE_MAX_ENTRIES = 512;
 export const AUTHOR_CARD_CACHE_HIT_TTL_MS = 5 * 60_000;
 export const AUTHOR_CARD_CACHE_MISS_TTL_MS = 60_000;
+export const AUTHOR_LOCAL_INVALIDATION_TTL_MS = 10 * 60_000;
 
 let authorCardSummaryCaches = new WeakMap<R2Bucket, Map<string, CachedAuthorCardSummaryEntry>>();
+let recentlyInvalidatedAuthorsByBucket = new WeakMap<R2Bucket, Map<string, number>>();
+let fullInvalidatedUntilByBucket = new WeakMap<R2Bucket, number>();
 
 function getAuthorCardSummaryCache(bucket: R2Bucket): Map<string, CachedAuthorCardSummaryEntry> {
   let cache = authorCardSummaryCaches.get(bucket);
@@ -2596,12 +2600,57 @@ function compositeKeyToMapKey(compositeKey: string): string | null {
   return raw || null;
 }
 
+function markAuthorLocallyInvalidated(
+  bucket: R2Bucket,
+  mapKey: string,
+  nowMs: number = Date.now()
+): void {
+  let map = recentlyInvalidatedAuthorsByBucket.get(bucket);
+  if (!map) {
+    map = new Map();
+    recentlyInvalidatedAuthorsByBucket.set(bucket, map);
+  }
+  if (map.size >= AUTHOR_CARD_CACHE_MAX_ENTRIES && !map.has(mapKey)) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(mapKey, nowMs + AUTHOR_LOCAL_INVALIDATION_TTL_MS);
+}
+
+function clearAuthorLocalInvalidation(bucket: R2Bucket, mapKey: string): void {
+  const map = recentlyInvalidatedAuthorsByBucket.get(bucket);
+  if (map) {
+    map.delete(mapKey);
+  }
+}
+
+export function isAuthorCardSummaryLocallyInvalidated(
+  bucket: R2Bucket | undefined,
+  mapKey: string,
+  nowMs: number = Date.now()
+): boolean {
+  if (!bucket) return false;
+  const fullUntil = fullInvalidatedUntilByBucket.get(bucket);
+  if (fullUntil !== undefined) {
+    if (nowMs < fullUntil) return true;
+    fullInvalidatedUntilByBucket.delete(bucket);
+  }
+  const map = recentlyInvalidatedAuthorsByBucket.get(bucket);
+  if (!map) return false;
+  const until = map.get(mapKey);
+  if (until === undefined) return false;
+  if (nowMs >= until) {
+    map.delete(mapKey);
+    return false;
+  }
+  return true;
+}
+
 function invalidateAuthorCardSummaryKey(bucket: R2Bucket, compositeKey: string): void {
-  const cache = authorCardSummaryCaches.get(bucket);
-  if (!cache) return;
   const mapKey = compositeKeyToMapKey(compositeKey);
   if (mapKey) {
-    cache.delete(mapKey);
+    authorCardSummaryCaches.get(bucket)?.delete(mapKey);
+    markAuthorLocallyInvalidated(bucket, mapKey);
   }
 }
 
@@ -2611,19 +2660,24 @@ export function invalidateAuthorCardSummaryCache(
 ): void {
   if (!bucket) return;
   const cache = authorCardSummaryCaches.get(bucket);
-  if (!cache) return;
+  const nowMs = Date.now();
   if (!keys) {
-    cache.clear();
+    cache?.clear();
+    recentlyInvalidatedAuthorsByBucket.delete(bucket);
+    fullInvalidatedUntilByBucket.set(bucket, nowMs + AUTHOR_LOCAL_INVALIDATION_TTL_MS);
     return;
   }
   for (const key of keys) {
     const mapKey = compositeKeyToMapKey(key) ?? key;
-    cache.delete(mapKey);
+    cache?.delete(mapKey);
+    markAuthorLocallyInvalidated(bucket, mapKey, nowMs);
   }
 }
 
 export function resetAuthorCardCacheForTests(): void {
   authorCardSummaryCaches = new WeakMap();
+  recentlyInvalidatedAuthorsByBucket = new WeakMap();
+  fullInvalidatedUntilByBucket = new WeakMap();
 }
 
 async function readAuthorCardSummaryFromR2(
@@ -2718,7 +2772,7 @@ async function readAuthorCardSummaryFromR2(
   if (sawReadError) {
     return { status: "error" };
   }
-  return { status: "ok", result: { hit: false, summary: null } };
+  return { status: "ok", result: { hit: false, summary: null, missConfirmed: true } };
 }
 
 /**
@@ -2772,6 +2826,7 @@ export async function lookupAuthorCardSummariesBatch(
         options.computeNeedsRevalidation
       );
       if (outcome.status === "ok") {
+        clearAuthorLocalInvalidation(bucket!, mapKey);
         writeCachedAuthorCardSummary(bucket!, mapKey, outcome.result, nowMs);
         results.set(mapKey, outcome.result);
       } else {

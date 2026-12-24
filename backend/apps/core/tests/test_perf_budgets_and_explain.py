@@ -26,6 +26,7 @@ from apps.core.perf_middleware import (
 )
 from apps.discovery.models import CatalogItem, UserPreference, UserSignal
 from apps.discovery.service import (
+    SQL_BOUNDED_RECALL_LIMIT,
     _assemble_section_candidates,
     _SuppressionFilter,
     build_discover_feed,
@@ -508,6 +509,7 @@ def test_recency_cache_reuses_strict_subset_queries(db):
     # First populate recency_cache for frozenset() (e.g. from a superset/unfiltered scan),
     # then assemble `because_you_read` which excludes `{anchor.id}` (`frozenset() <= {anchor.id}`).
     recency_cache: dict = {}
+    recency_raw_cache: dict = {}
     _assemble_section_candidates(
         "for_you",
         user=user,
@@ -517,6 +519,7 @@ def test_recency_cache_reuses_strict_subset_queries(db):
         now=now,
         preferred_topics_override=["engineering"],
         recency_cache=recency_cache,
+        recency_raw_cache=recency_raw_cache,
     )
     assert frozenset() in recency_cache
 
@@ -529,6 +532,7 @@ def test_recency_cache_reuses_strict_subset_queries(db):
             suppression=suppression,
             now=now,
             recency_cache=recency_cache,
+            recency_raw_cache=recency_raw_cache,
         )
 
     assert len(because_rows) > 0
@@ -553,3 +557,124 @@ def test_recency_cache_reuses_strict_subset_queries(db):
         recency_cache={},
     )
     assert [item.id for item, _ in because_rows] == [item.id for item, _ in fresh_rows]
+
+
+@pytest.mark.django_db
+def test_recency_cache_does_not_falsely_reuse_when_suppression_drops_top_window_items(db):
+    """When catalog exceeds SQL_BOUNDED_RECALL_LIMIT and suppression drops a row in the raw SQL window,
+    excluding an item that might shift row #151 into the window MUST re-query SQL cleanly.
+    """
+    user = UserProfile.objects.create(
+        clerk_user_id="user_recency_suppressed",
+        email="recency-suppressed@example.com",
+    )
+    UserPreference.objects.create(user=user, preferred_topics=["engineering"])
+
+    total_items = SQL_BOUNDED_RECALL_LIMIT + 10
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    catalog_rows = _seed_catalog_items(count=total_items, prefix="sup")
+
+    # In `_seed_catalog_items`, index 0 is newest and index -1 is oldest (outside top-150 limit).
+    newest_item = catalog_rows[0]
+    valid_anchor = catalog_rows[1]
+    suppressed_in_window = catalog_rows[2]
+    older_outside_top_limit = catalog_rows[-1]
+    suppression = _SuppressionFilter(
+        articles={str(newest_item.id), str(suppressed_in_window.id)},
+        authors=set(),
+        sources=set(),
+        topics=set(),
+    )
+    signal = UserSignal.objects.create(
+        user=user,
+        catalog_item=valid_anchor,
+        event_type=UserSignal.EventType.VALID_READ,
+    )
+
+    recency_cache: dict = {}
+    recency_raw_cache: dict = {}
+    _assemble_section_candidates(
+        "for_you",
+        user=user,
+        pref=user.discovery_preference,
+        recent_signals=[signal],
+        suppression=suppression,
+        now=now,
+        recency_cache=recency_cache,
+        recency_raw_cache=recency_raw_cache,
+    )
+    cached_key = frozenset({valid_anchor.id})
+    assert cached_key in recency_cache
+    # Because 2 items in top-150 were suppressed, len(cached_rows) is 148 (< 150), EVEN THOUGH catalog has 160!
+    assert len(recency_cache[cached_key]) == SQL_BOUNDED_RECALL_LIMIT - 2
+    assert recency_raw_cache[cached_key][0] == SQL_BOUNDED_RECALL_LIMIT
+
+    # Case A: If another excluded ID (`suppressed_in_window.id`) is in the raw window,
+    # it MUST re-query SQL so `older_outside_top_limit` or row 151 shifts in!
+    signal_extra = UserSignal.objects.create(
+        user=user,
+        catalog_item=suppressed_in_window,
+        event_type=UserSignal.EventType.VALID_READ,
+    )
+    with CaptureQueriesContext(connection) as ctx_requery:
+        res_requery, _ = _assemble_section_candidates(
+            "because_you_read",
+            user=user,
+            pref=user.discovery_preference,
+            recent_signals=[signal, signal_extra],
+            suppression=suppression,
+            now=now,
+            recency_cache=recency_cache,
+            recency_raw_cache=recency_raw_cache,
+        )
+    recency_sql_a = [
+        q["sql"]
+        for q in ctx_requery
+        if "discovery_catalog_item" in q["sql"] and "ORDER BY" in q["sql"] and "LIMIT" in q["sql"]
+    ]
+    assert len(recency_sql_a) == 1, "Must re-query SQL when excluded ID was inside raw top-N window"
+    fresh_a, _ = _assemble_section_candidates(
+        "because_you_read",
+        user=user,
+        pref=user.discovery_preference,
+        recent_signals=[signal, signal_extra],
+        suppression=suppression,
+        now=now,
+        recency_cache={},
+    )
+    assert [item.id for item, _ in res_requery] == [item.id for item, _ in fresh_a]
+
+    # Case B: When `extra_excluded` is `older_outside_top_limit.id` (disjoint from `raw_ids`),
+    # subset reuse IS mathematically safe even though `suppressed` shrunk `cached_rows` below 150!
+    signal_outside = UserSignal.objects.create(
+        user=user,
+        catalog_item=older_outside_top_limit,
+        event_type=UserSignal.EventType.VALID_READ,
+    )
+    with CaptureQueriesContext(connection) as ctx_disjoint:
+        res_disjoint, _ = _assemble_section_candidates(
+            "because_you_read",
+            user=user,
+            pref=user.discovery_preference,
+            recent_signals=[signal, signal_outside],
+            suppression=suppression,
+            now=now,
+            recency_cache=recency_cache,
+            recency_raw_cache=recency_raw_cache,
+        )
+    recency_sql_b = [
+        q["sql"]
+        for q in ctx_disjoint
+        if "discovery_catalog_item" in q["sql"] and "ORDER BY" in q["sql"] and "LIMIT" in q["sql"]
+    ]
+    assert len(recency_sql_b) == 0, "Expected subset reuse when extra excluded ID is disjoint from raw top-N SQL window"
+    fresh_b, _ = _assemble_section_candidates(
+        "because_you_read",
+        user=user,
+        pref=user.discovery_preference,
+        recent_signals=[signal, signal_outside],
+        suppression=suppression,
+        now=now,
+        recency_cache={},
+    )
+    assert [item.id for item, _ in res_disjoint] == [item.id for item, _ in fresh_b]

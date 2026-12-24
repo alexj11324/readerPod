@@ -6,6 +6,7 @@ import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observa
 import {
   computeCompositeAuthorId,
   enqueueAuthorEnrichJob,
+  isAuthorCardSummaryLocallyInvalidated,
   lookupAuthorCardSummariesBatch,
   lookupAuthorRegistryBatch,
   normalizeAuthorKeySlug,
@@ -6769,13 +6770,17 @@ export async function hydrateDiscoverCardsWithAuthorRegistry(
         const seeded = new Map<string, AuthorCardSummaryLookupResult>();
         unresolvedPairs = [];
         for (const entry of uncachedPairs) {
+          if (isAuthorCardSummaryLocallyInvalidated(env.CONTENT_BUCKET, entry.mapKey, nowMs)) {
+            unresolvedPairs.push(entry);
+            continue;
+          }
           const chromeSummary = chrome.authors[entry.mapKey];
           if (chromeSummary) {
             const outcome: AuthorCardSummaryLookupResult = { hit: true, summary: chromeSummary };
             batchMap.set(entry.mapKey, outcome);
             seeded.set(entry.mapKey, outcome);
           } else if (isFreshChromeMiss(chrome.author_misses?.[entry.mapKey], nowMs)) {
-            const outcome: AuthorCardSummaryLookupResult = { hit: false, summary: null };
+            const outcome: AuthorCardSummaryLookupResult = { hit: false, summary: null, missConfirmed: true };
             batchMap.set(entry.mapKey, outcome);
             seeded.set(entry.mapKey, outcome);
           } else {
@@ -6786,19 +6791,23 @@ export async function hydrateDiscoverCardsWithAuthorRegistry(
           seedAuthorCardSummariesIntoCache(env.CONTENT_BUCKET, seeded, nowMs);
         }
       }
-      // 3. Fallback to compact `authors/by-summary/*` (then legacy `by-key/*`) only for unbundled misses.
+      // 3. Fallback to compact `authors/by-summary/*` (then legacy `by-key/*`) only for unbundled/invalidated misses.
       if (unresolvedPairs.length > 0) {
         const fetched = await lookupAuthorCardSummariesBatch(env, unresolvedPairs, {
           computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
         });
+        const confirmedForChrome = new Map<string, AuthorCardSummaryLookupResult>();
         for (const [k, v] of fetched) {
           batchMap.set(k, v);
+          if (v.hit || v.missConfirmed) {
+            confirmedForChrome.set(k, v);
+          }
         }
-        if (fetched.size > 0) {
+        if (confirmedForChrome.size > 0) {
           scheduleDiscoverCardChromeBackfill(
             env.CONTENT_BUCKET,
             ctx,
-            { authors: fetched },
+            { authors: confirmedForChrome },
             options.deferredTasks
           );
         }
@@ -6949,18 +6958,24 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
           seedPublisherBrandsIntoCache(env.CONTENT_BUCKET, seeded, nowMs);
         }
       }
-      // 3. Per-key R2 fallback + non-blocking backfill for unbundled domains.
+      // 3. Per-key R2 fallback + non-blocking backfill for confirmed hits/misses only (never transient R2 errors).
       if (unresolvedDomains.length > 0) {
         const fetched = await lookupPublisherBrandBatch(env, unresolvedDomains, ctx);
         for (const [dom, rec] of fetched) {
           brandMap.set(dom, rec);
         }
-        scheduleDiscoverCardChromeBackfill(
-          env.CONTENT_BUCKET,
-          ctx,
-          { brands: fetched, checkedBrandDomains: unresolvedDomains },
-          options.deferredTasks
+        const postLookupCache = readCachedPublisherBrands(env.CONTENT_BUCKET, unresolvedDomains);
+        const confirmedMissDomains = unresolvedDomains.filter(
+          (dom) => !fetched.has(dom) && postLookupCache.get(dom) === null
         );
+        if (fetched.size > 0 || confirmedMissDomains.length > 0) {
+          scheduleDiscoverCardChromeBackfill(
+            env.CONTENT_BUCKET,
+            ctx,
+            { brands: fetched, checkedBrandDomains: confirmedMissDomains },
+            options.deferredTasks
+          );
+        }
       }
     }
   }

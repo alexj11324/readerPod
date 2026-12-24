@@ -752,6 +752,132 @@ describe("Pillar 1 + Pillar 2: Worker Counting-Mock Budgets & 10x Scale-Shape Te
     });
     assert.equal(overrideCards[0].primary_author_id, freshSummary.author_id);
     assert.match(overrideCards[0].author_avatar_url || "", new RegExp(`${overrideHex}\\.jpg`));
+
+    // Local saveAuthorRegistryRecord bypasses stale card-chrome.json (even stale negative misses)
+    const unbundledDomain = "pub29.example";
+    const updatedHex = "e".repeat(64);
+    await saveAuthorRegistryRecord(env, {
+      schema_version: 2,
+      author_id: "00000000-0000-5000-8000-000000000099",
+      domain: unbundledDomain,
+      display_name: "Writer 29",
+      normalized_name: normalizeAuthorKeySlug("Writer 29"),
+      handles: [],
+      bio: null,
+      avatar_r2_key: `authors/avatars/${updatedHex}.jpg`,
+      avatar_source_url: null,
+      avatar_source: "json_ld_author_image",
+      profile_urls: [],
+      same_as_urls: [],
+      feed_urls: [],
+      articles: [{ title: "Post 29", url: `https://${unbundledDomain}/p`, canonical_url: `https://${unbundledDomain}/p` }],
+      enrichment_layer: "layer1_rss",
+      enrichment_status: "completed",
+      bibliography_exhausted: true,
+      bibliography_discovery_version: 9,
+      bibliography_precision_version: 9,
+      enriched_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    });
+    const staleMissCard = [{ ...cards[29], authors: [{ name: cards[29].author_name }] }];
+    await hydrateDiscoverCardsWithAuthorRegistry(staleMissCard, env, "https://api.example.com/v1/discover/feed", undefined, {
+      requestCache: createDiscoverRequestProofCache(),
+    });
+    assert.equal(staleMissCard[0].primary_author_id, "00000000-0000-5000-8000-000000000099");
+    assert.match(staleMissCard[0].author_avatar_url || "", new RegExp(`${updatedHex}\\.jpg`));
+  });
+
+  it("does not wedge backfill when deferredTasks is abandoned and never writes transient R2 errors as negative chrome misses", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = createCountingR2Bucket();
+    const failAuthorKey = "authors/by-summary/flaky.example::flaky-writer.json";
+    const failBrandKey = "publishers/by-domain/flaky.example.json";
+    const origGet = bucket.get.bind(bucket);
+    bucket.get = async (key, opts) => {
+      if (key === failAuthorKey || key === failBrandKey) {
+        throw new Error("simulated_r2_timeout");
+      }
+      return origGet(key, opts);
+    };
+
+    const env = { CONTENT_BUCKET: bucket };
+    await saveAuthorRegistryRecord(env, {
+      schema_version: 2,
+      author_id: "00000000-0000-5000-8000-000000000123",
+      domain: "healthy.example",
+      display_name: "Healthy Writer",
+      normalized_name: normalizeAuthorKeySlug("Healthy Writer"),
+      handles: [],
+      bio: null,
+      avatar_r2_key: `authors/avatars/${"a".repeat(64)}.jpg`,
+      avatar_source_url: null,
+      avatar_source: "json_ld_author_image",
+      profile_urls: [],
+      same_as_urls: [],
+      feed_urls: [],
+      articles: [{ title: "Post", url: "https://healthy.example/p", canonical_url: "https://healthy.example/p" }],
+      enrichment_layer: "layer1_rss",
+      enrichment_status: "completed",
+      bibliography_exhausted: true,
+      bibliography_discovery_version: 9,
+      bibliography_precision_version: 9,
+      enriched_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    });
+
+    // Request 1: deferredTasks abandoned (simulating early error return) -> must NOT wedge isolate
+    const abandonedTasks = [];
+    await Promise.all([
+      hydrateDiscoverCardsWithAuthorRegistry(
+        [{ canonical_url: "https://flaky.example/1", source_domain: "flaky.example", source_name: "Flaky", author_name: "Flaky Writer", authors: [{ name: "Flaky Writer" }] }],
+        env,
+        "https://api.example.com/v1/discover/feed",
+        undefined,
+        { deferredTasks: abandonedTasks, requestCache: createDiscoverRequestProofCache() }
+      ),
+      hydrateDiscoverCardsWithPublisherBrandRegistry(
+        [{ canonical_url: "https://flaky.example/1", source_domain: "flaky.example", source_name: "Flaky", author_name: "Flaky Writer", authors: [{ name: "Flaky Writer" }] }],
+        env,
+        "https://api.example.com/v1/discover/feed",
+        undefined,
+        { deferredTasks: abandonedTasks, requestCache: createDiscoverRequestProofCache() }
+      ),
+    ]);
+
+    // Request 2: healthy card + missing-404 card schedules and flushes cleanly even though Request 1 never ran abandonedTasks
+    const healthyDeferred = [];
+    const reqCache2 = createDiscoverRequestProofCache();
+    await Promise.all([
+      hydrateDiscoverCardsWithAuthorRegistry(
+        [
+          { canonical_url: "https://healthy.example/1", source_domain: "healthy.example", source_name: "Healthy", author_name: "Healthy Writer", authors: [{ name: "Healthy Writer" }] },
+          { canonical_url: "https://missing404.example/1", source_domain: "missing404.example", source_name: "Missing", author_name: "Missing Writer", authors: [{ name: "Missing Writer" }] },
+        ],
+        env,
+        "https://api.example.com/v1/discover/feed",
+        undefined,
+        { deferredTasks: healthyDeferred, requestCache: reqCache2 }
+      ),
+      hydrateDiscoverCardsWithPublisherBrandRegistry(
+        [
+          { canonical_url: "https://missing404.example/1", source_domain: "missing404.example", source_name: "Missing", author_name: "Missing Writer", authors: [{ name: "Missing Writer" }] },
+        ],
+        env,
+        "https://api.example.com/v1/discover/feed",
+        undefined,
+        { deferredTasks: healthyDeferred, requestCache: reqCache2 }
+      ),
+    ]);
+    assert.ok(healthyDeferred.length > 0, "Abandoned deferredTasks from prior request must never wedge scheduling");
+    await Promise.all(healthyDeferred.map((fn) => fn()));
+
+    const writtenObj = await bucket.get(DISCOVER_CARD_CHROME_KEY);
+    const chrome = await writtenObj.json();
+    assert.ok(chrome.authors["healthy.example::healthy-writer"], "Expected healthy author backfilled");
+    assert.ok(chrome.author_misses?.["missing404.example::missing-writer"], "Expected genuine 404 author miss recorded");
+    assert.ok(chrome.brand_misses?.["missing404.example"], "Expected genuine 404 brand miss recorded");
+    assert.equal(chrome.author_misses?.["flaky.example::flaky-writer"], undefined, "Transient R2 error must NOT write author negative miss");
+    assert.equal(chrome.brand_misses?.["flaky.example"], undefined, "Transient R2 error must NOT write brand negative miss");
   });
 
   it("warmDjangoInteractivePool pings every interactive pool instance in prod and skips staging", async () => {
