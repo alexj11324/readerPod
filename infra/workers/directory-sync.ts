@@ -13,11 +13,16 @@
  * - `feeds/directory-live/registry-cache.json`: 24h ETag-cached open-licensed directory snapshot
  */
 
-import { getContainer } from "@cloudflare/containers";
 import { XMLParser } from "fast-xml-parser";
 import rawDirectoryConfig from "../../shared/feed-directory-config.json" with { type: "json" };
 import { resolveRssHubTransport, type RssHubEnv } from "./author-rsshub";
 import { readBoundedBytes } from "./bounded-body";
+import {
+  fetchDjangoWithCapacityFallback,
+  getDjangoContainerStub,
+  isUpstreamTimeoutError,
+  selectWorkflowDjangoContainerPool,
+} from "./django-container";
 import { discoverAlternateFeedUrlsFromHtml } from "./feed-fetch";
 import {
   isSafePublicHttpUrl,
@@ -3312,10 +3317,17 @@ export async function fetchDiscoverDirectoryAuthority(
       if (backendOrigin) {
         resp = await fetchImpl(`${backendOrigin}${authorityPath}`, init);
       } else {
-        const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-        resp = await container.fetch(
-          new Request(`https://django.readerpod.internal${authorityPath}`, init)
-        );
+        const backendBinding = env.DJANGO_BACKEND as never;
+        const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+        resp = await fetchDjangoWithCapacityFallback({
+          primaryInstance,
+          fallbackInstance,
+          makeRequest: () =>
+            new Request(`https://django.readerpod.internal${authorityPath}`, init),
+          getStub: (name) => getDjangoContainerStub(backendBinding, name),
+          allowNonCapacityGetFallback: true,
+          isTimeoutError: isUpstreamTimeoutError,
+        });
       }
       if (!resp.ok) {
         await resp.body?.cancel().catch(() => {});

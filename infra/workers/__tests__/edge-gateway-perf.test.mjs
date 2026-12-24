@@ -19,9 +19,16 @@ import {
   DJANGO_ALL_CONTAINER_INSTANCES,
   DJANGO_AUTHOR_SYNC_CONTAINER_INSTANCE,
   DJANGO_INTERACTIVE_POOL,
+  fetchDjangoWithCapacityFallback,
+  isContainerCapacityResponse,
+  isTransientContainerProxyFailureResponse,
   resetWorkflowDjangoContainerPoolCursorForTests,
   selectAuthorSyncContainerInstance,
+  selectInteractiveDjangoFallbackInstance,
 } from "../django-container.ts";
+import { fetchCatalogColdStartCandidates } from "../author-cold-start.ts";
+import { fetchDiscoverDirectoryAuthority } from "../directory-sync.ts";
+import { runEditorialBackfill } from "../editorial-backfill.ts";
 import { postReadingCatalog } from "../reading-catalog.ts";
 import {
   fetchDiscoverCatalogSourceDirectory,
@@ -980,6 +987,263 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
       { name: "primary", method: "GET" },
       { name: "replica-1", method: "POST" },
     ]);
+  });
+
+  it("recovers GET /v1/library/items/:id/content and sibling container callers from @cloudflare/containers disconnects & pre-dispatch start failures while keeping POST/JSON/probe isolation", async (t) => {
+    resetClerkJwksCacheForTests();
+    resetProductAdmissionCacheForTests();
+    resetDjangoContainerPoolCursorForTests();
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    setContainerFetchForTests(null);
+    t.after(() => {
+      resetClerkJwksCacheForTests();
+      resetProductAdmissionCacheForTests();
+      resetDjangoContainerPoolCursorForTests();
+      resetWorkflowDjangoContainerPoolCursorForTests();
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+
+    setClerkJwtVerifierForTests(async (token) => ({
+      ok: true,
+      sub: token,
+      sid: "sess_disc_1",
+      sts: "active",
+    }));
+
+    // 1. Exact production 42-byte `@cloudflare/containers` disconnect on BOTH "primary" and "replica-1"
+    // must fail over to a healthy peer ("replica-1" / "primary") for interactive GET /library/items/:id/content.
+    for (const [failingInstance, expectedRecoveryInstance] of [
+      ["primary", "replica-1"],
+      ["replica-1", "primary"],
+    ]) {
+      resetDjangoContainerPoolCursorForTests();
+      const attemptLog = [];
+      const env = {
+        CONTENT_BUCKET: createMemoryR2(),
+        WORKER_SHARED_SECRET: "worker-secret-disc",
+        DJANGO_BACKEND: {
+          __getContainer(name) {
+            return {
+              async fetch(req) {
+                const pathname = new URL(req.url).pathname;
+                attemptLog.push({ name, method: req.method, pathname });
+                if (pathname === "/v1/internal/accounts/product-session") {
+                  return new Response(null, { status: 204 });
+                }
+                if (name === failingInstance) {
+                  return new Response("Container suddenly disconnected, try again", { status: 500 });
+                }
+                return Response.json({
+                  article_id: "00000000-0000-4000-8000-000000000101",
+                  content_format: "markdown_v1",
+                  blocks: [],
+                });
+              },
+            };
+          },
+        },
+      };
+
+      // Admit `user_disc_1` into the session cache so `selectDjangoContainerInstance`
+      // aligns deterministically with the `/content` request under test.
+      await worker.fetch(
+        new Request("https://getreaderpod.app/v1/library/items", {
+          headers: { Authorization: "Bearer user_disc_1" },
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      resetDjangoContainerPoolCursorForTests();
+      if (failingInstance === "replica-1") {
+        // Advance pool cursor past "primary" so the next interactive GET starts on "replica-1".
+        await worker.fetch(
+          new Request("https://getreaderpod.app/v1/library/items", {
+            headers: { Authorization: "Bearer user_disc_1" },
+          }),
+          env,
+          { waitUntil() {} }
+        );
+      }
+      attemptLog.length = 0;
+
+      const contentResp = await worker.fetch(
+        new Request(
+          "https://getreaderpod.app/v1/library/items/00000000-0000-4000-8000-000000000101/content",
+          {
+            headers: {
+              Authorization: "Bearer user_disc_1",
+              "X-ReaderPod-Content-Format": "markdown_v1",
+            },
+          }
+        ),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(contentResp.status, 200);
+      const bodyJson = await contentResp.json();
+      assert.equal(bodyJson.article_id, "00000000-0000-4000-8000-000000000101");
+      assert.deepEqual(
+        attemptLog.filter((c) => c.pathname.endsWith("/content")),
+        [
+          {
+            name: failingInstance,
+            method: "GET",
+            pathname: "/v1/library/items/00000000-0000-4000-8000-000000000101/content",
+          },
+          {
+            name: expectedRecoveryInstance,
+            method: "GET",
+            pathname: "/v1/library/items/00000000-0000-4000-8000-000000000101/content",
+          },
+        ]
+      );
+    }
+
+    // 2. Helper matrix: proxy disconnects (500 text & 502 unavailable) retry GET/HEAD only,
+    // pre-dispatch start failures retry POST with intact body, JSON 500 never retries.
+    assert.equal(
+      await isContainerCapacityResponse(new Response("Failed to start container: boot timeout", { status: 500 })),
+      true
+    );
+    assert.equal(
+      await isContainerCapacityResponse(
+        Response.json({ error: "Failed to start container: user payload" }, { status: 500 })
+      ),
+      false
+    );
+    assert.equal(
+      await isTransientContainerProxyFailureResponse(
+        new Response("Container suddenly disconnected, try again", { status: 500 })
+      ),
+      true
+    );
+    assert.equal(
+      await isTransientContainerProxyFailureResponse(
+        new Response("Error proxying request to container: ECONNRESET", { status: 500 })
+      ),
+      true
+    );
+    assert.equal(
+      await isTransientContainerProxyFailureResponse(
+        Response.json(
+          { code: "DJANGO_CONTAINER_UNAVAILABLE", message: "proxy error" },
+          { status: 502, headers: { "X-ReaderPod-Container-Error": "unavailable" } }
+        )
+      ),
+      true
+    );
+    assert.equal(
+      await isTransientContainerProxyFailureResponse(
+        Response.json({ error: "Container suddenly disconnected, try again" }, { status: 500 })
+      ),
+      false
+    );
+
+    const postDisconnectCalls = [];
+    const postDisconnectResp = await fetchDjangoWithCapacityFallback({
+      primaryInstance: "primary",
+      fallbackInstance: "replica-1",
+      makeRequest: () =>
+        new Request("https://django.readerpod.internal/v1/library/items", {
+          method: "POST",
+          body: JSON.stringify({ url: "https://example.com/no-retry-post" }),
+        }),
+      getStub: (name) => ({
+        async fetch() {
+          postDisconnectCalls.push(name);
+          return new Response("Container suddenly disconnected, try again", { status: 500 });
+        },
+      }),
+      allowNonCapacityGetFallback: true,
+    });
+    assert.equal(postDisconnectResp.status, 500);
+    assert.deepEqual(postDisconnectCalls, ["primary"], "mid-flight disconnect on POST must not duplicate writes");
+
+    const postStartFailCalls = [];
+    const postStartFailResp = await fetchDjangoWithCapacityFallback({
+      primaryInstance: "primary",
+      fallbackInstance: "replica-1",
+      makeRequest: () =>
+        new Request("https://django.readerpod.internal/v1/library/items", {
+          method: "POST",
+          body: JSON.stringify({ url: "https://example.com/start-fail" }),
+        }),
+      getStub: (name) => ({
+        async fetch(req) {
+          postStartFailCalls.push({ name, bodyText: await req.text() });
+          if (name === "primary") {
+            return new Response("Failed to start container: VM startup error", { status: 500 });
+          }
+          return Response.json({ ok: true });
+        },
+      }),
+      allowNonCapacityGetFallback: true,
+    });
+    assert.equal(postStartFailResp.status, 200);
+    assert.deepEqual(postStartFailCalls, [
+      { name: "primary", bodyText: JSON.stringify({ url: "https://example.com/start-fail" }) },
+      { name: "replica-1", bodyText: JSON.stringify({ url: "https://example.com/start-fail" }) },
+    ]);
+
+    // 3. Health/readiness probes and staging keep fallbackInstance === null, while production primary falls back to replica-1.
+    assert.equal(selectInteractiveDjangoFallbackInstance("primary", "/v1/library/items/123/content"), "replica-1");
+    assert.equal(selectInteractiveDjangoFallbackInstance("replica-1", "/v1/library/items/123/content"), "primary");
+    assert.equal(selectInteractiveDjangoFallbackInstance("primary", "/v1/health"), null);
+    assert.equal(selectInteractiveDjangoFallbackInstance("primary", "/v1/health/deep"), null);
+    assert.equal(selectInteractiveDjangoFallbackInstance("primary", "/v1/internal/release-ready"), null);
+    assert.equal(
+      selectInteractiveDjangoFallbackInstance("replica-1", "/v1/library/items/123/content", {
+        READERPOD_ENVIRONMENT: "staging",
+      }),
+      null
+    );
+
+    // 4. Whole-family sibling callers (author-cold-start, directory-sync, editorial-backfill) recover cleanly on primary disconnect / start failure.
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    const siblingCalls = [];
+    const siblingEnv = {
+      WORKER_SHARED_SECRET: "worker-secret-sibling",
+      CONTENT_BUCKET: {
+        async get() { return null; },
+        async put() { return { etag: "etag-1" }; },
+      },
+      IMPORT_QUEUE: { async send() {} },
+      DJANGO_BACKEND: {
+        __getContainer(name) {
+          return {
+            async fetch(req) {
+              const pathname = new URL(req.url).pathname;
+              siblingCalls.push({ name, pathname });
+              if (name === "primary") {
+                return pathname.endsWith("/editorial-backfill")
+                  ? new Response("Failed to start container: boot timeout", { status: 500 })
+                  : new Response("Container suddenly disconnected, try again", { status: 500 });
+              }
+              if (pathname.endsWith("/catalog-candidates")) {
+                return Response.json({ candidates: [] });
+              }
+              if (pathname.endsWith("/directory-authority")) {
+                return Response.json({ sources: [{ feed_url: "https://example.org/rss.xml" }], writers: [] });
+              }
+              return Response.json({ next_cursor: "", scanned: 0, updated: 0, with_subtopics: 0, with_entities: 0 });
+            },
+          };
+        },
+      },
+    };
+    const coldStartRes = await fetchCatalogColdStartCandidates(siblingEnv, 10);
+    assert.deepEqual(coldStartRes, { candidates: [] });
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    const authorityRes = await fetchDiscoverDirectoryAuthority(siblingEnv);
+    assert.equal(authorityRes.sources.length, 1);
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    await runEditorialBackfill(siblingEnv, { kind: "editorial_backfill", runId: "sib-1", cursor: "", step: 0 });
+    assert.ok(
+      siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/catalog-candidates")) &&
+        siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/directory-authority")) &&
+        siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/editorial-backfill"))
+    );
   });
 
   it("enforces full Clerk session/delegation claim parity (sid, sts, act, sub bounds) before admitting, caching, or delegating X-ReaderPod-Api-User-Id", async (t) => {

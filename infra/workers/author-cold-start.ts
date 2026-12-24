@@ -1,5 +1,4 @@
 import { authorDelay, boundedAuthorFetch, withAuthorBudget } from "./author-budget";
-import { getContainer } from "@cloudflare/containers";
 import { parseHTML } from "linkedom/worker";
 
 import {
@@ -9,6 +8,12 @@ import {
   lookupAuthorRegistry,
   type AuthorRegistryEnv,
 } from "./author-registry";
+import {
+  fetchDjangoWithCapacityFallback,
+  getDjangoContainerStub,
+  isUpstreamTimeoutError,
+  selectWorkflowDjangoContainerPool,
+} from "./django-container";
 import { sanitizeAuthorDisplayName } from "./author-hygiene";
 import { countEditorialBibliographyWorks, namesConflict } from "./authors";
 import {
@@ -1172,8 +1177,16 @@ async function fetchDjangoJson(env: AuthorRegistryEnv, path: string): Promise<un
     return resp.json();
   }
   if (!env.DJANGO_BACKEND) throw new Error("missing_django_backend");
-  const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-  const resp = await container.fetch(new Request(`https://django.readerpod.internal${path}`, { headers }));
+  const backendBinding = env.DJANGO_BACKEND;
+  const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+  const resp = await fetchDjangoWithCapacityFallback({
+    primaryInstance,
+    fallbackInstance,
+    makeRequest: () => new Request(`https://django.readerpod.internal${path}`, { headers }),
+    getStub: (name) => getDjangoContainerStub(backendBinding, name),
+    allowNonCapacityGetFallback: true,
+    isTimeoutError: isUpstreamTimeoutError,
+  });
   if (!resp.ok) throw new Error(`django_http_${resp.status}`);
   return resp.json();
 }
