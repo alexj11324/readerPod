@@ -124,7 +124,7 @@ jobs:
             --arg cold "$PREV" --arg hot "$DIGEST" --arg app "$APP" --arg leaf "$SCHEMA" --arg account "$CLOUDFLARE_ACCOUNT_ID" \
             '{source:$source,change_id:$change,artifact_id:$artifact,original_worker:$w0,w0_source:$w0_source,from_digest:$cold,
               to_digest:$hot,app_path:$app,migration_leaf_digest:$leaf,account_id:$account,worker_name:"readerpod-edge-gateway"}' > .readerpod-release/manifest.json
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: readerpod-paired-release-manifest
           path: .readerpod-release/manifest.json
