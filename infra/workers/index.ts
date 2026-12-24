@@ -671,7 +671,11 @@ async function initializeNativeProductAccount(request: Request, env: Env, url: U
     const receipt = JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(bytes));
     if (receipt?.policy !== "readerpod-account-v1" || receipt.ready !== true ||
         Object.keys(receipt).length !== 2) return unavailable();
-    return Response.json({policy:"readerpod-account-v1",ready:true},{headers});
+    return Response.json({policy:"readerpod-account-v1",ready:true},{
+      headers: reply.headers.get("X-ReaderPod-Account-Created") === "true"
+        ? {...headers,"X-ReaderPod-Account-Created":"true"}
+        : headers,
+    });
   } catch {
     return unavailable();
   }

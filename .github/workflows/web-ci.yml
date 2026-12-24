@@ -222,6 +222,7 @@ jobs:
         working-directory: web
         env:
           VITE_CLERK_PUBLISHABLE_KEY: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY }}
+          VITE_POSTHOG_PROJECT_TOKEN: ${{ secrets.READERPOD_PROD_POSTHOG_PROJECT_TOKEN }}
         run: |
           set -euo pipefail
           if [[ ! "$VITE_CLERK_PUBLISHABLE_KEY" =~ ^pk_live_[A-Za-z0-9+/=_-]{16,}$ ]]; then

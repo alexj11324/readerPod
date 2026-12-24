@@ -63,9 +63,10 @@ def test_setup_accepts_only_same_artifact_exact_session_and_is_idempotent(client
         assert invalid_pair.status_code == 503 and OBSERVED not in invalid_pair.headers
     assert initialize(client, valid, '{"subject":"fixture-other-owner"}').status_code == 400
     assert not UserProfile.objects.exists()
-    for _ in range(2):
+    for created in (True, False):
         response = initialize(client, valid)
         assert response.status_code == 200 and response[OBSERVED] == ARTIFACT
+        assert response.headers.get("X-ReaderPod-Account-Created") == ("true" if created else None)
         assert response[CAPABILITY] == "readerpod-native-setup-v1"
         assert response.json() == {"policy": "readerpod-account-v1", "ready": True}
         assert response["Vary"] == "Authorization"
@@ -89,6 +90,7 @@ def test_setup_never_recreates_known_or_ambiguous_erasure_and_keeps_known_owners
     assert held.status_code == 503 and OBSERVED not in held.headers
     returning = initialize(client, bearer(known.clerk_user_id))
     assert returning.status_code == 200 and returning[OBSERVED] == ARTIFACT
+    assert "X-ReaderPod-Account-Created" not in returning.headers
     assert UserProfile.objects.count() == 1
     known.refresh_from_db()
     assert known.email == "keep@fixture.invalid"

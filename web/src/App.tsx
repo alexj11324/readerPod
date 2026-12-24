@@ -16,6 +16,7 @@ import { ReaderPage } from './pages/ReaderPage';
 import { SearchPage } from './pages/SearchPage';
 import { MembershipPage } from './pages/MembershipPage';
 import { BILLING_ORIGINS } from '../checkout-contract';
+import { WebAnalyticsLanding } from './components/WebAnalyticsPreference';
 import { SignInPage } from './pages/SignInPage';
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -119,6 +120,7 @@ export default function App() {
           <ToastProvider>
             <BrowserRouter>
               <AppRoutes />
+              <WebAnalyticsLanding />
             </BrowserRouter>
           </ToastProvider>
         </SidebarProvider>
