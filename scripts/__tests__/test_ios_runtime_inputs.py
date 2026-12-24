@@ -4,6 +4,8 @@ import itertools
 import json
 import os
 import random
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -184,12 +186,36 @@ class DiagnosticSelectionTests(unittest.TestCase):
                                         EXTENSION="APPLICATION_EXTENSION_API_ONLY = " + ("YES" if safe else "NO"))
                     self.assertEqual(result.returncode == 0, omitted is None and safe, result.stderr)
 
+    def test_swiftpm_cache_keys_track_package_tree_and_isolate_main_saves(self):
+        steps = self.ci["swift-package-tests"]["steps"]
+        script = next(s["run"] for s in steps if s.get("id") == "spm-meta")
+        pkg = self.root / "ios" / "Packages" / "ReaderPodCore"
+        pkg.mkdir(parents=True)
+        (pkg / "Package.swift").write_text("// swift-tools-version: 6.0\n")
+        (pkg / "Package.resolved").write_text("{}\n")
+        tools = """
+            swift() { echo "Apple Swift version 6.4.4 (test)"; }
+            git() {
+                [[ "$*" == "rev-parse HEAD:ios/Packages/ReaderPodCore" ]] || return 64
+                echo "0123456789abcdef0123456789abcdef01234567"
+            }
+        """
+        for ref, expected_suffix in (("refs/heads/main", "tree-0123456789abcdef"), ("refs/pull/42/merge", "deps-base")):
+            with self.subTest(ref=ref):
+                result = self.shell(tools + script, RUNNER_OS_NAME="macOS", GIT_REF=ref)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
+                self.assertTrue(outputs["core_prefix"].startswith("macOS-spm-core-v2-"))
+                self.assertEqual(outputs["core_key"], outputs["core_prefix"] + "tree-0123456789abcdef")
+                self.assertEqual(outputs["core_save_key"], outputs["core_prefix"] + expected_suffix)
+
 
 class RuntimeInputTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         jobs = workflow_jobs("ios-ci")
         build_steps = jobs["ios-app-build"]["steps"]
+        cls.build_step = next(s for s in build_steps if s.get("name", "").startswith("Build ReaderPodApp"))
         package = next(s for s in build_steps if s.get("id") == "package-inputs")
         cls.upload = next(s for s in build_steps if "actions/upload-artifact@" in s.get("uses", ""))["with"]
         cls.steps = {job: jobs[job]["steps"] for job in CONSUMERS}
@@ -313,12 +339,12 @@ class RuntimeInputTests(unittest.TestCase):
             "xcodebuild": """
                 echo "$*" >> invocations
                 if [[ "$1" == -help ]]; then cat help.txt >&2; exit "${HELP_STATUS:-0}"; fi
-                mkdir -p build/ReaderPodFocused.xcresult/Data
+                mkdir -p build/ReaderPodAppTests-RuntimeAPI.xcresult/Data
                 cat console.log
             """,
             "xcrun": """
                 if [[ "$*" == "simctl bootstatus simulator -b" ]]; then exit "${BOOT_STATUS:-0}"; fi
-                [[ "$*" == "xcresulttool get test-results tests --path build/ReaderPodFocused.xcresult" ]] || exit 1
+                [[ "$*" == "xcresulttool get test-results tests --path build/ReaderPodAppTests-RuntimeAPI.xcresult" ]] || exit 1
                 cat results.json
             """,
         }.items():
@@ -360,30 +386,38 @@ class RuntimeInputTests(unittest.TestCase):
             with self.subTest(supported=supported, focused=focused):
                 help_text = "-testPlan" + (" -enableThreadPerformanceChecker" if supported else "")
                 root = self.app_simulator(help_text=help_text)
-                (root / "console.log").write_text("Testing complete")
+                (root / "console.log").write_text(
+                    "Test Suite 'ReaderPodAppTests.xctest' passed.\n\t Executed 228 tests, with 0 failures\n"
+                )
                 (root / "results.json").write_text(json.dumps({"testNodes": [
-                    self.app_case("OneTests"), self.app_case("TwoTests")
+                    self.app_case("OneTests"), self.app_case("TwoTests"), self.app_case("OtherTests")
                 ]}))
                 flags = (root / "job.env").read_text().splitlines()
-                steps = ["Run directly affected"] if focused else []
-                for step in [*steps, "Run ReaderPodAppTests"]:
-                    result = self.simulator_step(root, step, *flags)
+                focused_env = "FOCUSED=OneTests/testOpen TwoTests/testOpen" if focused else "FOCUSED="
+                for step in ("Run ReaderPodAppTests", "Verify Fail-Closed"):
+                    result = self.simulator_step(root, step, *flags, focused_env)
                     self.assertEqual(result.returncode, 0, result.stderr)
                 calls = (root / "invocations").read_text().splitlines()
                 self.assertEqual(calls.count("-help"), 1)
-                self.assertEqual(len(calls), 2 + int(focused))
-                for call in calls[1:]:
-                    self.assertEqual("-enableThreadPerformanceChecker YES" in call, supported)
-                    self.assertIn("-testPlan RuntimeAPI", call)
-                    self.assertNotIn("-retry-tests-on-failure", call)
+                # Single-pass app unit execution: 1 -help probe + 1 test-without-building run, never 2.
+                self.assertEqual(len(calls), 2)
+                test_call = calls[1]
+                self.assertEqual("-enableThreadPerformanceChecker YES" in test_call, supported)
+                self.assertIn("-testPlan RuntimeAPI", test_call)
+                self.assertIn("-only-testing:ReaderPodAppTests", test_call)
+                self.assertNotIn("-retry-tests-on-failure", test_call)
 
     def test_ui_shards_keep_supported_diagnostics_and_their_own_selection(self):
-        selectors = {
-            "acceptance": "-only-testing:ReaderPodUITests/ReaderPodAcceptanceUITests",
-            "accessibility-fuzz": "-only-testing:ReaderPodUITests/ReaderPodAccessibilityAndFuzzUITests",
-            "remaining": "-skip-testing:ReaderPodAppTests",
-        }
-        self.assertCountEqual((shard["ui_mode"] for shard in self.shards), selectors.keys())
+        expected_modes = {"acceptance", "layout-stability", "accessibility-fuzz", "remaining"}
+        self.assertCountEqual((shard["ui_mode"] for shard in self.shards), expected_modes)
+        # Collect every real XCTest class and method in ios/UITests/ so stale shard selectors fail fast.
+        real_classes = {}
+        for swift_file in (ROOT / "ios" / "UITests").glob("*.swift"):
+            text = swift_file.read_text(encoding="utf-8")
+            class_match = re.search(r"\bclass\s+(ReaderPod\w+UITests)\b", text)
+            if class_match:
+                cls_name = class_match.group(1)
+                real_classes[cls_name] = set(re.findall(r"\bfunc\s+(test\w+)\s*\(", text))
         for supported in (False, True):
             help_text = "-testPlan" + (" -enableThreadPerformanceChecker" if supported else "")
             # Xcode can print usage to stderr and exit with EX_USAGE.
@@ -391,6 +425,8 @@ class RuntimeInputTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             flags = (root / "job.env").read_text().splitlines()
             (root / "console.log").write_text("Testing complete")
+            explicit_only = []
+            remaining_skips = set()
             for shard in self.shards:
                 mode = shard["ui_mode"]
                 with self.subTest(supported=supported, mode=mode):
@@ -400,9 +436,80 @@ class RuntimeInputTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
                     (call,) = (root / "invocations").read_text().splitlines()
-                    self.assertIn(selectors[mode], call)
+                    tokens = shlex.split(call)
+                    only_sel = [t.removeprefix("-only-testing:") for t in tokens if t.startswith("-only-testing:")]
+                    skip_sel = [t.removeprefix("-skip-testing:") for t in tokens if t.startswith("-skip-testing:")]
                     self.assertEqual("-enableThreadPerformanceChecker YES" in call, supported)
                     self.assertIn("-test-iterations 2", call)
+                    self.assertNotIn("ReaderPodPerformanceUITests", call)
+                    if mode == "remaining":
+                        self.assertEqual(only_sel, [])
+                        self.assertIn("ReaderPodAppTests", skip_sel)
+                        remaining_skips = {s for s in skip_sel if s.startswith("ReaderPodUITests/")}
+                    else:
+                        self.assertTrue(only_sel, f"Shard {mode} must declare explicit -only-testing selectors")
+                        for sel in only_sel:
+                            parts = sel.split("/")
+                            self.assertEqual(parts[0], "ReaderPodUITests")
+                            self.assertIn(parts[1], real_classes, f"Unknown UI test class in shard {mode}: {sel}")
+                            if len(parts) == 3:
+                                self.assertIn(parts[2], real_classes[parts[1]], f"Unknown UI test method in shard {mode}: {sel}")
+                        explicit_only.extend(only_sel)
+            # Fail-closed partition invariant: zero exact or class-vs-method overlap between
+            # explicit shards, and `remaining` skips the exact union of explicit selectors
+            # (never silently dropping tests).
+            self.assertEqual(len(explicit_only), len(set(explicit_only)), "Duplicate UI test selector across shards")
+            explicit_classes = {sel for sel in explicit_only if len(sel.split("/")) == 2}
+            for sel in explicit_only:
+                parts = sel.split("/")
+                if len(parts) == 3:
+                    parent = f"{parts[0]}/{parts[1]}"
+                    self.assertNotIn(
+                        parent,
+                        explicit_classes,
+                        f"Class-vs-method overlap across UI shards: {parent} and {sel}",
+                    )
+            self.assertEqual(set(explicit_only), remaining_skips)
+
+    def test_xctestproducts_tar_excludes_only_compile_intermediates_and_keeps_symbols_and_fonts(self):
+        # Extract the exact `tar -cf ...` line block from the build step and run it on a synthetic bundle.
+        script = self.build_step["run"]
+        match = re.search(r"tar -cf \.\./build/ReaderPod-RuntimeAPI\.xctestproducts\.tar.*?-C \.\./build ReaderPod-RuntimeAPI\.xctestproducts", script, re.DOTALL)
+        self.assertIsNotNone(match, "Expected tar packaging command in ios-app-build")
+        tar_cmd = match.group(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ios_dir = root / "ios"
+            ios_dir.mkdir()
+            prod = root / "build" / PRODUCT / "Binaries" / "0" / "Debug-iphonesimulator"
+            must_keep = [
+                prod / "ReaderPod.app" / "ReaderPod",
+                prod / "ReaderPod.app" / "NotoSerifSC-Regular.ttf",
+                prod / "ReaderPod.app" / "PlugIns" / "ReaderPodAppTests.xctest" / "ReaderPodAppTests",
+                prod / "ReaderPod.app.dSYM" / "Contents" / "Info.plist",
+                prod / "ReaderPod.app.dSYM" / "Contents" / "Resources" / "DWARF" / "ReaderPod.debug.dylib",
+                root / "build" / PRODUCT / "Info.plist",
+                root / "build" / PRODUCT / "Tests" / "0" / "RuntimeAPI.xctestrun",
+            ]
+            must_drop = [
+                prod / "RevenueCat.o",
+                prod / "RevenueCat.swiftmodule" / "arm64-apple-ios-simulator.swiftmodule",
+                prod / "RevenueCat.swiftmodule" / "arm64-apple-ios-simulator.swiftdoc",
+                prod / "RevenueCat.swiftmodule" / "arm64-apple-ios-simulator.abi.json",
+                prod / "RevenueCat.swiftmodule" / "Project" / "arm64-apple-ios-simulator.swiftsourceinfo",
+                prod / "ReaderPod.app.dSYM" / "Contents" / "Resources" / "Relocations" / "aarch64" / "ReaderPod.yml",
+            ]
+            for path in (*must_keep, *must_drop):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture")
+            run("bash", "-euo", "pipefail", "-c", tar_cmd, root=ios_dir)
+            archived = set(run("tar", "-tf", str(root / "build" / f"{PRODUCT}.tar"), root=root).stdout.splitlines())
+            for path in must_keep:
+                rel = str(path.relative_to(root / "build"))
+                self.assertIn(rel, archived, f"Required runtime/symbol file was unexpectedly excluded: {rel}")
+            for path in must_drop:
+                rel = str(path.relative_to(root / "build"))
+                self.assertNotIn(rel, archived, f"Build-time intermediate should be excluded: {rel}")
 
     @staticmethod
     def app_case(suite, name="testOpen", outcome="Passed", target="ReaderPodAppTests"):
@@ -419,18 +526,20 @@ class RuntimeInputTests(unittest.TestCase):
         # between two parts of the method name after all three tests passed.
 
         def verify(results, console, succeeds):
-            (root / "console.log").write_text(console)
+            (root / "console.log").write_text(console + "\n\t Executed 228 tests, with 0 failures\n")
             payload = {"testNodes": [{"nodeType": "Test Plan", "children": [
                 {"nodeType": "Unit test bundle", "name": "ReaderPodAppTests", "children": results}
             ]}]}
             (root / "results.json").write_text(json.dumps(payload) if results is not None else "{")
-            check = self.simulator_step(root, "Run directly affected", "RUNTIME_XCODE_TPC=no")
+            run_step = self.simulator_step(root, "Run ReaderPodAppTests", "RUNTIME_XCODE_TPC=no")
+            self.assertEqual(run_step.returncode, 0, run_step.stderr)
+            check = self.simulator_step(root, "Verify Fail-Closed", "RUNTIME_XCODE_TPC=no")
             self.assertEqual(check.returncode == 0, succeeds, (console, results, check.stderr))
 
-        first, second = case("OneTests"), case("TwoTests")
+        first, second, extra = case("OneTests"), case("TwoTests"), case("UnrelatedTests")
         for offset in range(1, len("testOpen")):
             broken = "testOpen"[:offset] + " [another app message]\n" + "testOpen"[offset:]
-            verify([second, first], f"Test Case '-[ReaderPodAppTests.OneTests {broken}]' passed (0.2 seconds).", True)
+            verify([extra, second, first], f"Test Case '-[ReaderPodAppTests.OneTests {broken}]' passed (0.2 seconds).", True)
         # Even a complete, plausible console line cannot supply a missing result.
         passed = "Test Case '-[ReaderPodAppTests.TwoTests testOpen]' passed (0.2 seconds)."
         attempts = [{"nodeType": "Repetition", "result": value} for value in ("Failed", "Passed")]

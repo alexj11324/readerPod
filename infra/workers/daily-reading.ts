@@ -41,6 +41,7 @@ import {
   loadDiscoverOperatingPolicy,
 } from "./discover-operating-policy";
 import { compareRecommendationValue } from "./discover-ranking";
+import { buildAndWriteDiscoverCardChrome } from "./discover-card-chrome";
 
 type Stage = "free" | "recovery";
 // Only the active publisher directory may establish a direct relationship.
@@ -663,6 +664,7 @@ async function publish(
   if (catalog.daily_run_date === day && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
     await env.CONTENT_BUCKET.put(discoverCatalogWitnessKey(day), JSON.stringify(catalog), createOnce).catch(() => {});
   }
+  await buildAndWriteDiscoverCardChrome({ CONTENT_BUCKET: env.CONTENT_BUCKET }, stored).catch(() => null);
   if (!supplemental) throw new Error("catalog_verification_unavailable");
   return {
     articles: articles.length, podcasts: podcasts.length,

@@ -126,3 +126,47 @@ export function getDjangoContainerStub(
 ): ContainerStubLike {
   return getContainer(binding as never, instanceName);
 }
+
+/**
+ * Keeps all production `DJANGO_INTERACTIVE_POOL` instances (`primary`, `replica-1`,
+ * `replica-2`) warm from the quarter-hour cron so interactive user requests avoid
+ * 3–4s cold container boots. Staging (`max_instances: 1`) is skipped cleanly.
+ */
+export async function warmDjangoInteractivePool(
+  env: Pick<StagingIsolationEnv, "READERPOD_ENVIRONMENT"> & {
+    DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
+  },
+  workerSecret?: string,
+  options?: { timeoutMs?: number; instances?: ReadonlyArray<string> }
+): Promise<{ warmed: number; failed: number }> {
+  const binding = env.DJANGO_BACKEND;
+  if (!binding || typeof binding.idFromName !== "function" || isStagingEnvironment(env)) {
+    return { warmed: 0, failed: 0 };
+  }
+  const timeoutMs = options?.timeoutMs ?? 15_000;
+  const instances = options?.instances ?? DJANGO_INTERACTIVE_POOL;
+  const secret = (workerSecret || "").trim();
+  const results = await Promise.allSettled(
+    instances.map(async (instanceName) => {
+      const headers = new Headers();
+      if (secret) headers.set("X-Worker-Secret", secret);
+      const req = new Request("https://django.readerpod.internal/v1/health", {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const resp = await getDjangoContainerStub(binding, instanceName).fetch(req);
+      await resp.body?.cancel().catch(() => {});
+      if (!resp.ok) {
+        throw new Error(`django_warm_http_${resp.status}`);
+      }
+    })
+  );
+  let warmed = 0;
+  let failed = 0;
+  for (const r of results) {
+    if (r.status === "fulfilled") warmed += 1;
+    else failed += 1;
+  }
+  return { warmed, failed };
+}
