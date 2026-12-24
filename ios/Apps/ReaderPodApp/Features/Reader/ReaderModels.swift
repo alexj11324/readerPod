@@ -1471,6 +1471,23 @@ public final class ArticleDocumentProjectionCache {
         latestKeyByArticleID[articleID]?.contentVersion ?? 1
     }
 
+    public func rekeyArticle(from oldArticleID: String, to newArticleID: String, overwrite: Bool = false) {
+        guard !oldArticleID.isEmpty, !newArticleID.isEmpty, oldArticleID != newArticleID else { return }
+        guard let oldKey = latestKeyByArticleID[oldArticleID],
+              let entry = entriesByKey[oldKey] else {
+            return
+        }
+        if !overwrite, latestKeyByArticleID[newArticleID] != nil {
+            return
+        }
+        let migratedKey = CacheKey(
+            articleID: newArticleID,
+            contentVersion: oldKey.contentVersion,
+            contentSha256: oldKey.contentSha256
+        )
+        store(projected: entry.projected, markdownBody: entry.markdownBody, for: migratedKey)
+    }
+
     public func clearAll() {
         entriesByKey.removeAll()
         latestKeyByArticleID.removeAll()
@@ -1774,6 +1791,8 @@ public final class LiveTranslationCache {
     @ObservationIgnored private var activeCycleByFlightKey: [String: ActiveCycleState] = [:]
     @ObservationIgnored private var streamingKeysByFlightKey: [String: Set<String>] = [:]
     @ObservationIgnored private var articleBuckets: [String: ArticleTranslationBucket] = [:]
+    @ObservationIgnored private var articleIDAliases: [String: String] = [:]
+    @ObservationIgnored private var titleLocatorAliases: [String: String] = [:]
     @ObservationIgnored private var hasDirtyPersistence: Bool = false
     @ObservationIgnored private var persistenceGeneration: UInt64 = 0
     @ObservationIgnored private let cacheFileURL: URL
@@ -1963,13 +1982,162 @@ public final class LiveTranslationCache {
         }
     }
 
+    public func canonicalArticleID(for articleID: String) -> String {
+        guard !articleID.isEmpty else { return articleID }
+        var current = articleID
+        var visited: Set<String> = [current]
+        while let next = articleIDAliases[current], !next.isEmpty, visited.insert(next).inserted {
+            current = next
+            if visited.count >= 16 { break }
+        }
+        return current
+    }
+
+    private func resolvedFlightKey(for flightKey: String) -> String {
+        guard let separatorRange = flightKey.range(of: "::") else { return flightKey }
+        let langPrefix = String(flightKey[..<separatorRange.lowerBound])
+        let rawArticleID = String(flightKey[separatorRange.upperBound...])
+        let canonical = canonicalArticleID(for: rawArticleID)
+        return canonical == rawArticleID ? flightKey : "\(langPrefix)::\(canonical)"
+    }
+
+    private func resolvedTitleLocatorAlias(for locatorID: String) -> String? {
+        guard var current = titleLocatorAliases[locatorID], !current.isEmpty else { return nil }
+        var visited: Set<String> = [locatorID, current]
+        while let next = titleLocatorAliases[current], !next.isEmpty, visited.insert(next).inserted {
+            current = next
+            if visited.count >= 16 { break }
+        }
+        return current == locatorID ? nil : current
+    }
+
+    /// Seamlessly migrates in-flight workers, cached buckets, streaming deltas, and title cache
+    /// entries when a provisional local article ID is reconciled to its canonical server article ID
+    /// (e.g. X share-import background save completion or cloud sync) — zero SSE cancellation.
+    public func rekeyArticleTranslation(
+        fromArticleID oldArticleID: String,
+        toArticleID newArticleID: String,
+        oldTitle: String? = nil,
+        newTitle: String? = nil
+    ) {
+        let canonicalOld = canonicalArticleID(for: oldArticleID)
+        let canonicalNew = canonicalArticleID(for: newArticleID)
+        guard !oldArticleID.isEmpty, !newArticleID.isEmpty, canonicalOld != canonicalNew else { return }
+
+        articleIDAliases[oldArticleID] = canonicalNew
+        articleIDAliases[canonicalOld] = canonicalNew
+
+        var didMutateBuckets = false
+        for language in SupportedLanguage.allCases {
+            let oldKeys = Array(Set(["\(language.rawValue)::\(oldArticleID)", "\(language.rawValue)::\(canonicalOld)"]))
+            let newFlightKey = "\(language.rawValue)::\(canonicalNew)"
+
+            for oldFlightKey in oldKeys where oldFlightKey != newFlightKey {
+                if inFlightArticleKeys.remove(oldFlightKey) != nil {
+                    inFlightArticleKeys.insert(newFlightKey)
+                }
+                if failedArticleKeys.remove(oldFlightKey) != nil {
+                    failedArticleKeys.insert(newFlightKey)
+                }
+                if let task = activeTasksByFlightKey.removeValue(forKey: oldFlightKey),
+                   activeTasksByFlightKey[newFlightKey] == nil {
+                    activeTasksByFlightKey[newFlightKey] = task
+                }
+                if let token = activeTaskTokensByFlightKey.removeValue(forKey: oldFlightKey),
+                   activeTaskTokensByFlightKey[newFlightKey] == nil {
+                    activeTaskTokensByFlightKey[newFlightKey] = token
+                }
+                if let activeReq = activeRequestByFlightKey.removeValue(forKey: oldFlightKey),
+                   activeRequestByFlightKey[newFlightKey] == nil {
+                    activeRequestByFlightKey[newFlightKey] = activeReq
+                }
+                if let pendingReq = pendingRequestByFlightKey.removeValue(forKey: oldFlightKey),
+                   pendingRequestByFlightKey[newFlightKey] == nil {
+                    pendingRequestByFlightKey[newFlightKey] = pendingReq
+                }
+                if let cycle = activeCycleByFlightKey.removeValue(forKey: oldFlightKey),
+                   activeCycleByFlightKey[newFlightKey] == nil {
+                    activeCycleByFlightKey[newFlightKey] = cycle
+                }
+                if let streamingKeys = streamingKeysByFlightKey.removeValue(forKey: oldFlightKey), !streamingKeys.isEmpty {
+                    streamingKeysByFlightKey[newFlightKey, default: []].formUnion(streamingKeys)
+                }
+                if let oldBucket = articleBuckets.removeValue(forKey: oldFlightKey) {
+                    var mergedBucket = articleBuckets[newFlightKey] ?? ArticleTranslationBucket(
+                        lastAccessedAt: oldBucket.lastAccessedAt,
+                        blocks: [:]
+                    )
+                    for (k, v) in oldBucket.blocks where mergedBucket.blocks[k] == nil {
+                        mergedBucket.blocks[k] = v
+                    }
+                    mergedBucket.lastAccessedAt = max(mergedBucket.lastAccessedAt, oldBucket.lastAccessedAt)
+                    articleBuckets[newFlightKey] = mergedBucket
+                    didMutateBuckets = true
+                }
+            }
+
+            // Migrate and alias title cache slots so translated headers stay intact mid-stream.
+            var titlePairs: [(old: String, new: String)] = []
+            let resolvedNewTitle = newTitle ?? oldTitle
+            for sourceID in Set([oldArticleID, canonicalOld]) {
+                titlePairs.append((
+                    old: titleLocatorID(for: sourceID, originalTitle: oldTitle),
+                    new: titleLocatorID(for: canonicalNew, originalTitle: resolvedNewTitle)
+                ))
+                titlePairs.append((
+                    old: titleLocatorID(for: sourceID, originalTitle: nil),
+                    new: titleLocatorID(for: canonicalNew, originalTitle: nil)
+                ))
+                if let newTitle, newTitle != oldTitle {
+                    titlePairs.append((
+                        old: titleLocatorID(for: sourceID, originalTitle: newTitle),
+                        new: titleLocatorID(for: canonicalNew, originalTitle: newTitle)
+                    ))
+                }
+            }
+            for pair in titlePairs where pair.old != pair.new {
+                titleLocatorAliases[pair.old] = pair.new
+                let oldKey = cacheKey(locatorID: pair.old, targetLanguage: language)
+                let newKey = cacheKey(locatorID: pair.new, targetLanguage: language)
+                if let committed = translations[oldKey], translations[newKey] == nil {
+                    translations[newKey] = committed
+                    var bucket = articleBuckets[newFlightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
+                    bucket.blocks[newKey] = committed
+                    bucket.lastAccessedAt = Date()
+                    articleBuckets[newFlightKey] = bucket
+                    syncSlot(forKey: newKey)
+                    didMutateBuckets = true
+                }
+                if let streaming = streamingTranslations[oldKey],
+                   translations[newKey] == nil,
+                   streamingTranslations[newKey] == nil {
+                    streamingTranslations[newKey] = streaming
+                    streamingKeysByFlightKey[newFlightKey, default: []].insert(newKey)
+                    syncSlot(forKey: newKey)
+                }
+            }
+        }
+        if didMutateBuckets {
+            scheduleDebouncedPersistence()
+        }
+    }
+
     public func translatedTitle(
         for articleID: String,
         originalTitle: String? = nil,
         targetLanguage: SupportedLanguage
     ) -> String? {
-        let key = cacheKey(locatorID: titleLocatorID(for: articleID, originalTitle: originalTitle), targetLanguage: targetLanguage)
-        return slot(forKey: key).text
+        let canonical = canonicalArticleID(for: articleID)
+        let key = cacheKey(locatorID: titleLocatorID(for: canonical, originalTitle: originalTitle), targetLanguage: targetLanguage)
+        let canonicalSlot = slot(forKey: key)
+        if let text = canonicalSlot.text {
+            return text
+        }
+        if canonical != articleID {
+            let legacyKey = cacheKey(locatorID: titleLocatorID(for: articleID, originalTitle: originalTitle), targetLanguage: targetLanguage)
+            return slot(forKey: legacyKey).text
+        }
+        return nil
     }
 
     public func translatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
@@ -2009,15 +2177,18 @@ public final class LiveTranslationCache {
     }
 
     public func isTranslating(articleID: String, targetLanguage: SupportedLanguage) -> Bool {
-        inFlightArticleKeys.contains("\(targetLanguage.rawValue)::\(articleID)")
+        let canonical = canonicalArticleID(for: articleID)
+        return inFlightArticleKeys.contains("\(targetLanguage.rawValue)::\(canonical)")
     }
 
     public func hasFailed(articleID: String, targetLanguage: SupportedLanguage) -> Bool {
-        failedArticleKeys.contains("\(targetLanguage.rawValue)::\(articleID)")
+        let canonical = canonicalArticleID(for: articleID)
+        return failedArticleKeys.contains("\(targetLanguage.rawValue)::\(canonical)")
     }
 
     private func clearStreamingKeys(for flightKey: String) {
-        guard let keys = streamingKeysByFlightKey.removeValue(forKey: flightKey), !keys.isEmpty else { return }
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
+        guard let keys = streamingKeysByFlightKey.removeValue(forKey: effectiveFlightKey), !keys.isEmpty else { return }
         for key in keys {
             streamingTranslations.removeValue(forKey: key)
             syncSlot(forKey: key)
@@ -2037,27 +2208,34 @@ public final class LiveTranslationCache {
         flightKey: String
     ) -> Bool {
         guard !pairs.isEmpty else { return false }
-        var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
+        var bucket = articleBuckets[effectiveFlightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
         var didAdd = false
         var touchedKeys: [String] = []
         touchedKeys.reserveCapacity(pairs.count)
         for (locatorID, rawText) in pairs {
-            let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
-            let hadStreaming = streamingTranslations.removeValue(forKey: key) != nil
-            if hadStreaming {
-                streamingKeysByFlightKey[flightKey]?.remove(key)
+            var targetLocators = [locatorID]
+            if let aliasedLocator = resolvedTitleLocatorAlias(for: locatorID) {
+                targetLocators.append(aliasedLocator)
             }
-            if translations[key] != rawText {
-                translations[key] = rawText
-                didAdd = true
-                touchedKeys.append(key)
-            } else if hadStreaming {
-                touchedKeys.append(key)
+            for effectiveLocator in targetLocators {
+                let key = cacheKey(locatorID: effectiveLocator, targetLanguage: targetLanguage)
+                let hadStreaming = streamingTranslations.removeValue(forKey: key) != nil
+                if hadStreaming {
+                    streamingKeysByFlightKey[effectiveFlightKey]?.remove(key)
+                }
+                if translations[key] != rawText {
+                    translations[key] = rawText
+                    didAdd = true
+                    touchedKeys.append(key)
+                } else if hadStreaming {
+                    touchedKeys.append(key)
+                }
+                bucket.blocks[key] = rawText
             }
-            bucket.blocks[key] = rawText
         }
         bucket.lastAccessedAt = Date()
-        articleBuckets[flightKey] = bucket
+        articleBuckets[effectiveFlightKey] = bucket
         for key in touchedKeys {
             syncSlot(forKey: key)
         }
@@ -2071,18 +2249,22 @@ public final class LiveTranslationCache {
     /// translation halts network batches and clears spinners on Frame 0, while preserving and flushing
     /// every already-translated block (including buffered ahead-of-frontier batches) to local disk.
     public func cancelArticleTranslation(articleID: String, targetLanguage: SupportedLanguage? = nil) {
+        let canonical = canonicalArticleID(for: articleID)
         let matchingKeys: [String]
         if let targetLanguage {
-            matchingKeys = ["\(targetLanguage.rawValue)::\(articleID)"]
+            matchingKeys = Array(Set([
+                "\(targetLanguage.rawValue)::\(canonical)",
+                "\(targetLanguage.rawValue)::\(articleID)"
+            ]))
         } else {
-            let suffix = "::\(articleID)"
+            let suffixes = Set(["::\(canonical)", "::\(articleID)"])
             let allKeys = Set(activeTasksByFlightKey.keys)
                 .union(activeCycleByFlightKey.keys)
                 .union(pendingRequestByFlightKey.keys)
                 .union(inFlightArticleKeys)
                 .union(failedArticleKeys)
                 .union(streamingKeysByFlightKey.keys)
-            matchingKeys = allKeys.filter { $0.hasSuffix(suffix) }
+            matchingKeys = allKeys.filter { key in suffixes.contains(where: { key.hasSuffix($0) }) }
         }
         var didCommitBuffered = false
         for key in matchingKeys {
@@ -2134,6 +2316,8 @@ public final class LiveTranslationCache {
         translations = [:]
         streamingTranslations = [:]
         articleBuckets = [:]
+        articleIDAliases = [:]
+        titleLocatorAliases = [:]
         hasDirtyPersistence = false
         persistenceGeneration &+= 1
         let clearGeneration = persistenceGeneration
@@ -2203,7 +2387,8 @@ public final class LiveTranslationCache {
 
         guard !blocks.isEmpty else { return }
 
-        let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
+        let canonicalArticle = canonicalArticleID(for: articleID)
+        let flightKey = "\(targetLanguage.rawValue)::\(canonicalArticle)"
         let request = PendingTranslationRequest(
             blocks: blocks,
             articleTitle: articleTitle,
@@ -2219,7 +2404,7 @@ public final class LiveTranslationCache {
                 pendingRequestByFlightKey[flightKey] = request
                 maybePreemptActiveCycleForScrollPivot(
                     flightKey: flightKey,
-                    articleID: articleID,
+                    articleID: canonicalArticle,
                     request: request,
                     targetLanguage: targetLanguage
                 )
@@ -2229,7 +2414,7 @@ public final class LiveTranslationCache {
         }
 
         guard !Task.isCancelled else { return }
-        let initialPlan = buildExecutionPlan(articleID: articleID, request: request, targetLanguage: targetLanguage)
+        let initialPlan = buildExecutionPlan(articleID: canonicalArticle, request: request, targetLanguage: targetLanguage)
         guard !Task.isCancelled else { return }
         guard !initialPlan.untranslatedBlocks.isEmpty || initialPlan.needsTitleTranslation else {
             if failedArticleKeys.contains(flightKey) {
@@ -2252,33 +2437,40 @@ public final class LiveTranslationCache {
         let workerTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.activeTaskTokensByFlightKey[flightKey] == workerToken {
-                    self.activeCycleByFlightKey.removeValue(forKey: flightKey)?.cycleTask?.cancel()
-                    self.inFlightArticleKeys.remove(flightKey)
-                    self.activeRequestByFlightKey.removeValue(forKey: flightKey)
-                    self.activeTasksByFlightKey.removeValue(forKey: flightKey)
-                    self.activeTaskTokensByFlightKey.removeValue(forKey: flightKey)
-                    self.clearStreamingKeys(for: flightKey)
+                let effectiveFlightKey = self.resolvedFlightKey(for: flightKey)
+                if self.activeTaskTokensByFlightKey[effectiveFlightKey] == workerToken {
+                    self.activeCycleByFlightKey.removeValue(forKey: effectiveFlightKey)?.cycleTask?.cancel()
+                    self.inFlightArticleKeys.remove(effectiveFlightKey)
+                    self.activeRequestByFlightKey.removeValue(forKey: effectiveFlightKey)
+                    self.activeTasksByFlightKey.removeValue(forKey: effectiveFlightKey)
+                    self.activeTaskTokensByFlightKey.removeValue(forKey: effectiveFlightKey)
+                    self.clearStreamingKeys(for: effectiveFlightKey)
                 }
             }
 
-            var currentRequest: PendingTranslationRequest? = self.pendingRequestByFlightKey.removeValue(forKey: flightKey) ?? request
+            var currentRequest: PendingTranslationRequest? = self.pendingRequestByFlightKey.removeValue(
+                forKey: self.resolvedFlightKey(for: flightKey)
+            ) ?? request
             while let activeReq = currentRequest {
-                if Task.isCancelled || self.activeTaskTokensByFlightKey[flightKey] != workerToken { break }
-                self.activeRequestByFlightKey[flightKey] = activeReq
+                let effectiveFlightKey = self.resolvedFlightKey(for: flightKey)
+                let effectiveArticleID = self.canonicalArticleID(for: canonicalArticle)
+                if Task.isCancelled || self.activeTaskTokensByFlightKey[effectiveFlightKey] != workerToken { break }
+                self.activeRequestByFlightKey[effectiveFlightKey] = activeReq
                 await self.executeSingleViewportCycle(
-                    flightKey: flightKey,
-                    articleID: articleID,
+                    flightKey: effectiveFlightKey,
+                    articleID: effectiveArticleID,
                     request: activeReq,
                     targetLanguage: targetLanguage,
                     workerToken: workerToken
                 )
-                if Task.isCancelled || self.activeTaskTokensByFlightKey[flightKey] != workerToken { break }
-                currentRequest = self.pendingRequestByFlightKey.removeValue(forKey: flightKey)
+                let postCycleFlightKey = self.resolvedFlightKey(for: flightKey)
+                if Task.isCancelled || self.activeTaskTokensByFlightKey[postCycleFlightKey] != workerToken { break }
+                currentRequest = self.pendingRequestByFlightKey.removeValue(forKey: postCycleFlightKey)
             }
 
+            let finalFlightKey = self.resolvedFlightKey(for: flightKey)
             if !Task.isCancelled,
-               self.activeTaskTokensByFlightKey[flightKey] == workerToken,
+               self.activeTaskTokensByFlightKey[finalFlightKey] == workerToken,
                self.hasDirtyPersistence {
                 self.pruneBucketsIfNeeded()
                 await self.flushPendingPersistence()
@@ -2296,13 +2488,15 @@ public final class LiveTranslationCache {
         request: PendingTranslationRequest,
         targetLanguage: SupportedLanguage
     ) {
-        guard let activeCycle = activeCycleByFlightKey[flightKey],
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
+        let effectiveArticleID = canonicalArticleID(for: articleID)
+        guard let activeCycle = activeCycleByFlightKey[effectiveFlightKey],
               !activeCycle.isCancelledForPivot,
-              activeTaskTokensByFlightKey[flightKey] == activeCycle.workerToken else {
+              activeTaskTokensByFlightKey[effectiveFlightKey] == activeCycle.workerToken else {
             return
         }
         let newPlan = buildExecutionPlan(
-            articleID: articleID,
+            articleID: effectiveArticleID,
             request: request,
             targetLanguage: targetLanguage
         )
@@ -2328,7 +2522,7 @@ public final class LiveTranslationCache {
             let committed = commitBatchPairs(
                 reusablePairs.map { ($0.locatorID, $0.text) },
                 targetLanguage: targetLanguage,
-                flightKey: flightKey,
+                flightKey: effectiveFlightKey,
                 workerToken: activeCycle.workerToken,
                 schedulePersistence: true
             )
@@ -2340,7 +2534,7 @@ public final class LiveTranslationCache {
         // 2. Cancel ONLY this stale viewport cycle's HTTP tasks so the worker exits immediately
         //    and pivots straight into pendingRequestByFlightKey for the visible screen.
         activeCycle.isCancelledForPivot = true
-        clearStreamingKeys(for: flightKey)
+        clearStreamingKeys(for: effectiveFlightKey)
         activeCycle.cycleTask?.cancel()
     }
 
@@ -2353,9 +2547,10 @@ public final class LiveTranslationCache {
         workerToken: UUID,
         cycleToken: UUID
     ) {
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
         guard !Task.isCancelled,
-              activeTaskTokensByFlightKey[flightKey] == workerToken,
-              let cycle = activeCycleByFlightKey[flightKey],
+              activeTaskTokensByFlightKey[effectiveFlightKey] == workerToken,
+              let cycle = activeCycleByFlightKey[effectiveFlightKey],
               cycle.cycleToken == cycleToken,
               !cycle.isCancelledForPivot,
               cycle.revealBuffer.canEmitStreamingDelta(batchIndex: batchIndex, locatorID: locatorID) else {
@@ -2365,7 +2560,7 @@ public final class LiveTranslationCache {
             locatorID: locatorID,
             rawText: rawText,
             targetLanguage: targetLanguage,
-            flightKey: flightKey,
+            flightKey: effectiveFlightKey,
             workerToken: workerToken
         )
     }
@@ -2379,9 +2574,10 @@ public final class LiveTranslationCache {
         workerToken: UUID,
         cycleToken: UUID
     ) -> Bool {
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
         guard !Task.isCancelled,
-              activeTaskTokensByFlightKey[flightKey] == workerToken,
-              let cycle = activeCycleByFlightKey[flightKey],
+              activeTaskTokensByFlightKey[effectiveFlightKey] == workerToken,
+              let cycle = activeCycleByFlightKey[effectiveFlightKey],
               cycle.cycleToken == cycleToken,
               !cycle.isCancelledForPivot else {
             return false
@@ -2395,7 +2591,7 @@ public final class LiveTranslationCache {
         let committed = commitBatchPairs(
             readyPairs.map { ($0.locatorID, $0.text) },
             targetLanguage: targetLanguage,
-            flightKey: flightKey,
+            flightKey: effectiveFlightKey,
             workerToken: workerToken,
             schedulePersistence: true
         )
@@ -2412,9 +2608,10 @@ public final class LiveTranslationCache {
         workerToken: UUID,
         cycleToken: UUID
     ) -> Bool {
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
         guard !Task.isCancelled,
-              activeTaskTokensByFlightKey[flightKey] == workerToken,
-              let cycle = activeCycleByFlightKey[flightKey],
+              activeTaskTokensByFlightKey[effectiveFlightKey] == workerToken,
+              let cycle = activeCycleByFlightKey[effectiveFlightKey],
               cycle.cycleToken == cycleToken,
               !cycle.isCancelledForPivot else {
             return false
@@ -2424,7 +2621,7 @@ public final class LiveTranslationCache {
         let committed = commitBatchPairs(
             flushedPairs.map { ($0.locatorID, $0.text) },
             targetLanguage: targetLanguage,
-            flightKey: flightKey,
+            flightKey: effectiveFlightKey,
             workerToken: workerToken,
             schedulePersistence: true
         )
@@ -2455,13 +2652,20 @@ public final class LiveTranslationCache {
         flightKey: String,
         workerToken: UUID
     ) {
-        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
-        let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
-        guard translations[key] == nil else { return }
-        guard streamingTranslations[key] != rawText else { return }
-        streamingTranslations[key] = rawText
-        streamingKeysByFlightKey[flightKey, default: []].insert(key)
-        syncSlot(forKey: key)
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
+        guard !Task.isCancelled, activeTaskTokensByFlightKey[effectiveFlightKey] == workerToken else { return }
+        var targetLocators = [locatorID]
+        if let aliased = resolvedTitleLocatorAlias(for: locatorID) {
+            targetLocators.append(aliased)
+        }
+        for effectiveLocator in targetLocators {
+            let key = cacheKey(locatorID: effectiveLocator, targetLanguage: targetLanguage)
+            guard translations[key] == nil else { continue }
+            guard streamingTranslations[key] != rawText else { continue }
+            streamingTranslations[key] = rawText
+            streamingKeysByFlightKey[effectiveFlightKey, default: []].insert(key)
+            syncSlot(forKey: key)
+        }
     }
 
     private func clearStreamingKeys(
@@ -2471,17 +2675,24 @@ public final class LiveTranslationCache {
         workerToken: UUID,
         cycleToken: UUID
     ) {
-        guard activeTaskTokensByFlightKey[flightKey] == workerToken,
-              let cycle = activeCycleByFlightKey[flightKey],
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
+        guard activeTaskTokensByFlightKey[effectiveFlightKey] == workerToken,
+              let cycle = activeCycleByFlightKey[effectiveFlightKey],
               cycle.cycleToken == cycleToken,
               !cycle.isCancelledForPivot else { return }
         guard !locatorIDs.isEmpty else { return }
         for locatorID in locatorIDs {
-            let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
-            let didRemove = streamingTranslations.removeValue(forKey: key) != nil
-            streamingKeysByFlightKey[flightKey]?.remove(key)
-            if didRemove {
-                syncSlot(forKey: key)
+            var targetLocators = [locatorID]
+            if let aliased = resolvedTitleLocatorAlias(for: locatorID) {
+                targetLocators.append(aliased)
+            }
+            for effectiveLocator in targetLocators {
+                let key = cacheKey(locatorID: effectiveLocator, targetLanguage: targetLanguage)
+                let didRemove = streamingTranslations.removeValue(forKey: key) != nil
+                streamingKeysByFlightKey[effectiveFlightKey]?.remove(key)
+                if didRemove {
+                    syncSlot(forKey: key)
+                }
             }
         }
     }
@@ -2493,32 +2704,39 @@ public final class LiveTranslationCache {
         workerToken: UUID,
         schedulePersistence: Bool
     ) -> Bool {
+        let effectiveFlightKey = resolvedFlightKey(for: flightKey)
         guard !Task.isCancelled,
-              activeTaskTokensByFlightKey[flightKey] == workerToken,
+              activeTaskTokensByFlightKey[effectiveFlightKey] == workerToken,
               !pairs.isEmpty else {
             return false
         }
-        var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
+        var bucket = articleBuckets[effectiveFlightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
         var didAdd = false
         var touchedKeys: [String] = []
         touchedKeys.reserveCapacity(pairs.count)
         for (locatorID, rawText) in pairs {
-            let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
-            let hadStreaming = streamingTranslations.removeValue(forKey: key) != nil
-            if hadStreaming {
-                streamingKeysByFlightKey[flightKey]?.remove(key)
+            var targetLocators = [locatorID]
+            if let aliased = resolvedTitleLocatorAlias(for: locatorID) {
+                targetLocators.append(aliased)
             }
-            if translations[key] != rawText {
-                translations[key] = rawText
-                didAdd = true
-                touchedKeys.append(key)
-            } else if hadStreaming {
-                touchedKeys.append(key)
+            for effectiveLocator in targetLocators {
+                let key = cacheKey(locatorID: effectiveLocator, targetLanguage: targetLanguage)
+                let hadStreaming = streamingTranslations.removeValue(forKey: key) != nil
+                if hadStreaming {
+                    streamingKeysByFlightKey[effectiveFlightKey]?.remove(key)
+                }
+                if translations[key] != rawText {
+                    translations[key] = rawText
+                    didAdd = true
+                    touchedKeys.append(key)
+                } else if hadStreaming {
+                    touchedKeys.append(key)
+                }
+                bucket.blocks[key] = rawText
             }
-            bucket.blocks[key] = rawText
         }
         bucket.lastAccessedAt = Date()
-        articleBuckets[flightKey] = bucket
+        articleBuckets[effectiveFlightKey] = bucket
         for key in touchedKeys {
             syncSlot(forKey: key)
         }
@@ -2958,20 +3176,23 @@ public final class LiveTranslationCache {
         workerToken: UUID
     ) async {
         // Check cancellation token BEFORE cache lookup so cancelled sessions never inspect or dispatch stale work.
-        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+        let initialFlightKey = resolvedFlightKey(for: flightKey)
+        let initialArticleID = canonicalArticleID(for: articleID)
+        guard !Task.isCancelled, activeTaskTokensByFlightKey[initialFlightKey] == workerToken else { return }
         let blocks = request.blocks
         guard !blocks.isEmpty else { return }
 
-        let plan = buildExecutionPlan(articleID: articleID, request: request, targetLanguage: targetLanguage)
+        let plan = buildExecutionPlan(articleID: initialArticleID, request: request, targetLanguage: targetLanguage)
         // Re-check cancellation token AFTER cache lookup.
-        guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
+        let postPlanFlightKey = resolvedFlightKey(for: initialFlightKey)
+        guard !Task.isCancelled, activeTaskTokensByFlightKey[postPlanFlightKey] == workerToken else { return }
         guard !plan.untranslatedBlocks.isEmpty || plan.needsTitleTranslation else {
-            failedArticleKeys.remove(flightKey)
+            failedArticleKeys.remove(postPlanFlightKey)
             return
         }
 
         // Canonical Markdown article context (up to 2,000 chars) for cross-batch terminology consistency.
-        let articleContext = buildArticleContext(articleID: articleID, blocks: blocks)
+        let articleContext = buildArticleContext(articleID: initialArticleID, blocks: blocks)
 
         // Read Frog small-batch sizing (`<=4` paragraphs, `<=1000` chars per batch) so first-paragraph
         // SSE streaming renders in ~1.5-3s instead of stalling 10-20s on giant monolithic JSON batches.
@@ -2997,7 +3218,7 @@ public final class LiveTranslationCache {
             cycleToken: cycleToken,
             batches: batches.map { $0.map(\.locator_id) }
         )
-        activeCycleByFlightKey[flightKey] = activeCycle
+        activeCycleByFlightKey[postPlanFlightKey] = activeCycle
 
         let transport = self.networkTransport
         let stallTimeout = self.firstBlockStallTimeout
@@ -3005,9 +3226,10 @@ public final class LiveTranslationCache {
         let cycleTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let bearerToken = await transport.bearerToken()
+            let preStreamFlightKey = self.resolvedFlightKey(for: postPlanFlightKey)
             guard !Task.isCancelled,
-                  self.activeTaskTokensByFlightKey[flightKey] == workerToken,
-                  self.activeCycleByFlightKey[flightKey]?.cycleToken == cycleToken,
+                  self.activeTaskTokensByFlightKey[preStreamFlightKey] == workerToken,
+                  self.activeCycleByFlightKey[preStreamFlightKey]?.cycleToken == cycleToken,
                   !activeCycle.isCancelledForPivot else {
                 return
             }
@@ -3016,11 +3238,11 @@ public final class LiveTranslationCache {
                 streamURL: streamURL,
                 fallbackURL: fallbackURL,
                 bearerToken: bearerToken,
-                articleID: articleID,
+                articleID: self.canonicalArticleID(for: initialArticleID),
                 articleTitle: request.articleTitle,
                 articleContext: articleContext,
                 targetLanguage: targetLanguage,
-                flightKey: flightKey,
+                flightKey: preStreamFlightKey,
                 workerToken: workerToken,
                 cycleToken: cycleToken,
                 transport: transport,
@@ -3037,11 +3259,12 @@ public final class LiveTranslationCache {
             await withTaskGroup(of: BatchStreamResult.self) { group in
                 @MainActor
                 func enqueueNext() {
+                    let currentFlightKey = self.resolvedFlightKey(for: preStreamFlightKey)
                     guard !pendingBatchIndices.isEmpty,
                           !Task.isCancelled,
-                          self.activeTaskTokensByFlightKey[flightKey] == workerToken,
+                          self.activeTaskTokensByFlightKey[currentFlightKey] == workerToken,
                           !activeCycle.isCancelledForPivot else { return }
-                    let hasPendingPivot = self.pendingRequestByFlightKey[flightKey] != nil
+                    let hasPendingPivot = self.pendingRequestByFlightKey[currentFlightKey] != nil
                     if dispatchedCount > 0 && hasPendingPivot { return }
                     let batchIndex = pendingBatchIndices.removeFirst()
                     dispatchedCount += 1
@@ -3056,8 +3279,9 @@ public final class LiveTranslationCache {
                 }
 
                 while let result = await group.next() {
+                    let currentFlightKey = self.resolvedFlightKey(for: preStreamFlightKey)
                     if Task.isCancelled
-                        || self.activeTaskTokensByFlightKey[flightKey] != workerToken
+                        || self.activeTaskTokensByFlightKey[currentFlightKey] != workerToken
                         || activeCycle.isCancelledForPivot {
                         group.cancelAll()
                         break
@@ -3067,11 +3291,12 @@ public final class LiveTranslationCache {
                         let attempts = rateLimitRetriesByBatch[result.batchIndex, default: 0] + 1
                         rateLimitRetriesByBatch[result.batchIndex] = attempts
                         if attempts <= Self.maxRateLimitRetriesPerBatch {
-                            if self.pendingRequestByFlightKey[flightKey] == nil {
+                            if self.pendingRequestByFlightKey[currentFlightKey] == nil {
                                 pendingBatchIndices.insert(result.batchIndex, at: 0)
                                 try? await Task.sleep(for: .seconds(retryDelay))
+                                let postSleepFlightKey = self.resolvedFlightKey(for: preStreamFlightKey)
                                 if Task.isCancelled
-                                    || self.activeTaskTokensByFlightKey[flightKey] != workerToken
+                                    || self.activeTaskTokensByFlightKey[postSleepFlightKey] != workerToken
                                     || activeCycle.isCancelledForPivot {
                                     group.cancelAll()
                                     break
@@ -3086,7 +3311,7 @@ public final class LiveTranslationCache {
                             _ = self.finishOrderedBatch(
                                 batchIndex: result.batchIndex,
                                 targetLanguage: targetLanguage,
-                                flightKey: flightKey,
+                                flightKey: currentFlightKey,
                                 workerToken: workerToken,
                                 cycleToken: cycleToken
                             )
@@ -3098,12 +3323,13 @@ public final class LiveTranslationCache {
                         _ = self.finishOrderedBatch(
                             batchIndex: result.batchIndex,
                             targetLanguage: targetLanguage,
-                            flightKey: flightKey,
+                            flightKey: currentFlightKey,
                             workerToken: workerToken,
                             cycleToken: cycleToken
                         )
                     }
-                    if self.pendingRequestByFlightKey[flightKey] == nil {
+                    let nextCheckFlightKey = self.resolvedFlightKey(for: preStreamFlightKey)
+                    if self.pendingRequestByFlightKey[nextCheckFlightKey] == nil {
                         enqueueNext()
                     }
                 }
@@ -3117,20 +3343,21 @@ public final class LiveTranslationCache {
             cycleTask.cancel()
         }
 
-        if activeCycleByFlightKey[flightKey]?.cycleToken == cycleToken {
-            activeCycleByFlightKey.removeValue(forKey: flightKey)
+        let endFlightKey = resolvedFlightKey(for: postPlanFlightKey)
+        if activeCycleByFlightKey[endFlightKey]?.cycleToken == cycleToken {
+            activeCycleByFlightKey.removeValue(forKey: endFlightKey)
         }
 
         let wasCancelledForPivot = activeCycle.isCancelledForPivot
-        let isCurrentWorker = !Task.isCancelled && activeTaskTokensByFlightKey[flightKey] == workerToken
+        let isCurrentWorker = !Task.isCancelled && activeTaskTokensByFlightKey[endFlightKey] == workerToken
         if isCurrentWorker && !wasCancelledForPivot {
-            clearStreamingKeys(for: flightKey)
+            clearStreamingKeys(for: endFlightKey)
             if activeCycle.anyBatchFailed {
-                if !failedArticleKeys.contains(flightKey) {
-                    failedArticleKeys.insert(flightKey)
+                if !failedArticleKeys.contains(endFlightKey) {
+                    failedArticleKeys.insert(endFlightKey)
                 }
-            } else if failedArticleKeys.contains(flightKey) {
-                failedArticleKeys.remove(flightKey)
+            } else if failedArticleKeys.contains(endFlightKey) {
+                failedArticleKeys.remove(endFlightKey)
             }
         }
 

@@ -28,6 +28,7 @@ public struct TranscriptReaderView: View {
     @State private var transcriptionTask: Task<Void, Never>? = nil
     @State private var isConfirmingDelete: Bool = false
     @State private var toastState: TranscriptToastState? = nil
+    @State private var completedExtractionItemID: String? = nil
 
     private struct TranscriptToastState: Equatable {
         let id = UUID()
@@ -93,7 +94,7 @@ public struct TranscriptReaderView: View {
     }
 
     private var liveItem: LibraryItemViewModel {
-        store.items.first(where: { $0.id == item.id }) ?? item
+        store.resolvedLibraryItem(for: item)
     }
 
     private var displayedSegments: [TranscriptSegment] {
@@ -120,7 +121,7 @@ public struct TranscriptReaderView: View {
     }
 
     private var isPlayingThisAudioItem: Bool {
-        store.audioPlayer.activeItem?.id == liveItem.id && store.audioPlayer.isPlaying
+        store.isSameReconciledItem(store.audioPlayer.activeItem?.id, liveItem.id) && store.audioPlayer.isPlaying
     }
 
     public init(item: LibraryItemViewModel, store: ReaderPodAppStore) {
@@ -214,6 +215,7 @@ public struct TranscriptReaderView: View {
             }
             .onAppear {
                 depthLease.acquire(store: store)
+                depthLease.updateItem(liveItem, in: store)
                 if let savedLocator = liveItem.progressLocatorID {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
@@ -241,12 +243,18 @@ public struct TranscriptReaderView: View {
                 if phase != .active { flushScrollProgress() }
             }
             .task(id: liveItem.id) {
+                let currentID = liveItem.id
+                if let completed = completedExtractionItemID, store.isSameReconciledItem(completed, currentID) {
+                    depthLease.updateItem(liveItem, in: store)
+                    return
+                }
                 isSourceUntranscribable = false
                 untranscribableReason = nil
-                await store.ensureExtractedIfPlaceholder(for: liveItem.id)
+                await store.ensureExtractedIfPlaceholder(for: currentID)
+                completedExtractionItemID = currentID
             }
             .onChange(of: store.audioPlayer.activeLocatorID) { _, newLocator in
-                guard store.audioPlayer.activeItem?.id == liveItem.id, let newLocator else { return }
+                guard store.isSameReconciledItem(store.audioPlayer.activeItem?.id, liveItem.id), let newLocator else { return }
                 activeLocatorID = newLocator
                 // Resume follow automatically once the spoken segment is back on screen.
                 if isPlaybackFollowSuspended, progressBuffer.isVisible(newLocator) {
@@ -387,8 +395,8 @@ public struct TranscriptReaderView: View {
                 .accessibilityLabel("More transcript options")
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: 8) {
+        .overlay(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
                 if let toast = toastState {
                     DiscoverDarkToastBar(
                         systemImage: toast.icon,
@@ -407,17 +415,20 @@ public struct TranscriptReaderView: View {
                         }
                     )
                     .padding(.horizontal, 16)
+                    .padding(.bottom, store.audioPlayer.hasActiveSession ? 82 : 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-
-                if store.audioPlayer.hasActiveSession {
-                    AudioMiniPlayerView(controller: store.audioPlayer) {
-                        activeSheet = .audioPlayer
-                    }
-                    .padding(.horizontal, 14)
-                }
             }
-            .padding(.vertical, (toastState != nil || store.audioPlayer.hasActiveSession) ? 8 : 0)
+            .animation(.snappy, value: toastState)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if store.audioPlayer.hasActiveSession {
+                AudioMiniPlayerView(controller: store.audioPlayer) {
+                    activeSheet = .audioPlayer
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
         }
         .alert(
             activeAlert?.title ?? "",

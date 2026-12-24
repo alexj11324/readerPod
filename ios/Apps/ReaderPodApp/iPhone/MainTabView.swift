@@ -35,28 +35,8 @@ public struct MainTabView: View {
     public var body: some View {
         nativeTabContainer
             .safeAreaInset(edge: .top, spacing: 0) {
-                if store.isOfflineMode {
-                    HStack(spacing: 6) {
-                        Image(systemName: "wifi.slash")
-                            .font(.caption.weight(.semibold))
-                        Text("Offline — Reading cached library")
-                            .font(.caption.weight(.medium))
-                    }
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
-                    )
-                    .padding(.top, 4)
-                    .padding(.bottom, 2)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .accessibilityElement(children: .combine)
-                }
+                OfflineStatusPillInset(store: store)
             }
-            .animation(.smooth(duration: 0.25), value: store.isOfflineMode)
             .sheet(isPresented: $store.isPresentingRootAudioSheet) {
                 FullAudioPlayerSheet(
                     controller: store.audioPlayer,
@@ -120,6 +100,21 @@ public struct MainTabView: View {
         )
     }
 
+    private var selectedReaderSessionBinding: Binding<ReaderPodAppStore.ReaderNavigationSession?> {
+        Binding(
+            get: { store.selectedReaderSession },
+            set: { nextSession in
+                if let nextSession {
+                    if store.selectedReaderSession?.id != nextSession.id {
+                        store.selectedArticleID = store.canonicalItemID(for: nextSession.initialItemID)
+                    }
+                } else {
+                    store.selectedArticleID = nil
+                }
+            }
+        )
+    }
+
     private var tabViewContent: some View {
         TabView(selection: tabSelectionBinding) {
             Tab(PrimaryDestination.discover.title, systemImage: PrimaryDestination.discover.systemImage, value: PrimaryDestination.discover) {
@@ -143,15 +138,15 @@ public struct MainTabView: View {
             Tab(PrimaryDestination.queue.title, systemImage: PrimaryDestination.queue.systemImage, value: PrimaryDestination.queue) {
                 NavigationStack {
                     QueueListView(store: store)
-                        .navigationDestination(item: $store.selectedArticleID) { articleID in
-                            if let item = store.item(for: articleID) {
+                        .navigationDestination(item: selectedReaderSessionBinding) { session in
+                            if let item = store.item(for: session.initialItemID) {
                                 if item.isTranscriptItem {
                                     TranscriptReaderView(item: item, store: store)
-                                        .id(articleID)
+                                        .id(session.id)
                                         .toolbarVisibility(.hidden, for: .tabBar)
                                 } else {
                                     ArticleReaderView(item: item, store: store)
-                                        .id(articleID)
+                                        .id(session.id)
                                         .toolbarVisibility(.hidden, for: .tabBar)
                                 }
                             } else {
@@ -201,6 +196,36 @@ public struct MainTabView: View {
                 .id(item.id)
                 .toolbarVisibility(.hidden, for: .tabBar)
         }
+    }
+}
+
+private struct OfflineStatusPillInset: View {
+    @Bindable var store: ReaderPodAppStore
+
+    var body: some View {
+        Group {
+            if store.isOfflineMode {
+                HStack(spacing: 6) {
+                    Image(systemName: "wifi.slash")
+                        .font(.caption.weight(.semibold))
+                    Text("Offline — Reading cached library")
+                        .font(.caption.weight(.medium))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                )
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .animation(.smooth(duration: 0.25), value: store.isOfflineMode)
     }
 }
 

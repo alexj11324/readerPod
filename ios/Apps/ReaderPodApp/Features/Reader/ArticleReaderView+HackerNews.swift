@@ -3,7 +3,7 @@ import SwiftUI
 
 extension ArticleReaderView {
     var hnLookupTaskKey: String {
-        "\(liveItem.id)|\(liveItem.canonicalURL)|\(store.isOfflineMode)"
+        "\(readerArticleTaskKey)|\(liveItem.canonicalURL)|\(store.isOfflineMode)"
     }
 
     var isPrivateLocalDocumentForHN: Bool {

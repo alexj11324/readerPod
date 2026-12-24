@@ -426,6 +426,30 @@ public final class AudioPlayerController: NSObject {
         return Self.filterSpokenBlocks(enriched)
     }
 
+    /// Reconciles `activeItem` in place when a provisional local ID is promoted to its canonical
+    /// server ID (background save, cloud sync, dedup) WITHOUT stopping playback or clearing prefetches.
+    public func reconcileActiveItemIdentity(
+        from previous: LibraryItemViewModel,
+        to reconciled: LibraryItemViewModel
+    ) {
+        guard let current = activeItem else { return }
+        let matchesID = current.id == previous.id || current.id == reconciled.id
+        let matchesArticle = !previous.articleID.isEmpty && current.articleID == previous.articleID
+        guard matchesID || matchesArticle else { return }
+
+        var merged = reconciled
+        if !current.blocks.isEmpty {
+            merged.blocks = current.blocks
+        }
+        if merged.transcriptSegments.isEmpty && !current.transcriptSegments.isEmpty {
+            merged.transcriptSegments = current.transcriptSegments
+        }
+        if merged.transcriptMetadata == nil && current.transcriptMetadata != nil {
+            merged.transcriptMetadata = current.transcriptMetadata
+        }
+        activeItem = merged
+    }
+
     public func startListening(
         item: LibraryItemViewModel,
         mode: AudioTrackMode? = nil,
@@ -1444,7 +1468,9 @@ public final class AudioPlayerController: NSObject {
                         text: trimmed
                     )
                 )
-                if self.activeItem?.id == targetItemID {
+                let matchesActive = ReaderPodAppStore.current?.isSameReconciledItem(self.activeItem?.id, targetItemID)
+                    ?? (self.activeItem?.id == targetItemID)
+                if matchesActive {
                     self.activeItem?.transcriptSegments = streamedSegments
                     self.syncActiveTranscriptLocator(forElapsedSeconds: self.elapsedSeconds)
                 }
@@ -1528,20 +1554,23 @@ public final class AudioPlayerController: NSObject {
         metadata: TranscriptMetadata,
         for itemID: String
     ) {
-        if let store = ReaderPodAppStore.current,
-           let idx = store.items.firstIndex(where: { $0.id == itemID }),
+        let store = ReaderPodAppStore.current
+        let resolvedItemID = store?.canonicalItemID(for: itemID) ?? itemID
+        if let store,
+           let idx = store.items.firstIndex(where: { $0.id == resolvedItemID || $0.id == itemID }),
            TranscriptReusePolicy.shouldPreserveExistingTranscript(
                existingSegmentCount: store.items[idx].transcriptSegments.count
            ) {
             return
         }
-        if activeItem?.id == itemID {
+        let matchesActive = store?.isSameReconciledItem(activeItem?.id, itemID) ?? (activeItem?.id == itemID)
+        if matchesActive {
             activeItem?.transcriptSegments = segments
             activeItem?.transcriptMetadata = metadata
             syncActiveTranscriptLocator(forElapsedSeconds: elapsedSeconds)
         }
-        if let store = ReaderPodAppStore.current,
-           let idx = store.items.firstIndex(where: { $0.id == itemID }) {
+        if let store,
+           let idx = store.items.firstIndex(where: { $0.id == resolvedItemID || $0.id == itemID }) {
             store.items[idx].transcriptSegments = segments
             store.items[idx].transcriptMetadata = metadata
             let updated = store.items[idx]

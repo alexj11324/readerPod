@@ -1183,7 +1183,12 @@ extension ArticleReaderView {
     var appearanceLayoutKey: String {
         "\(store.appearance.fontFamily.rawValue)-\(store.appearance.chineseFontFamily.rawValue)-\(store.appearance.fontSize)-\(store.appearance.lineSpacing)-\(store.appearance.marginWidth.rawValue)"
     }
-    var readerArticleTaskKey: String { liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID }
+    var readerArticleTaskKey: String {
+        if !stableArticleSessionKey.isEmpty {
+            return stableArticleSessionKey
+        }
+        return liveItem.articleID.isEmpty ? liveItem.id : liveItem.articleID
+    }
     var translationRequestTaskKey: String {
         "\(readerArticleTaskKey)|\(languageMode.rawValue)|\(targetLanguage.rawValue)|\(translationGenerationApprovedTargetLanguage?.rawValue ?? "none")|\(displayBlocks.count)|\(hasCompletedExtractionCheck)"
     }

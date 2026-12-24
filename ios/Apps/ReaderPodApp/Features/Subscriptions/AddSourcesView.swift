@@ -378,7 +378,6 @@ public struct AddSourcesView: View {
             .overlay(alignment: .bottom) {
                 statusBannerOverlay
             }
-            .animation(.snappy, value: statusBanner)
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
             guard isGmailSyncEnabled else { return }
@@ -1139,18 +1138,20 @@ public struct AddSourcesView: View {
         }
     }
 
-    @ViewBuilder
     private var statusBannerOverlay: some View {
-        if let message = statusBanner {
-            DiscoverDarkToastBar(
-                systemImage: "checkmark.circle.fill",
-                message: message,
-                onDismiss: dismissStatusBanner
-            )
-            .padding(.horizontal, DesignTokens.Spacing.lg)
-            .padding(.bottom, DesignTokens.Spacing.lg)
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+        ZStack(alignment: .bottom) {
+            if let message = statusBanner {
+                DiscoverDarkToastBar(
+                    systemImage: "checkmark.circle.fill",
+                    message: message,
+                    onDismiss: dismissStatusBanner
+                )
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.bottom, DesignTokens.Spacing.lg)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.snappy, value: statusBanner)
     }
 
     private func dismissStatusBanner() {

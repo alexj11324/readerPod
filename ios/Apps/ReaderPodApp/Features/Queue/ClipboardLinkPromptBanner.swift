@@ -83,6 +83,12 @@ public struct ClipboardLinkPromptModifier: ViewModifier {
                     pendingURL = nil
                 }
             }
+            .onChange(of: store.activeReaderDepth) { _, depth in
+                if depth > 0 {
+                    isPromptVisible = false
+                    pendingURL = nil
+                }
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 guard newPhase == .active else { return }
                 Task {
@@ -114,7 +120,7 @@ public struct ClipboardLinkPromptModifier: ViewModifier {
         isCheckingClipboard = true
         defer { isCheckingClipboard = false }
 
-        guard isAutoPromptEnabled, !store.isPresentingSaveLinkSheet else {
+        guard isAutoPromptEnabled, !store.isPresentingSaveLinkSheet, store.activeReaderDepth == 0 else {
             isPromptVisible = false
             pendingURL = nil
             return

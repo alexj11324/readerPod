@@ -323,6 +323,23 @@ final class ArticleAISummaryCache {
         persistToDisk()
     }
 
+    func rekeySummary(from previous: LibraryItemViewModel, to reconciled: LibraryItemViewModel) {
+        var didChange = false
+        for language in SupportedLanguage.allCases {
+            let oldKey = Self.cacheKey(for: previous, language: language)
+            let newKey = Self.cacheKey(for: reconciled, language: language)
+            guard oldKey != newKey,
+                  let existing = entries[oldKey],
+                  entries[newKey] == nil else { continue }
+            entries[newKey] = existing
+            didChange = true
+        }
+        if didChange {
+            pruneIfNeeded()
+            persistToDisk()
+        }
+    }
+
     func clearAll() {
         entries.removeAll()
         let targetURL = cacheFileURL

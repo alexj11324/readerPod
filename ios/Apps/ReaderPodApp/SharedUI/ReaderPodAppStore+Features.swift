@@ -256,12 +256,23 @@ public extension ReaderPodAppStore {
         id: String? = nil
     ) -> Int? {
         ensureItemsIndexUpToDate()
-        if let id, let idx = itemIndexByID[id], items.indices.contains(idx) {
-            return idx
+        if let id {
+            if let idx = itemIndexByID[id], items.indices.contains(idx) {
+                return idx
+            }
+            let canonicalID = canonicalItemID(for: id)
+            if canonicalID != id, let idx = itemIndexByID[canonicalID], items.indices.contains(idx) {
+                return idx
+            }
         }
         let targetKey = Self.normalizedCanonicalURLKey(canonicalURL)
         let urlIdx = targetKey.isEmpty ? nil : itemIndexByCanonicalURLKey[targetKey]
-        let articleIdx = articleID.isEmpty ? nil : itemIndexByArticleID[articleID]
+        let articleIdx: Int? = {
+            guard !articleID.isEmpty else { return nil }
+            if let direct = itemIndexByArticleID[articleID] { return direct }
+            let canonicalArticle = canonicalArticleID(for: articleID)
+            return canonicalArticle == articleID ? nil : itemIndexByArticleID[canonicalArticle]
+        }()
         let resolvedIdx: Int?
         switch (urlIdx, articleIdx) {
         case let (u?, a?): resolvedIdx = min(u, a)
@@ -472,16 +483,8 @@ public extension ReaderPodAppStore {
             }
             if let existingIdx = items.firstIndex(where: { $0.id == existing.id }) {
                 var mergedExisting = items[existingIdx]
-                syncReadingStateAndProgress(from: item, into: &mergedExisting)
+                reconcileItemIdentity(from: item, to: &mergedExisting)
                 items[existingIdx] = mergedExisting
-                rekeyAnnotations(
-                    fromItemID: item.id,
-                    oldArticleID: item.articleID,
-                    toItemID: mergedExisting.id,
-                    newArticleID: mergedExisting.articleID,
-                    title: mergedExisting.title,
-                    sourceDomain: mergedExisting.sourceDomain
-                )
                 persist(mergedExisting, includeContent: false)
                 return mergedExisting
             }
@@ -521,16 +524,8 @@ public extension ReaderPodAppStore {
             bodyCompleteness: item.bodyCompleteness,
             contentVersion: item.contentVersion
         )
-        syncReadingStateAndProgress(from: item, into: &newItem)
+        reconcileItemIdentity(from: item, to: &newItem)
         items.insert(newItem, at: 0)
-        rekeyAnnotations(
-            fromItemID: item.id,
-            oldArticleID: item.articleID,
-            toItemID: newItem.id,
-            newArticleID: newItem.articleID,
-            title: newItem.title,
-            sourceDomain: newItem.sourceDomain
-        )
         persist(newItem, includeContent: !newItem.blocks.isEmpty)
         if !suppressBanner {
             bannerMessage = String(localized: "Saved \"\(newItem.title)\" to Queue.")
@@ -777,7 +772,7 @@ public extension ReaderPodAppStore {
         }
 
         let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
-        let newItem = LibraryItemViewModel(
+        var newItem = LibraryItemViewModel(
             id: UUID().uuidString,
             articleID: card.articleID,
             sourceType: .web,
@@ -806,6 +801,8 @@ public extension ReaderPodAppStore {
             authorID: card.primaryAuthorID,
             authorAvatarURL: card.authorAvatarURL
         )
+        let previewSeed = makePreviewItem(from: card)
+        reconcileItemIdentity(from: previewSeed, to: &newItem)
         items.insert(newItem, at: 0)
         if card.primaryAuthorID != nil || card.authorAvatarURL != nil {
             AuthorDirectory.hydrateFrameZeroAuthor(
@@ -816,14 +813,6 @@ public extension ReaderPodAppStore {
                 itemID: newItem.id
             )
         }
-        rekeyAnnotations(
-            fromItemID: "preview-\(card.id)",
-            oldArticleID: card.articleID,
-            toItemID: newItem.id,
-            newArticleID: newItem.articleID,
-            title: newItem.title,
-            sourceDomain: newItem.sourceDomain
-        )
         if let coverRaw = card.coverImageURL, let coverURL = URL(string: coverRaw) {
             PodcastArtworkCache.store(
                 url: coverURL,
@@ -1293,7 +1282,19 @@ public extension ReaderPodAppStore {
     // MARK: - 005 Folio AI Assistant
 
     func folioMessages(for itemID: String) -> [FolioMessage] {
-        folioThreads[itemID] ?? []
+        let canonical = canonicalItemID(for: itemID)
+        if let messages = folioThreads[canonical], !messages.isEmpty {
+            return messages
+        }
+        return folioThreads[itemID] ?? []
+    }
+
+    func setFolioMessages(_ messages: [FolioMessage], for itemID: String) {
+        let canonical = canonicalItemID(for: itemID)
+        folioThreads[canonical] = messages
+        if canonical != itemID {
+            folioThreads.removeValue(forKey: itemID)
+        }
     }
 
     func sendFolioPrompt(
@@ -1305,7 +1306,7 @@ public extension ReaderPodAppStore {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isOfflineMode else { return }
 
-        var history = folioThreads[item.id] ?? []
+        var history = folioMessages(for: item.id)
         history.append(
             FolioMessage(
                 isUser: true,
@@ -1322,12 +1323,400 @@ public extension ReaderPodAppStore {
             responseLanguage: languagePreferences.preferredReadLanguage
         )
         history.append(response)
-        folioThreads[item.id] = history
+        setFolioMessages(history, for: item.id)
         growthCoordinator.recordFolioAnswered()
     }
 
     func clearFolioThread(for itemID: String) {
-        folioThreads[itemID] = []
+        let canonical = canonicalItemID(for: itemID)
+        folioThreads[canonical] = []
+        if canonical != itemID {
+            folioThreads.removeValue(forKey: itemID)
+        }
+    }
+
+    // MARK: - Atomic Item Identity Reconciliation & Active Reader Tracking
+
+    func canonicalItemID(for id: String) -> String {
+        guard !id.isEmpty else { return id }
+        var current = id
+        var visited: Set<String> = [current]
+        while let next = reconciledItemIDAliases[current], !next.isEmpty, visited.insert(next).inserted {
+            current = next
+            if visited.count >= 16 { break }
+        }
+        return current
+    }
+
+    func canonicalArticleID(for articleID: String) -> String {
+        guard !articleID.isEmpty else { return articleID }
+        var current = articleID
+        var visited: Set<String> = [current]
+        while let next = reconciledArticleIDAliases[current], !next.isEmpty, visited.insert(next).inserted {
+            current = next
+            if visited.count >= 16 { break }
+        }
+        return current
+    }
+
+    func isSameReconciledItem(_ lhsID: String?, _ rhsID: String?) -> Bool {
+        guard let lhsID, let rhsID, !lhsID.isEmpty, !rhsID.isEmpty else { return false }
+        return canonicalItemID(for: lhsID) == canonicalItemID(for: rhsID)
+    }
+
+    func isSameReconciledArticle(
+        articleID lhsArticleID: String,
+        itemID lhsItemID: String,
+        otherArticleID rhsArticleID: String,
+        otherItemID rhsItemID: String
+    ) -> Bool {
+        if isSameReconciledItem(lhsItemID, rhsItemID) {
+            return true
+        }
+        guard !lhsArticleID.isEmpty, !rhsArticleID.isEmpty else { return false }
+        return canonicalArticleID(for: lhsArticleID) == canonicalArticleID(for: rhsArticleID)
+    }
+
+    func isSameReconciledArticle(_ lhs: LibraryItemViewModel, _ rhs: LibraryItemViewModel) -> Bool {
+        isSameReconciledArticle(
+            articleID: lhs.articleID,
+            itemID: lhs.id,
+            otherArticleID: rhs.articleID,
+            otherItemID: rhs.id
+        )
+    }
+
+    internal func registerOpenReaderLease(token: UUID, item: LibraryItemViewModel) {
+        openReaderSessionsByLease[token] = OpenReaderSessionRecord(
+            itemID: canonicalItemID(for: item.id),
+            articleID: canonicalArticleID(for: item.articleID),
+            canonicalURLKey: Self.normalizedCanonicalURLKey(item.canonicalURL)
+        )
+    }
+
+    internal func unregisterOpenReaderLease(token: UUID) {
+        openReaderSessionsByLease.removeValue(forKey: token)
+    }
+
+    func hasActiveReader(forArticleID articleID: String) -> Bool {
+        guard !articleID.isEmpty else { return false }
+        let target = canonicalArticleID(for: articleID)
+        for session in openReaderSessionsByLease.values {
+            if !session.articleID.isEmpty && canonicalArticleID(for: session.articleID) == target {
+                return true
+            }
+            if let live = item(for: session.itemID),
+               !live.articleID.isEmpty,
+               canonicalArticleID(for: live.articleID) == target {
+                return true
+            }
+        }
+        return false
+    }
+
+    func isArticleCurrentlyOpen(
+        id: String? = nil,
+        articleID: String? = nil,
+        canonicalURL: String? = nil
+    ) -> Bool {
+        let targetURLKey = canonicalURL.map(Self.normalizedCanonicalURLKey) ?? ""
+        if let selectedID = selectedArticleID {
+            if let id, isSameReconciledItem(selectedID, id) {
+                return true
+            }
+            if let selectedItem = item(for: selectedID) {
+                if let articleID, !articleID.isEmpty, !selectedItem.articleID.isEmpty,
+                   canonicalArticleID(for: selectedItem.articleID) == canonicalArticleID(for: articleID) {
+                    return true
+                }
+                if !targetURLKey.isEmpty,
+                   Self.normalizedCanonicalURLKey(selectedItem.canonicalURL) == targetURLKey {
+                    return true
+                }
+            }
+        }
+        for session in openReaderSessionsByLease.values {
+            if let id, isSameReconciledItem(session.itemID, id) {
+                return true
+            }
+            if let articleID, !articleID.isEmpty, !session.articleID.isEmpty,
+               canonicalArticleID(for: session.articleID) == canonicalArticleID(for: articleID) {
+                return true
+            }
+            if !targetURLKey.isEmpty, !session.canonicalURLKey.isEmpty,
+               session.canonicalURLKey == targetURLKey {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal static func hasSubstantialBlocks(_ blocks: [ContentBlock]) -> Bool {
+        let proseBlocks = blocks.filter {
+            !["image", "video", "cover", "divider"].contains($0.blockType)
+                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.hasPrefix("Extraction failed")
+        }
+        let proseChars = proseBlocks.reduce(0) { $0 + $1.plainText.count }
+        return proseBlocks.count >= 2 || proseChars >= 240
+    }
+
+    internal static func hasSubstantialExtractedBody(_ item: LibraryItemViewModel) -> Bool {
+        guard item.importStatus != "queued", item.importStatus != "failed" else { return false }
+        return item.bodyCompleteness == .full || hasSubstantialBlocks(item.blocks)
+    }
+
+    /// Atomically reconciles every active Reader & store dependency when an item's local identity
+    /// (`id`, `articleID`, `canonicalURL`) is promoted or merged into a canonical record.
+    internal func reconcileItemIdentity(
+        from previous: LibraryItemViewModel,
+        to reconciled: inout LibraryItemViewModel,
+        preserveReadingState: Bool = true
+    ) {
+        let oldID = previous.id
+        let newID = reconciled.id
+        let oldArticleID = previous.articleID
+        let newArticleID = reconciled.articleID
+
+        if !oldID.isEmpty, !newID.isEmpty, oldID != newID {
+            provisionalLocalItemIDs.remove(oldID)
+            let canonicalNew = canonicalItemID(for: newID)
+            let canonicalOld = canonicalItemID(for: oldID)
+            if canonicalOld != canonicalNew {
+                reconciledItemIDAliases[oldID] = canonicalNew
+                reconciledItemIDAliases[canonicalOld] = canonicalNew
+            }
+        }
+        if !oldArticleID.isEmpty, !newArticleID.isEmpty, oldArticleID != newArticleID {
+            let canonicalNewArt = canonicalArticleID(for: newArticleID)
+            let canonicalOldArt = canonicalArticleID(for: oldArticleID)
+            if canonicalOldArt != canonicalNewArt {
+                reconciledArticleIDAliases[oldArticleID] = canonicalNewArt
+                reconciledArticleIDAliases[canonicalOldArt] = canonicalNewArt
+            }
+        }
+
+        if reconciled.originalURL == nil {
+            if let prevOrig = previous.originalURL, !prevOrig.isEmpty {
+                reconciled.originalURL = prevOrig
+            } else if !previous.canonicalURL.isEmpty, previous.canonicalURL != reconciled.canonicalURL {
+                reconciled.originalURL = previous.canonicalURL
+            }
+        }
+
+        if preserveReadingState {
+            syncReadingStateAndProgress(from: previous, into: &reconciled)
+        }
+
+        if !oldID.isEmpty, !newID.isEmpty, oldID != newID,
+           let selected = selectedArticleID,
+           selected == oldID || isSameReconciledItem(selected, oldID) {
+            if selectedArticleID != newID {
+                isReconcilingSelectedArticleID = true
+                selectedArticleID = newID
+                isReconcilingSelectedArticleID = false
+            }
+        }
+
+        if oldID != newID || oldArticleID != newArticleID {
+            rekeyAnnotations(
+                fromItemID: oldID,
+                oldArticleID: oldArticleID,
+                toItemID: newID,
+                newArticleID: newArticleID,
+                title: reconciled.title,
+                sourceDomain: reconciled.sourceDomain
+            )
+        }
+
+        if !oldID.isEmpty, !newID.isEmpty, oldID != newID,
+           let oldThread = folioThreads.removeValue(forKey: oldID), !oldThread.isEmpty {
+            var mergedThread = folioThreads[newID] ?? []
+            var seenIDs = Set(mergedThread.map(\.id))
+            let missingFromTarget = oldThread.filter { seenIDs.insert($0.id).inserted }
+            if !missingFromTarget.isEmpty {
+                mergedThread = missingFromTarget + mergedThread
+                folioThreads[newID] = mergedThread
+            }
+        }
+
+        if oldID != newID || oldArticleID != newArticleID {
+            var bestTimestamp: TimeInterval? = lastReadTimestamps[newID]
+            for key in [oldID, oldArticleID, newArticleID] where !key.isEmpty {
+                if let ts = lastReadTimestamps[key] {
+                    bestTimestamp = max(bestTimestamp ?? 0, ts)
+                }
+            }
+            if let bestTimestamp, !newID.isEmpty {
+                lastReadTimestamps[newID] = bestTimestamp
+            }
+            if !oldID.isEmpty, oldID != newID {
+                lastReadTimestamps.removeValue(forKey: oldID)
+            }
+            if !oldArticleID.isEmpty, oldArticleID != newID, oldArticleID != newArticleID {
+                lastReadTimestamps.removeValue(forKey: oldArticleID)
+            }
+        }
+
+        audioPlayer.reconcileActiveItemIdentity(from: previous, to: reconciled)
+
+        if previous.canonicalURL != reconciled.canonicalURL
+            || oldArticleID != newArticleID
+            || oldID != newID {
+            ArticleAISummaryCache.shared.rekeySummary(from: previous, to: reconciled)
+        }
+
+        if !oldArticleID.isEmpty, !newArticleID.isEmpty, oldArticleID != newArticleID {
+            LiveTranslationCache.shared.rekeyArticleTranslation(
+                fromArticleID: oldArticleID,
+                toArticleID: newArticleID,
+                oldTitle: previous.title,
+                newTitle: reconciled.title
+            )
+            ArticleDocumentProjectionCache.shared.rekeyArticle(
+                from: oldArticleID,
+                to: newArticleID
+            )
+        }
+
+        for (token, session) in openReaderSessionsByLease {
+            if isSameReconciledItem(session.itemID, oldID)
+                || (!oldArticleID.isEmpty && !session.articleID.isEmpty
+                    && canonicalArticleID(for: session.articleID) == canonicalArticleID(for: oldArticleID)) {
+                openReaderSessionsByLease[token] = OpenReaderSessionRecord(
+                    itemID: newID.isEmpty ? session.itemID : newID,
+                    articleID: newArticleID.isEmpty ? session.articleID : newArticleID,
+                    canonicalURLKey: Self.normalizedCanonicalURLKey(reconciled.canonicalURL)
+                )
+            }
+        }
+    }
+
+    internal struct ImportedCloudApplyResult {
+        let synced: LibraryItemViewModel
+        let backendTextCount: Int
+        let backendHasCover: Bool
+        let backendImageCount: Int
+        let preservedExistingBody: Bool
+    }
+
+    /// Reconciles the background `saveURL` cloud import response into `store.items` while preserving
+    /// an active Reader's rendered body, translations, Summary, Folio, Audio, annotations, and scroll.
+    @discardableResult
+    internal func applyImportedCloudLibraryItem(
+        dto: LibraryItemDTO,
+        content: ArticleContentPayload?,
+        localID: String,
+        fallbackItem: LibraryItemViewModel,
+        preferMarkdown: Bool
+    ) -> ImportedCloudApplyResult {
+        let backendBlocks: [ContentBlock]
+        if let content {
+            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                payload: content,
+                preferMarkdown: preferMarkdown
+            )
+            backendBlocks = projected.blocks
+            persistArticleDocumentIfMarkdown(content)
+        } else {
+            backendBlocks = []
+        }
+        let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
+        let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
+        let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
+
+        let remoteURLKey = Self.normalizedCanonicalURLKey(dto.article.canonicalURL)
+        let fallbackURLKey = Self.normalizedCanonicalURLKey(fallbackItem.canonicalURL)
+        let existingIdx = items.firstIndex(where: {
+            $0.id == localID
+                || $0.id == dto.id
+                || isSameReconciledItem($0.id, localID)
+                || (!remoteURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == remoteURLKey)
+                || (!fallbackURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == fallbackURLKey)
+        })
+        let existingItem = existingIdx.map { items[$0] }
+        let previousSnapshot = existingItem ?? fallbackItem
+        let oldArticleID = previousSnapshot.articleID
+
+        let existingHasFullBody = existingItem.map { Self.hasSubstantialExtractedBody($0) } ?? false
+        let isCurrentlyOpen = isArticleCurrentlyOpen(
+            id: localID,
+            articleID: oldArticleID,
+            canonicalURL: fallbackItem.canonicalURL
+        ) || isArticleCurrentlyOpen(
+            id: dto.id,
+            articleID: dto.articleID,
+            canonicalURL: dto.article.canonicalURL
+        )
+        let preserveExistingBody = existingHasFullBody && (
+            isCurrentlyOpen
+                || backendBlocks.isEmpty
+                || Self.areContentBlocksEquivalent(existingItem?.blocks ?? [], backendBlocks)
+        )
+        let chosenBlocks: [ContentBlock] = preserveExistingBody
+            ? (existingItem?.blocks ?? fallbackItem.blocks)
+            : (backendBlocks.isEmpty ? (existingItem?.blocks ?? fallbackItem.blocks) : backendBlocks)
+
+        var synced = makeViewModel(
+            from: dto,
+            blocks: chosenBlocks,
+            fallbackSummary: existingItem?.summary ?? fallbackItem.summary
+        )
+        if let existing = existingItem {
+            synced.isFavorite = synced.isFavorite || existing.isFavorite
+            synced.isPinned = synced.isPinned || existing.isPinned
+            synced.state = existing.state == .archive ? .archive : synced.state
+            var seenTags = Set<String>()
+            synced.tags = (synced.tags + existing.tags).filter { seenTags.insert($0).inserted }
+            if !existing.note.isEmpty {
+                synced.note = existing.note
+            }
+            if synced.estimatedMinutes == 0 && existing.estimatedMinutes > 0 {
+                synced.estimatedMinutes = existing.estimatedMinutes
+            }
+            if synced.authorID == nil {
+                synced.authorID = existing.authorID
+            }
+            if synced.authorAvatarURL == nil {
+                synced.authorAvatarURL = existing.authorAvatarURL
+            }
+            if preserveExistingBody {
+                synced.bodyCompleteness = .full
+                synced.contentVersion = max(synced.contentVersion, existing.contentVersion)
+            }
+        }
+
+        reconcileItemIdentity(from: previousSnapshot, to: &synced)
+        if let idx = existingIdx {
+            items[idx] = synced
+        } else {
+            items.insert(synced, at: 0)
+        }
+
+        if synced.id != localID {
+            deletePersistedItem(id: localID)
+        }
+        var replacedSpotlightIDs: [String] = []
+        if synced.id != localID && synced.articleID != localID {
+            replacedSpotlightIDs.append(localID)
+        }
+        if synced.articleID != oldArticleID && synced.id != oldArticleID {
+            replacedSpotlightIDs.append(oldArticleID)
+        }
+        if !replacedSpotlightIDs.isEmpty {
+            scheduleSpotlightDelete(canonicalIDs: replacedSpotlightIDs)
+        }
+        persist(synced, includeContent: true)
+        bannerMessage = String(localized: "Saved: \(synced.title)")
+
+        return ImportedCloudApplyResult(
+            synced: synced,
+            backendTextCount: backendTextCount,
+            backendHasCover: backendHasCover,
+            backendImageCount: backendImageCount,
+            preservedExistingBody: preserveExistingBody
+        )
     }
 
     // MARK: - 006 Data Portability & Account Erasure
@@ -1549,13 +1938,21 @@ public extension ReaderPodAppStore {
                     || $0.canonicalURL == legacyGmailURL
             }) {
                 // Upgrade any legacy mail.google.com canonicalURL or raw plain-text item in place.
-                var existing = items[existingIdx]
+                let previousSnapshot = items[existingIdx]
+                var existing = previousSnapshot
+                let isOpen = isArticleCurrentlyOpen(
+                    id: existing.id,
+                    articleID: existing.articleID,
+                    canonicalURL: existing.canonicalURL
+                )
                 var didUpgrade = false
                 if existing.canonicalURL != canonicalURL {
                     existing.canonicalURL = canonicalURL
                     didUpgrade = true
                 }
-                if !structuredBlocks.isEmpty && (existing.blocks.count < structuredBlocks.count || !existing.blocks.contains(where: { $0.blockType != "paragraph" })) {
+                if !isOpen,
+                   !structuredBlocks.isEmpty,
+                   (existing.blocks.count < structuredBlocks.count || !existing.blocks.contains(where: { $0.blockType != "paragraph" })) {
                     existing.blocks = structuredBlocks
                     didUpgrade = true
                 }
@@ -1572,6 +1969,9 @@ public extension ReaderPodAppStore {
                     artworkRevision &+= 1
                 }
                 if didUpgrade {
+                    if previousSnapshot.canonicalURL != existing.canonicalURL {
+                        reconcileItemIdentity(from: previousSnapshot, to: &existing)
+                    }
                     items[existingIdx] = existing
                     persist(existing, includeContent: true)
                 }
@@ -1616,12 +2016,14 @@ public extension ReaderPodAppStore {
             )
             var inheritedTags: [String] = ["Newsletter"]
             var inheritedFavorite = false
+            var supersededItem: LibraryItemViewModel? = nil
             switch InboxNewsletterDeduplicator.resolveIncomingNewsletter(incomingCandidate, existingItems: existingDedupPool) {
             case .skipAlreadyPresent:
                 continue
             case .supersedePublicInboxItem(let existingID):
                 if let dupIdx = items.firstIndex(where: { $0.id == existingID }) {
                     let dupItem = items.remove(at: dupIdx)
+                    supersededItem = dupItem
                     inheritedFavorite = dupItem.isFavorite
                     for tag in dupItem.tags where !inheritedTags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
                         inheritedTags.append(tag)
@@ -1644,7 +2046,7 @@ public extension ReaderPodAppStore {
                 )
             }
 
-            let item = LibraryItemViewModel(
+            var item = LibraryItemViewModel(
                 id: articleID,
                 articleID: articleID,
                 sourceType: .web,
@@ -1671,6 +2073,9 @@ public extension ReaderPodAppStore {
                 transcriptMetadata: nil,
                 transcriptSegments: []
             )
+            if let supersededItem {
+                reconcileItemIdentity(from: supersededItem, to: &item)
+            }
             newlyCreated.append(item)
             existingArticleIDs.insert(articleID)
             existingURLs.insert(canonicalURL)
