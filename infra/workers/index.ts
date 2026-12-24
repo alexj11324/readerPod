@@ -77,8 +77,14 @@ import {
   handlePublisherBrandEnrichPost,
   handlePublisherBrandEnrichQueue,
   handlePublisherBrandGet,
+  lookupPublisherBrandBatch,
   type PublisherBrandEnrichQueueMessage,
 } from "./publisher-brand";
+import { mergeDiscoverCardChromeEntries } from "./discover-card-chrome";
+import {
+  lookupAuthorCardSummariesBatch,
+  shouldRevalidateIncompleteAuthorRecord,
+} from "./author-registry";
 import {
   evaluatePaywallPolicy,
   handleWebExtract,
@@ -275,6 +281,7 @@ import {
   DJANGO_INTERACTIVE_POOL,
   DJANGO_PRIMARY_CONTAINER_INSTANCE,
   fetchDjangoWithCapacityFallback,
+  warmDjangoInteractivePool,
 } from "./django-container";
 import {
   FOLIO_QA_AI_PROMPT_VERSION,
@@ -7427,7 +7434,7 @@ export class DjangoBackendContainer extends Container<Env> {
   private readonly releaseOperatorHost?: string;
   defaultPort = 8000;
   pingEndpoint = "localhost/v1/health";
-  sleepAfter = "10m";
+  sleepAfter = "16m";
 
   override fetch(request: Request) {
     const trace = readingVerifyTrace(request);
@@ -9110,6 +9117,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     const isDailyDiscoverTick = scheduledDate.getUTCHours() === 5 && scheduledDate.getUTCMinutes() === 0;
     // Retiring a separate Cron must not put Inbox behind publisher I/O.
     const bucket = scheduledIso.slice(0, 16);
+    if (ctx && typeof ctx.waitUntil === "function" && env.DJANGO_BACKEND && typeof env.DJANGO_BACKEND.idFromName === "function") {
+      ctx.waitUntil(warmDjangoInteractivePool(env, getConfiguredWorkerSecret(env) ?? undefined).catch(() => {}));
+    }
     const pollInbox = env.RSS_QUEUE
       ? Promise.resolve().then(() => env.RSS_QUEUE!.send({
           kind: "poll_due_feeds",
@@ -9380,7 +9390,21 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         ? { ...env, RSSHUB_KEEP_WARM: true }
         : env;
       try {
-        await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx, { wallClockBudgetMs: authorDeadline - Date.now() });
+        const authorQueueRes = await handleAuthorEnrichQueue(authorEnrichMessages, authorBatchEnv, ctx, { wallClockBudgetMs: authorDeadline - Date.now() });
+        if (authorQueueRes.succeeded > 0 && env.CONTENT_BUCKET) {
+          const pairs = authorEnrichMessages
+            .map((m) => m.body)
+            .filter((b) => Boolean(b?.domain) && Boolean(b?.authorName))
+            .map((b) => ({ domain: b.domain, authorName: b.authorName, handle: b.handle ?? null }));
+          if (pairs.length > 0) {
+            const refreshed = await lookupAuthorCardSummariesBatch(env, pairs, {
+              computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
+            });
+            if (refreshed.size > 0) {
+              await mergeDiscoverCardChromeEntries(env.CONTENT_BUCKET, { authors: refreshed }, { requireExisting: true }).catch(() => false);
+            }
+          }
+        }
       } finally {
         if (useRssHubContainerBatch) {
           await stopRssHubContainer(env).catch(() => {});
@@ -9390,7 +9414,18 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
 
     // Publisher Brand Registry V2 async logo/SVG/brand-color enrichment (`kind: "publisher_brand_enrich"`).
     if (publisherBrandEnrichMessages.length > 0) {
-      await handlePublisherBrandEnrichQueue(publisherBrandEnrichMessages, env, ctx);
+      const brandQueueRes = await handlePublisherBrandEnrichQueue(publisherBrandEnrichMessages, env, ctx);
+      if (brandQueueRes.succeeded > 0 && env.CONTENT_BUCKET) {
+        const domains = publisherBrandEnrichMessages
+          .map((m) => m.body?.domain)
+          .filter((dom): dom is string => typeof dom === "string" && dom.length > 0);
+        if (domains.length > 0) {
+          const refreshedBrands = await lookupPublisherBrandBatch(env, domains, ctx, { maxSvgHeals: 0 });
+          if (refreshedBrands.size > 0) {
+            await mergeDiscoverCardChromeEntries(env.CONTENT_BUCKET, { brands: refreshedBrands }, { requireExisting: true }).catch(() => false);
+          }
+        }
+      }
     }
 
     // Discover V2 persistent origin metadata/cover completion (`kind: "discover_metadata_enrich"`).

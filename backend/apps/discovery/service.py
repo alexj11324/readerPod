@@ -1623,6 +1623,7 @@ def _sql_bounded_candidate_recall(
     limit: int = SQL_BOUNDED_RECALL_LIMIT,
     max_age_days: int | None = None,
     now: datetime | None = None,
+    out_raw: list[CatalogItem] | None = None,
 ) -> list[CatalogItem]:
     """Bounded SQL candidate recall using indexed recency ordering and SQL LIMIT (ZERO full-table Python scan)."""
     qs = base_qs
@@ -1658,6 +1659,8 @@ def _sql_bounded_candidate_recall(
             qs.annotate(_catalog_recency_at=Coalesce("published_at", "discovered_at"))
             .order_by("-_catalog_recency_at", "-discovered_at")[:bounded_limit]
         )
+    if out_raw is not None:
+        out_raw.extend(bounded_rows)
     return [item for item in bounded_rows if not suppression.is_suppressed(item)]
 
 
@@ -1721,6 +1724,7 @@ def _assemble_section_candidates(
     jev_client: JevDecisionClient | None = None,
     preferred_topics_override: list[str] | None = None,
     recency_cache: dict[frozenset[UUID], list[CatalogItem]] | None = None,
+    recency_raw_cache: dict[frozenset[UUID], tuple[int, frozenset[UUID]]] | None = None,
     known_items_cache: dict[UUID, CatalogItem] | None = None,
     stable_scoring_clock: bool = False,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
@@ -1735,21 +1739,49 @@ def _assemble_section_candidates(
     if user is not None:
         base_qs = _exclude_completed_for_user(base_qs, user)
 
+    raw_meta_cache: dict[frozenset[UUID], tuple[int, frozenset[UUID]]] = (
+        recency_raw_cache if recency_raw_cache is not None else {}
+    )
+
     def recency(excluded: set[UUID]) -> list[CatalogItem]:
         # Bound to a single build, same user, suppression, timestamp and SQL limit.
         # BM25, structured channels and ranking remain per-section.
         key = frozenset(excluded)
-        if recency_cache is not None and key in recency_cache:
-            return recency_cache[key]
+        if recency_cache is not None:
+            if key in recency_cache:
+                return recency_cache[key]
+            # Exact SQL subset reuse (suppression-safe): validate against the PRE-SUPPRESSION
+            # raw SQL window (`raw_meta_cache`), never post-suppression `cached_rows`. If a
+            # cached scan exhausted SQL (`raw_count < limit`) OR none of `extra_excluded` appeared
+            # anywhere inside its raw top-`limit` SQL rows (including rows later filtered out
+            # by `suppression`), excluding `extra_excluded` in SQL yields the exact same rows.
+            for cached_key, cached_rows in recency_cache.items():
+                raw_meta = raw_meta_cache.get(cached_key)
+                if raw_meta is None or not cached_key.issubset(key):
+                    continue
+                raw_count, raw_ids = raw_meta
+                extra_excluded = key - cached_key
+                if raw_count < SQL_BOUNDED_RECALL_LIMIT or extra_excluded.isdisjoint(raw_ids):
+                    filtered = [row for row in cached_rows if row.id not in extra_excluded]
+                    recency_cache[key] = filtered
+                    remaining_raw_ids = raw_ids - extra_excluded
+                    raw_meta_cache[key] = (
+                        len(remaining_raw_ids) if raw_count < SQL_BOUNDED_RECALL_LIMIT else raw_count,
+                        remaining_raw_ids,
+                    )
+                    return filtered
+        raw_rows: list[CatalogItem] = []
         rows = _sql_bounded_candidate_recall(
             base_qs=base_qs,
             exclude_ids=excluded,
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,
             now=now,
+            out_raw=raw_rows,
         )
         if recency_cache is not None:
             recency_cache[key] = rows
+            raw_meta_cache[key] = (len(raw_rows), frozenset(row.id for row in raw_rows))
         if known_items_cache is not None:
             for row in rows:
                 known_items_cache[row.id] = row
@@ -2169,6 +2201,7 @@ def build_discover_feed(
         personalization_state = "personalized"
 
     recency_cache: dict[frozenset[UUID], list[CatalogItem]] = {}
+    recency_raw_cache: dict[frozenset[UUID], tuple[int, frozenset[UUID]]] = {}
     known_items_cache: dict[UUID, CatalogItem] = {}
     assembled_sections: list[tuple[str, str, str | None, str, bool, list[tuple[CatalogItem, dict[str, Any]]]]] = []
     all_item_ids: list[UUID] = []
@@ -2185,6 +2218,7 @@ def build_discover_feed(
             jev_client=jev_client,
             preferred_topics_override=query_topics,
             recency_cache=recency_cache,
+            recency_raw_cache=recency_raw_cache,
             known_items_cache=known_items_cache,
         )
         windows = _diversified_windows(candidates, limit_per_section)

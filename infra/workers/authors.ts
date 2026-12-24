@@ -77,6 +77,7 @@ import {
   computeAuthorArticleFacets,
   computeCompositeAuthorId,
   computeDeterministicAuthorId,
+  countEditorialBibliographyWorks,
   deduplicateAndMergeArticles,
   mergeRegistryArticlePair,
   disambiguateAuthorIdentityWithJev,
@@ -84,6 +85,7 @@ import {
   extractArticleOwnDomain,
   fetchFreePodcastEpisodesForAuthor,
   handleAuthorAvatarServe,
+  hasVerifiedXArticleEvidence,
   healAuthorRegistryRecord,
   isSharedHostingApexHost,
   lookupAuthorRegistry,
@@ -106,6 +108,7 @@ import {
   resolvePublicAvatarUrl,
   saveAuthorRegistryRecord,
   scheduleDjangoAuthorSync,
+  shouldRevalidateIncompleteAuthorRecord,
   type AuthorContentKind,
   type AuthorContentKindFilter,
   type AuthorEnrichQueueMessage,
@@ -128,11 +131,13 @@ export {
   DEFAULT_AUTHOR_PAGE_SIZE,
   MAX_AUTHOR_PAGE_SIZE,
   MAX_PERSISTED_AUTHOR_ARTICLES,
+  countEditorialBibliographyWorks,
   fetchFreePodcastEpisodesForAuthor,
   handleAuthorAvatarServe,
   sanitizeAuthorDisplayName,
   sanitizeAuthorFeedSourceName,
   sanitizeVerifiedAuthorBio,
+  shouldRevalidateIncompleteAuthorRecord,
   type AuthorContentKind,
   type AuthorContentKindFilter,
   type AuthorEnrichQueueMessage,
@@ -4628,10 +4633,6 @@ function resolveFxTwitterArticleStatus(
 }
 
 
-function hasVerifiedXArticleEvidence(article: { x_article_verified?: boolean; x_article_id?: string }): boolean {
-  return article.x_article_verified === true && typeof article.x_article_id === "string" && article.x_article_id.length > 0;
-}
-
 export function isArticleStrictlyForXAuthor(
   articleUrl: string,
   articleTitle: string,
@@ -5757,84 +5758,8 @@ function buildAuthorJsonResponse(
   });
 }
 
-export function countEditorialBibliographyWorks(
-  articles:
-    | ReadonlyArray<{
-        title: string;
-        url: string;
-        content_kind?: AuthorContentKind;
-        audio_url?: string | null;
-        x_article_verified?: boolean;
-        x_article_id?: string;
-        kind_authoritative?: boolean;
-        published_at?: string | null;
-        summary?: string | null;
-      }>
-    | undefined,
-  stopAt = Number.POSITIVE_INFINITY,
-): number {
-  if (!Array.isArray(articles)) return 0;
-  let count = 0;
-  for (const article of articles) {
-    // Count only items that pass objective editorial hygiene. Intermediate archive/index
-    // extraction can see catalog, event, chrome, or award-news links before createArticleAppender
-    // drops them; counting those rows here would prematurely stop archive/targeted discovery.
-    if (!isCleanAuthorWorkItem(article, { isPersonalSite: true })) continue;
-    const kind = normalizeAuthorContentKind(article.content_kind, {
-      url: article.url,
-      title: article.title,
-      audioUrl: article.audio_url,
-      authoritative: article.kind_authoritative === true,
-    });
-    // X timeline volume is not bibliography evidence. Only a positive long-form proof —
-    // FxTwitter's article object or a structural `/article/` URL — may satisfy the textual target.
-    if (kind === "article" || kind === "newsletter" || (kind === "x_article" && hasVerifiedXArticleEvidence(article))) {
-      count++;
-      if (count >= stopAt) break;
-    }
-  }
-  return count;
-}
-
 function needsAuthorBibliographyPrecisionHeal(record: AuthorRegistryRecord): boolean {
   return (record.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION;
-}
-
-export function shouldRevalidateIncompleteAuthorRecord(record: AuthorRegistryRecord): boolean {
-  if (rssOnlyPublication(record)) return false;
-  if (record.enrichment_status !== "partial" && record.enrichment_status !== "completed") return false;
-  // Precision healing is independent of the textual-count target: a registry can be inflated
-  // to 20+ by false positives and still require one bounded attribution-verification pass.
-  if (needsAuthorBibliographyPrecisionHeal(record)) return true;
-  if (record.unresolved_direct_article_url) return true;
-  // Unfinished continuation is independent of any count target: a non-empty next-archive
-  // ledger means positive exhaustion was never proven, so the record must revalidate
-  // (retry wave re-requests the cursor) no matter how many works are already persisted.
-  // Cost throttling still applies via retry_after/negative caching downstream.
-  if (Array.isArray(record.next_archive_urls) && record.next_archive_urls.length > 0) return true;
-  // Open cross-platform bibliographic sources force revalidation independent of any count:
-  // an edge that is neither exhausted nor negative-verified nor structurally excluded is an
-  // ACTIVE OPEN source — including hydration_incomplete rows that must be retried. Without
-  // this a >20-work author with one dropped row would stay permanently partial.
-  const edges = Array.isArray((record as { cross_platform_evidence?: unknown[] }).cross_platform_evidence)
-    ? ((record as { cross_platform_evidence?: unknown[] }).cross_platform_evidence as Array<Record<string, unknown>>)
-    : [];
-  for (const edge of edges) {
-    if (!edge || typeof edge !== "object") continue;
-    const cause = typeof edge.incomplete_cause === "string" ? edge.incomplete_cause : "";
-    if (cause === "structurally_unsupported") continue;
-    const disposition = typeof edge.disposition === "string" ? edge.disposition : "";
-    if (disposition === "negative_verified" || disposition === "excluded_non_bibliographic") continue;
-    if (edge.corroborated === false) return true;
-    if (cause) return true;
-    if (edge.recall_exhausted !== true) return true;
-  }
-  // Exact current exhaustion is already the decision unless earlier checks found
-  // unresolved evidence. Otherwise, only a threshold count is needed on this hot path.
-  if (record.bibliography_exhausted === true &&
-      (record.bibliography_discovery_version ?? 0) >= AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION) return false;
-  return (!record.avatar_r2_key && !record.avatar_source_url) ||
-    countEditorialBibliographyWorks(record.articles, MIN_SUFFICIENT_ARTICLES) < MIN_SUFFICIENT_ARTICLES;
 }
 
 export function layer1DiscoveryRecoveredWorks(layer1: { layer: "rsshub" | "native_rss" | "none"; articles: ReadonlyArray<unknown> }): boolean {

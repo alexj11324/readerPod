@@ -2,11 +2,32 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { getContainer } from "@cloudflare/containers";
 
-import { handleAuthorAvatarServe } from "../author-registry.ts";
+import {
+  handleAuthorAvatarServe,
+  lookupAuthorCardSummariesBatch,
+  normalizeAuthorKeySlug,
+  saveAuthorRegistryRecord,
+  seedAuthorCardSummariesIntoCache,
+  shouldRevalidateIncompleteAuthorRecord,
+} from "../author-registry.ts";
+import {
+  buildAndWriteDiscoverCardChrome,
+  DISCOVER_CARD_CHROME_KEY,
+  mergeDiscoverCardChromeEntries,
+  resetDiscoverCardChromeCacheForTests,
+} from "../discover-card-chrome.ts";
 import {
   applyPublisherDiversityCap,
   buildSectionItems,
+  hydrateDiscoverCardsWithAuthorRegistry,
+  hydrateDiscoverCardsWithPublisherBrandRegistry,
+  resetDiscoverCacheForTests,
 } from "../discover.ts";
+import {
+  DJANGO_INTERACTIVE_POOL,
+  warmDjangoInteractivePool,
+} from "../django-container.ts";
+import { createDiscoverRequestProofCache } from "../public-reading.ts";
 import {
   DIRECTORY_LIVE_SCHEMA_VERSION,
   DIRECTORY_LIVE_SNAPSHOT_R2_KEY,
@@ -26,14 +47,18 @@ import { handlePublisherAssetServe } from "../publisher-brand.ts";
 
 function createCountingR2Bucket(initialEntries = []) {
   const store = new Map();
+  let etagSeq = 0;
   for (const [key, value] of initialEntries) {
+    const etag = `v${++etagSeq}`;
     if (value instanceof Uint8Array) {
-      store.set(key, { bytes: value, httpMetadata: {}, customMetadata: {} });
+      store.set(key, { bytes: value, etag, version: etag, httpMetadata: {}, customMetadata: {} });
     } else {
       const text = typeof value === "string" ? value : JSON.stringify(value);
       store.set(key, {
         bytes: new TextEncoder().encode(text),
         text,
+        etag,
+        version: etag,
         httpMetadata: {},
         customMetadata: {},
       });
@@ -58,14 +83,26 @@ function createCountingR2Bucket(initialEntries = []) {
       counts.deletes = 0;
       counts.lists = 0;
     },
-    async get(key) {
+    async get(key, options) {
       counts.gets += 1;
       const entry = store.get(key);
       if (!entry) return null;
+      if (options?.onlyIf?.etagDoesNotMatch && options.onlyIf.etagDoesNotMatch === entry.etag) {
+        return {
+          key,
+          etag: entry.etag,
+          version: entry.version,
+          size: entry.bytes.byteLength,
+          httpMetadata: entry.httpMetadata,
+          customMetadata: entry.customMetadata,
+        };
+      }
       const bytes = entry.bytes;
       const rawText = entry.text ?? new TextDecoder().decode(bytes);
       return {
         key,
+        etag: entry.etag,
+        version: entry.version,
         size: bytes.byteLength,
         httpMetadata: entry.httpMetadata,
         customMetadata: entry.customMetadata,
@@ -92,6 +129,8 @@ function createCountingR2Bucket(initialEntries = []) {
       if (!entry) return null;
       return {
         key,
+        etag: entry.etag,
+        version: entry.version,
         size: entry.bytes.byteLength,
         httpMetadata: entry.httpMetadata,
         customMetadata: entry.customMetadata,
@@ -99,18 +138,28 @@ function createCountingR2Bucket(initialEntries = []) {
     },
     async put(key, value, options) {
       counts.puts += 1;
+      const existing = store.get(key);
+      if (options?.onlyIf?.etagDoesNotMatch === "*" && existing) return null;
+      if (options?.onlyIf?.etagMatches && (!existing || existing.etag !== options.onlyIf.etagMatches)) {
+        return null;
+      }
       const bytes =
         value instanceof Uint8Array
           ? value
           : value instanceof ArrayBuffer
             ? new Uint8Array(value)
             : new TextEncoder().encode(String(value));
-      store.set(key, {
+      const etag = `v${++etagSeq}`;
+      const next = {
         bytes,
         text: typeof value === "string" ? value : undefined,
+        etag,
+        version: etag,
         httpMetadata: options?.httpMetadata ?? {},
         customMetadata: options?.customMetadata ?? {},
-      });
+      };
+      store.set(key, next);
+      return { key, etag, version: etag, size: bytes.byteLength };
     },
     async delete(key) {
       counts.deletes += 1;
@@ -523,5 +572,349 @@ describe("Pillar 1 + Pillar 2: Worker Counting-Mock Budgets & 10x Scale-Shape Te
       memDeltaMb < 128,
       `5,000-item catalog section ranking exceeded 128MB heap delta budget: ${memDeltaMb.toFixed(1)}MB`
     );
+  });
+
+  it("reads compact authors/by-summary sidecar without parsing multi-hundred-KB by-key bibliographies", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = createCountingR2Bucket();
+    const env = { CONTENT_BUCKET: bucket };
+    const largeArticles = Array.from({ length: 120 }, (_, i) => ({
+      title: `Essay ${i} ` + "x".repeat(80),
+      url: `https://writer.example/posts/${i}`,
+      canonical_url: `https://writer.example/posts/${i}`,
+      summary: "Summary text ".repeat(40),
+      content_kind: "article",
+    }));
+    const record = {
+      schema_version: 2,
+      author_id: "00000000-0000-5000-8000-000000000042",
+      domain: "writer.example",
+      display_name: "Ada Example",
+      normalized_name: normalizeAuthorKeySlug("Ada Example"),
+      handles: [],
+      bio: null,
+      avatar_r2_key: "authors/avatars/ada.jpg",
+      avatar_source_url: null,
+      avatar_source: "json_ld_author_image",
+      profile_urls: [],
+      same_as_urls: [],
+      feed_urls: [],
+      articles: largeArticles,
+      enrichment_layer: "layer1_rss",
+      enrichment_status: "completed",
+      bibliography_exhausted: true,
+      bibliography_discovery_version: 9,
+      bibliography_precision_version: 9,
+      enriched_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    };
+
+    await saveAuthorRegistryRecord(env, record);
+    const summaryEntry = bucket.store.get("authors/by-summary/writer.example::ada-example.json");
+    assert.ok(summaryEntry, "Expected compact authors/by-summary sidecar to be written");
+    assert.ok(summaryEntry.bytes.byteLength < 1024, `Expected compact sidecar < 1KB, got ${summaryEntry.bytes.byteLength}`);
+
+    // Replace full by-key blob with unparseable sentinel to prove cold-isolate lookup reads by-summary only
+    bucket.store.set("authors/by-key/writer.example::ada-example.json", {
+      bytes: new TextEncoder().encode("{invalid"),
+      text: "{invalid",
+      etag: "sentinel",
+      version: "sentinel",
+      httpMetadata: {},
+      customMetadata: {},
+    });
+
+    resetDiscoverCacheForTests();
+    bucket.resetCounts();
+    const result = await lookupAuthorCardSummariesBatch(
+      env,
+      [{ domain: "writer.example", authorName: "Ada Example" }],
+      { computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord }
+    );
+    const entry = result.get("writer.example::ada-example");
+    assert.equal(entry?.hit, true);
+    assert.equal(entry?.summary?.author_id, record.author_id);
+    assert.equal(entry?.summary?.avatar_r2_key, "authors/avatars/ada.jpg");
+    assert.equal(entry?.summary?.needs_revalidation, false);
+    assert.equal(bucket.counts.gets, 1, "Expected 1 R2 GET for compact sidecar without falling back to by-key");
+  });
+
+  it("shares 1 R2 GET for card-chrome.json across concurrent author+brand hydration on cold isolate, honors isolate precedence, and skips repeat R2 GETs for fresh misses", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = createCountingR2Bucket();
+    const env = { CONTENT_BUCKET: bucket };
+
+    const cards = [];
+    for (let i = 0; i < 30; i++) {
+      const dom = `pub${i}.example`;
+      const authorName = `Writer ${i}`;
+      const hexId = i.toString(16).padStart(64, "0");
+      if (i < 24) {
+        await saveAuthorRegistryRecord(env, {
+          schema_version: 2,
+          author_id: `00000000-0000-5000-8000-${String(i).padStart(12, "0")}`,
+          domain: dom,
+          display_name: authorName,
+          normalized_name: normalizeAuthorKeySlug(authorName),
+          handles: [],
+          bio: null,
+          avatar_r2_key: `authors/avatars/${hexId}.jpg`,
+          avatar_source_url: null,
+          avatar_source: "json_ld_author_image",
+          profile_urls: [],
+          same_as_urls: [],
+          feed_urls: [],
+          articles: [{ title: "Post", url: `https://${dom}/p`, canonical_url: `https://${dom}/p` }],
+          enrichment_layer: "layer1_rss",
+          enrichment_status: "completed",
+          bibliography_exhausted: true,
+          bibliography_discovery_version: 9,
+          bibliography_precision_version: 9,
+          enriched_at: "2026-12-20T00:00:00Z",
+          updated_at: "2026-12-20T00:00:00Z",
+        });
+      }
+      if (i < 20) {
+        await bucket.put(`publishers/by-domain/${dom}.json`, JSON.stringify({
+          schema_version: 1,
+          domain: dom,
+          site_name: `Publication ${i}`,
+          brand_color_hex: "#123456",
+          brand_color_source: "brandfetch",
+          brand_colors: [],
+          logo_light_r2_key: null,
+          logo_dark_r2_key: null,
+          logo_light_svg_r2_key: null,
+          logo_dark_svg_r2_key: null,
+          symbol_svg_r2_key: null,
+          icon_r2_key: `publishers/assets/${hexId}.png`,
+          logo_source: "brandfetch",
+          status: "completed",
+          firecrawl_used: false,
+          firecrawl_attempted_at: null,
+          svg_style_verified: true,
+          updated_at: "2026-12-20T00:00:00Z",
+        }));
+      }
+      cards.push({
+        canonical_url: `https://${dom}/post`,
+        source_domain: dom,
+        source_name: `Publication ${i}`,
+        author_name: authorName,
+        primary_author_id: null,
+        author_avatar_url: null,
+        authors: [{ name: authorName }],
+      });
+    }
+
+    await buildAndWriteDiscoverCardChrome(env, cards);
+    assert.ok(bucket.store.has(DISCOVER_CARD_CHROME_KEY));
+
+    // Cold isolate: concurrent author + brand hydration must share a single R2 GET
+    resetDiscoverCacheForTests();
+    bucket.resetCounts();
+    const coldCards = cards.map((c) => ({ ...c, authors: c.authors.map((a) => ({ ...a })) }));
+    const reqCache1 = createDiscoverRequestProofCache();
+    await Promise.all([
+      hydrateDiscoverCardsWithAuthorRegistry(coldCards, env, "https://api.example.com/v1/discover/feed", undefined, { requestCache: reqCache1 }),
+      hydrateDiscoverCardsWithPublisherBrandRegistry(coldCards, env, "https://api.example.com/v1/discover/feed", undefined, { requestCache: reqCache1 }),
+    ]);
+    assert.equal(bucket.counts.gets, 1, `Expected 1 shared R2 GET for card-chrome.json, got ${bucket.counts.gets}`);
+    assert.match(coldCards[0].author_avatar_url || "", /\/v1\/authors\/avatar\//);
+    assert.match(coldCards[0].publisher_icon_url || "", /\/v1\/publishers\/asset\//);
+    assert.equal(coldCards[29].publisher_icon_url ?? null, null);
+
+    // Warm isolate: hits AND confirmed misses are served with 0 R2 GETs
+    bucket.resetCounts();
+    const warmCards = cards.map((c) => ({ ...c, authors: c.authors.map((a) => ({ ...a })) }));
+    const reqCache2 = createDiscoverRequestProofCache();
+    await Promise.all([
+      hydrateDiscoverCardsWithAuthorRegistry(warmCards, env, "https://api.example.com/v1/discover/feed", undefined, { requestCache: reqCache2 }),
+      hydrateDiscoverCardsWithPublisherBrandRegistry(warmCards, env, "https://api.example.com/v1/discover/feed", undefined, { requestCache: reqCache2 }),
+    ]);
+    assert.equal(bucket.counts.gets, 0, "Expected warm isolate to serve hits and confirmed misses with 0 R2 GETs");
+
+    // Local per-isolate update takes precedence over older card-chrome.json
+    const overrideHex = "f".repeat(64);
+    const freshSummary = {
+      author_id: "00000000-0000-5000-8000-999999999999",
+      avatar_r2_key: `authors/avatars/${overrideHex}.jpg`,
+      avatar_source_url: null,
+      needs_revalidation: false,
+    };
+    seedAuthorCardSummariesIntoCache(
+      bucket,
+      new Map([["pub0.example::writer-0", { hit: true, summary: freshSummary }]])
+    );
+    const overrideCards = [{ ...cards[0], authors: [{ name: cards[0].author_name }] }];
+    await hydrateDiscoverCardsWithAuthorRegistry(overrideCards, env, "https://api.example.com/v1/discover/feed", undefined, {
+      requestCache: createDiscoverRequestProofCache(),
+    });
+    assert.equal(overrideCards[0].primary_author_id, freshSummary.author_id);
+    assert.match(overrideCards[0].author_avatar_url || "", new RegExp(`${overrideHex}\\.jpg`));
+
+    // Local saveAuthorRegistryRecord bypasses stale card-chrome.json (even stale negative misses)
+    const unbundledDomain = "pub29.example";
+    const updatedHex = "e".repeat(64);
+    await saveAuthorRegistryRecord(env, {
+      schema_version: 2,
+      author_id: "00000000-0000-5000-8000-000000000099",
+      domain: unbundledDomain,
+      display_name: "Writer 29",
+      normalized_name: normalizeAuthorKeySlug("Writer 29"),
+      handles: [],
+      bio: null,
+      avatar_r2_key: `authors/avatars/${updatedHex}.jpg`,
+      avatar_source_url: null,
+      avatar_source: "json_ld_author_image",
+      profile_urls: [],
+      same_as_urls: [],
+      feed_urls: [],
+      articles: [{ title: "Post 29", url: `https://${unbundledDomain}/p`, canonical_url: `https://${unbundledDomain}/p` }],
+      enrichment_layer: "layer1_rss",
+      enrichment_status: "completed",
+      bibliography_exhausted: true,
+      bibliography_discovery_version: 9,
+      bibliography_precision_version: 9,
+      enriched_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    });
+    const staleMissCard = [{ ...cards[29], authors: [{ name: cards[29].author_name }] }];
+    await hydrateDiscoverCardsWithAuthorRegistry(staleMissCard, env, "https://api.example.com/v1/discover/feed", undefined, {
+      requestCache: createDiscoverRequestProofCache(),
+    });
+    assert.equal(staleMissCard[0].primary_author_id, "00000000-0000-5000-8000-000000000099");
+    assert.match(staleMissCard[0].author_avatar_url || "", new RegExp(`${updatedHex}\\.jpg`));
+  });
+
+  it("does not wedge backfill when deferredTasks is abandoned and never writes transient R2 errors as negative chrome misses", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = createCountingR2Bucket();
+    const failAuthorKey = "authors/by-summary/flaky.example::flaky-writer.json";
+    const failBrandKey = "publishers/by-domain/flaky.example.json";
+    const origGet = bucket.get.bind(bucket);
+    bucket.get = async (key, opts) => {
+      if (key === failAuthorKey || key === failBrandKey) {
+        throw new Error("simulated_r2_timeout");
+      }
+      return origGet(key, opts);
+    };
+
+    const env = { CONTENT_BUCKET: bucket };
+    await saveAuthorRegistryRecord(env, {
+      schema_version: 2,
+      author_id: "00000000-0000-5000-8000-000000000123",
+      domain: "healthy.example",
+      display_name: "Healthy Writer",
+      normalized_name: normalizeAuthorKeySlug("Healthy Writer"),
+      handles: [],
+      bio: null,
+      avatar_r2_key: `authors/avatars/${"a".repeat(64)}.jpg`,
+      avatar_source_url: null,
+      avatar_source: "json_ld_author_image",
+      profile_urls: [],
+      same_as_urls: [],
+      feed_urls: [],
+      articles: [{ title: "Post", url: "https://healthy.example/p", canonical_url: "https://healthy.example/p" }],
+      enrichment_layer: "layer1_rss",
+      enrichment_status: "completed",
+      bibliography_exhausted: true,
+      bibliography_discovery_version: 9,
+      bibliography_precision_version: 9,
+      enriched_at: "2026-12-20T00:00:00Z",
+      updated_at: "2026-12-20T00:00:00Z",
+    });
+
+    // Request 1: deferredTasks abandoned (simulating early error return) -> must NOT wedge isolate
+    const abandonedTasks = [];
+    await Promise.all([
+      hydrateDiscoverCardsWithAuthorRegistry(
+        [{ canonical_url: "https://flaky.example/1", source_domain: "flaky.example", source_name: "Flaky", author_name: "Flaky Writer", authors: [{ name: "Flaky Writer" }] }],
+        env,
+        "https://api.example.com/v1/discover/feed",
+        undefined,
+        { deferredTasks: abandonedTasks, requestCache: createDiscoverRequestProofCache() }
+      ),
+      hydrateDiscoverCardsWithPublisherBrandRegistry(
+        [{ canonical_url: "https://flaky.example/1", source_domain: "flaky.example", source_name: "Flaky", author_name: "Flaky Writer", authors: [{ name: "Flaky Writer" }] }],
+        env,
+        "https://api.example.com/v1/discover/feed",
+        undefined,
+        { deferredTasks: abandonedTasks, requestCache: createDiscoverRequestProofCache() }
+      ),
+    ]);
+
+    // Request 2: healthy card + missing-404 card schedules and flushes cleanly even though Request 1 never ran abandonedTasks
+    const healthyDeferred = [];
+    const reqCache2 = createDiscoverRequestProofCache();
+    await Promise.all([
+      hydrateDiscoverCardsWithAuthorRegistry(
+        [
+          { canonical_url: "https://healthy.example/1", source_domain: "healthy.example", source_name: "Healthy", author_name: "Healthy Writer", authors: [{ name: "Healthy Writer" }] },
+          { canonical_url: "https://missing404.example/1", source_domain: "missing404.example", source_name: "Missing", author_name: "Missing Writer", authors: [{ name: "Missing Writer" }] },
+        ],
+        env,
+        "https://api.example.com/v1/discover/feed",
+        undefined,
+        { deferredTasks: healthyDeferred, requestCache: reqCache2 }
+      ),
+      hydrateDiscoverCardsWithPublisherBrandRegistry(
+        [
+          { canonical_url: "https://missing404.example/1", source_domain: "missing404.example", source_name: "Missing", author_name: "Missing Writer", authors: [{ name: "Missing Writer" }] },
+        ],
+        env,
+        "https://api.example.com/v1/discover/feed",
+        undefined,
+        { deferredTasks: healthyDeferred, requestCache: reqCache2 }
+      ),
+    ]);
+    assert.ok(healthyDeferred.length > 0, "Abandoned deferredTasks from prior request must never wedge scheduling");
+    await Promise.all(healthyDeferred.map((fn) => fn()));
+
+    const writtenObj = await bucket.get(DISCOVER_CARD_CHROME_KEY);
+    const chrome = await writtenObj.json();
+    assert.ok(chrome.authors["healthy.example::healthy-writer"], "Expected healthy author backfilled");
+    assert.ok(chrome.author_misses?.["missing404.example::missing-writer"], "Expected genuine 404 author miss recorded");
+    assert.ok(chrome.brand_misses?.["missing404.example"], "Expected genuine 404 brand miss recorded");
+    assert.equal(chrome.author_misses?.["flaky.example::flaky-writer"], undefined, "Transient R2 error must NOT write author negative miss");
+    assert.equal(chrome.brand_misses?.["flaky.example"], undefined, "Transient R2 error must NOT write brand negative miss");
+  });
+
+  it("warmDjangoInteractivePool pings every interactive pool instance in prod and skips staging", async () => {
+    const pinged = [];
+    const seenSecrets = [];
+    const binding = {
+      idFromName(name) {
+        return name;
+      },
+      __getContainer(id) {
+        return {
+          async fetch(req) {
+            pinged.push({ id, url: req.url });
+            seenSecrets.push(req.headers.get("X-Worker-Secret"));
+            return new Response("ok", { status: 200 });
+          },
+        };
+      },
+    };
+
+    const prodResult = await warmDjangoInteractivePool(
+      { READERPOD_ENVIRONMENT: "production", DJANGO_BACKEND: binding },
+      "top-secret"
+    );
+    assert.deepEqual(prodResult, { warmed: DJANGO_INTERACTIVE_POOL.length, failed: 0 });
+    assert.deepEqual(
+      pinged.map((p) => p.id),
+      [...DJANGO_INTERACTIVE_POOL]
+    );
+    assert.ok(seenSecrets.every((s) => s === "top-secret"));
+
+    pinged.length = 0;
+    const stagingResult = await warmDjangoInteractivePool(
+      { READERPOD_ENVIRONMENT: "staging", DJANGO_BACKEND: binding },
+      "top-secret"
+    );
+    assert.deepEqual(stagingResult, { warmed: 0, failed: 0 });
+    assert.equal(pinged.length, 0);
   });
 });
