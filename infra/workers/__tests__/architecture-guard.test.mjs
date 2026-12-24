@@ -111,6 +111,19 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       [],
       `authors.ts must not hardcode editorial publication domains (${matched.join(", ")}); classify dynamically via signals`
     );
+    const hydrationSrc = readText("infra/workers/author-hydration.ts");
+    const hydrationMatched = [
+      ...bannedEditorialDomains,
+      '"technologyreview.com"',
+      '"wired.com"',
+      '"vox.com"',
+      '"theverge.com"',
+    ].filter((d) => hydrationSrc.includes(d));
+    assert.deepEqual(
+      hydrationMatched,
+      [],
+      `author-hydration.ts must not hardcode editorial publication domains (${hydrationMatched.join(", ")}); infer strictly from generic web signals`
+    );
   });
 
   it("discover.ts contains ZERO single-publisher CDN hacks or parallel LINK_AGGREGATOR_SLUGS sets", () => {

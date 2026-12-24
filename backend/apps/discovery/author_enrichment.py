@@ -41,6 +41,10 @@ from django.utils import timezone
 if TYPE_CHECKING:
     from bs4 import BeautifulSoup
 
+from apps.discovery.author_hydration import (
+    extract_author_hydration_signals_from_html,
+    is_likely_logo_or_icon_image_url,
+)
 from apps.discovery.models import AuthorEnrichmentJob, AuthorIdentity, PublisherProfile
 from apps.discovery.registry import (
     get_author_registry_payload,
@@ -980,6 +984,23 @@ def _extract_html_signals(
             signals["profile_slug"] = normalize_profile_slug(slug_match.group(1))
             signals["is_multi_author"] = True
 
+    # SPA `<script>` hydration JSON fallback when JSON-LD omitted portrait or bio
+    if not signals["avatar_url"] or not signals["bio"]:
+        hydration = extract_author_hydration_signals_from_html(
+            html[:MAX_HTML_BYTES],
+            page_url,
+            author_name_hint=signals["display_name"] or requested_author,
+        )
+        if hydration["avatar_url"] and not signals["avatar_url"]:
+            signals["avatar_url"] = hydration["avatar_url"]
+            signals["avatar_source"] = "hydration_json_avatar"
+        if hydration["bio"] and not signals["bio"]:
+            signals["bio"] = hydration["bio"]
+        for raw_social in hydration["same_as"]:
+            norm_social = normalize_identity_url(raw_social)
+            if norm_social and norm_social not in signals["same_as"]:
+                signals["same_as"].append(norm_social)
+
     # Portrait <img> hint (alt matching author name or avatar filename on personal/profile pages)
     if not signals["avatar_url"] and effective_name:
         for img in soup.find_all("img", src=True):
@@ -987,8 +1008,11 @@ def _extract_html_signals(
             src_val = str(img.get("src") or "").strip()
             if not src_val or src_val.startswith("data:"):
                 continue
+            abs_src = urljoin(page_url, src_val)
+            if is_likely_logo_or_icon_image_url(abs_src):
+                continue
             if (alt_norm and effective_name in alt_norm) or _AVATAR_URL_HINT_RE.search(src_val):
-                signals["avatar_url"] = urljoin(page_url, src_val)
+                signals["avatar_url"] = abs_src
                 signals["avatar_source"] = "html_avatar_img"
                 break
 
@@ -1421,7 +1445,12 @@ def run_layer1_rsshub_and_native(
                 if sig["avatar_url"] and not result.avatar_url:
                     result.avatar_url = sig["avatar_url"]
                     result.avatar_source = sig["avatar_source"]
-                elif sig["og_image"] and not result.avatar_url:
+                elif (
+                    sig["og_image"]
+                    and not result.avatar_url
+                    and not result.is_multi_author_signal
+                    and not is_likely_logo_or_icon_image_url(sig["og_image"])
+                ):
                     result.avatar_url = sig["og_image"]
                     result.avatar_source = "og_image"
                 if sig["profile_slug"] and not result.profile_slug:
@@ -1544,6 +1573,50 @@ def run_layer1_rsshub_and_native(
                 result.bio = parsed_feed["bio"]
             if result.is_sufficient:
                 break
+
+        # 1D. Corroborated Bluesky public profile avatar fallback (strictly explicit same_as anchor,
+        #     exact displayName match, never guessed handles, ignores banner, SSRF-validated).
+        if not result.avatar_url and result.same_as:
+            target_norm_name = normalize_author_name(result.display_name or author_name)
+            if target_norm_name:
+                for same_as_url in result.same_as:
+                    bsky_match = re.match(
+                        r"^https?://(?:www\.)?bsky\.app/profile/([a-z0-9._:-]+)(?:/|$)",
+                        str(same_as_url or "").strip(),
+                        re.IGNORECASE,
+                    )
+                    if not bsky_match:
+                        continue
+                    handle = bsky_match.group(1).lower()
+                    bsky_resp = _safe_http_get(
+                        client,
+                        f"https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile?actor={handle}",
+                        timeout=6.0,
+                    )
+                    if bsky_resp is None:
+                        continue
+                    try:
+                        bsky_data = bsky_resp.json()
+                    except ValueError:
+                        continue
+                    if not isinstance(bsky_data, dict):
+                        continue
+                    bsky_name = normalize_author_name(str(bsky_data.get("displayName") or ""))
+                    if not bsky_name or bsky_name != target_norm_name:
+                        continue
+                    bsky_avatar = str(bsky_data.get("avatar") or "").strip()
+                    if not bsky_avatar or is_likely_logo_or_icon_image_url(bsky_avatar):
+                        continue
+                    try:
+                        assert_safe_public_url(bsky_avatar)
+                    except (UnsafeURLError, ValueError):
+                        continue
+                    result.avatar_url = bsky_avatar
+                    result.avatar_source = "bluesky_profile"
+                    result.avatar_license = "platform_profile"
+                    if not result.bio and isinstance(bsky_data.get("description"), str) and bsky_data["description"].strip():
+                        result.bio = bsky_data["description"].strip()[:500]
+                    break
 
         if not result.layer_used and (result.avatar_url or result.bio or result.feed_url):
             result.layer_used = "rsshub" if result.rsshub_route else "native_rss"
