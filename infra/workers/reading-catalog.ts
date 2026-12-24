@@ -1,5 +1,10 @@
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
-import { getContainer } from "@cloudflare/containers";
+import {
+  fetchDjangoWithCapacityFallback,
+  getDjangoContainerStub,
+  isUpstreamTimeoutError,
+  selectWorkflowDjangoContainerPool,
+} from "./django-container";
 import {
   CURATED_DISCOVER_SOURCES, isNonEssayDiscoverCandidate, mergeDiscoverSourceDirectories,
   normalizeDiscoverDirectoryFeedKey, slugify, sourceStateDigest,
@@ -210,18 +215,37 @@ export async function postReadingCatalog(
   const secret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
   if (!secret || (!env.BACKEND_ORIGIN && !env.DJANGO_BACKEND)) throw new Error("reading_directory_not_configured");
   const path = "/v1/discover/catalog/" + route;
-  const init: RequestInit = {
-    method: "POST", redirect: "manual", signal: AbortSignal.timeout(route === "upsert-batch" ? 60_000 : 25_000),
-    headers: { "Content-Type": "application/json", "X-Worker-Secret": secret },
-    body: JSON.stringify(body),
-  };
-  if (env.BACKEND_ORIGIN) return fetch(env.BACKEND_ORIGIN.replace(/\/+$/, "") + path, init);
-  const request = new Request(READING_VERIFY_INTERNAL_ORIGIN + path, init);
-  const dispatch = () => getContainer(env.DJANGO_BACKEND as never, "primary").fetch(request);
-  if (route !== "reading-candidates" || !traceServingVerify) return dispatch();
-  const trace = crypto.randomUUID().replaceAll("-", "");
-  request.headers.set(READING_VERIFY_TRACE, trace);
-  return observeReadingVerify(trace, "worker", request, dispatch);
+  const headers: Record<string, string> = { "Content-Type": "application/json", "X-Worker-Secret": secret };
+  const trace = route === "reading-candidates" && traceServingVerify
+    ? crypto.randomUUID().replaceAll("-", "")
+    : "";
+  if (trace) headers[READING_VERIFY_TRACE] = trace;
+  const timeoutMs = route === "upsert-batch" ? 60_000 : 25_000;
+  const encodedBody = JSON.stringify(body);
+  const makeInit = (): RequestInit => ({
+    method: "POST",
+    redirect: "manual",
+    signal: AbortSignal.timeout(timeoutMs),
+    headers,
+    body: encodedBody,
+  });
+  if (env.BACKEND_ORIGIN) return fetch(env.BACKEND_ORIGIN.replace(/\/+$/, "") + path, makeInit());
+  const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+  const dispatch = () =>
+    fetchDjangoWithCapacityFallback({
+      primaryInstance,
+      fallbackInstance,
+      makeRequest: () => new Request(READING_VERIFY_INTERNAL_ORIGIN + path, makeInit()),
+      getStub: (name) => getDjangoContainerStub(env.DJANGO_BACKEND!, name),
+      isTimeoutError: isUpstreamTimeoutError,
+    });
+  if (!trace) return dispatch();
+  return observeReadingVerify(
+    trace,
+    "worker",
+    new Request(READING_VERIFY_INTERNAL_ORIGIN + path, makeInit()),
+    dispatch,
+  );
 }
 
 async function readPage(env: DiscoverEnv, request:
@@ -244,7 +268,7 @@ async function readPage(env: DiscoverEnv, request:
       throw new Error("invalid_reading_catalog_verification");
     }
   }
-  const page: PublicPage = await response.json<PublicPage>();
+  const page = (await response.json()) as PublicPage;
   const max = request.lane === "verify" ? request.ids.length : request.limit;
   if (!Array.isArray(page?.items) || page.items.length > max || !Number.isInteger(page.scanned) ||
       page.scanned > max || page.scanned < page.items.length || typeof page.next_cursor !== "string" ||
@@ -524,9 +548,9 @@ export async function syncReadingDecisions(env: DiscoverEnv, day: string, offset
     sync_key: key, run_date: day, sources: [], items: items.map(itemPayload),
   });
   if (!response.ok) throw new Error("reading_tags_http_" + response.status);
-  const ack = await response.json<{
+  const ack = (await response.json()) as {
     ok: boolean; sync_key: string; skipped_items: number; items_upserted: number; blocked_items: number;
-  }>();
+  };
   if (ack?.ok !== true || ack.sync_key !== key || ack.skipped_items !== 0 ||
       ![ack.items_upserted, ack.blocked_items].every(n => Number.isSafeInteger(n) && n >= 0) ||
       ack.items_upserted + ack.blocked_items !== items.length) throw new Error("reading_tags_incomplete");

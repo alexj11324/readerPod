@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import operator
 import re
 from collections import defaultdict
 from datetime import datetime, timedelta
+from functools import reduce
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
@@ -99,9 +101,13 @@ class AuthorArrivalResult(Schema):
     skipped: int
 
 
-def _bounded(query):
+def _bounded(query, *, use_cursor: bool = True):
     # Truncating the directory could silently discard a second owner's claim.
-    for index, row in enumerate(query[: _MAX_DIRECTORY_ROWS + 1].iterator(chunk_size=500)):
+    # Avoid server-side cursors on scoped lookups (hundreds of author-arrival
+    # receipts/run would otherwise add thousands of FETCH FORWARD round-trips).
+    bounded = query[: _MAX_DIRECTORY_ROWS + 1]
+    rows = bounded.iterator(chunk_size=2000) if use_cursor else list(bounded)
+    for index, row in enumerate(rows):
         if index == _MAX_DIRECTORY_ROWS:
             raise HttpError(503, "Author feed directory capacity exceeded.")
         yield row
@@ -162,14 +168,21 @@ def author_feed_directory(target: AuthorArrivalBatch | None = None) -> AuthorFee
         "source_kind",
         "source_category",
     )
+    use_cursor = target is None
+    withdrawn_scope = None
     if target:
         host = _public_path_host(target.feed_url)
         if not host:
             return AuthorFeedDirectory(feeds=[])
+        labels = host.split(".")
+        suffixes = [".".join(labels[i:]) for i in range(len(labels))]
+        withdrawn_scope = reduce(
+            operator.or_,
+            (_site_scope(suffix, "site_domain") for suffix in suffixes),
+        )
         profiles = profiles.filter(_site_scope(host, "primary_domain") | Q(pk=target.author_id))
         identities = identities.filter(_site_scope(host, "domain"))
         publishers = publishers.filter(Q(domain__iexact=host) | Q(domain__iexact="www." + host))
-        sources = sources.filter(_site_scope(host, "site_domain") | Q(is_withdrawn=True))
 
     claims: dict[str, set[UUID]] = defaultdict(set)
     owners: dict[str, set[UUID]] = defaultdict(set)
@@ -192,7 +205,7 @@ def author_feed_directory(target: AuthorArrivalBatch | None = None) -> AuthorFee
             entrances[url] = author_id
 
     authors = {}
-    for author in _bounded(profiles):
+    for author in _bounded(profiles, use_cursor=use_cursor):
         authors[author.pk] = author
         remember(author.pk, author.primary_domain, author.feed_url, "web")
         if isinstance(author.next_archive_urls, list):
@@ -202,7 +215,8 @@ def author_feed_directory(target: AuthorArrivalBatch | None = None) -> AuthorFee
                 )
             )
     for author_id, domain, url, platform in _bounded(
-        identities.values_list("author_id", "domain", "feed_url", "platform")
+        identities.values_list("author_id", "domain", "feed_url", "platform"),
+        use_cursor=use_cursor,
     ):
         remember(author_id, domain, url, platform)
         if platform == "substack":
@@ -211,21 +225,30 @@ def author_feed_directory(target: AuthorArrivalBatch | None = None) -> AuthorFee
     if not entrances:
         return AuthorFeedDirectory(feeds=[])
     shared.update(
-        normalize_domain(d) for d in _bounded(publishers.values_list("domain", flat=True))
+        normalize_domain(d)
+        for d in _bounded(publishers.values_list("domain", flat=True), use_cursor=use_cursor)
     )
     shared.update(host for host, ids in owners.items() if len(ids) > 1)
     keys = {url: _author_bibliography_source_key(url) for url in entrances}
-    sources = sources.filter(
-        Q(feed_url__in=keys.values())
-        | Q(feed_url__istartswith="http")
-        | Q(is_withdrawn=True)
-        | Q(source_category=DiscoverySource.SourceCategory.SUBSTACK)
-        | Q(source_kind=DiscoverySource.SourceKind.SUBSTACK_CURATED)
-    )
+    if target:
+        assert withdrawn_scope is not None
+        sources = sources.filter(
+            Q(feed_url__in=keys.values())
+            | _site_scope(host, "site_domain")
+            | (Q(is_withdrawn=True) & withdrawn_scope)
+        )
+    else:
+        sources = sources.filter(
+            Q(feed_url__in=keys.values())
+            | Q(feed_url__istartswith="http")
+            | Q(is_withdrawn=True)
+            | Q(source_category=DiscoverySource.SourceCategory.SUBSTACK)
+            | Q(source_kind=DiscoverySource.SourceKind.SUBSTACK_CURATED)
+        )
     polled: set[str] = set()
     withdrawn: set[str] = set()
     active: dict[str, DiscoverySource] = {}
-    for source in _bounded(sources):
+    for source in _bounded(sources, use_cursor=use_cursor):
         host = publisher_domain(source.site_domain)
         key = feed_identity_key(source.feed_url)
         if key:
@@ -355,7 +378,8 @@ def append_author_arrivals(batch: AuthorArrivalBatch) -> AuthorArrivalResult | N
             AuthorIdentity.objects.select_for_update()
             .filter(author=author)
             .order_by("pk")
-            .values_list("id", flat=True)
+            .values_list("id", flat=True),
+            use_cursor=False,
         )
     )
     if (

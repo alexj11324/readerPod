@@ -159,6 +159,7 @@ import {
 } from "./discover-ranking";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv, OperatingPolicyEnv {
+  READERPOD_ENVIRONMENT?: string;
   DISCOVER_PUBLIC_READING?: string;
   DISCOVER_AUTOMATIC_READING?: string;
   DISCOVER_READ_ONLY_PUBLICATION?: string;
