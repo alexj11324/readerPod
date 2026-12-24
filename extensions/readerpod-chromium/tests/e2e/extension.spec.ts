@@ -11,12 +11,12 @@ const EXTENSION_DIR = path.resolve(
 const SCREENSHOT_DIR = process.env.E2E_SCREENSHOT_DIR || '';
 
 async function saveScreenshotIfConfigured(
-  target: { screenshot: (opts: { path: string }) => Promise<Buffer> },
+  target: { screenshot: (opts: { path: string; animations?: 'disabled' | 'allow' }) => Promise<Buffer> },
   filename: string,
 ): Promise<void> {
   if (!SCREENSHOT_DIR) return;
   fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
-  await target.screenshot({ path: path.join(SCREENSHOT_DIR, filename) });
+  await target.screenshot({ path: path.join(SCREENSHOT_DIR, filename), animations: 'disabled' });
 }
 
 test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
@@ -55,7 +55,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     }
   });
 
-  test('completes pure OAuth PKCE sign-in, minimal 2-state Queue save popover, and CSS.highlights open-web lifecycle', async () => {
+  test('completes pure OAuth PKCE sign-in, minimal 2-state Queue save popover, authorized_dom capture, CSS.highlights auto-restore, and Options sign-out', async () => {
     // -------------------------------------------------------------------------
     // 1. Signed-Out Popup + Pure OAuth 2.0 + PKCE (S256) Handoff
     // -------------------------------------------------------------------------
@@ -199,7 +199,73 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     await restrictedPopup.close();
 
     // -------------------------------------------------------------------------
-    // 3. Direct Open-Web CSS.highlights Highlighting + Shadow DOM Popover + Delete
+    // 2e. Private Authorized DOM Capture (authorized_dom) + Shadow DOM / XSS Sanitization
+    // -------------------------------------------------------------------------
+    const liveDomBeforeCapture = await articlePage.evaluate(
+      () => document.getElementById('essay-article')?.innerHTML ?? '',
+    );
+
+    const optionsPage = await context.newPage();
+    await optionsPage.setViewportSize({ width: 1024, height: 760 });
+    await optionsPage.goto(`chrome-extension://${extensionId}/options.html`);
+    await expect(optionsPage.getByTestId('options-page')).toBeVisible();
+    await expect(optionsPage.getByTestId('options-account-email')).toHaveText(
+      'alex@getreaderpod.app',
+    );
+    await expect(optionsPage.getByTestId('signout-btn')).toBeVisible();
+    await expect(optionsPage.getByTestId('auto-restore-toggle')).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+
+    const domCaptureResponse = await optionsPage.evaluate(
+      async ({ tabId, url, title }) =>
+        await new Promise<{ res?: { ok: boolean; visibilityZone?: string } }>((resolve) => {
+          chrome.runtime.sendMessage(
+            {
+              id: 901,
+              type: 'captureAuthorizedDom',
+              data: { tabId, url, title },
+              timestamp: Date.now(),
+            },
+            resolve,
+          );
+        }),
+      {
+        tabId: articleTabId!,
+        url: `${mockServer.baseUrl}/articles/calm-software`,
+        title: 'Why Calm Software Outlasts Noisy Tools',
+      },
+    );
+    expect(domCaptureResponse?.res?.ok).toBe(true);
+    expect(domCaptureResponse?.res?.visibilityZone).toBe('private');
+
+    const savedItem = mockServer.itemsByUrl.get(`${mockServer.baseUrl}/articles/calm-software`)!;
+    expect(savedItem.visibility_zone).toBe('private');
+    expect(savedItem.dom_html).toBeTruthy();
+    expect(savedItem.dom_html!).toContain('Shadow DOM callout paragraph preserved privately.');
+    expect(savedItem.dom_html!).toContain(`${mockServer.baseUrl}/media/calm-diagram.svg`);
+    expect(savedItem.dom_html!).not.toContain('HIDDEN_BANNER_SHOULD_NOT_BE_CAPTURED');
+    expect(savedItem.dom_html!).not.toContain('<script');
+    expect(savedItem.dom_html!).not.toContain('__unsafeScriptMarker');
+    expect(Buffer.byteLength(savedItem.dom_html!, 'utf8')).toBeLessThanOrEqual(2 * 1024 * 1024);
+
+    // Live article DOM was NEVER mutated by authorized_dom capture
+    const liveDomAfterCapture = await articlePage.evaluate(
+      () => document.getElementById('essay-article')?.innerHTML ?? '',
+    );
+    expect(liveDomAfterCapture).toBe(liveDomBeforeCapture);
+
+    // Enable auto-restore highlights on revisit via the Options page switch
+    await optionsPage.getByTestId('auto-restore-toggle').click();
+    await expect(optionsPage.getByTestId('auto-restore-toggle')).toHaveAttribute(
+      'aria-checked',
+      'true',
+    );
+    await saveScreenshotIfConfigured(optionsPage, 'ext-v4-options.png');
+
+    // -------------------------------------------------------------------------
+    // 3. Direct Open-Web CSS.highlights Highlighting + Shadow DOM Popover + Revisit Auto-Restore + Delete
     // -------------------------------------------------------------------------
     await articlePage.bringToFront();
 
@@ -315,11 +381,37 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
       )
       .toEqual({ yellowPlain: 1, blueNoted: 1 });
 
-    // Re-click Highlight #1 for live screenshot, then delete it
+    // Re-click Highlight #1 for live screenshot
     await articlePage.mouse.click(hl1Point.x, hl1Point.y);
     await expect(popover).toBeVisible();
     await saveScreenshotIfConfigured(articlePage, 'ext-live-highlights-popover.png');
 
+    // Reload article page (true revisit!) -> dynamic auto-restore repaints BOTH highlights with 0 <mark> DOM nodes
+    await articlePage.reload({ waitUntil: 'networkidle' });
+    await expect
+      .poll(() =>
+        articlePage.evaluate(() => ({
+          markCount: document.querySelectorAll('#essay-article mark').length,
+          yellowPlain: CSS.highlights.get('readerpod-highlight-yellow')?.size ?? 0,
+          blueNoted: CSS.highlights.get('readerpod-highlight-blue-noted')?.size ?? 0,
+        })),
+      )
+      .toEqual({ markCount: 0, yellowPlain: 1, blueNoted: 1 });
+
+    // Click restored Highlight #1 and Delete it -> removed from server AND CSS.highlights
+    const restoredPoint = await articlePage.evaluate(() => {
+      const p = document.getElementById('para-2')!;
+      const textNode = p.firstChild as Text;
+      const idx = (textNode.nodeValue ?? '').indexOf('CSS Custom Highlight API');
+      const range = document.createRange();
+      range.setStart(textNode, idx);
+      range.setEnd(textNode, idx + 12);
+      const rect = range.getClientRects()[0]!;
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    });
+
+    await articlePage.mouse.click(restoredPoint.x, restoredPoint.y);
+    await expect(popover).toBeVisible();
     await articlePage.getByTestId('readerpod-highlight-delete-btn').click();
     await expect.poll(() => mockServer.highlightsById.size).toBe(1);
     await expect
@@ -330,5 +422,21 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
         })),
       )
       .toEqual({ yellowPlain: 1, blueNoted: 0 });
+
+    // -------------------------------------------------------------------------
+    // 4. Sign Out & Server OAuth Token Revocation via Options Page
+    // -------------------------------------------------------------------------
+    await optionsPage.bringToFront();
+    await optionsPage.getByTestId('signout-btn').click();
+    await expect(optionsPage.getByTestId('options-signin-btn')).toBeVisible();
+    expect(mockServer.revokeCount).toBe(1);
+    await optionsPage.close();
+
+    // Confirm toolbar popup returns cleanly to pure OAuth Sign-In view after sign-out
+    const postSignOutPopup = await context.newPage();
+    await postSignOutPopup.setViewportSize({ width: 228, height: 180 });
+    await postSignOutPopup.goto(`chrome-extension://${extensionId}/popup.html`);
+    await expect(postSignOutPopup.getByTestId('popup-signed-out')).toBeVisible();
+    await postSignOutPopup.close();
   });
 });

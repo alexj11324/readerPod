@@ -524,7 +524,7 @@ export function ReaderPodSignInBox({
     );
   }
 
-  if (mode === 'local-dev' && devSignIn) {
+  if (IS_LOCAL_DEV_AUTH_ENABLED && mode === 'local-dev' && devSignIn) {
     return (
       <div className="w-full space-y-4 text-left">
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 p-4">

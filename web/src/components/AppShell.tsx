@@ -85,19 +85,25 @@ export function AppShell({
 
     let active = true;
     Promise.all([
-      api.listLibraryItems({ limit: 100 }).catch(() => null),
-      needsNotebook ? api.listAllNotebookAnnotations({ maxPages: 3 }).catch(() => null) : Promise.resolve(null),
-    ]).then(([libRes, nbRes]) => {
+      needsQueue
+        ? api.listLibraryItems({ state: 'queue', limit: 100 }).catch(() => null)
+        : Promise.resolve(null),
+      needsNotebook
+        ? api.listLibraryItems({ limit: 100 }).catch(() => null)
+        : Promise.resolve(null),
+      needsNotebook
+        ? api.listAllNotebookAnnotations({ maxPages: 3 }).catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([queueRes, allLibRes, nbRes]) => {
       if (!active) return;
-      const allItems = libRes?.items || [];
-      if (needsQueue && libRes) {
-        const unread = allItems.filter(
+      if (needsQueue && queueRes) {
+        const unread = (queueRes.items || []).filter(
           (i) => i.state === 'queue' && !i.is_completed && i.progress_ratio < 0.95,
         ).length;
         setQueueUnreadCount(unread);
       }
       if (needsNotebook && nbRes) {
-        setNotebookEntryCount(computeNotebookEntryCount(allItems, nbRes.items || []));
+        setNotebookEntryCount(computeNotebookEntryCount(allLibRes?.items || [], nbRes.items || []));
       }
     });
 

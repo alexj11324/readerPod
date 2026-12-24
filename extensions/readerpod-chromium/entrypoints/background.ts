@@ -9,7 +9,6 @@ import {
   revokeOAuthToken,
   submitExtensionImport,
   updateExtensionHighlight,
-  updateExtensionLibraryItem,
 } from '../lib/api';
 import {
   AUTO_RESTORE_SCRIPT_ID,
@@ -41,9 +40,11 @@ import type { DomCaptureResult, ExtensionHighlight } from '../lib/types';
 import { checkUrlRestrictions, normalizeUrl } from '../lib/url';
 
 const MENU_SAVE_PAGE = 'readerpod-save-page';
+const MENU_SAVE_PRIVATE_PAGE = 'readerpod-save-private-page';
 const MENU_SAVE_LINK = 'readerpod-save-link';
 const MENU_HIGHLIGHT = 'readerpod-highlight-selection';
 const MENU_HIGHLIGHT_NOTE = 'readerpod-highlight-with-note';
+const MENU_TOGGLE_HIGHLIGHTER = 'readerpod-toggle-highlighter';
 
 const OPTIONAL_HOST_ORIGINS = ['https://*/*', 'http://*/*'];
 
@@ -55,6 +56,11 @@ function registerContextMenus(): void {
       chrome.contextMenus.create({
         id: MENU_SAVE_PAGE,
         title: 'Save page to ReaderPod',
+        contexts: ['page'],
+      });
+      chrome.contextMenus.create({
+        id: MENU_SAVE_PRIVATE_PAGE,
+        title: 'Save private page snapshot to ReaderPod',
         contexts: ['page'],
       });
       chrome.contextMenus.create({
@@ -71,6 +77,11 @@ function registerContextMenus(): void {
         id: MENU_HIGHLIGHT_NOTE,
         title: 'Highlight with note',
         contexts: ['selection'],
+      });
+      chrome.contextMenus.create({
+        id: MENU_TOGGLE_HIGHLIGHTER,
+        title: 'Toggle Highlighter Mode',
+        contexts: ['page'],
       });
     });
   } catch {
@@ -249,6 +260,179 @@ async function saveUrlQuickAction(
   }
 }
 
+async function captureAuthorizedDomForTab(data: {
+  tabId: number;
+  url: string;
+  title?: string;
+  tags?: string[];
+  note?: string;
+  state?: 'queue' | 'archive';
+}) {
+  const session = await authSessionStorage.getValue();
+  if (!session?.access_token) {
+    return { ok: false, authExpired: true, error: 'Not signed in.' };
+  }
+
+  const check = checkUrlRestrictions(data.url);
+  if (!check.allowed) {
+    return { ok: false, error: check.message };
+  }
+
+  let captureResult: DomCaptureResult | null = null;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: data.tabId },
+      files: ['capture.js'],
+    });
+    const execResults = await chrome.scripting.executeScript({
+      target: { tabId: data.tabId },
+      func: () => {
+        const fn = (window as unknown as { __readerpodCaptureSanitizedDom?: () => DomCaptureResult })
+          .__readerpodCaptureSanitizedDom;
+        return typeof fn === 'function' ? fn() : null;
+      },
+    });
+    captureResult = (execResults[0]?.result as DomCaptureResult | null) ?? null;
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err instanceof Error
+          ? `Could not access page content: ${err.message}`
+          : 'Could not access page content on this tab.',
+    };
+  }
+
+  if (!captureResult?.html) {
+    return { ok: false, error: 'Page DOM snapshot was empty.' };
+  }
+
+  const idempotencyKey = createIdempotencyKey('ext_dom');
+  const body = {
+    url: check.normalizedUrl,
+    capture_mode: 'authorized_dom' as const,
+    page_title: captureResult.metadata.title || data.title || null,
+    dom_html: captureResult.html,
+    ...(data.tags !== undefined ? { tags: data.tags } : {}),
+    ...(data.note !== undefined ? { note: data.note } : {}),
+    ...(data.state !== undefined ? { state: data.state } : {}),
+  };
+
+  try {
+    const res = await submitExtensionImport(session.access_token, body, idempotencyKey);
+    const cached = await getCachedLookup(check.normalizedUrl);
+    await putCachedLookup({
+      normalized_url: check.normalizedUrl,
+      library_item_id: res.data.library_item_id,
+      article_id: res.data.article_id,
+      state: data.state ?? res.data.state ?? cached?.state ?? 'queue',
+      visibility_zone: 'private',
+      tags: data.tags ?? cached?.tags ?? [],
+      note: data.note ?? cached?.note ?? '',
+      highlights: cached?.highlights ?? [],
+      updated_at: Date.now(),
+    });
+
+    return {
+      ok: true,
+      libraryItemId: res.data.library_item_id,
+      articleId: res.data.article_id,
+      visibilityZone: res.data.visibility_zone ?? ('private' as const),
+      byteLength: captureResult.byteLength,
+      truncated: captureResult.truncated,
+      readerUrl: buildItemReaderUrl(res.data.library_item_id),
+    };
+  } catch (err) {
+    if (err instanceof ApiError && err.isAuthError) {
+      const failure = await handleApiFailure(err);
+      return { ok: false, authExpired: failure.authExpired, error: failure.message };
+    }
+    if (err instanceof ApiError && err.isRetryable) {
+      await enqueueRetryItem({ kind: 'import', body }, idempotencyKey, err.retryAfterMs);
+      return {
+        ok: true,
+        queued: true,
+        visibilityZone: 'private' as const,
+        byteLength: captureResult.byteLength,
+        truncated: captureResult.truncated,
+      };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to upload authorized page content.',
+    };
+  }
+}
+
+async function setTabHighlighterModeForTab(tabId: number, enabled: boolean) {
+  const tabModes = await tabHighlighterModeStorage.getValue();
+  const next = { ...tabModes, [String(tabId)]: enabled };
+  await tabHighlighterModeStorage.setValue(next);
+
+  const sent = await sendTabCommand(tabId, {
+    type: 'READERPOD_SET_HIGHLIGHTER_MODE',
+    enabled,
+  });
+
+  if (!sent) {
+    return {
+      ok: false,
+      enabled: false,
+      error: 'Could not enable Highlighter Mode on this tab.',
+    };
+  }
+  return { ok: true, enabled };
+}
+
+async function savePrivateSnapshotAction(
+  rawUrl: string | undefined,
+  title: string | undefined,
+  tabId: number | undefined,
+): Promise<void> {
+  if (typeof tabId !== 'number' || !rawUrl) return;
+  const result = await captureAuthorizedDomForTab({ tabId, url: rawUrl, title });
+  if (result.ok) {
+    await showTabToast(
+      tabId,
+      result.queued
+        ? 'Offline — private snapshot queued to save'
+        : 'Saved private snapshot to Queue',
+      result.queued ? 'info' : 'success',
+    );
+  } else {
+    await showTabToast(tabId, result.error || 'Could not save private snapshot.', 'error');
+  }
+}
+
+async function toggleHighlighterModeAction(
+  tabId: number | undefined,
+  rawUrl: string | undefined,
+): Promise<void> {
+  if (typeof tabId !== 'number') return;
+  const session = await authSessionStorage.getValue();
+  if (!session?.access_token) {
+    await showTabToast(tabId, 'Sign in via the ReaderPod icon first.', 'info');
+    return;
+  }
+  const check = checkUrlRestrictions(rawUrl);
+  if (!check.allowed) {
+    await showTabToast(tabId, check.message, 'error');
+    return;
+  }
+  const tabModes = await tabHighlighterModeStorage.getValue();
+  const nextEnabled = !Boolean(tabModes[String(tabId)]);
+  const res = await setTabHighlighterModeForTab(tabId, nextEnabled);
+  if (res.ok) {
+    await showTabToast(
+      tabId,
+      res.enabled ? 'Highlighter Mode enabled on this tab' : 'Highlighter Mode turned off',
+      'info',
+    );
+  } else {
+    await showTabToast(tabId, res.error || 'Could not toggle Highlighter Mode.', 'error');
+  }
+}
+
 async function highlightSelectionAction(
   tabId: number | undefined,
   rawUrl: string | undefined,
@@ -349,6 +533,9 @@ export default defineBackground(() => {
       case MENU_SAVE_PAGE:
         void saveUrlQuickAction(info.pageUrl ?? tab?.url, tab?.title, tabId);
         break;
+      case MENU_SAVE_PRIVATE_PAGE:
+        void savePrivateSnapshotAction(info.pageUrl ?? tab?.url, tab?.title, tabId);
+        break;
       case MENU_SAVE_LINK:
         void saveUrlQuickAction(info.linkUrl, undefined, tabId);
         break;
@@ -357,6 +544,9 @@ export default defineBackground(() => {
         break;
       case MENU_HIGHLIGHT_NOTE:
         void highlightSelectionAction(tabId, info.pageUrl ?? tab?.url, true);
+        break;
+      case MENU_TOGGLE_HIGHLIGHTER:
+        void toggleHighlighterModeAction(tabId, info.pageUrl ?? tab?.url);
         break;
     }
   });
@@ -575,218 +765,7 @@ export default defineBackground(() => {
     }
   });
 
-  onMessage('updateSavedItem', async ({ data }) => {
-    const session = await authSessionStorage.getValue();
-    if (!session?.access_token) {
-      return { ok: false, authExpired: true, error: 'Not signed in.' };
-    }
-
-    const normalizedUrl = normalizeUrl(data.url);
-    const cached = await getCachedLookup(normalizedUrl);
-    let targetItemId = data.libraryItemId ?? cached?.library_item_id ?? null;
-
-    if (!targetItemId) {
-      try {
-        const lookedUp = await lookupExtensionUrl(session.access_token, normalizedUrl);
-        targetItemId = lookedUp.library_item_id;
-      } catch (err) {
-        if (err instanceof ApiError && err.isAuthError) {
-          const failure = await handleApiFailure(err);
-          return { ok: false, authExpired: failure.authExpired, error: failure.message };
-        }
-      }
-    }
-
-    const patchBody = {
-      ...(data.tags !== undefined ? { tags: data.tags } : {}),
-      ...(data.note !== undefined ? { note: data.note } : {}),
-      ...(data.state !== undefined ? { state: data.state } : {}),
-    };
-
-    if (targetItemId) {
-      try {
-        const updated = await updateExtensionLibraryItem(
-          session.access_token,
-          targetItemId,
-          patchBody,
-        );
-        await putCachedLookup({
-          normalized_url: normalizedUrl,
-          library_item_id: updated.library_item_id,
-          article_id: updated.article_id,
-          state: updated.state,
-          visibility_zone: cached?.visibility_zone ?? 'public',
-          tags: updated.tags,
-          note: updated.note,
-          highlights: cached?.highlights ?? [],
-          updated_at: Date.now(),
-        });
-
-        return {
-          ok: true,
-          libraryItemId: updated.library_item_id,
-          state: updated.state,
-          tags: updated.tags,
-          note: updated.note,
-          visibilityZone: cached?.visibility_zone ?? 'public',
-        };
-      } catch (err) {
-        if (err instanceof ApiError && err.isAuthError) {
-          const failure = await handleApiFailure(err);
-          return { ok: false, authExpired: failure.authExpired, error: failure.message };
-        }
-        if (err instanceof ApiError && err.isRetryable) {
-          await enqueueRetryItem(
-            { kind: 'item_update', libraryItemId: targetItemId, body: patchBody },
-            createIdempotencyKey('ext_item_upd'),
-            err.retryAfterMs,
-          );
-          return { ok: true, queued: true, libraryItemId: targetItemId };
-        }
-        return { ok: false, error: err instanceof Error ? err.message : 'Failed to update item.' };
-      }
-    }
-
-    // Fallback only if item was never created yet (e.g. initial save occurred offline)
-    const idempotencyKey = createIdempotencyKey('ext_upd');
-    const importBody = {
-      url: normalizedUrl,
-      capture_mode: 'url_only' as const,
-      page_title: data.title ?? null,
-      ...patchBody,
-    };
-
-    try {
-      const res = await submitExtensionImport(session.access_token, importBody, idempotencyKey);
-      await putCachedLookup({
-        normalized_url: normalizedUrl,
-        library_item_id: res.data.library_item_id,
-        article_id: res.data.article_id,
-        state: data.state ?? res.data.state ?? cached?.state ?? 'queue',
-        visibility_zone: res.data.visibility_zone ?? cached?.visibility_zone ?? 'public',
-        tags: data.tags ?? cached?.tags ?? [],
-        note: data.note ?? cached?.note ?? '',
-        highlights: cached?.highlights ?? [],
-        updated_at: Date.now(),
-      });
-
-      return {
-        ok: true,
-        libraryItemId: res.data.library_item_id,
-        state: data.state ?? res.data.state ?? 'queue',
-        tags: data.tags ?? cached?.tags ?? [],
-        note: data.note ?? cached?.note ?? '',
-        visibilityZone: res.data.visibility_zone,
-      };
-    } catch (err) {
-      if (err instanceof ApiError && err.isAuthError) {
-        const failure = await handleApiFailure(err);
-        return { ok: false, authExpired: failure.authExpired, error: failure.message };
-      }
-      if (err instanceof ApiError && err.isRetryable) {
-        await enqueueRetryItem({ kind: 'import', body: importBody }, idempotencyKey, err.retryAfterMs);
-        return { ok: true, queued: true };
-      }
-      return { ok: false, error: err instanceof Error ? err.message : 'Failed to update item.' };
-    }
-  });
-
-  onMessage('captureAuthorizedDom', async ({ data }) => {
-    const session = await authSessionStorage.getValue();
-    if (!session?.access_token) {
-      return { ok: false, authExpired: true, error: 'Not signed in.' };
-    }
-
-    const check = checkUrlRestrictions(data.url);
-    if (!check.allowed) {
-      return { ok: false, error: check.message };
-    }
-
-    let captureResult: DomCaptureResult | null = null;
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId: data.tabId },
-        files: ['capture.js'],
-      });
-      const execResults = await chrome.scripting.executeScript({
-        target: { tabId: data.tabId },
-        func: () => {
-          const fn = (window as unknown as { __readerpodCaptureSanitizedDom?: () => DomCaptureResult })
-            .__readerpodCaptureSanitizedDom;
-          return typeof fn === 'function' ? fn() : null;
-        },
-      });
-      captureResult = (execResults[0]?.result as DomCaptureResult | null) ?? null;
-    } catch (err) {
-      return {
-        ok: false,
-        error:
-          err instanceof Error
-            ? `Could not access page content: ${err.message}`
-            : 'Could not access page content on this tab.',
-      };
-    }
-
-    if (!captureResult?.html) {
-      return { ok: false, error: 'Page DOM snapshot was empty.' };
-    }
-
-    const idempotencyKey = createIdempotencyKey('ext_dom');
-    const body = {
-      url: check.normalizedUrl,
-      capture_mode: 'authorized_dom' as const,
-      page_title: captureResult.metadata.title || data.title || null,
-      dom_html: captureResult.html,
-      ...(data.tags !== undefined ? { tags: data.tags } : {}),
-      ...(data.note !== undefined ? { note: data.note } : {}),
-      ...(data.state !== undefined ? { state: data.state } : {}),
-    };
-
-    try {
-      const res = await submitExtensionImport(session.access_token, body, idempotencyKey);
-      const cached = await getCachedLookup(check.normalizedUrl);
-      await putCachedLookup({
-        normalized_url: check.normalizedUrl,
-        library_item_id: res.data.library_item_id,
-        article_id: res.data.article_id,
-        state: data.state ?? res.data.state ?? cached?.state ?? 'queue',
-        visibility_zone: 'private',
-        tags: data.tags ?? cached?.tags ?? [],
-        note: data.note ?? cached?.note ?? '',
-        highlights: cached?.highlights ?? [],
-        updated_at: Date.now(),
-      });
-
-      return {
-        ok: true,
-        libraryItemId: res.data.library_item_id,
-        articleId: res.data.article_id,
-        visibilityZone: res.data.visibility_zone ?? 'private',
-        byteLength: captureResult.byteLength,
-        truncated: captureResult.truncated,
-        readerUrl: buildItemReaderUrl(res.data.library_item_id),
-      };
-    } catch (err) {
-      if (err instanceof ApiError && err.isAuthError) {
-        const failure = await handleApiFailure(err);
-        return { ok: false, authExpired: failure.authExpired, error: failure.message };
-      }
-      if (err instanceof ApiError && err.isRetryable) {
-        await enqueueRetryItem({ kind: 'import', body }, idempotencyKey, err.retryAfterMs);
-        return {
-          ok: true,
-          queued: true,
-          visibilityZone: 'private',
-          byteLength: captureResult.byteLength,
-          truncated: captureResult.truncated,
-        };
-      }
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : 'Failed to upload authorized page content.',
-      };
-    }
-  });
+  onMessage('captureAuthorizedDom', async ({ data }) => captureAuthorizedDomForTab(data));
 
   onMessage('getTabHighlighterState', async ({ data }) => {
     const [tabModes, autoRestore, matches] = await Promise.all([
@@ -801,25 +780,9 @@ export default defineBackground(() => {
     };
   });
 
-  onMessage('setTabHighlighterMode', async ({ data }) => {
-    const tabModes = await tabHighlighterModeStorage.getValue();
-    const next = { ...tabModes, [String(data.tabId)]: data.enabled };
-    await tabHighlighterModeStorage.setValue(next);
-
-    const sent = await sendTabCommand(data.tabId, {
-      type: 'READERPOD_SET_HIGHLIGHTER_MODE',
-      enabled: data.enabled,
-    });
-
-    if (!sent) {
-      return {
-        ok: false,
-        enabled: false,
-        error: 'Could not enable Highlighter Mode on this tab.',
-      };
-    }
-    return { ok: true, enabled: data.enabled };
-  });
+  onMessage('setTabHighlighterMode', async ({ data }) =>
+    setTabHighlighterModeForTab(data.tabId, data.enabled),
+  );
 
   onMessage('setAutoRestoreEnabled', async ({ data }) => {
     if (!data.enabled) {

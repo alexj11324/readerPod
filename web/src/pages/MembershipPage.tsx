@@ -756,7 +756,7 @@ export function MembershipPage({
                         onChange={() => setPeriod(value)}
                         className="peer sr-only"
                       />
-                      <span className="inline-flex min-h-10 items-center justify-center gap-2 rounded-full px-5 text-[13.5px] font-medium text-[var(--text-secondary)] transition-all peer-checked:bg-[var(--bg-card)] peer-checked:font-semibold peer-checked:text-[var(--text-primary)] peer-checked:shadow-[0_1px_2px_rgba(0,0,0,0.08)] peer-checked:ring-1 peer-checked:ring-[var(--border-hairline)] peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[var(--accent-link)]">
+                      <span className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-full px-5 text-[13.5px] font-medium text-[var(--text-secondary)] transition-all peer-checked:bg-[var(--bg-card)] peer-checked:font-semibold peer-checked:text-[var(--text-primary)] peer-checked:shadow-[0_1px_2px_rgba(0,0,0,0.08)] peer-checked:ring-1 peer-checked:ring-[var(--border-hairline)] peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-[var(--accent-link)]">
                         <span>{isYearly ? 'Yearly' : 'Monthly'}</span>
                         {isYearly && maxSavingsPct !== null && (
                           <span className="rounded-full bg-[var(--accent-link-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--accent-link)] tabular-nums">

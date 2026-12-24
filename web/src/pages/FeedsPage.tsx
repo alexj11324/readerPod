@@ -24,6 +24,7 @@ import { AppShell, type BreadcrumbItem } from '../components/AppShell';
 import { ArticleRow, type RowDensity } from '../components/ArticleRow';
 import { SaveUrlModal } from '../components/SaveUrlModal';
 import { SegmentedTabs } from '../components/SegmentedTabs';
+import { isBillingOriginAvailable } from '../lib/billingOrigin';
 import {
   estimateReadingMinutes,
   formatPublishDate,
@@ -31,6 +32,7 @@ import {
   getDomainMonogram,
   getDomainMonogramStyle,
 } from '../lib/format';
+import { sanitizeHttpUrl } from '../lib/highlightRenderer';
 import { useApi } from '../lib/useApi';
 import { useToast } from '../lib/toast';
 import type {
@@ -382,17 +384,24 @@ export function FeedsPage() {
                 {detailTitle}
               </h1>
               <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--text-muted)]">
-                {detailDomain && (
-                  <a
-                    href={activeSubscription?.site_url || `https://${detailDomain}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-medium text-[var(--accent-link)] hover:underline"
-                  >
-                    <span>{detailDomain}</span>
-                    <ExternalLink className="h-3 w-3" />
-                  </a>
-                )}
+                {detailDomain && (() => {
+                  const safeSiteHref =
+                    sanitizeHttpUrl(activeSubscription?.site_url) ||
+                    sanitizeHttpUrl(`https://${detailDomain}`);
+                  return safeSiteHref ? (
+                    <a
+                      href={safeSiteHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-medium text-[var(--accent-link)] hover:underline"
+                    >
+                      <span>{detailDomain}</span>
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  ) : (
+                    <span className="font-medium text-[var(--text-secondary)]">{detailDomain}</span>
+                  );
+                })()}
                 {lastPolledLabel && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -502,17 +511,24 @@ export function FeedsPage() {
                         >
                           {entry.article.title}
                         </Link>
-                      ) : (
-                        <a
-                          href={entry.article.canonical_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="mt-1 inline-flex items-baseline gap-1.5 text-[16px] font-semibold leading-[1.35] tracking-[-0.015em] text-[var(--text-primary)] transition-colors group-hover:text-[var(--accent-link)]"
-                        >
-                          <span>{entry.article.title}</span>
-                          <ArrowUpRight className="h-3.5 w-3.5 shrink-0 opacity-45" />
-                        </a>
-                      )}
+                      ) : (() => {
+                        const safeEntryHref = sanitizeHttpUrl(entry.article.canonical_url);
+                        return safeEntryHref ? (
+                          <a
+                            href={safeEntryHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="mt-1 inline-flex items-baseline gap-1.5 text-[16px] font-semibold leading-[1.35] tracking-[-0.015em] text-[var(--text-primary)] transition-colors group-hover:text-[var(--accent-link)]"
+                          >
+                            <span>{entry.article.title}</span>
+                            <ArrowUpRight className="h-3.5 w-3.5 shrink-0 opacity-45" />
+                          </a>
+                        ) : (
+                          <span className="mt-1 block text-[16px] font-semibold leading-[1.35] tracking-[-0.015em] text-[var(--text-primary)]">
+                            {entry.article.title}
+                          </span>
+                        );
+                      })()}
                     </div>
 
                     <div className="shrink-0">
@@ -837,7 +853,7 @@ export function FeedsPage() {
                 <span className="tabular-nums">
                   {subscriptions.length} / {subscriptionLimit} feeds
                 </span>
-                {nearLimit && (
+                {nearLimit && isBillingOriginAvailable() && (
                   <Link
                     to="/membership"
                     className="inline-flex items-center gap-1 font-medium text-[var(--text-primary)] hover:underline"

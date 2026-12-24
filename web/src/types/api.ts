@@ -386,9 +386,12 @@ export interface ReadingProgressUpdateResponse {
 }
 
 export interface NewsletterAlias {
-  alias_email: string;
-  is_active: boolean;
-  blocked_senders?: string[];
+  id: string;
+  address: string;
+  status: 'active' | 'rotated' | 'disabled';
+  blocked_senders: string[];
+  forward_confirmations: boolean;
+  created_at: string;
 }
 
 export interface DiscoverAuthor {

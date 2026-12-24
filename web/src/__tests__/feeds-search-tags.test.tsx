@@ -396,4 +396,144 @@ describe('FeedsPage, AddFeedModal, Full-Text Search & Signature TagPill', () => 
       ).toBe(true);
     });
   });
+
+  it('renders Django NewsletterAliasSchema address/status fields and handles disabled aliases cleanly', async () => {
+    const user = userEvent.setup();
+    let aliasStatus: 'active' | 'disabled' = 'active';
+
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/extended/newsletters/alias')) {
+        return new Response(
+          JSON.stringify({
+            id: 'alias-1',
+            address: 'reader.123@news.getreaderpod.app',
+            status: aliasStatus,
+            blocked_senders: [],
+            forward_confirmations: true,
+            created_at: '2026-12-20T00:00:00Z',
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/v1/feeds/directory')) {
+        return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200 });
+      }
+      if (url.includes('/v1/feeds/subscriptions')) {
+        return new Response(JSON.stringify({ subscriptions: [], subscription_limit: 10 }), {
+          status: 200,
+        });
+      }
+      return new Response(JSON.stringify({ items: [], tags: [] }), { status: 200 });
+    });
+
+    const { unmount } = wrap(<FeedsPage />, '/feeds');
+    await waitFor(() => expect(screen.getByTestId('feeds-add-btn')).toBeInTheDocument());
+
+    await user.click(screen.getByTestId('feeds-add-btn'));
+    await user.click(screen.getByRole('tab', { name: 'Newsletter' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('newsletter-alias-email')).toHaveTextContent(
+        'reader.123@news.getreaderpod.app',
+      );
+    });
+    unmount();
+
+    aliasStatus = 'disabled';
+    wrap(<FeedsPage />, '/feeds');
+    await waitFor(() => expect(screen.getByTestId('feeds-add-btn')).toBeInTheDocument());
+    await user.click(screen.getByTestId('feeds-add-btn'));
+    await user.click(screen.getByRole('tab', { name: 'Newsletter' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('newsletter-alias-disabled')).toBeInTheDocument();
+      expect(screen.queryByTestId('newsletter-alias-email')).not.toBeInTheDocument();
+    });
+  });
+
+  it('sanitizes untrusted external URLs in FeedsPage detail header and issue rows against javascript:/data: schemes', async () => {
+    const unsafeSub = makeSub('sub-unsafe', 'Untrusted Feed', 'untrusted.example', {
+      site_url: 'javascript:alert(1)',
+    });
+
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/feeds/subscriptions/sub-unsafe/articles')) {
+        return new Response(
+          JSON.stringify({
+            subscription_id: 'sub-unsafe',
+            feed_title: 'Untrusted Feed',
+            source_domain: 'untrusted.example',
+            articles: [
+              {
+                article: {
+                  id: 'art-xss',
+                  source_type: 'web',
+                  canonical_url: 'javascript:alert(2)',
+                  source_domain: 'untrusted.example',
+                  title: 'Malicious Script Link',
+                  authors: ['Eve'],
+                  published_at: '2026-12-21T00:00:00Z',
+                  detected_language: 'en',
+                  access_state: 'public_full',
+                  word_count: 500,
+                  content_version: 1,
+                },
+                discovered_at: '2026-12-21T00:00:00Z',
+                published_at: '2026-12-21T00:00:00Z',
+                library_item_id: null,
+                state: null,
+                is_completed: false,
+              },
+              {
+                article: {
+                  id: 'art-data',
+                  source_type: 'web',
+                  canonical_url: 'data:text/html,<script>alert(3)</script>',
+                  source_domain: 'untrusted.example',
+                  title: 'Data URI Issue',
+                  authors: ['Eve'],
+                  published_at: '2026-12-21T00:00:00Z',
+                  detected_language: 'en',
+                  access_state: 'public_full',
+                  word_count: 500,
+                  content_version: 1,
+                },
+                discovered_at: '2026-12-21T00:00:00Z',
+                published_at: '2026-12-21T00:00:00Z',
+                library_item_id: null,
+                state: null,
+                is_completed: false,
+              },
+            ],
+            next_cursor: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/v1/feeds/subscriptions')) {
+        return new Response(
+          JSON.stringify({ subscriptions: [unsafeSub], subscription_limit: 10 }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ items: [], tags: [] }), { status: 200 });
+    });
+
+    wrap(<FeedsPage />, '/feeds/sub-unsafe');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('feed-article-art-xss')).toHaveTextContent('Malicious Script Link');
+      expect(screen.getByTestId('feed-article-art-data')).toHaveTextContent('Data URI Issue');
+    });
+
+    // Header site_url fell back safely to https://untrusted.example (never javascript:)
+    const allAnchors = Array.from(document.querySelectorAll('a'));
+    for (const anchor of allAnchors) {
+      const href = anchor.getAttribute('href') || '';
+      expect(href).not.toMatch(/^\s*(?:javascript|data|vbscript):/i);
+    }
+    // Malicious article rows render title as non-link text, not <a>
+    expect(screen.getByTestId('feed-article-art-xss').querySelector('a')).toBeNull();
+    expect(screen.getByTestId('feed-article-art-data').querySelector('a')).toBeNull();
+  });
 });

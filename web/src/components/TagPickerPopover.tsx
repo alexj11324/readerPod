@@ -222,39 +222,41 @@ export function TagPickerPopover({
           <p className="px-2.5 py-4 text-center text-xs text-[var(--text-muted)]">
             Type a tag name and press Enter.
           </p>
-        ) : (
-          filteredTags.map((tag) => {
-            const active = selectedSet.has(tag);
-            const tone = getTagTone(tag);
-            return (
-              <button
-                key={tag}
-                type="button"
-                role="option"
-                aria-selected={active}
-                data-testid={`tag-picker-option-${tag}`}
-                onClick={() => toggleTag(tag)}
-                className={[
-                  'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors',
-                  active
-                    ? 'bg-[var(--bg-subtle)] font-medium text-[var(--text-primary)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-                ].join(' ')}
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <span
-                    aria-hidden="true"
-                    className={`h-2 w-2 shrink-0 rounded-full ${tone.dotClass}`}
-                  />
-                  <span className="truncate">{tag}</span>
-                </span>
-                {active && (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />
-                )}
-              </button>
-            );
-          })
-        )}
+        ) : filteredTags.length > 0 ? (
+          <div role="listbox" aria-label="Available tags">
+            {filteredTags.map((tag) => {
+              const active = selectedSet.has(tag);
+              const tone = getTagTone(tag);
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  data-testid={`tag-picker-option-${tag}`}
+                  onClick={() => toggleTag(tag)}
+                  className={[
+                    'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors',
+                    active
+                      ? 'bg-[var(--bg-subtle)] font-medium text-[var(--text-primary)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                  ].join(' ')}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <span
+                      aria-hidden="true"
+                      className={`h-2 w-2 shrink-0 rounded-full ${tone.dotClass}`}
+                    />
+                    <span className="truncate">{tag}</span>
+                  </span>
+                  {active && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-[var(--text-primary)]" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
       </div>
     </div>
   );

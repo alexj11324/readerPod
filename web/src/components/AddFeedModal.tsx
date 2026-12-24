@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { ApiError } from '../lib/api';
+import { isBillingOriginAvailable } from '../lib/billingOrigin';
 import { getDomainMonogram, getDomainMonogramStyle } from '../lib/format';
 import { SegmentedTabs } from './SegmentedTabs';
 import { useApi } from '../lib/useApi';
@@ -245,9 +246,9 @@ export function AddFeedModal({
   }
 
   async function handleCopyAlias() {
-    if (!newsletterAlias?.alias_email) return;
+    if (!newsletterAlias?.address || newsletterAlias.status === 'disabled') return;
     try {
-      await navigator.clipboard.writeText(newsletterAlias.alias_email);
+      await navigator.clipboard.writeText(newsletterAlias.address);
       setCopiedAlias(true);
       showToast('Newsletter email copied');
       window.setTimeout(() => setCopiedAlias(false), 1800);
@@ -407,14 +408,16 @@ export function AddFeedModal({
                     {limitError.message ||
                       `You’ve reached your plan limit (${limitError.currentCount ?? existingSubscriptions.length}/${limitError.limit ?? subscriptionLimit ?? ''} feeds).`}
                   </span>
-                  <Link
-                    to="/membership"
-                    onClick={onClose}
-                    className="inline-flex items-center gap-1 font-semibold text-[var(--accent-link)] hover:underline"
-                  >
-                    <Sparkles className="h-3 w-3" />
-                    Upgrade plan
-                  </Link>
+                  {isBillingOriginAvailable() && (
+                    <Link
+                      to="/membership"
+                      onClick={onClose}
+                      className="inline-flex items-center gap-1 font-semibold text-[var(--accent-link)] hover:underline"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      Upgrade plan
+                    </Link>
+                  )}
                 </div>
               )}
             </form>
@@ -631,13 +634,20 @@ export function AddFeedModal({
 
             {loadingAlias ? (
               <div className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
-            ) : newsletterAlias?.alias_email ? (
+            ) : newsletterAlias?.status === 'disabled' ? (
+              <p
+                data-testid="newsletter-alias-disabled"
+                className="rounded-xl bg-[var(--bg-subtle)] px-4 py-3 text-xs text-[var(--text-muted)]"
+              >
+                Your newsletter forwarding address is currently disabled.
+              </p>
+            ) : newsletterAlias?.address ? (
               <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5">
                 <code
                   data-testid="newsletter-alias-email"
                   className="font-code truncate text-xs font-medium text-[var(--text-primary)]"
                 >
-                  {newsletterAlias.alias_email}
+                  {newsletterAlias.address}
                 </code>
                 <button
                   type="button"

@@ -149,24 +149,30 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
   // Populate shared sidebar Queue & Notebook badges on direct entry into ReaderPage
   useEffect(() => {
     if (queueUnreadCount !== null && notebookEntryCount !== null) return;
+    const needsQueue = queueUnreadCount === null;
+    const needsNotebook = notebookEntryCount === null;
     let active = true;
     Promise.all([
-      api.listLibraryItems({ limit: 100 }).catch(() => null),
-      notebookEntryCount === null
+      needsQueue
+        ? api.listLibraryItems({ state: 'queue', limit: 100 }).catch(() => null)
+        : Promise.resolve(null),
+      needsNotebook
+        ? api.listLibraryItems({ limit: 100 }).catch(() => null)
+        : Promise.resolve(null),
+      needsNotebook
         ? api.listAllNotebookAnnotations({ maxPages: 3 }).catch(() => null)
         : Promise.resolve(null),
-    ]).then(([libRes, nbRes]) => {
+    ]).then(([queueRes, allLibRes, nbRes]) => {
       if (!active) return;
-      const allItems = libRes?.items || [];
-      if (queueUnreadCount === null && libRes) {
+      if (needsQueue && queueRes) {
         setQueueUnreadCount(
-          allItems.filter(
+          (queueRes.items || []).filter(
             (i) => i.state === 'queue' && !i.is_completed && i.progress_ratio < 0.95,
           ).length,
         );
       }
-      if (notebookEntryCount === null && nbRes) {
-        setNotebookEntryCount(computeNotebookEntryCount(allItems, nbRes.items || []));
+      if (needsNotebook && nbRes) {
+        setNotebookEntryCount(computeNotebookEntryCount(allLibRes?.items || [], nbRes.items || []));
       }
     });
     return () => {
