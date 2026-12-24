@@ -27,13 +27,18 @@
  */
 
 import { rssOnly, rssOnlyOrigins } from "./rss-only";
-import { getContainer } from "@cloudflare/containers";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import resvgWasm from "@resvg/resvg-wasm/index_bg.wasm";
 import { resolveFirecrawlTransport, type FirecrawlEnv } from "./author-firecrawl";
 import { detectImageMagicBytes } from "./author-registry";
-import { drainContainerResponseBody } from "./django-container";
+import {
+  drainContainerResponseBody,
+  fetchDjangoWithCapacityFallback,
+  getDjangoContainerStub,
+  isUpstreamTimeoutError,
+  selectWorkflowDjangoContainerPool,
+} from "./django-container";
 import { scheduleR2Write } from "./r2-cache";
 import { IsolateSingleFlightCoordinator } from "./single-flight";
 
@@ -144,6 +149,7 @@ export interface PublisherBrandEnv extends FirecrawlEnv {
   CONTENT_BUCKET?: R2Bucket;
   IMPORT_QUEUE?: Queue<unknown>;
   DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
+  READERPOD_ENVIRONMENT?: string;
   BACKEND_ORIGIN?: string;
   PUBLIC_API_ORIGIN?: string;
   WORKER_SHARED_SECRET?: string;
@@ -2006,14 +2012,22 @@ export function scheduleDjangoPublisherSync(
       }
 
       if (env?.DJANGO_BACKEND) {
-        const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-        const req = new Request("https://django.readerpod.internal/v1/publishers/upsert", {
-          method: "POST",
-          signal: controller.signal,
-          headers,
-          body: JSON.stringify(payload),
+        const backendBinding = env.DJANGO_BACKEND;
+        const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+        const body = JSON.stringify(payload);
+        const resp = await fetchDjangoWithCapacityFallback({
+          primaryInstance,
+          fallbackInstance,
+          makeRequest: () =>
+            new Request("https://django.readerpod.internal/v1/publishers/upsert", {
+              method: "POST",
+              signal: controller.signal,
+              headers,
+              body,
+            }),
+          getStub: (name) => getDjangoContainerStub(backendBinding, name),
+          isTimeoutError: isUpstreamTimeoutError,
         });
-        const resp = await container.fetch(req);
         await drainContainerResponseBody(resp);
       }
     } catch {

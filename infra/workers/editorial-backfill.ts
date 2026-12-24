@@ -1,5 +1,10 @@
-import { getContainer } from "@cloudflare/containers";
 import type { DiscoverCatalogPgSyncEnv } from "./discover-catalog-sync";
+import {
+  fetchDjangoWithCapacityFallback,
+  getDjangoContainerStub,
+  isUpstreamTimeoutError,
+  selectWorkflowDjangoContainerPool,
+} from "./django-container";
 
 export interface EditorialBackfillMessage {
   kind: "editorial_backfill";
@@ -37,13 +42,24 @@ async function fetchPage(env: DiscoverCatalogPgSyncEnv, cursor: string) {
     headers: { "Content-Type": "application/json", "X-Worker-Secret": secret },
     body: JSON.stringify({ cursor }),
   };
-  const response = origin
-    ? await fetch(origin + PATH, init)
-    : await getContainer(env.DJANGO_BACKEND as never, "primary").fetch(
-        new Request("https://django.readerpod.internal" + PATH, init)
-      );
+  let response: Response;
+  if (origin) {
+    response = await fetch(origin + PATH, init);
+  } else {
+    const backendBinding = env.DJANGO_BACKEND!;
+    const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+    response = await fetchDjangoWithCapacityFallback({
+      primaryInstance,
+      fallbackInstance,
+      makeRequest: () => new Request("https://django.readerpod.internal" + PATH, init),
+      getStub: (name) => getDjangoContainerStub(backendBinding, name),
+      isTimeoutError: isUpstreamTimeoutError,
+    });
+  }
   if (!response.ok) throw new Error("editorial_backfill_http_" + response.status);
-  const page = await response.json<Counts & { next_cursor: string }>().catch(() => null);
+  const page = (await response.json().catch(() => null)) as
+    | (Counts & { next_cursor: string })
+    | null;
   if (!page || typeof page.next_cursor !== "string" ||
       (page.next_cursor && (!UUID.test(page.next_cursor) || page.next_cursor <= cursor || !page.scanned)) ||
       !Number.isInteger(page.scanned) || page.scanned < 0 || page.scanned > 250 ||

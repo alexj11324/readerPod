@@ -282,9 +282,9 @@ import {
 import {
   bufferContainerProxyResponse,
   DJANGO_INTERACTIVE_POOL,
-  DJANGO_PRIMARY_CONTAINER_INSTANCE,
   fetchDjangoWithCapacityFallback,
   isUpstreamTimeoutError,
+  selectInteractiveDjangoFallbackInstance,
   warmDjangoInteractivePool,
 } from "./django-container";
 import {
@@ -602,8 +602,7 @@ async function fetchDjangoContainer(env: Env, request: Request): Promise<Respons
   const instanceName = selectDjangoContainerInstance(pathname, env);
   return fetchDjangoWithCapacityFallback({
     primaryInstance: instanceName,
-    fallbackInstance:
-      instanceName !== DJANGO_PRIMARY_CONTAINER_INSTANCE ? DJANGO_PRIMARY_CONTAINER_INSTANCE : null,
+    fallbackInstance: selectInteractiveDjangoFallbackInstance(instanceName, pathname, env),
     makeRequest: () => boundedRequest,
     getStub: (name) => getContainer(env.DJANGO_BACKEND, name),
     allowNonCapacityGetFallback: true,
@@ -6967,7 +6966,7 @@ export async function handleCachedTtsSynthesize(
   }
 
   const fetchUpstream = (req: Request): Promise<Response> =>
-    upstreamFetcher ? upstreamFetcher(req) : getContainer(env.DJANGO_BACKEND, "primary").fetch(req);
+    upstreamFetcher ? upstreamFetcher(req) : fetchDjangoContainer(env, req);
 
   const persistBytesAndReturn = async (
     audioBytes: ArrayBuffer,

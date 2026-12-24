@@ -3,6 +3,7 @@ import { resolveRssHubTransport } from "../workers/author-rsshub";
 import {
   fetchDjangoWithCapacityFallback,
   getDjangoContainerStub,
+  isUpstreamTimeoutError,
   selectWorkflowDjangoContainerPool,
 } from "../workers/django-container";
 import {
@@ -350,6 +351,8 @@ async function fetchBackend(
       fallbackInstance,
       makeRequest: () => new Request(`https://django.readerpod.internal${path}`, requestInit),
       getStub: (name) => getDjangoContainerStub(djangoBinding, name),
+      allowNonCapacityGetFallback: init.method === "GET",
+      isTimeoutError: isUpstreamTimeoutError,
     });
   }
 
