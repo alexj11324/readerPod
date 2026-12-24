@@ -1147,7 +1147,6 @@ extension ArticleReaderView {
         }
     }
 
-
     var nextQueueArticle: LibraryItemViewModel? {
         let unreadQueue = store.items.filter { $0.state == .queue && $0.progressRatio < 0.95 }
         if let idx = unreadQueue.firstIndex(where: { $0.id == liveItem.id }) {
@@ -1160,7 +1159,7 @@ extension ArticleReaderView {
 
     func openNextArticle() {
         if let nextItem = nextQueueArticle {
-            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedReaderArticle = nextItem }
+            if store.isSameReconciledItem(store.selectedArticleID, liveItem.id) { store.selectedArticleID = nextItem.id } else { pushedReaderArticle = nextItem }
         } else if let firstSimilar = similarCandidates.first {
             pushedReaderArticle = store.openDiscoverCardPreview(firstSimilar, section: "related")
         } else {

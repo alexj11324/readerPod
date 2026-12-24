@@ -415,7 +415,7 @@ public struct TranscriptReaderView: View {
                         }
                     )
                     .padding(.horizontal, 16)
-                    .padding(.bottom, store.audioPlayer.hasActiveSession ? 82 : 12)
+                    .padding(.bottom, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }

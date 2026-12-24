@@ -201,9 +201,10 @@ public struct MainTabView: View {
 
 private struct OfflineStatusPillInset: View {
     @Bindable var store: ReaderPodAppStore
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
-        Group {
+        ZStack {
             if store.isOfflineMode {
                 HStack(spacing: 6) {
                     Image(systemName: "wifi.slash")
@@ -214,7 +215,15 @@ private struct OfflineStatusPillInset: View {
                 .foregroundStyle(.primary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
+                .background {
+                    if reduceTransparency {
+                        Capsule()
+                            .fill(DesignTokens.Colors.elevatedSurface)
+                    } else {
+                        Capsule()
+                            .fill(.ultraThinMaterial)
+                    }
+                }
                 .overlay(
                     Capsule()
                         .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)

@@ -2033,15 +2033,22 @@ public final class LiveTranslationCache {
             let newFlightKey = "\(language.rawValue)::\(canonicalNew)"
 
             for oldFlightKey in oldKeys where oldFlightKey != newFlightKey {
-                if inFlightArticleKeys.remove(oldFlightKey) != nil {
+                let hadExistingTargetTask = activeTasksByFlightKey[newFlightKey] != nil
+                let movedInFlight = inFlightArticleKeys.remove(oldFlightKey) != nil
+                if movedInFlight {
                     inFlightArticleKeys.insert(newFlightKey)
+                    failedArticleKeys.remove(newFlightKey)
                 }
-                if failedArticleKeys.remove(oldFlightKey) != nil {
+                if failedArticleKeys.remove(oldFlightKey) != nil,
+                   !inFlightArticleKeys.contains(newFlightKey) {
                     failedArticleKeys.insert(newFlightKey)
                 }
-                if let task = activeTasksByFlightKey.removeValue(forKey: oldFlightKey),
-                   activeTasksByFlightKey[newFlightKey] == nil {
-                    activeTasksByFlightKey[newFlightKey] = task
+                if let task = activeTasksByFlightKey.removeValue(forKey: oldFlightKey) {
+                    if activeTasksByFlightKey[newFlightKey] == nil {
+                        activeTasksByFlightKey[newFlightKey] = task
+                    } else {
+                        task.cancel()
+                    }
                 }
                 if let token = activeTaskTokensByFlightKey.removeValue(forKey: oldFlightKey),
                    activeTaskTokensByFlightKey[newFlightKey] == nil {
@@ -2055,11 +2062,16 @@ public final class LiveTranslationCache {
                    pendingRequestByFlightKey[newFlightKey] == nil {
                     pendingRequestByFlightKey[newFlightKey] = pendingReq
                 }
-                if let cycle = activeCycleByFlightKey.removeValue(forKey: oldFlightKey),
-                   activeCycleByFlightKey[newFlightKey] == nil {
-                    activeCycleByFlightKey[newFlightKey] = cycle
+                if let cycle = activeCycleByFlightKey.removeValue(forKey: oldFlightKey) {
+                    if activeCycleByFlightKey[newFlightKey] == nil {
+                        activeCycleByFlightKey[newFlightKey] = cycle
+                    } else {
+                        cycle.cycleTask?.cancel()
+                    }
                 }
-                if let streamingKeys = streamingKeysByFlightKey.removeValue(forKey: oldFlightKey), !streamingKeys.isEmpty {
+                if hadExistingTargetTask {
+                    clearStreamingKeys(for: oldFlightKey)
+                } else if let streamingKeys = streamingKeysByFlightKey.removeValue(forKey: oldFlightKey), !streamingKeys.isEmpty {
                     streamingKeysByFlightKey[newFlightKey, default: []].formUnion(streamingKeys)
                 }
                 if let oldBucket = articleBuckets.removeValue(forKey: oldFlightKey) {

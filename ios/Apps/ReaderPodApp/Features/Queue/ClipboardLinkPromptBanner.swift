@@ -142,6 +142,12 @@ public struct ClipboardLinkPromptModifier: ViewModifier {
             mightContainURL = detected
         }
 
+        guard !Task.isCancelled, isAutoPromptEnabled, !store.isPresentingSaveLinkSheet, store.activeReaderDepth == 0 else {
+            isPromptVisible = false
+            pendingURL = nil
+            return
+        }
+
         guard mightContainURL else {
             UserDefaults.standard.set(currentCount, forKey: Self.changeCountKey)
             isPromptVisible = false

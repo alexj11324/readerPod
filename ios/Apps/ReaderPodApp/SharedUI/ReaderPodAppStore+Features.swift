@@ -1626,50 +1626,161 @@ public extension ReaderPodAppStore {
         let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
         let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
 
+        let dtoIsProtected = dto.savedVia == .authorizedWeb
+            || dto.article.accessState == .authorizedFull
+            || dto.savedVia == .fileImport
+            || FeedSubscriptionArticleMatcher.isEmailNewsletterItem(
+                itemID: dto.id,
+                articleID: dto.articleID,
+                sourceDomain: dto.article.sourceDomain,
+                canonicalURL: dto.article.canonicalURL
+            )
         let remoteURLKey = Self.normalizedCanonicalURLKey(dto.article.canonicalURL)
         let fallbackURLKey = Self.normalizedCanonicalURLKey(fallbackItem.canonicalURL)
-        let existingIdx = items.firstIndex(where: {
-            $0.id == localID
-                || $0.id == dto.id
-                || isSameReconciledItem($0.id, localID)
-                || (!remoteURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == remoteURLKey)
-                || (!fallbackURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == fallbackURLKey)
-        })
-        let existingItem = existingIdx.map { items[$0] }
-        let previousSnapshot = existingItem ?? fallbackItem
-        let oldArticleID = previousSnapshot.articleID
 
-        let existingHasFullBody = existingItem.map { Self.hasSubstantialExtractedBody($0) } ?? false
+        // Resolve local provisional row and existing remote row SEPARATELY so we never leave
+        // duplicate `dto.id` rows or a zombie `localID` row regardless of array ordering.
+        let localIdx = items.firstIndex(where: { candidate in
+            (candidate.id == localID || isSameReconciledItem(candidate.id, localID))
+                && Self.canMatchProtectedBoundary(
+                    existing: candidate,
+                    incomingProtected: dtoIsProtected,
+                    incomingSavedVia: dto.savedVia
+                )
+        })
+        let exactRemoteIdx = items.firstIndex(where: { $0.id == dto.id })
+        if let exactRemoteIdx {
+            let remoteCandidate = items[exactRemoteIdx]
+            let remoteHasProtectedBody = remoteCandidate.accessState == .authorizedFull
+                && Self.hasSubstantialExtractedBody(remoteCandidate)
+            let violatesBoundary = !Self.canMatchProtectedBoundary(
+                existing: remoteCandidate,
+                incomingProtected: dtoIsProtected,
+                incomingSavedVia: dto.savedVia
+            )
+            if (remoteHasProtectedBody && dto.article.accessState != .authorizedFull) || violatesBoundary {
+                // Constitution IV/V (Zone C): never overwrite or downgrade a protected/authorized row.
+                return ImportedCloudApplyResult(
+                    synced: remoteCandidate,
+                    backendTextCount: backendTextCount,
+                    backendHasCover: backendHasCover,
+                    backendImageCount: backendImageCount,
+                    preservedExistingBody: true
+                )
+            }
+        }
+        let remoteIdx = exactRemoteIdx
+        let urlMatchIdx: Int? = (localIdx == nil && remoteIdx == nil && !dtoIsProtected)
+            ? items.firstIndex(where: { candidate in
+                !Self.isProtectedPrivateOrAuthorizedItem(candidate)
+                    && Self.canMatchProtectedBoundary(
+                        existing: candidate,
+                        incomingProtected: dtoIsProtected,
+                        incomingSavedVia: dto.savedVia
+                    )
+                    && (
+                        (!remoteURLKey.isEmpty && Self.normalizedCanonicalURLKey(candidate.canonicalURL) == remoteURLKey)
+                            || (!fallbackURLKey.isEmpty && Self.normalizedCanonicalURLKey(candidate.canonicalURL) == fallbackURLKey)
+                    )
+            })
+            : nil
+
+        let localItem = localIdx.map { items[$0] }
+        let remoteItem = remoteIdx.map { items[$0] }
+        let urlMatchedItem = urlMatchIdx.map { items[$0] }
+
+        // Protect Zone C if the local row itself already holds authorized full content.
+        if let localItem,
+           localItem.accessState == .authorizedFull,
+           Self.hasSubstantialExtractedBody(localItem),
+           dto.article.accessState != .authorizedFull {
+            return ImportedCloudApplyResult(
+                synced: localItem,
+                backendTextCount: backendTextCount,
+                backendHasCover: backendHasCover,
+                backendImageCount: backendImageCount,
+                preservedExistingBody: true
+            )
+        }
+
+        let matchedItems: [LibraryItemViewModel] = [localItem, remoteItem, urlMatchedItem].compactMap { $0 }
+        let primaryExisting = localItem ?? remoteItem ?? urlMatchedItem
+        let bodySourceItem: LibraryItemViewModel? = {
+            if let localItem, Self.hasSubstantialExtractedBody(localItem) {
+                return localItem
+            }
+            if let remoteItem, Self.hasSubstantialExtractedBody(remoteItem) {
+                return remoteItem
+            }
+            if let urlMatchedItem, Self.hasSubstantialExtractedBody(urlMatchedItem) {
+                return urlMatchedItem
+            }
+            return primaryExisting
+        }()
+        let existingHasFullBody = bodySourceItem.map { Self.hasSubstantialExtractedBody($0) } ?? false
         let isCurrentlyOpen = isArticleCurrentlyOpen(
             id: localID,
-            articleID: oldArticleID,
-            canonicalURL: fallbackItem.canonicalURL
+            articleID: localItem?.articleID ?? fallbackItem.articleID,
+            canonicalURL: localItem?.canonicalURL ?? fallbackItem.canonicalURL
         ) || isArticleCurrentlyOpen(
             id: dto.id,
             articleID: dto.articleID,
             canonicalURL: dto.article.canonicalURL
-        )
-        let preserveExistingBody = existingHasFullBody && (
-            isCurrentlyOpen
-                || backendBlocks.isEmpty
-                || Self.areContentBlocksEquivalent(existingItem?.blocks ?? [], backendBlocks)
-        )
-        let chosenBlocks: [ContentBlock] = preserveExistingBody
-            ? (existingItem?.blocks ?? fallbackItem.blocks)
-            : (backendBlocks.isEmpty ? (existingItem?.blocks ?? fallbackItem.blocks) : backendBlocks)
+        ) || (remoteItem.map {
+            isArticleCurrentlyOpen(id: $0.id, articleID: $0.articleID, canonicalURL: $0.canonicalURL)
+        } ?? false)
+
+        let bodySourceAccess = bodySourceItem?.accessState
+        let incomingAccess = dto.article.accessState
+        let incomingFailedOrIncomplete = incomingAccess == .fetchFailed || incomingAccess == .partialExtraction
+        let openPublicFullResistsServerDowngrade = isCurrentlyOpen
+            && existingHasFullBody
+            && bodySourceAccess == .publicFull
+            && (incomingAccess == .paywallPreview || incomingFailedOrIncomplete)
+        let publicFullResistsBackendFailure = existingHasFullBody
+            && bodySourceAccess == .publicFull
+            && incomingFailedOrIncomplete
+        let compatibleSameAccess = existingHasFullBody
+            && bodySourceAccess == incomingAccess
+            && (
+                isCurrentlyOpen
+                    || backendBlocks.isEmpty
+                    || Self.areContentBlocksEquivalent(bodySourceItem?.blocks ?? [], backendBlocks)
+            )
+        let preserveExistingBody = compatibleSameAccess
+            || openPublicFullResistsServerDowngrade
+            || publicFullResistsBackendFailure
+
+        let chosenBlocks: [ContentBlock] = {
+            if preserveExistingBody, let sourceBlocks = bodySourceItem?.blocks, !sourceBlocks.isEmpty {
+                return sourceBlocks
+            }
+            if !backendBlocks.isEmpty {
+                return backendBlocks
+            }
+            if let bodySourceItem, bodySourceItem.accessState == incomingAccess, !bodySourceItem.blocks.isEmpty {
+                return bodySourceItem.blocks
+            }
+            if fallbackItem.accessState == incomingAccess {
+                return fallbackItem.blocks
+            }
+            return []
+        }()
 
         var synced = makeViewModel(
             from: dto,
             blocks: chosenBlocks,
-            fallbackSummary: existingItem?.summary ?? fallbackItem.summary
+            fallbackSummary: bodySourceItem?.summary ?? primaryExisting?.summary ?? fallbackItem.summary
         )
-        if let existing = existingItem {
+        for existing in matchedItems {
             synced.isFavorite = synced.isFavorite || existing.isFavorite
             synced.isPinned = synced.isPinned || existing.isPinned
-            synced.state = existing.state == .archive ? .archive : synced.state
+            if existing.state == .archive {
+                synced.state = .archive
+            }
             var seenTags = Set<String>()
             synced.tags = (synced.tags + existing.tags).filter { seenTags.insert($0).inserted }
-            if !existing.note.isEmpty {
+            if !existing.note.isEmpty && synced.note.isEmpty {
                 synced.note = existing.note
             }
             if synced.estimatedMinutes == 0 && existing.estimatedMinutes > 0 {
@@ -1681,28 +1792,63 @@ public extension ReaderPodAppStore {
             if synced.authorAvatarURL == nil {
                 synced.authorAvatarURL = existing.authorAvatarURL
             }
-            if preserveExistingBody {
-                synced.bodyCompleteness = .full
-                synced.contentVersion = max(synced.contentVersion, existing.contentVersion)
+        }
+        if preserveExistingBody, let bodySourceItem {
+            synced.bodyCompleteness = .full
+            synced.contentVersion = max(synced.contentVersion, bodySourceItem.contentVersion)
+            if openPublicFullResistsServerDowngrade || publicFullResistsBackendFailure {
+                // Keep the lawful client-extracted full public body intact instead of stamping
+                // a server-side bot-block/paywall/fetch-failure status onto an open full article.
+                synced.accessState = .publicFull
+                synced.importStatus = "ready"
+                synced.fallbackReason = nil
             }
         }
 
-        reconcileItemIdentity(from: previousSnapshot, to: &synced)
-        if let idx = existingIdx {
-            items[idx] = synced
+        // Reconcile every prior identity (local provisional, fallback, and any merged remote/URL row).
+        var reconciliationSources: [LibraryItemViewModel] = []
+        if let localItem { reconciliationSources.append(localItem) }
+        if let remoteItem, remoteItem.id != localItem?.id { reconciliationSources.append(remoteItem) }
+        if let urlMatchedItem,
+           urlMatchedItem.id != localItem?.id,
+           urlMatchedItem.id != remoteItem?.id {
+            reconciliationSources.append(urlMatchedItem)
+        }
+        if !reconciliationSources.contains(where: { $0.id == fallbackItem.id && $0.articleID == fallbackItem.articleID }) {
+            reconciliationSources.append(fallbackItem)
+        }
+        for source in reconciliationSources {
+            reconcileItemIdentity(from: source, to: &synced)
+        }
+
+        if let localIdx, let remoteIdx, localIdx != remoteIdx {
+            let keepIdx = min(localIdx, remoteIdx)
+            let dropIdx = max(localIdx, remoteIdx)
+            items[keepIdx] = synced
+            items.remove(at: dropIdx)
+        } else if let targetIdx = localIdx ?? remoteIdx ?? urlMatchIdx {
+            items[targetIdx] = synced
         } else {
             items.insert(synced, at: 0)
         }
 
-        if synced.id != localID {
-            deletePersistedItem(id: localID)
+        var stalePersistedIDs = Set<String>()
+        if localID != synced.id { stalePersistedIDs.insert(localID) }
+        for source in reconciliationSources where source.id != synced.id {
+            stalePersistedIDs.insert(source.id)
         }
+        for staleID in stalePersistedIDs {
+            deletePersistedItem(id: staleID)
+        }
+
         var replacedSpotlightIDs: [String] = []
-        if synced.id != localID && synced.articleID != localID {
-            replacedSpotlightIDs.append(localID)
+        let keptIDs: Set<String> = [synced.id, synced.articleID]
+        for candidate in stalePersistedIDs where !keptIDs.contains(candidate) {
+            replacedSpotlightIDs.append(candidate)
         }
-        if synced.articleID != oldArticleID && synced.id != oldArticleID {
-            replacedSpotlightIDs.append(oldArticleID)
+        for source in reconciliationSources
+        where !source.articleID.isEmpty && !keptIDs.contains(source.articleID) && !replacedSpotlightIDs.contains(source.articleID) {
+            replacedSpotlightIDs.append(source.articleID)
         }
         if !replacedSpotlightIDs.isEmpty {
             scheduleSpotlightDelete(canonicalIDs: replacedSpotlightIDs)

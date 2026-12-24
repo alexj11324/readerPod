@@ -312,8 +312,9 @@ public struct QueueListView: View {
         .onChange(of: store.selectedArticleID) { oldID, newID in
             guard usesSplitDetailSelection,
                   let session = openedQueueSession,
-                  oldID == session.itemID,
-                  newID != session.itemID else { return }
+                  !store.isSameReconciledItem(oldID, newID),
+                  store.isSameReconciledItem(oldID, session.itemID),
+                  !store.isSameReconciledItem(newID, session.itemID) else { return }
             evaluateOpenedQueueSessionIfNeeded()
         }
         .onChange(of: trackedSessionItem?.progressRatio) { _, newRatio in

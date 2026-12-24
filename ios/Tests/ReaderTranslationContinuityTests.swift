@@ -3304,6 +3304,741 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(store.activeReaderDepth == 0)
     }
 
+    @Test("Finding #1: Client extraction & failure callbacks completing after localID -> serverID reconciliation update the reconciled server row")
+    func clientExtractionCompletingAfterIdentityReconciliationUpdatesReconciledServerItem() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-finding1-extract-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+
+        let localID = UUID().uuidString
+        let localArticleID = UUID().uuidString
+        let queuedLocal = LibraryItemViewModel(
+            id: localID,
+            articleID: localArticleID,
+            sourceType: .web,
+            canonicalURL: "https://t.co/finding1-race",
+            sourceDomain: "x.com",
+            title: "Queued X Essay",
+            authors: [],
+            summary: "Queued for extraction",
+            state: .queue,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 0,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .shareExtension,
+            bodyCompleteness: .empty
+        )
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [queuedLocal],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.selectedArticleID = localID
+
+        // Background cloud save reconciles localID -> serverID BEFORE client extraction finishes (stub empty backend blocks)
+        let serverID = "01977777-7777-7777-8777-777777777777"
+        let serverArticleID = "art-server-finding1"
+        let stubDTO = LibraryItemDTO(
+            id: serverID,
+            articleID: serverArticleID,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .queued,
+            savedAt: queuedLocal.savedAt,
+            article: ArticleSummaryDTO(
+                id: serverArticleID,
+                sourceType: .web,
+                canonicalURL: "https://x.com/author/status/1001",
+                sourceDomain: "x.com",
+                title: "Queued X Essay",
+                authors: ["Author"],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 0,
+                contentVersion: 1
+            )
+        )
+        _ = store.applyImportedCloudLibraryItem(
+            dto: stubDTO,
+            content: nil,
+            localID: localID,
+            fallbackItem: queuedLocal,
+            preferMarkdown: true
+        )
+        #expect(store.item(for: serverID)?.blocks.isEmpty == true)
+        #expect(store.openExtractionPlan(for: localID)?.needsExtraction == true)
+
+        // Now client extraction (which started with localID) completes -> MUST update reconciled serverID!
+        let extractedBlocks = (0..<5).map { idx in
+            ContentBlock(
+                locatorID: "client_late_\(idx)",
+                position: idx,
+                blockType: "paragraph",
+                plainText: "Client extracted paragraph \(idx) with substantial readable prose to satisfy full completeness."
+            )
+        }
+        let extracted = ExtractedWebArticle(
+            title: "Full Extracted X Essay",
+            authors: ["Author"],
+            summary: "Extracted summary",
+            heroImageURL: nil,
+            blocks: extractedBlocks,
+            estimatedReadingMinutes: 4,
+            audioStreamURL: nil,
+            isPodcast: false,
+            publishedAt: nil,
+            canonicalURL: URL(string: "https://x.com/author/status/1001")
+        )
+        store.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: false)
+
+        let updated = try #require(store.item(for: serverID))
+        #expect(updated.blocks.map(\.locatorID) == extractedBlocks.map(\.locatorID))
+        #expect(updated.bodyCompleteness == .full)
+        #expect(updated.importStatus == "ready")
+
+        // Also verify markExtractionFailed resolves reconciled localID -> serverID on another empty item
+        let failLocalID = UUID().uuidString
+        let failServerID = "01977777-7777-7777-8777-777777777778"
+        let failLocal = LibraryItemViewModel(
+            id: failLocalID,
+            articleID: "art-fail-local",
+            sourceType: .web,
+            canonicalURL: "https://t.co/finding1-fail",
+            sourceDomain: "example.com",
+            title: "Unreadable Page",
+            authors: [],
+            summary: "Queued for extraction",
+            state: .queue,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 0,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .shareExtension,
+            bodyCompleteness: .empty
+        )
+        store.items.insert(failLocal, at: 0)
+        let failDTO = LibraryItemDTO(
+            id: failServerID,
+            articleID: "art-fail-server",
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .queued,
+            savedAt: failLocal.savedAt,
+            article: ArticleSummaryDTO(
+                id: "art-fail-server",
+                sourceType: .web,
+                canonicalURL: "https://example.com/unreadable-page",
+                sourceDomain: "example.com",
+                title: "Unreadable Page",
+                authors: [],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 0,
+                contentVersion: 1
+            )
+        )
+        _ = store.applyImportedCloudLibraryItem(
+            dto: failDTO,
+            content: nil,
+            localID: failLocalID,
+            fallbackItem: failLocal,
+            preferMarkdown: true
+        )
+        store.markExtractionFailed(targetID: failLocalID, fallbackLocalID: failLocalID, error: .unreadableContent, showBanner: false)
+        let failedRow = try #require(store.item(for: failServerID))
+        #expect(failedRow.importStatus == "failed")
+        #expect(failedRow.fallbackReason != nil)
+    }
+
+    @Test("Finding #2: Cloud sync web reconciliation persists preserved content_blocks to SQLite across cold restart")
+    func cloudSyncWebReconciliationPersistsBodyToSQLiteAcrossColdRestart() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-finding2-cold-restart-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+
+        let localID = UUID().uuidString
+        let localArticleID = UUID().uuidString
+        let localItem = makeExtractedXArticle(
+            id: localID,
+            articleID: localArticleID,
+            canonicalURL: "https://x.com/katelyn/status/202020",
+            blockCount: 6
+        )
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [localItem],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.selectedArticleID = localID
+
+        let serverID = "01988888-8888-7888-8888-888888888888"
+        let serverArticleID = "art-server-cold-202020"
+        let remoteDTO = LibraryItemDTO(
+            id: serverID,
+            articleID: serverArticleID,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: localItem.savedAt,
+            article: ArticleSummaryDTO(
+                id: serverArticleID,
+                sourceType: .web,
+                canonicalURL: "https://x.com/katelyn/status/202020",
+                sourceDomain: "x.com",
+                title: localItem.title,
+                authors: localItem.authors,
+                publishedAt: localItem.publishedAt,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 900,
+                contentVersion: 2
+            )
+        )
+        var backgroundQueue: [LibraryItemDTO] = []
+        #expect(store.applyFetchedCloudLibraryDTOs([remoteDTO], dtosNeedingBackgroundContent: &backgroundQueue))
+
+        // Simulate full cold app restart reading strictly from SQLite
+        let reopenedDB = try ReaderPodDatabase.atPath(tempURL.path)
+        let coldStore = ReaderPodAppStore(
+            database: reopenedDB,
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        let reloaded = try #require(coldStore.item(for: serverID))
+        #expect(reloaded.articleID == serverArticleID)
+        #expect(reloaded.bodyCompleteness == .full)
+        #expect(reloaded.blocks.count == localItem.blocks.count)
+        #expect(reloaded.blocks.map(\.plainText) == localItem.blocks.map(\.plainText))
+        #expect(coldStore.items.contains(where: { $0.id == localID }) == false)
+    }
+
+    @Test("Finding #3a: applyImportedCloudLibraryItem eliminates duplicates and reconciles localID in BOTH array orderings")
+    func applyImportedCloudLibraryItemDeduplicatesBothOrderingsWithoutZombieLocalRow() throws {
+        for localFirst in [true, false] {
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("readerpod-finding3a-\(localFirst)-\(UUID().uuidString).sqlite")
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            let db = try ReaderPodDatabase.atPath(tempURL.path)
+
+            let localID = UUID().uuidString
+            let localArticleID = UUID().uuidString
+            let serverID = "01999999-9999-7999-8999-99999999999\(localFirst ? "1" : "2")"
+            let serverArticleID = "art-server-dup-\(localFirst ? "1" : "2")"
+            let canonicalURL = "https://x.com/katelyn/status/30303\(localFirst ? "1" : "2")"
+
+            var localItem = makeExtractedXArticle(
+                id: localID,
+                articleID: localArticleID,
+                canonicalURL: "https://t.co/short-\(localFirst ? "1" : "2")",
+                blockCount: 6
+            )
+            localItem.tags = ["local-tag"]
+            localItem.note = "Local reader note"
+
+            var existingRemote = makeExtractedXArticle(
+                id: serverID,
+                articleID: serverArticleID,
+                canonicalURL: canonicalURL,
+                blockCount: 2
+            )
+            existingRemote.isFavorite = true
+            existingRemote.tags = ["remote-tag"]
+
+            let store = ReaderPodAppStore(
+                database: db,
+                seedItems: [],
+                apiBaseURL: nil,
+                overrideOnboardingCompleted: true
+            )
+            store.items = localFirst ? [localItem, existingRemote] : [existingRemote, localItem]
+            store.selectedArticleID = localID
+            let initialSessionID = try #require(store.selectedReaderSession?.id)
+            store.folioThreads[localID] = [FolioMessage(isUser: true, text: "Dup order question")]
+
+            let dto = LibraryItemDTO(
+                id: serverID,
+                articleID: serverArticleID,
+                state: .queue,
+                savedVia: .shareExtension,
+                importStatus: .ready,
+                savedAt: localItem.savedAt,
+                article: ArticleSummaryDTO(
+                    id: serverArticleID,
+                    sourceType: .web,
+                    canonicalURL: canonicalURL,
+                    sourceDomain: "x.com",
+                    title: localItem.title,
+                    authors: localItem.authors,
+                    publishedAt: localItem.publishedAt,
+                    detectedLanguage: "en",
+                    accessState: .publicFull,
+                    wordCount: 900,
+                    contentVersion: 1
+                )
+            )
+            let applied = store.applyImportedCloudLibraryItem(
+                dto: dto,
+                content: nil,
+                localID: localID,
+                fallbackItem: localItem,
+                preferMarkdown: true
+            )
+
+            #expect(store.items.filter { $0.id == serverID }.count == 1)
+            #expect(store.items.contains(where: { $0.id == localID }) == false)
+            #expect(store.selectedArticleID == serverID)
+            #expect(store.selectedReaderSession?.id == initialSessionID)
+            #expect(store.item(for: localID)?.id == serverID)
+            #expect(applied.synced.isFavorite == true)
+            #expect(applied.synced.tags.contains("local-tag"))
+            #expect(applied.synced.tags.contains("remote-tag"))
+            #expect(applied.synced.note == "Local reader note")
+            #expect(store.folioMessages(for: serverID).count == 1)
+            #expect(store.folioMessages(for: localID).count == 1)
+
+            // Polish #5: deleteItem called with pre-reconciliation localID clears selectedArticleID via isSameReconciledItem
+            store.deleteItem(localID)
+            #expect(store.selectedArticleID == nil)
+        }
+    }
+
+    @Test("Finding #3b: Zone-C authorized items, open publicFull bodies, and private Gmail newsletters enforce strict isolation boundaries")
+    func zoneCAndOpenArticlePaywallBoundariesHoldAcrossImportAndDatabaseReload() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-finding3b-boundaries-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+
+        // 1. Zone-C .authorizedFull item is NEVER overwritten by URL-colliding or same-ID public paywall DTO
+        let zoneCID = "019aaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaa1"
+        let zoneCURL = "https://www.wsj.com/articles/subscriber-only-story"
+        var zoneCItem = makeExtractedXArticle(
+            id: zoneCID,
+            articleID: "art-zone-c-1",
+            canonicalURL: zoneCURL,
+            title: "Subscriber Full Story",
+            blockCount: 6
+        )
+        zoneCItem.sourceDomain = "wsj.com"
+        zoneCItem.savedVia = .authorizedWeb
+        zoneCItem.accessState = .authorizedFull
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [zoneCItem],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+
+        let publicPaywallDTO = LibraryItemDTO(
+            id: "019aaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaa2",
+            articleID: "art-public-paywall-2",
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: Date(),
+            article: ArticleSummaryDTO(
+                id: "art-public-paywall-2",
+                sourceType: .web,
+                canonicalURL: zoneCURL,
+                sourceDomain: "wsj.com",
+                title: "Subscriber Full Story",
+                authors: [],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .paywallPreview,
+                wordCount: 40,
+                contentVersion: 1
+            )
+        )
+        _ = store.applyImportedCloudLibraryItem(
+            dto: publicPaywallDTO,
+            content: nil,
+            localID: "local-unmatched-99",
+            fallbackItem: makeExtractedXArticle(id: "local-unmatched-99", articleID: "art-local-99", canonicalURL: zoneCURL, blockCount: 1),
+            preferMarkdown: true
+        )
+        let keptZoneC = try #require(store.item(for: zoneCID))
+        #expect(keptZoneC.accessState == .authorizedFull)
+        #expect(keptZoneC.blocks.count == 6)
+
+        // Same-ID downgrade attempt against Zone C MUST also be rejected
+        let sameIDDowngradeDTO = LibraryItemDTO(
+            id: zoneCID,
+            articleID: "art-zone-c-1",
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: Date(),
+            article: ArticleSummaryDTO(
+                id: "art-zone-c-1",
+                sourceType: .web,
+                canonicalURL: zoneCURL,
+                sourceDomain: "wsj.com",
+                title: "Subscriber Full Story",
+                authors: [],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .paywallPreview,
+                wordCount: 40,
+                contentVersion: 2
+            )
+        )
+        _ = store.applyImportedCloudLibraryItem(
+            dto: sameIDDowngradeDTO,
+            content: nil,
+            localID: "local-same-id-attempt",
+            fallbackItem: zoneCItem,
+            preferMarkdown: true
+        )
+        let keptZoneCAfterSameID = try #require(store.item(for: zoneCID))
+        #expect(keptZoneCAfterSameID.accessState == .authorizedFull)
+        #expect(keptZoneCAfterSameID.blocks.count == 6)
+
+        // 2. Actively open .publicFull X article resists server bot-block .paywallPreview downgrade
+        let openLocalID = UUID().uuidString
+        let openItem = makeExtractedXArticle(
+            id: openLocalID,
+            articleID: "art-open-x-local",
+            canonicalURL: "https://x.com/katelyn/status/404040",
+            blockCount: 6
+        )
+        store.items.insert(openItem, at: 0)
+        store.selectedArticleID = openLocalID
+        let botBlockDTO = LibraryItemDTO(
+            id: "019aaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaa3",
+            articleID: "art-open-x-server",
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: openItem.savedAt,
+            article: ArticleSummaryDTO(
+                id: "art-open-x-server",
+                sourceType: .web,
+                canonicalURL: openItem.canonicalURL,
+                sourceDomain: "x.com",
+                title: openItem.title,
+                authors: openItem.authors,
+                publishedAt: openItem.publishedAt,
+                detectedLanguage: "en",
+                accessState: .paywallPreview,
+                wordCount: 20,
+                contentVersion: 1
+            )
+        )
+        let openApplied = store.applyImportedCloudLibraryItem(
+            dto: botBlockDTO,
+            content: nil,
+            localID: openLocalID,
+            fallbackItem: openItem,
+            preferMarkdown: true
+        )
+        #expect(openApplied.preservedExistingBody == true)
+        #expect(openApplied.synced.accessState == .publicFull)
+        #expect(openApplied.synced.bodyCompleteness == .full)
+        #expect(openApplied.synced.blocks.count == 6)
+        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: openApplied.synced.accessState,
+            bodyCompleteness: openApplied.synced.bodyCompleteness,
+            importStatus: openApplied.synced.importStatus,
+            proseBlockCount: openApplied.synced.blocks.count,
+            isTranscriptOrMedia: false
+        )
+        #expect(openAction == .renderCachedFull)
+
+        // Non-open .publicFull item receiving authoritative .paywallPreview respects paywall without leaking full blocks
+        let closedLocalID = UUID().uuidString
+        let closedItem = makeExtractedXArticle(
+            id: closedLocalID,
+            articleID: "art-closed-x-local",
+            canonicalURL: "https://example.com/paywalled-closed",
+            blockCount: 6
+        )
+        store.items.insert(closedItem, at: 0)
+        store.selectedArticleID = nil
+        let closedPaywallDTO = LibraryItemDTO(
+            id: "019aaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaa4",
+            articleID: "art-closed-x-server",
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: closedItem.savedAt,
+            article: ArticleSummaryDTO(
+                id: "art-closed-x-server",
+                sourceType: .web,
+                canonicalURL: closedItem.canonicalURL,
+                sourceDomain: "example.com",
+                title: closedItem.title,
+                authors: closedItem.authors,
+                publishedAt: closedItem.publishedAt,
+                detectedLanguage: "en",
+                accessState: .paywallPreview,
+                wordCount: 20,
+                contentVersion: 1
+            )
+        )
+        let closedApplied = store.applyImportedCloudLibraryItem(
+            dto: closedPaywallDTO,
+            content: nil,
+            localID: closedLocalID,
+            fallbackItem: closedItem,
+            preferMarkdown: true
+        )
+        #expect(closedApplied.preservedExistingBody == false)
+        #expect(closedApplied.synced.accessState == .paywallPreview)
+        #expect(closedApplied.synced.blocks.isEmpty)
+
+        // 3. reloadFromDatabase MUST NOT cross-contaminate private Gmail newsletter into public RSS sharing same URL
+        let sharedURL = "https://example.com/shared-newsletter-story"
+        var gmailItem = makeExtractedXArticle(
+            id: "gmail-msg-private-1",
+            articleID: "gmail-art-private-1",
+            canonicalURL: sharedURL,
+            title: "Private Gmail Edition",
+            blockCount: 6
+        )
+        gmailItem.sourceDomain = "mail.google.com"
+        gmailItem.accessState = .publicFull
+        store.items = [gmailItem]
+        store.selectedArticleID = nil
+
+        let libStore = LibraryStore(database: db)
+        for existing in (try? libStore.fetchItems(sort: .manual)) ?? [] {
+            try? libStore.deleteItem(id: existing.id)
+        }
+        var rssRecord = makeExtractedXArticle(
+            id: "rss-public-1",
+            articleID: "rss-art-public-1",
+            canonicalURL: sharedURL,
+            title: "Public RSS Edition",
+            blockCount: 0
+        ).toLocalRecord
+        rssRecord.savedVia = SavedVia.rss.rawValue
+        rssRecord.bodyCompleteness = BodyCompleteness.empty.rawValue
+        try libStore.upsert(rssRecord)
+
+        store.reloadFromDatabase()
+        let reloadedRSS = try #require(store.item(for: "rss-public-1"))
+        #expect(reloadedRSS.blocks.isEmpty)
+        #expect(store.canonicalItemID(for: "gmail-msg-private-1") != "rss-public-1")
+    }
+
+    @Test("Finding #6: rekeyArticleTranslation cancels colliding worker/cycle tasks and keeps failedArticleKeys consistent")
+    func rekeyArticleTranslationCollisionCancelsReplacedTaskAndKeepsFailedKeysConsistent() async throws {
+        let tempCacheURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-finding6-rekey-collision-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempCacheURL) }
+
+        let oldStarted = SignalLatch()
+        let newStarted = SignalLatch()
+        let oldGate = CancellationSafeGate()
+        let newGate = CancellationSafeGate()
+        let failOnceBlocks = OSAllocatedUnfairLock<Set<String>>(initialState: ["fail_target_0", "fail_old_0"])
+
+        let transport = MockTranslationNetworkTransport(
+            sseHandler: { locators, request, onResponse, onEvent in
+                if let first = locators.first, failOnceBlocks.withLock({ $0.contains(first) }) {
+                    throw URLError(.networkConnectionLost)
+                }
+                guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+                if locators.first == "old_0" {
+                    await oldStarted.signal()
+                    try await oldGate.wait()
+                } else if locators.first == "new_0" {
+                    await newStarted.signal()
+                    try await newGate.wait()
+                } else if locators.first == "running_src_0" || locators.first == "running_dst_0" {
+                    try await newGate.wait()
+                }
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+            },
+            jsonHandler: { _, request in
+                let url = request.url ?? URL(string: "https://example.com/v1/translations/blocks")!
+                return (Data(), HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempCacheURL,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+
+        let oldBlocks = [
+            ContentBlock(locatorID: "old_0", position: 0, blockType: "paragraph", plainText: "Old worker paragraph with enough prose to translate.")
+        ]
+        let newBlocks = [
+            ContentBlock(locatorID: "new_0", position: 0, blockType: "paragraph", plainText: "New worker paragraph with enough prose to translate.")
+        ]
+
+        let oldTask = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-collide-old",
+                blocks: oldBlocks,
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "old_0",
+                sourceLanguage: "en"
+            )
+        }
+        let newTask = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-collide-new",
+                blocks: newBlocks,
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "new_0",
+                sourceLanguage: "en"
+            )
+        }
+        defer {
+            Task {
+                await oldGate.open()
+                await newGate.open()
+            }
+            oldTask.cancel()
+            newTask.cancel()
+        }
+
+        await oldStarted.wait()
+        await newStarted.wait()
+
+        // Rekey while BOTH old and new have active tasks -> replaced old worker MUST be cancelled (zero leak!)
+        cache.rekeyArticleTranslation(fromArticleID: "art-collide-old", toArticleID: "art-collide-new")
+        await oldTask.value
+        #expect(await oldGate.cancellationCount >= 1)
+        #expect(cache.isTranslating(articleID: "art-collide-new", targetLanguage: .zhHans))
+        #expect(!cache.hasFailed(articleID: "art-collide-new", targetLanguage: .zhHans))
+
+        await newGate.open()
+        await newTask.value
+        #expect(!cache.isTranslating(articleID: "art-collide-new", targetLanguage: .zhHans))
+        #expect(cache.committedTranslatedText(for: newBlocks[0], targetLanguage: .zhHans) == "译-new_0")
+
+        // Case B: Moving an in-flight old key onto a previously failed target clears stale failedArticleKeys;
+        // moving a failed old key onto an already in-flight target does NOT pollute failedArticleKeys.
+        let tempCacheURL2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-finding6-rekey-failed-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempCacheURL2) }
+        let gate2 = CancellationSafeGate()
+        let srcStarted = SignalLatch()
+        let dstStarted = SignalLatch()
+        let transport2 = MockTranslationNetworkTransport(
+            sseHandler: { locators, request, onResponse, onEvent in
+                if locators.first == "fail_target_0" || locators.first == "fail_old_0" {
+                    throw URLError(.networkConnectionLost)
+                }
+                guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+                if locators.first == "running_src_0" { await srcStarted.signal() }
+                if locators.first == "running_dst_0" { await dstStarted.signal() }
+                try await gate2.wait()
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+            },
+            jsonHandler: { _, request in
+                let url = request.url ?? URL(string: "https://example.com/v1/translations/blocks")!
+                return (Data(), HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!)
+            }
+        )
+        let cache2 = LiveTranslationCache(
+            cacheFileURL: tempCacheURL2,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport2,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        await cache2.requestArticleTranslation(
+            articleID: "art-stale-failed-target",
+            blocks: [ContentBlock(locatorID: "fail_target_0", position: 0, blockType: "paragraph", plainText: "Target failed first paragraph with prose.")],
+            targetLanguage: .zhHans,
+            articleTitle: "",
+            priorityLocatorID: "fail_target_0",
+            sourceLanguage: "en"
+        )
+        #expect(cache2.hasFailed(articleID: "art-stale-failed-target", targetLanguage: .zhHans))
+
+        let runningSrcTask = Task { @MainActor in
+            await cache2.requestArticleTranslation(
+                articleID: "art-running-src",
+                blocks: [ContentBlock(locatorID: "running_src_0", position: 0, blockType: "paragraph", plainText: "Running source paragraph with enough prose.")],
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "running_src_0",
+                sourceLanguage: "en"
+            )
+        }
+        await srcStarted.wait()
+        cache2.rekeyArticleTranslation(fromArticleID: "art-running-src", toArticleID: "art-stale-failed-target")
+        #expect(cache2.isTranslating(articleID: "art-stale-failed-target", targetLanguage: .zhHans))
+        #expect(!cache2.hasFailed(articleID: "art-stale-failed-target", targetLanguage: .zhHans))
+
+        await cache2.requestArticleTranslation(
+            articleID: "art-failed-old",
+            blocks: [ContentBlock(locatorID: "fail_old_0", position: 0, blockType: "paragraph", plainText: "Failed old paragraph with prose.")],
+            targetLanguage: .zhHans,
+            articleTitle: "",
+            priorityLocatorID: "fail_old_0",
+            sourceLanguage: "en"
+        )
+        #expect(cache2.hasFailed(articleID: "art-failed-old", targetLanguage: .zhHans))
+        let runningDstTask = Task { @MainActor in
+            await cache2.requestArticleTranslation(
+                articleID: "art-running-dst",
+                blocks: [ContentBlock(locatorID: "running_dst_0", position: 0, blockType: "paragraph", plainText: "Running destination paragraph with prose.")],
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "running_dst_0",
+                sourceLanguage: "en"
+            )
+        }
+        await dstStarted.wait()
+        cache2.rekeyArticleTranslation(fromArticleID: "art-failed-old", toArticleID: "art-running-dst")
+        #expect(cache2.isTranslating(articleID: "art-running-dst", targetLanguage: .zhHans))
+        #expect(!cache2.hasFailed(articleID: "art-running-dst", targetLanguage: .zhHans))
+
+        await gate2.open()
+        await runningSrcTask.value
+        await runningDstTask.value
+    }
+
     @Test("Whole-family toast/banner & Reader navigation surfaces uphold structural isolation contracts")
     func wholeFamilyToastAndNavigationIsolationContracts() throws {
         let appSource = try loadAppSource("ReaderPodApp.swift")
@@ -3312,6 +4047,8 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         let transcriptSource = try loadAppSource("SharedUI/TranscriptReaderView.swift")
         let clipboardSource = try loadAppSource("Features/Queue/ClipboardLinkPromptBanner.swift")
         let addSourcesSource = try loadAppSource("Features/Subscriptions/AddSourcesView.swift")
+        let readerSource = try loadAppSource("Features/Reader/ArticleReaderView.swift")
+        let queueSource = try loadAppSource("Features/Queue/QueueListView.swift")
 
         // 1. AdaptiveRootView must isolate store.bannerMessage into a child overlay view (zero root .animation on bannerMessage)
         #expect(appSource.contains("RootBannerToastOverlay(store: store)"))
@@ -3321,17 +4058,29 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(mainTabSource.contains("selectedReaderSessionBinding"))
         #expect(!iPadSource.contains("ArticleReaderView(item: selectedItem, store: store)\n                    .id(selectedItem.id)"))
         #expect(iPadSource.contains("store.selectedReaderSession"))
-        // 3. MainTabView & iPadRootSplitView must not attach .animation on isOfflineMode to the root TabView/NavigationSplitView
+        // 3. MainTabView & iPadRootSplitView must isolate offline/mini-player insets with ZStack + accessibilityReduceTransparency
         #expect(mainTabSource.contains("OfflineStatusPillInset(store: store)"))
         #expect(!mainTabSource.contains(".animation(.smooth(duration: 0.25), value: store.isOfflineMode)\n            .sheet("))
+        #expect(mainTabSource.contains("@Environment(\\.accessibilityReduceTransparency) private var reduceTransparency"))
         #expect(iPadSource.contains("iPadOfflineStatusPillInset(store: store)"))
         #expect(!iPadSource.contains(".animation(.smooth(duration: 0.25), value: store.isOfflineMode)\n        .safeAreaInset"))
-        // 4. TranscriptReaderView must resolve via store.resolvedLibraryItem and render toast in overlay (not safeAreaInset)
+        #expect(iPadSource.contains("@Environment(\\.accessibilityReduceTransparency) private var reduceTransparency"))
+        // 4. TranscriptReaderView must resolve via store.resolvedLibraryItem and use single-offset .padding(.bottom, 12) inside .safeAreaInset
         #expect(transcriptSource.contains("store.resolvedLibraryItem(for: item)"))
         #expect(!transcriptSource.contains(".safeAreaInset(edge: .bottom, spacing: 0) {\n            VStack(spacing: 8) {\n                if let toast = toastState"))
-        // 5. ClipboardLinkPromptBanner must not interrupt active Reader (activeReaderDepth > 0)
+        #expect(!transcriptSource.contains(".padding(.bottom, store.audioPlayer.hasActiveSession ? 82 : 12)"))
+        // 5. ClipboardLinkPromptBanner must guard activeReaderDepth == 0 both BEFORE and AFTER async pasteboard detection
         #expect(clipboardSource.contains("store.activeReaderDepth == 0"))
+        let detectRange = try #require(clipboardSource.range(of: "ClipboardPatternDetector.detectProbableWebURL()"))
+        #expect(clipboardSource[detectRange.upperBound...].contains("store.activeReaderDepth == 0"))
         // 6. AddSourcesView must scope statusBanner animation inside its overlay, not on the whole NavigationStack
         #expect(!addSourcesSource.contains("statusBannerOverlay\n            }\n            .animation(.snappy, value: statusBanner)"))
+        // 7. Finding #4: ArticleReaderView .onChange(of: liveItem.articleID) compares canonicalArticleID directly (not item.id)
+        #expect(readerSource.contains("store.canonicalArticleID(for: oldArticleID) == store.canonicalArticleID(for: newArticleID)"))
+        #expect(!readerSource.contains("articleID: oldArticleID,\n                    itemID: item.id,"))
+        #expect(readerSource.contains("if !liveItem.articleID.isEmpty { candidateArticleIDs.insert(liveItem.articleID) }"))
+        #expect(readerSource.contains("if let resolved = store.item(for: initialItem.id)"))
+        // 8. QueueListView iPad session tracking guards selectedArticleID changes against same-item reconciliation
+        #expect(queueSource.contains("!store.isSameReconciledItem(oldID, newID)"))
     }
 }

@@ -664,6 +664,7 @@ public struct ArticleReaderView: View {
                     depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedReaderArticle != nil)
                     var candidateArticleIDs = ownedArticleIDs
                     if !item.articleID.isEmpty { candidateArticleIDs.insert(item.articleID) }
+                    if !liveItem.articleID.isEmpty { candidateArticleIDs.insert(liveItem.articleID) }
                     for candidateID in candidateArticleIDs {
                         let canonical = store.canonicalArticleID(for: candidateID)
                         if !store.hasActiveReader(forArticleID: canonical) {
@@ -686,18 +687,15 @@ public struct ArticleReaderView: View {
                 if wasShowing && !isShowing { refreshAuthorIdentityState() }
             }
             .onChange(of: liveItem.articleID) { oldArticleID, newArticleID in
-                if !newArticleID.isEmpty {
+                let isReconciled = !oldArticleID.isEmpty
+                    && !newArticleID.isEmpty
+                    && store.canonicalArticleID(for: oldArticleID) == store.canonicalArticleID(for: newArticleID)
+                if isReconciled {
                     ownedArticleIDs.insert(newArticleID)
-                }
-                depthLease.updateItem(liveItem, in: store)
-                if store.isSameReconciledArticle(
-                    articleID: oldArticleID,
-                    itemID: item.id,
-                    otherArticleID: newArticleID,
-                    otherItemID: liveItem.id
-                ) {
+                    depthLease.updateItem(liveItem, in: store)
                     return
                 }
+                depthLease.updateItem(liveItem, in: store)
                 let canonicalOld = store.canonicalArticleID(for: oldArticleID)
                 if !canonicalOld.isEmpty && !store.hasActiveReader(forArticleID: canonicalOld) {
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: canonicalOld)
@@ -1017,8 +1015,8 @@ public struct ArticleReaderView: View {
         let startedWithPlaceholder = forceResetAnchors || initialAction == .showSkeletonAndFetchFull || initialBlocks.isEmpty || Self.isPlaceholderOnlyBlocks(for: initialItem, blocks: initialBlocks)
         openTracker.beginOpen(item: initialItem, startedWithPlaceholder: startedWithPlaceholder, isOffline: store.isOfflineMode)
         if startedWithPlaceholder { isExtractingContent = true }
-        if store.items.contains(where: { $0.id == initialItem.id }) {
-            await store.ensureExtractedIfPlaceholder(for: initialItem.id)
+        if let resolved = store.item(for: initialItem.id) {
+            await store.ensureExtractedIfPlaceholder(for: resolved.id)
         } else {
             previewItem = await store.extractPreviewItem(initialItem)
         }
