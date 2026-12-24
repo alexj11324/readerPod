@@ -1,0 +1,4 @@
+# ReaderPod Web App (authenticated companion SPA).
+# Public product pages, guides, and comparisons live at https://getreaderpod.app/
+User-agent: *
+Disallow: /

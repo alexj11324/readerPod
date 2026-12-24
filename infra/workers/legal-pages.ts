@@ -84,6 +84,7 @@ function renderPage(
     ${bodyHtml}
     <nav>
       <a href="/">Home</a>
+      <a href="https://app.getreaderpod.app">Web App</a>
       <a href="/guides">Guides</a>
       <a href="/zh">中文</a>
       <a href="/privacy">Privacy Policy</a>

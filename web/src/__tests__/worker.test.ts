@@ -3,6 +3,7 @@ import worker, { type WorkerEnv } from '../../worker';
 import wranglerRaw from '../../wrangler.jsonc?raw';
 import stagingWranglerRaw from '../../wrangler.staging.jsonc?raw';
 import headersRaw from '../../public/_headers?raw';
+import robotsRaw from '../../public/robots.txt?raw';
 
 function makeEnv(overrides: Partial<WorkerEnv> = {}): WorkerEnv {
   return {
@@ -120,5 +121,12 @@ describe('Cloudflare Worker security headers & routing', () => {
     expect(staging.vars?.PUBLIC_APP_ORIGIN).toBe(
       'https://readerpod-web-staging.orvilo-preview.workers.dev',
     );
+  });
+
+  it('ships static public/robots.txt and plain-text headers so app.getreaderpod.app does not serve SPA HTML for /robots.txt', () => {
+    expect(robotsRaw).toMatch(/^User-agent:\s*\*/m);
+    expect(robotsRaw).toMatch(/^Disallow:\s*\//m);
+    expect(headersRaw).toContain('/robots.txt');
+    expect(headersRaw).toContain('Content-Type: text/plain; charset=utf-8');
   });
 });
