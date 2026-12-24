@@ -120,6 +120,9 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       '"theverge.com"',
       '"onenav"',
       "team-module-item",
+      "thumbor",
+      "imgix",
+      "cloudinary",
     ].filter((d) => hydrationSrc.includes(d));
     assert.deepEqual(
       hydrationMatched,

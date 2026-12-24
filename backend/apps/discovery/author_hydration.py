@@ -165,9 +165,27 @@ _ARTICLE_CONTAINER_KEYS = frozenset(
 )
 _SKIP_SUBTREE_KEYS = frozenset(
     {
+        "article",
         "articles",
+        "post",
         "posts",
+        "story",
         "stories",
+        "entry",
+        "entries",
+        "promo",
+        "promos",
+        "card",
+        "cards",
+        "newsletter",
+        "newsletterlist",
+        "newsletters",
+        "featured",
+        "latest",
+        "recirculation",
+        "mostpopular",
+        "most_popular",
+        "trending",
         "items",
         "feed",
         "river",
@@ -177,8 +195,6 @@ _SKIP_SUBTREE_KEYS = frozenset(
         "staff",
         "authors",
         "contributors",
-        "newsletterlist",
-        "newsletters",
         "recommendations",
         "sidebar",
         "navigation",
@@ -197,6 +213,35 @@ _SKIP_SUBTREE_KEYS = frozenset(
         "i18n",
     }
 )
+_DIRECT_AUTHOR_SUBCONTAINER_KEYS = frozenset(
+    {
+        "header",
+        "profile",
+        "config",
+        "props",
+        "attributes",
+        "identity",
+        "author",
+        "contributor",
+        "person",
+    }
+)
+_RASTER_IMAGE_PATH_EXT_RE = re.compile(r"\.(?:jpg|jpeg|png|webp|avif|gif)$", re.IGNORECASE)
+_DATED_MEDIA_PATH_PREFIX_RE = re.compile(
+    r"(?:^|/)(?:wp-content/uploads|uploads|images?|photos?|media|assets)/(?:19|20)\d{2}/\d{2}/",
+    re.IGNORECASE,
+)
+
+
+def _is_non_author_subtree_key(raw_key: str) -> bool:
+    low = raw_key.lower()
+    if low in _SKIP_SUBTREE_KEYS:
+        return True
+    if re.search(r"(?:article|story|post|entry|promo|newsletter)s?$", low):
+        return True
+    if low.endswith("card") and not re.match(r"^(?:author|profile|contributor|bio|writer|person)[_-]?card$", low):
+        return True
+    return False
 _PERSON_STRONG_CONTEXT_KEYS = frozenset(
     {
         "authorurl",
@@ -769,8 +814,8 @@ def _is_dated_or_html_article_url(raw: str, base_url: str = "") -> bool:
             return True
         if (
             re.search(r"/(?:19|20)\d{2}/\d{2}/", pathname)
-            and not _STATIC_ASSET_EXT_RE.search(pathname)
-            and not re.search(r"(?:images?|photos?|media|uploads?|cdn|thumbor|imgix|cloudinary)", resolved, re.IGNORECASE)
+            and not _RASTER_IMAGE_PATH_EXT_RE.search(pathname)
+            and not _DATED_MEDIA_PATH_PREFIX_RE.search(pathname)
         ):
             return True
         return False
@@ -1234,7 +1279,7 @@ def _normalize_social_url(field_key: str, raw_value: str) -> str:
                 return f"https://github.com/{user}"
             return ""
         if host not in _EXCLUDED_MASTODON_HOSTS and len(segments) == 1 and re.match(r"^@[A-Za-z0-9_.-]{1,64}$", segments[0]):
-            return f"{parsed.scheme}://{parsed.netloc}/{segments[0]}"
+            return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}/{segments[0]}"
         return ""
 
     clean_handle = val.lstrip("@").strip()
@@ -1491,12 +1536,7 @@ def extract_author_hydration_signals_from_html(
         if not safe_url or safe_url.lower() in excluded_set or is_likely_logo_or_icon_image_url(safe_url):
             return
         # Reject obvious HTML/article page links masquerading in generic `url` fields
-        safe_path = urlsplit(safe_url).path or ""
-        if re.search(r"\.html?$", safe_path, re.IGNORECASE) or (
-            re.search(r"/(?:19|20)\d{2}/\d{2}/", safe_path)
-            and not re.search(r"\.(?:jpg|jpeg|png|webp|avif|gif)(?:[?#].*)?$", safe_url, re.IGNORECASE)
-            and not re.search(r"(?:images?|photos?|media|uploads?|cdn|thumbor|imgix|cloudinary)", safe_url, re.IGNORECASE)
-        ):
+        if _is_dated_or_html_article_url(safe_url, page_url):
             return
         alt_raw = str(ctx_obj.get("alt") or ctx_obj.get("altText") or ctx_obj.get("alt_text") or "").strip().lower()
         if alt_raw and _NON_PORTRAIT_ALT_RE.search(alt_raw):
@@ -1558,6 +1598,7 @@ def extract_author_hydration_signals_from_html(
     def inspect_scoped(
         node: Any,
         key_path: str,
+        current_key: str | None,
         depth: int,
         m_score: int,
         visited: list[int],
@@ -1572,10 +1613,10 @@ def extract_author_hydration_signals_from_html(
             for item in node[:40]:
                 if visited[0] >= _MAX_SCOPED_NODES:
                     break
-                inspect_scoped(item, key_path, depth + 1, m_score, visited, in_img, in_bio, is_explicit_author_scope)
+                inspect_scoped(item, key_path, current_key, depth + 1, m_score, visited, in_img, in_bio, is_explicit_author_scope)
             return
         if depth > 0:
-            if _is_article_or_post_container(node, page_url) or _node_conflicts_with_target(
+            if _is_generic_page_or_article_container(node, current_key, page_url) or _node_conflicts_with_target(
                 node, target_norm_name, effective_slug, page_url, page_author_path
             ):
                 return
@@ -1590,6 +1631,9 @@ def extract_author_hydration_signals_from_html(
         tag = raw_tag.lower() if isinstance(raw_tag, str) and _is_likely_component_tag(raw_tag, node) else ""
         local_img = in_img or tag in {"image", "img", "avatar", "portrait"}
         local_bio = in_bio or tag in {"html", "bio", "rich-text", "author-bio"}
+        in_direct_author_scope = depth == 0 or (
+            current_key is not None and current_key.lower() in _DIRECT_AUTHOR_SUBCONTAINER_KEYS
+        )
 
         if isinstance(node.get("network"), str) and isinstance(node.get("handle"), str):
             social = _normalize_social_url(node["network"], node["handle"])
@@ -1601,9 +1645,9 @@ def extract_author_hydration_signals_from_html(
             if visited[0] >= _MAX_SCOPED_NODES:
                 break
             low = k.lower()
-            if low in _SKIP_SUBTREE_KEYS or low in _NON_PORTRAIT_IMAGE_KEYS:
+            if _is_non_author_subtree_key(k) or low in _NON_PORTRAIT_IMAGE_KEYS:
                 continue
-            if low == "lede" and not is_explicit_author_scope:
+            if low == "lede" and (not is_explicit_author_scope or not in_direct_author_scope):
                 continue
             next_path = f"{key_path}.{k}" if key_path else k
             if low in {"sameas", "same_as"}:
@@ -1635,7 +1679,9 @@ def extract_author_hydration_signals_from_html(
                     consider_bio(_extract_rich_text_bio(v), 80)
                 continue
             if low in _BIO_ROLE_KEYS and isinstance(v, str):
-                if low != "title" or (is_explicit_author_scope and len(v.strip()) <= 80 and "?" not in v):
+                if low != "title" or (
+                    is_explicit_author_scope and in_direct_author_scope and len(v.strip()) <= 80 and "?" not in v
+                ):
                     consider_bio(v, 40)
                 continue
             if isinstance(v, str) and v.strip():
@@ -1668,10 +1714,10 @@ def extract_author_hydration_signals_from_html(
                     continue
             if isinstance(v, (dict, list)):
                 child_img = local_img or low in _IMAGE_CONTAINER_KEYS or bool(_DEDICATED_PORTRAIT_KEY_RE.search(low))
-                inspect_scoped(v, next_path, depth + 1, m_score, visited, child_img, local_bio, is_explicit_author_scope)
+                inspect_scoped(v, next_path, k, depth + 1, m_score, visited, child_img, local_bio, is_explicit_author_scope)
 
     for scope_root, m_score, is_explicit_author_scope in matched_scopes:
-        inspect_scoped(scope_root, "", 0, m_score, [0], False, False, is_explicit_author_scope)
+        inspect_scoped(scope_root, "", None, 0, m_score, [0], False, False, is_explicit_author_scope)
 
     return {
         "avatar_url": best_avatar[0] if best_avatar else "",

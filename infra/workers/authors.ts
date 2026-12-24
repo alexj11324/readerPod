@@ -6675,6 +6675,7 @@ async function resolveCorroboratedSocialProfileFallback(params: {
   authorName: string;
   domain: string;
   sameAs: ReadonlyArray<string>;
+  observedSameAs?: ReadonlyArray<string>;
   existingCrossPlatformEvidence?: ReadonlyArray<CrossPlatformEvidenceEdge> | null;
   identityConflict?: boolean;
   isBlockedAvatar: (url: string) => boolean;
@@ -6686,23 +6687,21 @@ async function resolveCorroboratedSocialProfileFallback(params: {
   const cleanDomain = normalizeRegistryDomain(params.domain);
   const bskyCandidates = new Map<
     string,
-    { isExplicitAnchor: boolean; isCorroboratedSocialBio: boolean; matchesDomain: boolean }
+    { isExplicitAnchor: boolean; matchesDomain: boolean }
   >();
-
-  for (const rawLink of params.sameAs) {
+  const observedBskyHandles = new Set<string>();
+  for (const rawObserved of params.observedSameAs || []) {
     const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(
-      (rawLink || "").trim()
+      (rawObserved || "").trim()
     );
-    if (m) {
-      const handle = m[1].toLowerCase();
-      bskyCandidates.set(handle, {
-        isExplicitAnchor: true,
-        isCorroboratedSocialBio: false,
-        matchesDomain: false,
-      });
-    }
+    if (m) observedBskyHandles.add(m[1].toLowerCase());
   }
 
+  // Track Bluesky handles that appear on cross-domain `social_bio` evidence edges so legacy
+  // pre-fix records where `saveAuthorRegistryRecord` promoted a cross-domain `social_bio`
+  // `claim_source` into `same_as` cannot bypass fail-closed avatar checks.
+  const crossDomainOnlySocialBioHandles = new Set<string>();
+  const sameDomainEvidenceHandles = new Set<string>();
   for (const edge of params.existingCrossPlatformEvidence || []) {
     if (!edge || typeof edge !== "object" || edge.corroborated !== true) continue;
     const claimSource = typeof edge.claim_source === "string" ? edge.claim_source.trim() : "";
@@ -6710,11 +6709,6 @@ async function resolveCorroboratedSocialProfileFallback(params: {
     const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(claimSource);
     if (!m) continue;
     const handle = m[1].toLowerCase();
-    const prev = bskyCandidates.get(handle) || {
-      isExplicitAnchor: false,
-      isCorroboratedSocialBio: false,
-      matchesDomain: false,
-    };
     const edgeDomain = normalizeRegistryDomain(edge.publisher_domain);
     const domainMatches = Boolean(
       cleanDomain &&
@@ -6723,29 +6717,63 @@ async function resolveCorroboratedSocialProfileFallback(params: {
           edgeDomain.endsWith(`.${cleanDomain}`) ||
           cleanDomain.endsWith(`.${edgeDomain}`))
     );
+    if (domainMatches) {
+      sameDomainEvidenceHandles.add(handle);
+    } else if (edge.kind === "social_bio") {
+      crossDomainOnlySocialBioHandles.add(handle);
+    }
+    const prev = bskyCandidates.get(handle) || {
+      isExplicitAnchor: false,
+      matchesDomain: false,
+    };
     bskyCandidates.set(handle, {
       isExplicitAnchor: prev.isExplicitAnchor,
-      isCorroboratedSocialBio: prev.isCorroboratedSocialBio || edge.kind === "social_bio",
       matchesDomain: prev.matchesDomain || domainMatches,
     });
   }
 
+  for (const rawLink of params.sameAs) {
+    const m = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(
+      (rawLink || "").trim()
+    );
+    if (m) {
+      const handle = m[1].toLowerCase();
+      const isTaintedLegacyCrossDomainOnly =
+        params.observedSameAs !== undefined &&
+        !observedBskyHandles.has(handle) &&
+        crossDomainOnlySocialBioHandles.has(handle) &&
+        !sameDomainEvidenceHandles.has(handle);
+      const prev = bskyCandidates.get(handle) || {
+        isExplicitAnchor: false,
+        matchesDomain: false,
+      };
+      bskyCandidates.set(handle, {
+        isExplicitAnchor: prev.isExplicitAnchor || !isTaintedLegacyCrossDomainOnly,
+        matchesDomain: prev.matchesDomain,
+      });
+    }
+  }
+
   // 1. Strictly corroborated Bluesky public API (`app.bsky.actor.getProfile`, free/unauthenticated)
-  // Fail closed when multiple distinct Bluesky handles conflict for the same author.
+  // Fail closed when multiple distinct Bluesky handles conflict for the same author, and enforce
+  // the exact same strict corroboration rule as `runCrossPlatformEmployerDiscovery`: explicit same_as
+  // anchor, DNS-verified custom-domain handle, or corroborated same-domain evidence edge.
   if (bskyCandidates.size === 1) {
     const [[handle, provenance]] = Array.from(bskyCandidates.entries());
     try {
       const profile = await fetchBlueskyProfile(handle);
       if (profile && profile.avatar && !params.isBlockedAvatar(profile.avatar)) {
         const profileNameNorm = normalizedExactPersonName(profile.displayName || "");
-        const bskyBioBacklinksDomain = bioMentionsExactDomainHost(profile.description, cleanDomain);
+        const profileHandleLower = profile.handle.toLowerCase();
+        const handleMatchesDomain = Boolean(
+          cleanDomain &&
+            !isSharedHostingApexHost(cleanDomain) &&
+            (profileHandleLower === cleanDomain || profileHandleLower.endsWith(`.${cleanDomain}`))
+        );
         if (
           profileNameNorm &&
           profileNameNorm === targetNormName &&
-          (provenance.isExplicitAnchor ||
-            bskyBioBacklinksDomain ||
-            provenance.isCorroboratedSocialBio ||
-            provenance.matchesDomain)
+          (provenance.isExplicitAnchor || handleMatchesDomain || provenance.matchesDomain)
         ) {
           return {
             avatarUrl: profile.avatar,
@@ -10247,6 +10275,7 @@ async function enrichMultiAuthorWriter(
       authorName: rawAuthor,
       domain,
       sameAs: Array.from(sameAs),
+      observedSameAs: Array.from(observedSameAs),
       existingCrossPlatformEvidence: params.existingCrossPlatformEvidence,
       identityConflict: Boolean(params.existingIdentityConflict),
       isBlockedAvatar: isBlockedAuthorAvatar,

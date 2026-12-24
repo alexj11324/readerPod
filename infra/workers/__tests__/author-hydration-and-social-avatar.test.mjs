@@ -687,6 +687,74 @@ describe("Part A — Generic SPA <script> Hydration JSON Author Extractor", () =
     assert.equal(artFlatRes.bio, null, "Flat article byline object must never yield article title as bio");
   });
 
+  it("blocks dated-article URLs even when hostname/slug contain 'media'/'photos' and prunes nested singular article/post/story containers", () => {
+    // Blocker #1 repro 1: hostname contains "media" ("media-review.example")
+    const hostMediaCard = {
+      card: {
+        name: "Casey Crownhart",
+        url: "https://www.media-review.example/2026/12/grid-batteries/",
+        image: "https://www.media-review.example/uploads/grid-battery.jpg",
+      },
+    };
+    const r1 = extractAuthorHydrationSignalsFromHtml(
+      `<script type="application/json">${JSON.stringify(hostMediaCard)}</script>`,
+      "https://www.media-review.example/author/casey-crownhart/",
+      "Casey Crownhart"
+    );
+    assert.equal(r1.avatarUrl, null, "Hostname 'media' must NOT bypass dated-article rejection");
+
+    // Blocker #1 repro 2: article slug contains "photos"
+    const slugPhotosTrap = {
+      author: {
+        name: "Casey Crownhart",
+        photo: "https://www.pub.example/2026/12/best-photos-of-the-year",
+      },
+    };
+    const r2 = extractAuthorHydrationSignalsFromHtml(
+      `<script type="application/json">${JSON.stringify(slugPhotosTrap)}</script>`,
+      "https://www.pub.example/author/casey-crownhart/",
+      "Casey Crownhart"
+    );
+    assert.equal(r2.avatarUrl, null, "Post-date slug 'photos' must NOT bypass dated-article rejection");
+
+    // Blocker #1 repro 3: nested latestStory with dated social-media slug
+    const latestStoryTrap = {
+      author: {
+        name: "Casey Crownhart",
+        latestStory: {
+          url: "https://www.pub.example/2026/12/social-media-trends",
+          image: { url: "https://cdn.pub.example/story-cover.jpg", width: 800, height: 600 },
+        },
+      },
+    };
+    const r3 = extractAuthorHydrationSignalsFromHtml(
+      `<script type="application/json">${JSON.stringify(latestStoryTrap)}</script>`,
+      "https://www.pub.example/author/casey-crownhart/",
+      "Casey Crownhart"
+    );
+    assert.equal(r3.avatarUrl, null, "Nested latestStory cover must never be stolen as author portrait");
+
+    // Blocker #2: singular article/post/story/featuredArticle/latestPost/arbitrary child containers
+    for (const containerKey of ["article", "post", "story", "featuredArticle", "latestPost", "highlight"]) {
+      const nested = {
+        author: {
+          name: "Casey Crownhart",
+          [containerKey]: {
+            title: "Why Grid Batteries Surged Across Europe This Year",
+            lede: { url: "https://cdn.pub.example/article-photo.jpg", width: 800, height: 600 },
+          },
+        },
+      };
+      const res = extractAuthorHydrationSignalsFromHtml(
+        `<script type="application/json">${JSON.stringify(nested)}</script>`,
+        "https://www.pub.example/author/casey-crownhart/",
+        "Casey Crownhart"
+      );
+      assert.equal(res.avatarUrl, null, `Nested '${containerKey}' lede photo must never be stolen`);
+      assert.equal(res.bio, null, `Nested '${containerKey}' title must never be stolen as bio`);
+    }
+  });
+
   it("extracts single-string sameAs and decodes single-quoted JSON.parse('...') escapes without corrupting \\\\n", () => {
     const innerJson = JSON.stringify({
       author: {
@@ -1134,6 +1202,115 @@ describe("Part B — Corroborated Public Social Profile Avatar Fallback & SSRF S
         !(spoofData.same_as || []).some((u) => String(u).includes("johnsmith.bsky.social")),
         "Spoofed guessed Bluesky handle MUST NOT enter same_as"
       );
+
+      // Blocker #3: Cross-run guessed Bluesky handle with unrelated-domain social_bio edge (theatlantic.com != ft.com)
+      // MUST fail closed on BOTH Run 1 and Run 2 AND must not trigger heal eligibility on ft.com!
+      const crossDomainAuthorId = await computeDeterministicAuthorId({
+        domain: "ft.com",
+        authorName: "John Smith",
+        isPersonalSite: false,
+      });
+      const nowIso = new Date().toISOString();
+      const crossDomainRecord = {
+        schema_version: 2,
+        author_id: crossDomainAuthorId,
+        domain: "ft.com",
+        display_name: "John Smith",
+        normalized_name: "john smith",
+        is_personal_site: false,
+        avatar_source_url: null,
+        avatar_r2_key: null,
+        avatar_source: "multi_author_publication",
+        avatar_license: null,
+        avatar_attribution: null,
+        feed_url: "https://www.ft.com/author/john-smith/feed/",
+        profile_url: null,
+        rsshub_route: null,
+        bio: null,
+        same_as: [],
+        cross_platform_evidence: [
+          {
+            kind: "social_bio",
+            publication: "The Atlantic",
+            publisher_domain: "theatlantic.com",
+            claim_text: "Writer at ft.com and The Atlantic",
+            claim_source: "https://bsky.app/profile/johnsmith.bsky.social",
+            corroboration_url: "https://www.theatlantic.com/author/john-smith/",
+            corroborated: true,
+            tense: "current",
+            verified_at: nowIso,
+            recall_exhausted: true,
+          },
+        ],
+        articles: Array.from({ length: 20 }, (_, i) => ({
+          title: `FT Markets Brief ${i + 1}`,
+          url: `https://www.ft.com/content/markets-${i + 1}`,
+          published_at: "2026-12-20T10:00:00Z",
+          content_kind: "article",
+        })),
+        article_count: 20,
+        bibliography_exhausted: true,
+        bibliography_discovery_version: AUTHOR_BIBLIOGRAPHY_DISCOVERY_VERSION,
+        bibliography_precision_version: AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION,
+        source: "multi_author_publication",
+        enrichment_layer: "native_rss",
+        enrichment_status: "completed",
+        identity_conflict: false,
+        cached_at: nowIso,
+        updated_at: nowIso,
+      };
+      assert.equal(
+        shouldRevalidateIncompleteAuthorRecord(crossDomainRecord),
+        false,
+        "Unrelated-domain corroborated Bluesky edge (theatlantic.com != ft.com) must NOT mark ft.com record healable"
+      );
+      await saveAuthorRegistryRecord(env, crossDomainRecord);
+
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.ft.com/author/john-smith/" || url === "https://ft.com/author/john-smith/") {
+          return new Response("<!doctype html><html><head><title>John Smith</title></head><body></body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html" },
+          });
+        }
+        if (url === "https://www.ft.com/author/john-smith/feed/" || url === "https://ft.com/author/john-smith/feed/") {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><title>John Smith</title><item><title>Markets Brief</title><link>https://www.ft.com/content/markets-1</link><dc:creator>John Smith</dc:creator></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.actor.getProfile")) {
+          return Response.json({
+            handle: "johnsmith.bsky.social",
+            displayName: "John Smith",
+            description: "Writer at ft.com and The Atlantic",
+            avatar: "https://cdn.bsky.app/img/avatar/plain/did:plc:stranger/wrong-avatar.png",
+          });
+        }
+        if (url.startsWith("https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed")) {
+          return Response.json({ feed: [] });
+        }
+        if (url === "https://cdn.bsky.app/img/avatar/plain/did:plc:stranger/wrong-avatar.png") {
+          throw new Error("Stranger avatar from cross-domain social_bio edge must NEVER be fetched/mirrored");
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const run2Resp = await handleAuthorResolve(
+        new Request("https://api.readerpod.example/v1/authors/resolve?domain=ft.com&author=John+Smith&refresh=1"),
+        ctx,
+        env
+      );
+      await ctx.flush();
+      assert.equal(run2Resp.status, 200);
+      const run2Data = await run2Resp.json();
+      assert.equal(
+        run2Data.avatar_url,
+        null,
+        "Run 2 with unrelated-domain social_bio edge MUST NOT promote unanchored guessed Bluesky avatar"
+      );
+      assert.notEqual(run2Data.avatar_source, "bluesky_profile");
     } finally {
       globalThis.fetch = origFetch;
     }

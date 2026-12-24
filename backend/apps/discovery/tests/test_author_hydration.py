@@ -252,6 +252,9 @@ def test_django_author_hydration_zero_hardcoded_domains():
         "theverge.com",
         "onenav",
         "team-module-item",
+        "thumbor",
+        "imgix",
+        "cloudinary",
     ):
         assert forbidden not in src, f"Hardcoded/vendor token {forbidden} found in author_hydration.py"
 
@@ -314,6 +317,69 @@ def test_django_hydration_blocks_sibling_staff_cjk_and_article_hero_theft():
     assert art_res["avatar_url"] == ""
     assert art_res["bio"] == ""
 
+    # Blocker #1: dated-article URLs with 'media' hostname or 'photos' slug must NOT bypass rejection
+    host_media_card = {
+        "card": {
+            "name": "Casey Crownhart",
+            "url": "https://www.media-review.example/2026/12/grid-batteries/",
+            "image": "https://www.media-review.example/uploads/grid-battery.jpg",
+        }
+    }
+    r1 = extract_author_hydration_signals_from_html(
+        f'<script type="application/json">{json.dumps(host_media_card)}</script>',
+        "https://www.media-review.example/author/casey-crownhart/",
+        author_name_hint="Casey Crownhart",
+    )
+    assert r1["avatar_url"] == ""
+
+    slug_photos_trap = {
+        "author": {
+            "name": "Casey Crownhart",
+            "photo": "https://www.pub.example/2026/12/best-photos-of-the-year",
+        }
+    }
+    r2 = extract_author_hydration_signals_from_html(
+        f'<script type="application/json">{json.dumps(slug_photos_trap)}</script>',
+        "https://www.pub.example/author/casey-crownhart/",
+        author_name_hint="Casey Crownhart",
+    )
+    assert r2["avatar_url"] == ""
+
+    latest_story_trap = {
+        "author": {
+            "name": "Casey Crownhart",
+            "latestStory": {
+                "url": "https://www.pub.example/2026/12/social-media-trends",
+                "image": {"url": "https://cdn.pub.example/story-cover.jpg", "width": 800, "height": 600},
+            },
+        }
+    }
+    r3 = extract_author_hydration_signals_from_html(
+        f'<script type="application/json">{json.dumps(latest_story_trap)}</script>',
+        "https://www.pub.example/author/casey-crownhart/",
+        author_name_hint="Casey Crownhart",
+    )
+    assert r3["avatar_url"] == ""
+
+    # Blocker #2: singular article/post/story/featuredArticle/latestPost/highlight inside matched author scope
+    for container_key in ("article", "post", "story", "featuredArticle", "latestPost", "highlight"):
+        nested = {
+            "author": {
+                "name": "Casey Crownhart",
+                container_key: {
+                    "title": "Why Grid Batteries Surged Across Europe This Year",
+                    "lede": {"url": "https://cdn.pub.example/article-photo.jpg", "width": 800, "height": 600},
+                },
+            }
+        }
+        nested_res = extract_author_hydration_signals_from_html(
+            f'<script type="application/json">{json.dumps(nested)}</script>',
+            "https://www.pub.example/author/casey-crownhart/",
+            author_name_hint="Casey Crownhart",
+        )
+        assert nested_res["avatar_url"] == "", f"Nested {container_key} lede must not be stolen"
+        assert nested_res["bio"] == "", f"Nested {container_key} title must not be stolen"
+
 
 def test_django_hydration_parity_same_as_mastodon_json_parse_and_html_banner_rejection():
     # Single-quoted JSON.parse with \\n escape, single-string sameAs, Mastodon @user@instance
@@ -356,6 +422,20 @@ def test_django_hydration_parity_same_as_mastodon_json_parse_and_html_banner_rej
     )
     assert trap_res["avatar_url"] == ""
     assert "https://github.com/mayalin" in trap_res["same_as"]
+
+    # Mixed-case Mastodon URL origin normalization parity with TS URL.origin
+    masto_payload = {
+        "author": {
+            "name": "Maya Lin",
+            "sameAs": "HTTPS://Mastodon.Social/@MayaLin",
+        }
+    }
+    masto_res = extract_author_hydration_signals_from_html(
+        f'<script type="application/json">{json.dumps(masto_payload)}</script>',
+        "https://pub.example/author/maya-lin/",
+        author_name_hint="Maya Lin",
+    )
+    assert "https://mastodon.social/@MayaLin" in masto_res["same_as"]
 
 
 def test_django_safe_http_get_blocks_intermediate_private_ip_redirect_hop(monkeypatch):

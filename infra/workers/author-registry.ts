@@ -1486,7 +1486,7 @@ function needsAuthorBibliographyPrecisionHeal(record: Pick<AuthorRegistryRecord,
 }
 
 export function hasHealableAvatarSignal(
-  record: Pick<AuthorRegistryRecord, "profile_url" | "same_as" | "cross_platform_evidence">
+  record: Pick<AuthorRegistryRecord, "domain" | "profile_url" | "same_as" | "cross_platform_evidence">
 ): boolean {
   if (typeof record.profile_url === "string" && /^https?:\/\//i.test(record.profile_url.trim())) {
     return true;
@@ -1506,11 +1506,33 @@ export function hasHealableAvatarSignal(
     }
   }
   if (Array.isArray(record.cross_platform_evidence)) {
+    const cleanRecordDomain = normalizeRegistryDomain(record.domain);
     for (const edge of record.cross_platform_evidence) {
       if (!edge || typeof edge !== "object") continue;
       if (edge.corroborated !== true) continue;
       const src = typeof edge.claim_source === "string" ? edge.claim_source.trim() : "";
-      if (src && src !== "bluesky_guessed_candidate" && /^https?:\/\/(?:www\.)?bsky\.app\/profile\/[a-z0-9._:-]+/i.test(src)) {
+      const bskyMatch =
+        src && src !== "bluesky_guessed_candidate"
+          ? /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(src)
+          : null;
+      if (!bskyMatch) continue;
+      const handle = bskyMatch[1].toLowerCase();
+      const edgeDomain = normalizeRegistryDomain(
+        typeof edge.publisher_domain === "string" ? edge.publisher_domain : null
+      );
+      const domainMatches = Boolean(
+        cleanRecordDomain &&
+          edgeDomain &&
+          (edgeDomain === cleanRecordDomain ||
+            edgeDomain.endsWith(`.${cleanRecordDomain}`) ||
+            cleanRecordDomain.endsWith(`.${edgeDomain}`))
+      );
+      const handleMatchesDomain = Boolean(
+        cleanRecordDomain &&
+          !isSharedHostingApexHost(cleanRecordDomain) &&
+          (handle === cleanRecordDomain || handle.endsWith(`.${cleanRecordDomain}`))
+      );
+      if (domainMatches || handleMatchesDomain) {
         return true;
       }
     }
@@ -3268,10 +3290,36 @@ export async function saveAuthorRegistryRecord(
   if (!bucket) return record;
 
   // Verified social profile anchors from CORROBORATED non-post cross-platform evidence
-  // (never uncorroborated edges, never social post URLs, never bare publisher links)
-  // are indexed into same_as so cross-site identity reconciliation can hit.
+  // (never uncorroborated edges, never social post URLs, never bare publisher links,
+  // and never unanchored cross-domain `social_bio` guesses whose publisher_domain and
+  // handle do not belong to `record.domain`) are indexed into same_as.
+  const recordCleanDomain = normalizeRegistryDomain(record.domain);
   const evidenceAnchors = (record.cross_platform_evidence || [])
-    .filter((edge) => edge?.corroborated === true && edge.kind !== "social_post_link")
+    .filter((edge) => {
+      if (edge?.corroborated !== true || edge.kind === "social_post_link") return false;
+      if (edge.kind === "social_bio") {
+        const edgeDomain = normalizeRegistryDomain(edge.publisher_domain);
+        const domainMatches = Boolean(
+          recordCleanDomain &&
+            edgeDomain &&
+            (edgeDomain === recordCleanDomain ||
+              edgeDomain.endsWith(`.${recordCleanDomain}`) ||
+              recordCleanDomain.endsWith(`.${edgeDomain}`))
+        );
+        const bskyMatch = /^https?:\/\/(?:www\.)?bsky\.app\/profile\/([a-z0-9._:-]+)(?:\/|$)/i.exec(
+          String(edge.claim_source || "").trim()
+        );
+        const handle = bskyMatch ? bskyMatch[1].toLowerCase() : "";
+        const handleMatchesDomain = Boolean(
+          recordCleanDomain &&
+            handle &&
+            !isSharedHostingApexHost(recordCleanDomain) &&
+            (handle === recordCleanDomain || handle.endsWith(`.${recordCleanDomain}`))
+        );
+        return domainMatches || handleMatchesDomain;
+      }
+      return true;
+    })
     .map((edge) => canonicalizeIdentityUrl(edge.claim_source))
     .filter((url): url is string => Boolean(url && isVerifiedSocialProfileAnchorUrl(url)));
   if (evidenceAnchors.length > 0) {

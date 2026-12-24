@@ -129,9 +129,27 @@ const ARTICLE_CONTAINER_KEYS = new Set<string>([
 ]);
 
 const SKIP_SUBTREE_KEYS = new Set<string>([
+  "article",
   "articles",
+  "post",
   "posts",
+  "story",
   "stories",
+  "entry",
+  "entries",
+  "promo",
+  "promos",
+  "card",
+  "cards",
+  "newsletter",
+  "newsletterlist",
+  "newsletters",
+  "featured",
+  "latest",
+  "recirculation",
+  "mostpopular",
+  "most_popular",
+  "trending",
   "items",
   "feed",
   "river",
@@ -141,8 +159,6 @@ const SKIP_SUBTREE_KEYS = new Set<string>([
   "staff",
   "authors",
   "contributors",
-  "newsletterlist",
-  "newsletters",
   "recommendations",
   "sidebar",
   "navigation",
@@ -160,6 +176,28 @@ const SKIP_SUBTREE_KEYS = new Set<string>([
   "translations",
   "i18n",
 ]);
+
+const DIRECT_AUTHOR_SUBCONTAINER_KEYS = new Set<string>([
+  "header",
+  "profile",
+  "config",
+  "props",
+  "attributes",
+  "identity",
+  "author",
+  "contributor",
+  "person",
+]);
+
+function isNonAuthorSubtreeKey(rawKey: string): boolean {
+  const low = rawKey.toLowerCase();
+  if (SKIP_SUBTREE_KEYS.has(low)) return true;
+  if (/(?:article|story|post|entry|promo|newsletter)s?$/i.test(low)) return true;
+  if (low.endsWith("card") && !/^(?:author|profile|contributor|bio|writer|person)[_-]?card$/i.test(low)) {
+    return true;
+  }
+  return false;
+}
 
 const PERSON_STRONG_CONTEXT_KEYS = new Set<string>([
   "authorurl",
@@ -765,6 +803,10 @@ function isLikelyComponentTag(value: string, obj: Record<string, unknown>): bool
   return /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(trimmed);
 }
 
+const RASTER_IMAGE_PATH_EXT_RE = /\.(?:jpg|jpeg|png|webp|avif|gif)$/i;
+const DATED_MEDIA_PATH_PREFIX_RE =
+  /(?:^|\/)(?:wp-content\/uploads|uploads|images?|photos?|media|assets)\/(?:19|20)\d{2}\/\d{2}\//i;
+
 function isDatedOrHtmlArticleUrl(raw: string, baseUrl: string): boolean {
   try {
     const parsed = baseUrl ? new URL(raw, baseUrl) : new URL(raw);
@@ -773,8 +815,8 @@ function isDatedOrHtmlArticleUrl(raw: string, baseUrl: string): boolean {
     if (/\.html?$/i.test(pathname)) return true;
     if (
       /\/(?:19|20)\d{2}\/\d{2}\//.test(pathname) &&
-      !STATIC_ASSET_PATH_EXT_RE.test(pathname) &&
-      !/(?:images?|photos?|media|uploads?|cdn|thumbor|imgix|cloudinary)/i.test(raw)
+      !RASTER_IMAGE_PATH_EXT_RE.test(pathname) &&
+      !DATED_MEDIA_PATH_PREFIX_RE.test(pathname)
     ) {
       return true;
     }
@@ -1805,19 +1847,7 @@ export function extractAuthorHydrationSignalsFromHtml(
     if (excludedSet.has(safeUrl.toLowerCase())) return;
     if (isLikelyLogoOrIconUrl(safeUrl)) return;
     // Reject obvious HTML/article page links masquerading in a generic `url` property
-    const safePath = (() => {
-      try {
-        return new URL(safeUrl).pathname;
-      } catch {
-        return "";
-      }
-    })();
-    if (
-      /\.html?$/i.test(safePath) ||
-      (/\/(?:19|20)\d{2}\/\d{2}\//.test(safePath) &&
-        !/\.(?:jpg|jpeg|png|webp|avif|gif)(?:[?#].*)?$/i.test(safeUrl) &&
-        !/(?:images?|photos?|media|uploads?|cdn|thumbor|imgix|cloudinary)/i.test(safeUrl))
-    ) {
+    if (isDatedOrHtmlArticleUrl(safeUrl, baseUrl)) {
       return;
     }
 
@@ -1917,6 +1947,7 @@ export function extractAuthorHydrationSignalsFromHtml(
   const inspectScopedNode = (
     node: unknown,
     keyPath: string,
+    currentKey: string | null,
     depth: number,
     matchScore: number,
     budget: { visited: number },
@@ -1934,6 +1965,7 @@ export function extractAuthorHydrationSignalsFromHtml(
         inspectScopedNode(
           node[i],
           keyPath,
+          currentKey,
           depth + 1,
           matchScore,
           budget,
@@ -1947,7 +1979,7 @@ export function extractAuthorHydrationSignalsFromHtml(
 
     const obj = node as Record<string, unknown>;
     if (depth > 0) {
-      if (isArticleOrPostContainer(obj, baseUrl)) return;
+      if (isGenericPageOrArticleContainer(obj, currentKey, baseUrl)) return;
       if (nodeConflictsWithTarget(obj, targetNormName, effectiveSlug, baseUrl, pageAuthorPath)) return;
       // Prune wrapped sibling staff/article components whose identity sits in `config`/`props`/`header`/`meta`
       for (const subKey of ["config", "props", "attributes", "header", "meta"]) {
@@ -1970,6 +2002,8 @@ export function extractAuthorHydrationSignalsFromHtml(
     const isHtmlBioComponent = componentTag === "html" || componentTag === "bio" || componentTag === "rich-text" || componentTag === "author-bio";
     const localImageContext = inImageContext || isImageComponent;
     const localBioContext = inBioContext || isHtmlBioComponent;
+    const inDirectAuthorScope =
+      depth === 0 || (currentKey !== null && DIRECT_AUTHOR_SUBCONTAINER_KEYS.has(currentKey.toLowerCase()));
 
     // Structured social link object `{ network: "twitter", handle: "..." }`
     if (typeof obj.network === "string" && typeof obj.handle === "string") {
@@ -1980,10 +2014,10 @@ export function extractAuthorHydrationSignalsFromHtml(
     for (const [k, v] of Object.entries(obj)) {
       if (budget.visited >= MAX_SCOPED_NODES) break;
       const low = k.toLowerCase();
-      if (SKIP_SUBTREE_KEYS.has(low)) continue;
+      if (isNonAuthorSubtreeKey(k)) continue;
       if (NON_PORTRAIT_IMAGE_KEYS.has(low)) continue;
-      // `lede` is only an author portrait on explicit author/contributor scopes (never article lead photos)
-      if (low === "lede" && !isExplicitAuthorScope) continue;
+      // `lede` is only an author portrait on direct explicit author/contributor scopes (never nested article lead photos)
+      if (low === "lede" && (!isExplicitAuthorScope || !inDirectAuthorScope)) continue;
 
       const nextPath = keyPath ? `${keyPath}.${k}` : k;
 
@@ -2034,8 +2068,11 @@ export function extractAuthorHydrationSignalsFromHtml(
         continue;
       }
       if (BIO_ROLE_KEYS.has(low) && typeof v === "string") {
-        // Role/jobTitle is only a low-priority fallback on explicit author scopes (never article headlines)
-        if (low !== "title" || (isExplicitAuthorScope && v.trim().length <= 80 && !v.includes("?"))) {
+        // Role/jobTitle is only a low-priority fallback on direct explicit author scopes (never nested article headlines)
+        if (
+          low !== "title" ||
+          (isExplicitAuthorScope && inDirectAuthorScope && v.trim().length <= 80 && !v.includes("?"))
+        ) {
           considerBioText(v, 40);
         }
         continue;
@@ -2080,6 +2117,7 @@ export function extractAuthorHydrationSignalsFromHtml(
         inspectScopedNode(
           v,
           nextPath,
+          k,
           depth + 1,
           matchScore,
           budget,
@@ -2095,6 +2133,7 @@ export function extractAuthorHydrationSignalsFromHtml(
     inspectScopedNode(
       scope.root,
       "",
+      null,
       0,
       scope.matchScore,
       { visited: 0 },
