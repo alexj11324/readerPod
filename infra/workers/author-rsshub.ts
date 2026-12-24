@@ -1280,6 +1280,22 @@ export function isXTimelineRssHubRoute(route: string | null | undefined): boolea
   return Boolean(route && /^\/twitter\/user\//i.test(route));
 }
 
+/**
+ * Unauthenticated serverless `RssHubContainer` (`RSSHUB_BASE_URL` unset) lacks upstream
+ * Twitter/X and Facebook session cookies, so probing those social routes on it always
+ * fails with HTTP 503 and destabilizes the container. HTTP `RSSHUB_BASE_URL` transports
+ * keep full support.
+ */
+export function isRssHubContainerUnsupportedSocialRoute(route: string | null | undefined): boolean {
+  if (!route) return false;
+  let normalized = route.trim();
+  if (/^rsshub:\/\//i.test(normalized)) {
+    normalized = normalized.slice("rsshub://".length);
+  }
+  normalized = `/${normalized.replace(/^\/+/, "")}`;
+  return /^\/(?:twitter|x|facebook)(?:\/|$)/i.test(normalized);
+}
+
 function layer1ArticleDedupKey(url: string): string {
   return canonicalizeArticleUrlForDedup(url) || url.trim().toLowerCase().replace(/\/+$/, "");
 }
@@ -1447,6 +1463,7 @@ async function fetchAndParseRssHubContainerFeed(
   parseBaseUrl: string,
   options: { timeoutMs?: number; maxArticles?: number; keepWarm?: boolean; authorName?: string | null; isPersonalSite?: boolean } = {}
 ): Promise<ParsedFeedDocument | null> {
+  if (isRssHubContainerUnsupportedSocialRoute(routePath)) return null;
   const resp = await fetchFromRssHubContainer(env, routePath, {
     keepWarm: options.keepWarm,
     timeoutMs: options.timeoutMs ?? CONTAINER_FEED_FETCH_TIMEOUT_MS,
@@ -1829,7 +1846,11 @@ async function discoverAuthorViaLayer1FirstHit(
         const seenRadarRoutes = new Set<string>();
         for (const target of targetCandidates) {
           const route = matchRssHubRadarRoute(radarRules, target);
-          if (route && !seenRadarRoutes.has(route)) {
+          if (
+            route &&
+            !seenRadarRoutes.has(route) &&
+            !(transport.kind === "container" && isRssHubContainerUnsupportedSocialRoute(route))
+          ) {
             seenRadarRoutes.add(route);
             radarRouteMatches.push({ route, sourceUrl: target });
           }
@@ -1841,6 +1862,7 @@ async function discoverAuthorViaLayer1FirstHit(
       const seenRouteMatches = new Set<string>();
       const addRouteMatch = (route: string | null, sourceUrl: string | null) => {
         if (!route || seenRouteMatches.has(route)) return;
+        if (transport.kind === "container" && isRssHubContainerUnsupportedSocialRoute(route)) return;
         seenRouteMatches.add(route);
         routeMatches.push({ route, sourceUrl });
       };

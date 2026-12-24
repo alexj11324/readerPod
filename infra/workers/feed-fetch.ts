@@ -28,6 +28,7 @@ import {
 } from "./feed-parser";
 import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import {
+  isRssHubContainerUnsupportedSocialRoute,
   loadRssHubRadarRules,
   matchRssHubRadarRoute,
   resolveRssHubTransport,
@@ -766,6 +767,16 @@ export async function fetchRawRssHubRoute(
 
   let resp: Response | null = null;
   if (transport.kind === "container") {
+    if (isRssHubContainerUnsupportedSocialRoute(route.routePath)) {
+      return {
+        ok: false,
+        status: 503,
+        category: "rsshub_unavailable",
+        message: "This social RSSHub route requires upstream session authentication not configured on serverless RssHubContainer.",
+        upstreamStatus: null,
+        retryAfterSeconds: null,
+      };
+    }
     const containerResult = await fetchFromRssHubContainerDetailed(env, route.routePath, {
       timeoutMs,
       keepWarm: options.keepWarm,
@@ -1265,7 +1276,7 @@ async function discoverRssHubRadarFallbackRoute(
     const radarRules = await loadRssHubRadarRules(env);
     if (radarRules) {
       const matchedPath = matchRssHubRadarRoute(radarRules, targetUrl);
-      if (matchedPath) {
+      if (matchedPath && !(transport.kind === "container" && isRssHubContainerUnsupportedSocialRoute(matchedPath))) {
         const rsshubUrl = normalizeRssHubRoutePathToUrl(matchedPath);
         const parsed = parseSafeRssHubUrl(rsshubUrl);
         if (parsed) return parsed;
@@ -1280,7 +1291,9 @@ async function discoverRssHubRadarFallbackRoute(
   for (const match of protocolMatches) {
     if (match.transport !== "rsshub") continue;
     const parsed = parseSafeRssHubUrl(match.feedUrl);
-    if (parsed) return parsed;
+    if (parsed && !(transport.kind === "container" && isRssHubContainerUnsupportedSocialRoute(parsed.routePath))) {
+      return parsed;
+    }
   }
 
   return null;

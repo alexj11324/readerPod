@@ -2,6 +2,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { replayDjangoAuthorSync, scheduleDjangoAuthorSync } from "../author-registry.ts";
+import { handleAuthorEnrichQueue } from "../authors.ts";
 import {
   DJANGO_ALL_CONTAINER_INSTANCES,
   DJANGO_AUTHOR_SYNC_CONTAINER_INSTANCE,
@@ -125,4 +126,164 @@ test("bulk author sync pins directly to primary in staging (max_instances: 1)", 
   );
   await task;
   assert.deepEqual(calledInstances, ["primary"]);
+});
+
+test("bulk author sync attaches an AbortSignal timeout on DJANGO_BACKEND container fetch", async () => {
+  const id = "d7a89c2e-5f44-4d30-9f5c-112233445566";
+  const record = {
+    author_id: id,
+    domain: "example.com",
+    display_name: "Signal Writer",
+    normalized_name: "signal writer",
+    articles: [],
+    article_count: 0,
+    same_as: [],
+    is_personal_site: false,
+    schema_version: 2,
+    updated_at: "2026-12-24T07:00:00.000Z",
+    enrichment_status: "partial",
+  };
+  let seenSignal;
+  await scheduleDjangoAuthorSync(
+    {
+      READERPOD_ENVIRONMENT: "production",
+      CONTENT_BUCKET: { get: async () => null, put: async () => {} },
+      DJANGO_BACKEND: {
+        __getContainer() {
+          return {
+            async fetch(req) {
+              seenSignal = req.signal;
+              await req.json();
+              return Response.json({ article_count: 0 });
+            },
+          };
+        },
+      },
+    },
+    record
+  );
+  assert.ok(seenSignal instanceof AbortSignal, "container fetch must carry an AbortSignal timeout");
+  assert.equal(seenSignal.aborted, false);
+});
+
+test("handleAuthorEnrichQueue awaits waitUntil Django sync fetches before resolving", async () => {
+  const r2Store = new Map();
+  let etagCounter = 1;
+  const r2 = {
+    async get(key) {
+      const entry = r2Store.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        etag: entry.etag,
+        async json() {
+          return JSON.parse(entry.value);
+        },
+        async text() {
+          return entry.value;
+        },
+      };
+    },
+    async put(key, value) {
+      const str = typeof value === "string" ? value : JSON.stringify(value);
+      const etag = `etag-${etagCounter++}`;
+      r2Store.set(key, { value: str, etag });
+      return { key, etag };
+    },
+    async delete(key) {
+      r2Store.delete(key);
+    },
+  };
+
+  const timeline = [];
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === "https://sync-test.example/articles/one") {
+        return new Response(
+          `<!doctype html><html><head>
+            <script type="application/ld+json">${JSON.stringify({
+              "@context": "https://schema.org",
+              "@type": "Article",
+              author: { "@type": "Person", name: "Pat Queue", url: "https://sync-test.example/pat" },
+            })}</script>
+          </head><body><article>Body</article></body></html>`,
+          { status: 200, headers: { "Content-Type": "text/html" } }
+        );
+      }
+      if (url === "https://sync-test.example/feed" || url === "https://sync-test.example/pat/feed") {
+        return new Response(
+          `<?xml version="1.0"?><rss version="2.0"><channel>
+            <title>Pat Queue</title>
+            <item><title>Essay One</title><link>https://sync-test.example/articles/one</link></item>
+          </channel></rss>`,
+          { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const acked = [];
+    const waitUntilPromises = [];
+    const msg = {
+      id: "msg-sync-await-1",
+      timestamp: new Date(),
+      attempts: 1,
+      body: {
+        kind: "author_enrich",
+        domain: "sync-test.example",
+        authorName: "Pat Queue",
+        articleUrl: "https://sync-test.example/articles/one",
+        profileUrl: "https://sync-test.example/pat",
+        trigger: "manual_enrich",
+        forceRefresh: true,
+        idempotencyKey: "msg-sync-await-1",
+        enqueuedAt: new Date().toISOString(),
+      },
+      ack() {
+        timeline.push("acked");
+        acked.push("msg-sync-await-1");
+      },
+      retry() {
+        throw new Error("Unexpected retry");
+      },
+    };
+
+    const summary = await handleAuthorEnrichQueue(
+      [msg],
+      {
+        READERPOD_ENVIRONMENT: "production",
+        CONTENT_BUCKET: r2,
+        DJANGO_BACKEND: {
+          __getContainer(name) {
+            return {
+              async fetch(req) {
+                await new Promise((r) => setTimeout(r, 40));
+                await req.json();
+                timeline.push(`django-sync:${name}`);
+                return Response.json({ article_count: 1 });
+              },
+            };
+          },
+        },
+      },
+      {
+        waitUntil(p) {
+          waitUntilPromises.push(Promise.resolve(p));
+        },
+      }
+    );
+
+    assert.equal(summary.succeeded, 1);
+    assert.deepEqual(acked, ["msg-sync-await-1"]);
+    const syncIdx = timeline.indexOf("django-sync:author-sync");
+    const ackIdx = timeline.indexOf("acked");
+    assert.ok(syncIdx !== -1, "Django sync must finish before handleAuthorEnrichQueue resolves");
+    assert.ok(syncIdx < ackIdx, "Django sync should finish before message ack returns from handler");
+    assert.ok(waitUntilPromises.length > 0);
+    await Promise.all(waitUntilPromises);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

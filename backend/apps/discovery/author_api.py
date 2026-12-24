@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import hmac
+import time
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from django.db import transaction
+from django.db import OperationalError, transaction
 from django.utils import timezone
 from ninja import Query, Router, Schema, Status
 from ninja.security.base import AuthBase
@@ -667,6 +668,22 @@ def resolve_author(
     )
 
 
+_AUTHOR_UPSERT_MAX_ATTEMPTS = 3
+_TRANSIENT_LOCK_ERROR_MARKERS = (
+    "deadlock",
+    "lock timeout",
+    "lock wait timeout",
+    "try restarting transaction",
+    "could not serialize access",
+)
+
+
+def _is_transient_db_lock_error(exc: OperationalError) -> bool:
+    """Return True for transient database deadlock/lock/serialization conflicts."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_LOCK_ERROR_MARKERS)
+
+
 @router.post(
     "/upsert",
     auth=worker_or_clerk_auth,
@@ -675,28 +692,33 @@ def resolve_author(
 )
 def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
     """Sync/write endpoint for Edge Worker -> PostgreSQL Author Registry SSOT."""
-    try:
-        with transaction.atomic():
-            return _apply_author_snapshot(screen_author_snapshot(payload))
-    except AuthorIdentityConflict:
-        return Status(409, ErrorResponseSchema(
-            code="author_identity_unverified", message="Unable to verify ownership of this author snapshot."
-        ))
+    for attempt in range(1, _AUTHOR_UPSERT_MAX_ATTEMPTS + 1):
+        try:
+            with transaction.atomic():
+                return _apply_author_snapshot(screen_author_snapshot(payload))
+        except AuthorIdentityConflict:
+            return Status(409, ErrorResponseSchema(
+                code="author_identity_unverified", message="Unable to verify ownership of this author snapshot."
+            ))
+        except OperationalError as exc:
+            if attempt >= _AUTHOR_UPSERT_MAX_ATTEMPTS or not _is_transient_db_lock_error(exc):
+                raise
+            time.sleep(0.05 * attempt)
 
 
 def _apply_author_snapshot(payload: AuthorUpsertRequestSchema):
-    clean_personal_website = (payload.personal_website or "").strip()
+    clean_personal_website = (payload.personal_website or "").strip()[:1000]
     clean_profile_url = (payload.profile_url or "").strip()
-    clean_profile_slug = (payload.profile_slug or "").strip()
-    clean_platform = (payload.platform or "web").strip() or "web"
-    clean_rsshub_route = (payload.rsshub_route or "").strip()
+    clean_profile_slug = (payload.profile_slug or "").strip()[:255]
+    clean_platform = (payload.platform or "web").strip()[:32] or "web"
+    clean_rsshub_route = (payload.rsshub_route or "").strip()[:512]
     clean_bio = (payload.bio or "").strip()
-    clean_feed_url = (payload.feed_url or "").strip()
+    clean_feed_url = (payload.feed_url or "").strip()[:1000]
 
-    norm_domain = normalize_domain(payload.domain or clean_personal_website or clean_profile_url)
+    norm_domain = normalize_domain(payload.domain or clean_personal_website or clean_profile_url)[:255]
     if clean_platform.lower() == "substack" or is_substack_host(norm_domain):
         clean_platform = "substack"
-    clean_display_name = payload.display_name.strip()
+    clean_display_name = payload.display_name.strip()[:255]
     if not clean_display_name:
         return Status(
             400,
@@ -712,12 +734,14 @@ def _apply_author_snapshot(payload: AuthorUpsertRequestSchema):
         )
 
     raw_avatar_url = (payload.avatar_url or "").strip()
-    effective_avatar_source_url = (payload.avatar_source_url or "").strip() or (
-        raw_avatar_url if raw_avatar_url.startswith(("http://", "https://")) else ""
-    )
-    effective_avatar_r2_key = (payload.avatar_r2_key or "").strip() or (
-        raw_avatar_url if raw_avatar_url.startswith("/v1/authors/avatar/") else ""
-    )
+    effective_avatar_source_url = (
+        (payload.avatar_source_url or "").strip()
+        or (raw_avatar_url if raw_avatar_url.startswith(("http://", "https://")) else "")
+    )[:1000]
+    effective_avatar_r2_key = (
+        (payload.avatar_r2_key or "").strip()
+        or (raw_avatar_url if raw_avatar_url.startswith("/v1/authors/avatar/") else "")
+    )[:512]
 
     now = timezone.now()
     resolution = resolve_or_upsert_author(
@@ -734,13 +758,13 @@ def _apply_author_snapshot(payload: AuthorUpsertRequestSchema):
         bio=clean_bio,
         avatar_source_url=effective_avatar_source_url,
         avatar_r2_key=effective_avatar_r2_key,
-        avatar_source=(payload.avatar_source or "").strip(),
-        avatar_license=(payload.avatar_license or "").strip(),
-        avatar_attribution=(payload.avatar_attribution or "").strip(),
+        avatar_source=(payload.avatar_source or "").strip()[:64],
+        avatar_license=(payload.avatar_license or "").strip()[:128],
+        avatar_attribution=(payload.avatar_attribution or "").strip()[:255],
         avatar_cache_allowed=payload.avatar_cache_allowed,
         feed_url=clean_feed_url,
-        enrichment_layer=payload.enrichment_layer.strip() or "edge_sync",
-        enrichment_status=payload.enrichment_status.strip() or "ready",
+        enrichment_layer=(payload.enrichment_layer.strip() or "edge_sync")[:32],
+        enrichment_status=(payload.enrichment_status.strip() or "ready")[:32],
         last_enriched_at=payload.last_enriched_at or now,
         fetched_page_urls=payload.fetched_page_urls or None,
         next_archive_urls=payload.next_archive_urls or None,
