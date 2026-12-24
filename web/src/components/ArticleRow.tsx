@@ -1,11 +1,15 @@
+import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Archive,
   ArchiveRestore,
+  BookmarkPlus,
   CheckCircle2,
   Circle,
   Highlighter,
   Star,
+  StickyNote,
+  Tag,
   Trash2,
 } from 'lucide-react';
 import type { LibraryItem } from '../types/api';
@@ -14,6 +18,8 @@ import {
   getDomainMonogram,
   getDomainMonogramStyle,
 } from '../lib/format';
+import { TagPill } from './TagPill';
+import { TagPickerPopover } from './TagPickerPopover';
 
 export type RowDensity = 'compact' | 'summary';
 
@@ -21,65 +27,15 @@ interface ArticleRowProps {
   item: LibraryItem;
   highlightCount?: number;
   density?: RowDensity;
+  inset?: boolean;
+  availableTags?: string[];
+  onSaveToQueue?: (item: LibraryItem) => void;
   onToggleRead?: (item: LibraryItem) => void;
   onToggleArchive: (item: LibraryItem) => void;
   onToggleFavorite: (item: LibraryItem) => void;
+  onUpdateTags?: (item: LibraryItem, nextTags: string[]) => void | Promise<void>;
   onDelete: (item: LibraryItem) => void;
   onTagClick?: (tag: string) => void;
-}
-
-function ProgressGlyph({ ratio, completed }: { ratio: number; completed: boolean }) {
-  if (completed || ratio >= 0.95) {
-    return (
-      <CheckCircle2
-        className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
-        aria-label="Read"
-      />
-    );
-  }
-  const clamped = Math.max(0, Math.min(1, ratio));
-  if (clamped <= 0.02) {
-    return (
-      <span
-        aria-label="Unread"
-        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-link)]"
-      />
-    );
-  }
-  const radius = 5.5;
-  const circumference = 2 * Math.PI * radius;
-  const offset = circumference * (1 - clamped);
-  return (
-    <svg
-      width="13"
-      height="13"
-      viewBox="0 0 14 14"
-      className="shrink-0 -rotate-90"
-      aria-label={`${Math.round(clamped * 100)}% read`}
-    >
-      <circle
-        cx="7"
-        cy="7"
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        className="text-[var(--border-strong)]"
-      />
-      <circle
-        cx="7"
-        cy="7"
-        r={radius}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeDasharray={circumference}
-        strokeDashoffset={offset}
-        strokeLinecap="round"
-        className="text-[var(--accent-link)]"
-      />
-    </svg>
-  );
 }
 
 function normalizeIdentityToken(value: string): string {
@@ -101,177 +57,273 @@ function authorOverlapsDomain(author: string, domain: string): boolean {
 }
 
 /**
- * Un-boxed editorial article row rendered directly on `#FFFFFF` / `#0B0B0D` canvas
- * with crisp 18px publisher mark, decluttered metadata line, and quiet hover actions.
+ * Matter-inspired ultra-clean 2-line editorial row directly on pure monochrome canvas:
+ * - Left: 34px rounded publisher monogram
+ * - Center: Strictly 2 lines (bold title + quiet author/domain/date); optional excerpt in summary mode
+ * - Right: Quiet whisper-gray rectangular tag chips + subtle reading status (`5 min · Unread`),
+ *   smoothly crossfading into zero-shift hover actions.
  */
 export function ArticleRow({
   item,
   highlightCount = 0,
   density = 'compact',
+  inset = false,
+  availableTags = [],
+  onSaveToQueue,
   onToggleRead,
   onToggleArchive,
   onToggleFavorite,
+  onUpdateTags,
   onDelete,
   onTagClick,
 }: ArticleRowProps) {
+  const [tagPickerOpen, setTagPickerOpen] = useState(false);
+  const tagBtnRef = useRef<HTMLButtonElement>(null);
   const { article } = item;
   const totalMinutes = estimateReadingMinutes(article);
   const isRead = item.is_completed || item.progress_ratio >= 0.95;
   const remainingMinutes = isRead
-    ? 0
+    ? totalMinutes
     : Math.max(1, Math.round(totalMinutes * (1 - Math.max(0, Math.min(0.95, item.progress_ratio)))));
   const effectiveHighlights = highlightCount || item.highlight_count || 0;
   const publisher = article.source_domain.replace(/^www\./, '').trim();
   const primaryAuthor = (article.authors[0] || '').trim();
   const overlapsDomain = Boolean(primaryAuthor && authorOverlapsDomain(primaryAuthor, publisher));
-  const primaryLabel = overlapsDomain ? primaryAuthor : publisher || primaryAuthor;
-  const secondaryAuthor = primaryAuthor && !overlapsDomain && publisher ? primaryAuthor : '';
+  const primaryLabel = overlapsDomain ? primaryAuthor : primaryAuthor || publisher;
+  const secondaryDomain = primaryAuthor && !overlapsDomain && publisher ? publisher : '';
+  const publishedYear = article.published_at ? new Date(article.published_at).getFullYear() : null;
   const monogram = getDomainMonogram(
     article.source_domain,
     overlapsDomain ? primaryAuthor : undefined,
   );
   const monogramStyle = getDomainMonogramStyle(article.source_domain);
+  const hasExcerpt = density === 'summary' && Boolean(item.note.trim());
 
   return (
     <div
       data-testid={`article-row-${item.id}`}
-      className="group relative -mx-2.5 flex items-start justify-between gap-4 rounded-xl px-2.5 py-4 transition-colors hover:bg-[var(--bg-hover)]"
+      className={[
+        'group relative flex justify-between gap-2.5 py-3.5 transition-colors hover:bg-[var(--bg-hover)] sm:gap-4',
+        hasExcerpt ? 'items-start' : 'items-center',
+        inset
+          ? 'px-4 sm:px-5 first:rounded-t-xl last:rounded-b-xl'
+          : '-mx-2.5 rounded-lg px-2.5',
+      ].join(' ')}
     >
-      <div className="min-w-0 flex-1">
-        {/* Crisp Decluttered Metadata Line: Publisher Monogram + Status + Source/Author + Reading Time */}
-        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[12px] text-[var(--text-muted)]">
-          <span
-            aria-hidden="true"
-            className={[
-              'inline-flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[5px] text-[10px] font-semibold select-none ring-1 ring-inset ring-black/6 dark:ring-white/10',
-              monogramStyle,
-            ].join(' ')}
-          >
-            {monogram}
-          </span>
-          <ProgressGlyph ratio={item.progress_ratio} completed={item.is_completed} />
-          <span className="truncate font-medium text-[var(--text-secondary)]">
-            {primaryLabel}
-          </span>
-          {secondaryAuthor && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="truncate">{secondaryAuthor}</span>
-            </>
-          )}
-          <span aria-hidden="true">·</span>
-          <span className="tabular-nums">
-            {isRead ? `${totalMinutes} min read` : `${remainingMinutes} min left`}
-          </span>
-        </div>
-
-        {/* Headline */}
-        <Link
-          to={`/item/${item.id}`}
-          className="mt-1.5 block text-[16.5px] font-semibold leading-[1.35] tracking-[-0.015em] text-[var(--text-primary)] transition-colors group-hover:text-[var(--accent-link)] focus:outline-none focus-visible:underline"
+      <div className={['flex min-w-0 flex-1 gap-3.5', hasExcerpt ? 'items-start' : 'items-center'].join(' ')}>
+        {/* Left: Crisp 34px publisher monogram */}
+        <span
+          aria-hidden="true"
+          className={[
+            'flex h-[34px] w-[34px] shrink-0 items-center justify-center rounded-lg text-[13px] font-semibold select-none',
+            hasExcerpt ? 'mt-0.5' : '',
+            monogramStyle,
+          ].join(' ')}
         >
-          {article.title}
-        </Link>
+          {monogram}
+        </span>
 
-        {/* Optional Summary / Article Note */}
-        {density === 'summary' && item.note.trim() && (
-          <p className="mt-1.5 max-w-[68ch] line-clamp-2 text-[13.5px] leading-[1.55] text-[var(--text-secondary)]">
-            {item.note.trim()}
-          </p>
-        )}
+        {/* Center: Strictly 2 clean lines (Title + Author/Domain/Year) */}
+        <div className="min-w-0 flex-1">
+          <Link
+            to={`/item/${item.id}`}
+            className="block truncate text-[14.5px] font-semibold leading-[1.35] tracking-[-0.012em] text-[var(--text-primary)] focus:outline-none focus-visible:underline"
+          >
+            {article.title}
+          </Link>
 
-        {/* Quiet Tags Row */}
-        {item.tags.length > 0 && (
-          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-            {item.tags.slice(0, 4).map((tag) => (
-              <button
-                key={tag}
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onTagClick?.(tag);
-                }}
-                className="rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)]"
-              >
-                #{tag}
-              </button>
-            ))}
+          <div className="mt-0.5 flex items-center gap-1.5 truncate text-[12.5px] text-[var(--text-muted)]">
+            {primaryLabel && <span className="truncate">{primaryLabel}</span>}
+            {secondaryDomain && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="truncate">{secondaryDomain}</span>
+              </>
+            )}
+            {publishedYear && Number.isFinite(publishedYear) && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="shrink-0 tabular-nums">{publishedYear}</span>
+              </>
+            )}
           </div>
-        )}
+
+          {hasExcerpt && (
+            <p className="mt-1.5 flex max-w-[68ch] items-start gap-1.5 text-[12.5px] leading-[1.5] text-[var(--text-secondary)]">
+              <StickyNote
+                aria-hidden="true"
+                className="mt-0.5 h-3 w-3 shrink-0 text-[var(--text-faint)]"
+              />
+              <span className="line-clamp-2">{item.note.trim()}</span>
+            </p>
+          )}
+        </div>
       </div>
 
-      {/* Right Cluster: Quiet Favorite Indicator + Highlight Badge + Hover Actions */}
-      <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+      {/* Right Cluster: Always-visible clickable tags & highlights + non-overlapping hover action slot */}
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
         {item.is_favorite && (
           <Star
-            className="h-3.5 w-3.5 shrink-0 fill-amber-400 text-amber-400 group-hover:hidden group-focus-within:hidden"
+            className={[
+              'h-3 w-3 shrink-0 fill-[var(--text-primary)] text-[var(--text-primary)] transition-opacity duration-150',
+              tagPickerOpen
+                ? 'opacity-0'
+                : 'group-hover:opacity-0 group-focus-within:opacity-0',
+            ].join(' ')}
             aria-label="Favorite"
           />
         )}
+
         {effectiveHighlights > 0 && (
           <Link
             to={`/item/${item.id}?notebook=1`}
             title={`${effectiveHighlights} highlight${effectiveHighlights === 1 ? '' : 's'}`}
             data-testid={`highlight-badge-${item.id}`}
-            className="inline-flex items-center gap-1 rounded-full bg-[var(--badge-hl-bg)] px-2 py-0.5 text-[11.5px] font-semibold tabular-nums text-[var(--badge-hl-fg)] transition-opacity hover:opacity-85"
+            className="inline-flex h-[22px] items-center gap-1 rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-card)] px-1.5 text-[11px] font-medium leading-[1.4] tabular-nums text-[var(--text-secondary)] shadow-[0_1px_1px_rgba(0,0,0,0.03)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
           >
-            <Highlighter className="h-3 w-3" />
+            <Highlighter className="h-2.5 w-2.5" />
             <span>{effectiveHighlights}</span>
           </Link>
         )}
 
-        <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
-          {onToggleRead && (
+        {item.tags.length > 0 && (
+          <div className="hidden items-center gap-1 sm:flex">
+            {item.tags.slice(0, 2).map((tag) => (
+              <TagPill
+                key={tag}
+                tag={tag}
+                size="xs"
+                onClick={(cleanTag, e) => {
+                  e.stopPropagation();
+                  onTagClick?.(cleanTag);
+                }}
+              />
+            ))}
+            {item.tags.length > 2 && (
+              <span className="text-[11px] tabular-nums text-[var(--text-faint)]">
+                +{item.tags.length - 2}
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Dedicated 1-cell grid slot: zero dead width on <640px mobile, tight 120px columnar slot on desktop */}
+        <div className="grid shrink-0 items-center justify-items-end">
+          <span
+            className={[
+              'col-start-1 row-start-1 whitespace-nowrap text-[12px] tabular-nums text-[var(--text-faint)] transition-opacity duration-150',
+              tagPickerOpen
+                ? 'invisible pointer-events-none opacity-0'
+                : 'sm:group-hover:invisible sm:group-hover:pointer-events-none sm:group-hover:opacity-0 sm:group-focus-within:invisible sm:group-focus-within:pointer-events-none sm:group-focus-within:opacity-0',
+            ].join(' ')}
+          >
+            {remainingMinutes} min · {isRead ? 'Read' : 'Unread'}
+          </span>
+
+          <div
+            className={[
+              'col-start-1 row-start-1 items-center gap-0 transition-opacity duration-150',
+              tagPickerOpen
+                ? 'flex visible pointer-events-auto opacity-100'
+                : 'hidden sm:flex invisible pointer-events-none opacity-0 group-hover:visible group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:visible group-focus-within:pointer-events-auto group-focus-within:opacity-100',
+            ].join(' ')}
+          >
+            {onSaveToQueue && (
+              <button
+                type="button"
+                onClick={() => onSaveToQueue(item)}
+                aria-label="Save to Queue"
+                title="Move to Queue"
+                data-testid={`row-save-to-queue-${item.id}`}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-primary)] transition-colors hover:bg-[var(--accent-brand)] hover:text-[var(--accent-brand-fg)] focus-visible:outline-2 focus-visible:outline-[var(--accent-link)]"
+              >
+                <BookmarkPlus className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {onUpdateTags && (
+              <>
+                <button
+                  ref={tagBtnRef}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setTagPickerOpen((v) => !v);
+                  }}
+                  aria-label="Edit tags"
+                  aria-expanded={tagPickerOpen}
+                  title="Tags"
+                  data-testid={`row-edit-tags-${item.id}`}
+                  className={[
+                    'flex h-6 w-6 items-center justify-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-link)]',
+                    tagPickerOpen || item.tags.length > 0
+                      ? 'text-[var(--text-primary)] hover:bg-[var(--bg-control)]'
+                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)]',
+                  ].join(' ')}
+                >
+                  <Tag className="h-3.5 w-3.5" />
+                </button>
+                <TagPickerPopover
+                  open={tagPickerOpen}
+                  anchorRef={tagBtnRef}
+                  selectedTags={item.tags}
+                  availableTags={availableTags}
+                  onClose={() => setTagPickerOpen(false)}
+                  onChangeTags={(nextTags) => onUpdateTags(item, nextTags)}
+                />
+              </>
+            )}
+            {onToggleRead && (
+              <button
+                type="button"
+                onClick={() => onToggleRead(item)}
+                aria-label={isRead ? 'Mark as unread' : 'Mark as read'}
+                title={isRead ? 'Mark as unread' : 'Mark as read'}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-link)]"
+              >
+                {isRead ? (
+                  <Circle className="h-3.5 w-3.5" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => onToggleRead(item)}
-              aria-label={isRead ? 'Mark as unread' : 'Mark as read'}
-              title={isRead ? 'Mark as unread' : 'Mark as read'}
-              className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)]"
+              onClick={() => onToggleFavorite(item)}
+              aria-label={item.is_favorite ? 'Remove from favorites' : 'Add to favorites'}
+              title={item.is_favorite ? 'Unfavorite' : 'Favorite'}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-link)]"
             >
-              {isRead ? (
-                <Circle className="h-4 w-4" />
+              <Star
+                className={[
+                  'h-3.5 w-3.5',
+                  item.is_favorite ? 'fill-[var(--text-primary)] text-[var(--text-primary)]' : '',
+                ].join(' ')}
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleArchive(item)}
+              aria-label={item.state === 'archive' ? 'Move to Queue' : 'Archive'}
+              title={item.state === 'archive' ? 'Move to Queue' : 'Archive'}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-link)]"
+            >
+              {item.state === 'archive' ? (
+                <ArchiveRestore className="h-3.5 w-3.5" />
               ) : (
-                <CheckCircle2 className="h-4 w-4" />
+                <Archive className="h-3.5 w-3.5" />
               )}
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => onToggleFavorite(item)}
-            aria-label={item.is_favorite ? 'Remove from favorites' : 'Add to favorites'}
-            title={item.is_favorite ? 'Unfavorite' : 'Favorite'}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)]"
-          >
-            <Star
-              className={[
-                'h-4 w-4',
-                item.is_favorite ? 'fill-amber-400 text-amber-400' : '',
-              ].join(' ')}
-            />
-          </button>
-          <button
-            type="button"
-            onClick={() => onToggleArchive(item)}
-            aria-label={item.state === 'archive' ? 'Move to Queue' : 'Archive'}
-            title={item.state === 'archive' ? 'Move to Queue' : 'Archive'}
-            className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)]"
-          >
-            {item.state === 'archive' ? (
-              <ArchiveRestore className="h-4 w-4" />
-            ) : (
-              <Archive className="h-4 w-4" />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => onDelete(item)}
-            aria-label="Delete item"
-            title="Delete"
-            className="rounded-lg p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-control)] hover:text-red-600 dark:hover:text-red-400"
-          >
-            <Trash2 className="h-4 w-4" />
-          </button>
+            <button
+              type="button"
+              onClick={() => onDelete(item)}
+              aria-label="Delete item"
+              title="Delete"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)] focus-visible:outline-2 focus-visible:outline-[var(--accent-link)]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </div>
     </div>

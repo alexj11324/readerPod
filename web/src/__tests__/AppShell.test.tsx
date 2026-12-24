@@ -470,4 +470,54 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
     fireEvent.keyDown(window, { key: '/' });
     expect(screen.getByTestId('search-route-reached')).toBeInTheDocument();
   });
+
+  it('queries state=queue specifically for the sidebar Queue unread badge so >100 inbox/archive items never under-count Queue', async () => {
+    const inboxItems = Array.from({ length: 100 }, (_, idx) => ({
+      ...SAMPLE_ITEM,
+      id: `inbox-${idx}`,
+      article_id: `art-inbox-${idx}`,
+      state: 'inbox' as const,
+      note: '',
+    }));
+    const queueItems = [
+      { ...SAMPLE_ITEM, id: 'q-1', state: 'queue' as const, is_completed: false, progress_ratio: 0 },
+      { ...SAMPLE_ITEM, id: 'q-2', state: 'queue' as const, is_completed: false, progress_ratio: 0.4 },
+      { ...SAMPLE_ITEM, id: 'q-3', state: 'queue' as const, is_completed: true, progress_ratio: 1 },
+    ];
+    const requestedUrls: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes('/v1/library/items')) {
+        const parsed = new URL(url, 'http://localhost');
+        const stateParam = parsed.searchParams.get('state');
+        return new Response(
+          JSON.stringify({
+            items: stateParam === 'queue' ? queueItems : inboxItems,
+            next_cursor: null,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/v1/reader-audio/notebook/annotations')) {
+        return new Response(JSON.stringify({ items: [], next_cursor: null }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    renderWithProviders(
+      <AppShell>
+        <h1>Discover</h1>
+      </AppShell>,
+      '/discover',
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('nav-queue-count')).toHaveTextContent('2');
+    });
+    expect(requestedUrls.some((u) => u.includes('/v1/library/items') && u.includes('state=queue'))).toBe(
+      true,
+    );
+  });
 });

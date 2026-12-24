@@ -3,6 +3,7 @@ import {
   Archive,
   BookOpenText,
   Compass,
+  CreditCard,
   Layers,
   Monitor,
   Moon,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import { BrandMark } from './BrandMark';
 import { ReaderPodAccountMenu } from '../lib/auth';
+import { isBillingOriginAvailable } from '../lib/billingOrigin';
 import { useTheme, type ThemePreference } from '../lib/theme';
 
 export const PRIMARY_NAV = [
@@ -64,6 +66,7 @@ export function AppSidebar({
   onSaveUrl,
 }: AppSidebarProps) {
   const { theme, setTheme } = useTheme();
+  const showBillingLink = isBillingOriginAvailable();
 
   if (!desktopOpen && !mobileOpen) {
     return null;
@@ -72,13 +75,13 @@ export function AppSidebar({
   let asidePositionClass: string;
   if (desktopOpen && mobileOpen) {
     asidePositionClass =
-      'fixed inset-y-0 left-0 z-50 flex w-[268px] max-w-[82vw] shadow-2xl lg:sticky lg:top-0 lg:z-20 lg:h-screen lg:w-[248px] lg:max-w-none lg:shrink-0 lg:shadow-none';
+      'fixed inset-y-0 left-0 z-50 flex w-[252px] max-w-[82vw] shadow-2xl lg:sticky lg:top-0 lg:z-20 lg:h-screen lg:w-[212px] lg:max-w-none lg:shrink-0 lg:shadow-none';
   } else if (desktopOpen) {
     asidePositionClass =
-      'hidden lg:sticky lg:top-0 lg:z-20 lg:flex lg:h-screen lg:w-[248px] lg:shrink-0';
+      'hidden lg:sticky lg:top-0 lg:z-20 lg:flex lg:h-screen lg:w-[212px] lg:shrink-0';
   } else {
     asidePositionClass =
-      'fixed inset-y-0 left-0 z-50 flex w-[268px] max-w-[82vw] shadow-2xl lg:hidden';
+      'fixed inset-y-0 left-0 z-50 flex w-[252px] max-w-[82vw] shadow-2xl lg:hidden';
   }
 
   return (
@@ -88,7 +91,7 @@ export function AppSidebar({
           aria-hidden="true"
           data-testid="sidebar-mobile-backdrop"
           onClick={onCloseMobile}
-          className="fixed inset-0 z-40 bg-black/35 backdrop-blur-[1px] lg:hidden"
+          className="fixed inset-0 z-40 bg-black/40 backdrop-blur-[2px] lg:hidden"
         />
       )}
 
@@ -100,8 +103,8 @@ export function AppSidebar({
           'flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-sidebar)] text-[var(--text-primary)] select-none',
         ].join(' ')}
       >
-        {/* Top Brand Row + Collapse / Close Control */}
-        <div className="flex items-center justify-between gap-2 px-3.5 pb-2 pt-3.5">
+        {/* Top Brand Row + Quiet Collapse Control (52px matching main topbar) */}
+        <div className="flex h-[52px] items-center justify-between gap-2 px-4">
           <Link
             to="/queue"
             onClick={onCloseMobile}
@@ -116,9 +119,9 @@ export function AppSidebar({
             aria-label="Collapse sidebar"
             title="Collapse sidebar ([)"
             data-testid="sidebar-collapse-btn"
-            className="hidden h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)] lg:flex"
+            className="hidden h-7 w-7 items-center justify-center rounded-md text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)] lg:flex"
           >
-            <PanelLeftClose className="h-4 w-4" />
+            <PanelLeftClose className="h-3.5 w-3.5" />
           </button>
 
           <button
@@ -126,34 +129,15 @@ export function AppSidebar({
             onClick={onCloseMobile}
             aria-label="Close navigation menu"
             data-testid="sidebar-mobile-close-btn"
-            className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)] lg:hidden"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)] lg:hidden"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Primary Rail CTA: Clean full-width + Save Link */}
-        <div className="px-3 pb-3.5 pt-1.5">
-          <button
-            type="button"
-            onClick={() => {
-              onCloseMobile();
-              onSaveUrl();
-            }}
-            data-testid="sidebar-save-url"
-            className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--text-primary)] px-3 text-[13px] font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 active:scale-[0.98]"
-          >
-            <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
-            <span>Save Link</span>
-          </button>
-        </div>
-
-        {/* Scrollable Navigation Sections (`iPadRootSplitView.swift`: Reading + Library) */}
-        <div className="flex-1 overflow-y-auto px-2.5 pb-4">
-          {/* Primary Section: READING (exact 4 canonical tabs per AGENTS.md §1) */}
-          <div className="mb-1.5 px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[var(--text-faint)]">
-            Reading
-          </div>
+        {/* Scrollable Navigation Sections — Matter pure-white borderless rail */}
+        <div className="flex-1 overflow-y-auto px-2.5 pb-4 pt-2">
+          {/* Primary Section: exact 4 canonical tabs per AGENTS.md §1 */}
           <nav
             aria-label="Primary navigation"
             data-testid="sidebar-primary-nav"
@@ -167,10 +151,10 @@ export function AppSidebar({
                 data-testid={`nav-${label.toLowerCase()}`}
                 className={({ isActive }) =>
                   [
-                    'group flex h-9 items-center justify-between gap-2.5 rounded-[10px] px-2.5 text-[13.5px] transition-all',
+                    'group flex h-[34px] items-center justify-between gap-2 rounded-lg px-2.5 text-[13.5px] transition-colors',
                     isActive
-                      ? 'bg-[var(--bg-active)] font-semibold text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)] ring-1 ring-[var(--border-hairline)]'
-                      : 'font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
+                      ? 'bg-[var(--bg-subtle)] font-semibold text-[var(--text-primary)]'
+                      : 'font-normal text-[var(--text-secondary)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
                   ].join(' ')
                 }
               >
@@ -179,10 +163,10 @@ export function AppSidebar({
                     <span className="flex min-w-0 items-center gap-2.5">
                       <Icon
                         className={[
-                          'h-4 w-4 shrink-0 stroke-[1.9] transition-colors',
+                          'h-[15px] w-[15px] shrink-0 transition-colors',
                           isActive
-                            ? 'text-[var(--accent-link)]'
-                            : 'text-[var(--text-muted)] group-hover:text-[var(--text-primary)]',
+                            ? 'stroke-[2.2] text-[var(--text-primary)]'
+                            : 'stroke-[1.7] text-[var(--text-muted)] group-hover:text-[var(--text-primary)]',
                         ].join(' ')}
                       />
                       <span className="truncate">{label}</span>
@@ -193,34 +177,20 @@ export function AppSidebar({
                       queueUnreadCount > 0 && (
                         <span
                           data-testid="nav-queue-count"
-                          className={[
-                            'inline-flex min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums leading-none',
-                            isActive
-                              ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
-                              : 'bg-[var(--bg-sidebar-control)] text-[var(--text-secondary)]',
-                          ].join(' ')}
+                          className="shrink-0 text-[11.5px] font-medium tabular-nums text-[var(--text-muted)]"
                         >
                           {queueUnreadCount}
                         </span>
                       )}
-
-                    {to === '/search' && (
-                      <kbd
-                        aria-hidden="true"
-                        className="font-code hidden rounded-md bg-[var(--bg-sidebar-control)]/90 px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--text-muted)] ring-1 ring-[var(--border-hairline)] lg:inline-block"
-                      >
-                        /
-                      </kbd>
-                    )}
                   </>
                 )}
               </NavLink>
             ))}
           </nav>
 
-          {/* Secondary Section: LIBRARY (`Notebook` + `Archive` matching iPadRootSplitView.swift) */}
+          {/* Secondary Section: Library (`Notebook` + `Archive`) */}
           <div className="mt-6">
-            <div className="mb-1.5 px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[var(--text-faint)]">
+            <div className="mb-1.5 px-2.5 text-[11.5px] font-medium text-[var(--text-faint)]">
               Library
             </div>
             <nav
@@ -236,10 +206,10 @@ export function AppSidebar({
                   data-testid={`nav-${label.toLowerCase()}`}
                   className={({ isActive }) =>
                     [
-                      'group flex h-9 items-center justify-between gap-2.5 rounded-[10px] px-2.5 text-[13.5px] transition-all',
+                      'group flex h-[34px] items-center justify-between gap-2 rounded-lg px-2.5 text-[13.5px] transition-colors',
                       isActive
-                        ? 'bg-[var(--bg-active)] font-semibold text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)] ring-1 ring-[var(--border-hairline)]'
-                        : 'font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
+                        ? 'bg-[var(--bg-subtle)] font-semibold text-[var(--text-primary)]'
+                        : 'font-normal text-[var(--text-secondary)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
                     ].join(' ')
                   }
                 >
@@ -248,10 +218,10 @@ export function AppSidebar({
                       <span className="flex min-w-0 items-center gap-2.5">
                         <Icon
                           className={[
-                            'h-4 w-4 shrink-0 stroke-[1.9] transition-colors',
+                            'h-[15px] w-[15px] shrink-0 transition-colors',
                             isActive
-                              ? 'text-[var(--accent-link)]'
-                              : 'text-[var(--text-muted)] group-hover:text-[var(--text-primary)]',
+                              ? 'stroke-[2.2] text-[var(--text-primary)]'
+                              : 'stroke-[1.7] text-[var(--text-muted)] group-hover:text-[var(--text-primary)]',
                           ].join(' ')}
                         />
                         <span className="truncate">{label}</span>
@@ -262,12 +232,7 @@ export function AppSidebar({
                         notebookEntryCount > 0 && (
                           <span
                             data-testid="nav-notebook-count"
-                            className={[
-                              'inline-flex min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums leading-none',
-                              isActive
-                                ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
-                                : 'bg-[var(--bg-sidebar-control)] text-[var(--text-secondary)]',
-                            ].join(' ')}
+                            className="shrink-0 text-[11.5px] font-medium tabular-nums text-[var(--text-muted)]"
                           >
                             {notebookEntryCount}
                           </span>
@@ -280,13 +245,45 @@ export function AppSidebar({
           </div>
         </div>
 
-        {/* Bottom Pinned Footer: Theme Selector + Account Menu */}
-        <div className="border-t border-[var(--border-hairline)] px-3 py-3">
-          <div className="flex items-center justify-between gap-2">
+        {/* Bottom Quiet Footer: Subtle Save Link + Plans + Borderless Theme & Account */}
+        <div className="border-t border-[var(--border-hairline)] px-3 py-3 space-y-2">
+          <button
+            type="button"
+            onClick={() => {
+              onCloseMobile();
+              onSaveUrl();
+            }}
+            data-testid="sidebar-save-url"
+            className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] px-3 text-[12.5px] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors hover:bg-[var(--bg-subtle)] active:scale-[0.99] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-link)]"
+          >
+            <Plus className="h-3.5 w-3.5 stroke-[2]" />
+            <span>Save Link</span>
+          </button>
+
+          {showBillingLink && (
+            <NavLink
+              to="/membership"
+              onClick={onCloseMobile}
+              data-testid="sidebar-membership-link"
+              className={({ isActive }) =>
+                [
+                  'group flex h-7 items-center gap-2 rounded-md px-2 text-[12px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-link)]',
+                  isActive
+                    ? 'font-semibold text-[var(--text-primary)]'
+                    : 'font-normal text-[var(--text-muted)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
+                ].join(' ')
+              }
+            >
+              <CreditCard className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Plans &amp; billing</span>
+            </NavLink>
+          )}
+
+          <div className="flex items-center justify-between gap-2 pt-0.5">
             <div
               role="radiogroup"
               aria-label="Theme preference"
-              className="inline-flex items-center rounded-lg bg-[var(--bg-sidebar-control)] p-0.5"
+              className="inline-flex items-center rounded-lg bg-[var(--bg-subtle)] p-0.5 ring-1 ring-inset ring-[var(--border-hairline)]"
             >
               {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
                 const active = theme === value;
@@ -301,9 +298,9 @@ export function AppSidebar({
                     data-testid={`theme-toggle-${value}`}
                     onClick={() => setTheme(value)}
                     className={[
-                      'flex h-7 w-7 items-center justify-center rounded-md transition-all',
+                      'flex h-6 w-7 items-center justify-center rounded-[5px] transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-link)]',
                       active
-                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
+                        ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.08)] ring-1 ring-black/[0.06] dark:bg-[var(--bg-active)] dark:ring-white/[0.10]'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
                     ].join(' ')}
                   >

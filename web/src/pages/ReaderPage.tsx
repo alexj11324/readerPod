@@ -4,12 +4,16 @@ import {
   Archive,
   ArchiveRestore,
   Bookmark,
+  CheckCircle2,
   ChevronLeft,
+  Circle,
   ExternalLink,
   Loader2,
   NotebookPen,
   PanelLeft,
   PanelLeftClose,
+  Plus,
+  RefreshCw,
   Share2,
   Star,
   Type,
@@ -20,6 +24,8 @@ import { HighlightEditPopover } from '../components/HighlightEditPopover';
 import { NotebookDrawer } from '../components/NotebookDrawer';
 import { SaveUrlModal } from '../components/SaveUrlModal';
 import { SelectionToolbar } from '../components/SelectionToolbar';
+import { TagPickerPopover } from '../components/TagPickerPopover';
+import { TagPill } from '../components/TagPill';
 import { TypographyPopover } from '../components/TypographyPopover';
 import { useApi } from '../lib/useApi';
 import {
@@ -28,7 +34,7 @@ import {
   formatPublishDate,
 } from '../lib/format';
 import { sanitizeHttpUrl } from '../lib/highlightRenderer';
-import { isEditableTarget, useSidebar } from '../lib/sidebar';
+import { computeNotebookEntryCount, isEditableTarget, useSidebar } from '../lib/sidebar';
 import { useTheme } from '../lib/theme';
 import { useToast } from '../lib/toast';
 import { computeSelectionAnchor, type SelectionAnchor } from '../lib/utf16';
@@ -137,7 +143,42 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
     queueUnreadCount,
     setQueueUnreadCount,
     notebookEntryCount,
+    setNotebookEntryCount,
   } = useSidebar();
+
+  // Populate shared sidebar Queue & Notebook badges on direct entry into ReaderPage
+  useEffect(() => {
+    if (queueUnreadCount !== null && notebookEntryCount !== null) return;
+    const needsQueue = queueUnreadCount === null;
+    const needsNotebook = notebookEntryCount === null;
+    let active = true;
+    Promise.all([
+      needsQueue
+        ? api.listLibraryItems({ state: 'queue', limit: 100 }).catch(() => null)
+        : Promise.resolve(null),
+      needsNotebook
+        ? api.listLibraryItems({ limit: 100 }).catch(() => null)
+        : Promise.resolve(null),
+      needsNotebook
+        ? api.listAllNotebookAnnotations({ maxPages: 3 }).catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([queueRes, allLibRes, nbRes]) => {
+      if (!active) return;
+      if (needsQueue && queueRes) {
+        setQueueUnreadCount(
+          (queueRes.items || []).filter(
+            (i) => i.state === 'queue' && !i.is_completed && i.progress_ratio < 0.95,
+          ).length,
+        );
+      }
+      if (needsNotebook && nbRes) {
+        setNotebookEntryCount(computeNotebookEntryCount(allLibRes?.items || [], nbRes.items || []));
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [api, queueUnreadCount, notebookEntryCount, setQueueUnreadCount, setNotebookEntryCount]);
 
   const articleRef = useRef<HTMLDivElement>(null);
   const loadSeqRef = useRef(0);
@@ -157,6 +198,11 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
   const [item, setItem] = useState<LibraryItem | null>(null);
   const [content, setContent] = useState<ArticleContentPayload | null>(null);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [availableTags, setAvailableTags] = useState<string[]>([]);
+  const [tagPickerOpen, setTagPickerOpen] = useState(false);
+  const readerTagBtnRef = useRef<HTMLButtonElement>(null);
+  const [reextracting, setReextracting] = useState(false);
+  const lastSyncedProgressRef = useRef<number>(-1);
 
   // Discover preview state
   const [previewData, setPreviewData] = useState<WebExtractResponse | null>(null);
@@ -228,15 +274,20 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
       return;
     }
     try {
-      const [itemRes, contentRes, annRes] = await Promise.all([
+      const [itemRes, contentRes, annRes, tagsRes] = await Promise.all([
         api.getLibraryItem(itemId),
         api.getArticleContent(itemId),
         api.listItemAnnotations(itemId).catch(() => ({ items: [] })),
+        api.listTags().catch(() => ({ tags: [] })),
       ]);
       if (loadSeqRef.current !== reqSeq) return;
       setItem(itemRes);
       setContent(contentRes);
       setAnnotations(annRes.items || []);
+      lastSyncedProgressRef.current = itemRes.progress_ratio ?? 0;
+      const merged = new Set<string>(itemRes.tags || []);
+      for (const t of tagsRes.tags || []) merged.add(t.name);
+      setAvailableTags(Array.from(merged));
     } catch (err) {
       if (loadSeqRef.current !== reqSeq) return;
       setError(err instanceof Error ? err.message : 'Unable to load article.');
@@ -254,7 +305,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
     };
   }, [loadArticle]);
 
-  // Reading progress indicator along top bar bottom edge
+  // Reading progress indicator along top bar bottom edge + debounced backend progress sync
   useEffect(() => {
     const updateProgress = () => {
       const maxScroll = document.documentElement.scrollHeight - window.innerHeight;
@@ -272,6 +323,55 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
       window.removeEventListener('resize', updateProgress);
     };
   }, [content, previewData]);
+
+  useEffect(() => {
+    if (isDiscoverPreview || !item || !content || content.blocks.length === 0) return;
+    if (scrollProgress <= 0.02) return;
+    const prevRatio = lastSyncedProgressRef.current;
+    const reachedEnd = scrollProgress >= 0.96 && prevRatio < 0.96;
+    if (!reachedEnd && Math.abs(scrollProgress - prevRatio) < 0.08) return;
+
+    const timer = window.setTimeout(() => {
+      const locatorEls = articleRef.current?.querySelectorAll<HTMLElement>('[data-locator-id]');
+      let visibleLocator = content.blocks[0]?.locator_id || '';
+      if (locatorEls) {
+        for (const el of locatorEls) {
+          const rect = el.getBoundingClientRect();
+          if (rect.bottom > 64) {
+            visibleLocator = el.dataset.locatorId || visibleLocator;
+            break;
+          }
+        }
+      }
+      if (!visibleLocator) return;
+      const ratio = Number(Math.max(0, Math.min(1, scrollProgress)).toFixed(3));
+      lastSyncedProgressRef.current = ratio;
+      void api
+        .updateReadingProgress(item.id, {
+          progress_locator_id: visibleLocator,
+          progress_ratio: ratio,
+          read_revision: item.read_revision,
+        })
+        .then((res) => {
+          setItem((cur) =>
+            cur && cur.id === item.id
+              ? {
+                  ...cur,
+                  progress_locator_id: res.progress_locator_id,
+                  progress_ratio: res.progress_ratio,
+                  is_completed: res.is_completed,
+                  read_revision: res.read_revision,
+                }
+              : cur,
+          );
+        })
+        .catch(() => {
+          // Non-blocking background sync
+        });
+    }, 1500);
+
+    return () => window.clearTimeout(timer);
+  }, [api, isDiscoverPreview, item, content, scrollProgress]);
 
   const triggerHighlightFlash = useCallback((annotationId: string, locatorId?: string) => {
     const markEl = document.querySelector<HTMLElement>(
@@ -601,6 +701,57 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
     showToast('Article note saved');
   }
 
+  async function handleToggleReadStatus() {
+    if (!item) return;
+    const currentlyRead = item.is_completed || item.progress_ratio >= 0.95;
+    const previous = item;
+    setItem({
+      ...item,
+      is_completed: !currentlyRead,
+      progress_ratio: currentlyRead ? 0 : 1,
+    });
+    try {
+      const updated = await api.updateLibraryItem(item.id, {
+        read_action: currentlyRead ? 'mark_unread' : 'mark_read',
+        read_revision: item.read_revision,
+      });
+      setItem(updated);
+      lastSyncedProgressRef.current = updated.progress_ratio;
+      showToast(currentlyRead ? 'Marked as unread' : 'Marked as read');
+    } catch {
+      setItem(previous);
+      showToast('Could not update reading status');
+    }
+  }
+
+  async function handleUpdateTags(nextTags: string[]) {
+    if (!item) return;
+    const previous = item;
+    setItem({ ...item, tags: nextTags });
+    setAvailableTags((prev) => Array.from(new Set([...prev, ...nextTags])));
+    try {
+      const updated = await api.updateLibraryItem(item.id, { tags: nextTags });
+      setItem(updated);
+    } catch {
+      setItem(previous);
+      showToast('Could not update tags');
+    }
+  }
+
+  async function handleReextractArticle() {
+    if (!item || reextracting) return;
+    setReextracting(true);
+    try {
+      await api.reextractLibraryItem(item.id);
+      await loadArticle();
+      showToast('Article refreshed');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to refresh article right now');
+    } finally {
+      setReextracting(false);
+    }
+  }
+
   async function handleSaveAnnotationNote(annotationId: string, noteBody: string) {
     if (!item) return;
     const previous = annotations;
@@ -711,7 +862,9 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
       ? 'reader-surface-sepia'
       : readerSettings.surface === 'light'
         ? 'reader-surface-paper'
-        : '';
+        : readerSettings.surface === 'dark'
+          ? 'reader-surface-dark'
+          : '';
 
   const previewBlocks = useMemo(
     () => normalizePreviewBlocks(previewData?.blocks),
@@ -749,7 +902,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
             <button
               type="button"
               onClick={() => navigate('/discover')}
-              className="mt-4 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-canvas)]"
+              className="mt-4 rounded-full bg-[var(--accent-brand)] px-4 py-2 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)]"
             >
               Back to Discover
             </button>
@@ -829,6 +982,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
                   data-testid="reader-sidebar-toggle"
                   className={[
                     'flex h-8 w-8 items-center justify-center rounded-lg transition-colors',
+                    desktopSidebarOpen ? 'lg:hidden' : '',
                     desktopSidebarOpen || mobileSidebarOpen
                       ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
                       : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
@@ -841,7 +995,13 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
                   )}
                 </button>
 
-                <span aria-hidden="true" className="h-4 w-px bg-[var(--border-hairline)]" />
+                <span
+                  aria-hidden="true"
+                  className={[
+                    'h-4 w-px bg-[var(--border-hairline)]',
+                    desktopSidebarOpen ? 'lg:hidden' : '',
+                  ].join(' ')}
+                />
 
                 <button
                   type="button"
@@ -872,7 +1032,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
                   onClick={() => void handleSaveDiscoverPreviewToQueue()}
                   disabled={savingPreviewToQueue}
                   data-testid="reader-save-to-queue"
-                  className="mr-1 inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-3.5 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50 active:scale-[0.98]"
+                  className="mr-1 inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--accent-brand)] px-3.5 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)] disabled:opacity-50 active:scale-[0.98]"
                 >
                   {savingPreviewToQueue ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -926,14 +1086,14 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
                   >
                     <Type className="h-4 w-4" />
                   </button>
-                  <TypographyPopover open={typographyOpen} />
+                  <TypographyPopover open={typographyOpen} placement="bottom-right" />
                 </div>
               </div>
             </div>
 
             <div className="h-[2px] w-full bg-transparent">
               <div
-                className="h-full bg-[var(--accent-link)] transition-[width] duration-150"
+                className="h-full bg-[var(--accent-brand)] transition-[width] duration-150"
                 style={{ width: `${Math.round(scrollProgress * 100)}%` }}
               />
             </div>
@@ -947,7 +1107,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
               className="mx-auto w-full max-w-[680px] px-6 pb-24 pt-10 sm:px-8 sm:pt-12"
             >
               <header className="mb-8 border-b border-[var(--border-hairline)] pb-6">
-                <div className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[var(--accent-link)]">
+                <div className="text-[13.5px] font-medium text-[var(--accent-link)]">
                   {previewPublisher}
                 </div>
 
@@ -1040,7 +1200,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
                   type="button"
                   onClick={() => void handleSaveDiscoverPreviewToQueue()}
                   disabled={savingPreviewToQueue}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-3.5 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--accent-brand)] px-3.5 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)] disabled:opacity-50"
                 >
                   <Bookmark className="h-3.5 w-3.5" />
                   <span>Save to Queue</span>
@@ -1074,7 +1234,7 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
           <button
             type="button"
             onClick={() => navigate('/queue')}
-            className="mt-4 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-canvas)]"
+            className="mt-4 rounded-full bg-[var(--accent-brand)] px-4 py-2 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)]"
           >
             Back to Queue
           </button>
@@ -1087,6 +1247,11 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
   const publishDate = formatPublishDate(item.article.published_at);
   const publisher = item.article.source_domain.replace(/^www\./, '');
   const safeArticleHref = sanitizeHttpUrl(item.article.canonical_url);
+  const isItemRead = item.is_completed || item.progress_ratio >= 0.95;
+  const needsReextract =
+    item.article.access_state === 'fetch_failed' ||
+    item.article.access_state === 'partial_extraction' ||
+    content.blocks.length === 0;
 
   return (
     <div
@@ -1106,203 +1271,213 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
         onSaveUrl={() => setSaveModalOpen(true)}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* Clean Horizontal Sticky Top Reader Utility Bar */}
-        <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] backdrop-blur-md">
-          <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6">
-            {/* Left: Sidebar Toggle + Back to Queue */}
-            <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={toggleReaderSidebar}
-                aria-label={
-                  desktopSidebarOpen || mobileSidebarOpen ? 'Hide sidebar' : 'Show sidebar'
-                }
-                aria-pressed={desktopSidebarOpen || mobileSidebarOpen}
-                title="Toggle sidebar ([)"
-                data-testid="reader-sidebar-toggle"
-                className={[
-                  'flex h-8 w-8 items-center justify-center rounded-lg transition-colors',
-                  desktopSidebarOpen || mobileSidebarOpen
-                    ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-                ].join(' ')}
-              >
-                {desktopSidebarOpen || mobileSidebarOpen ? (
-                  <PanelLeftClose className="h-4 w-4" />
-                ) : (
-                  <PanelLeft className="h-4 w-4" />
-                )}
-              </button>
+      <div className="relative flex min-w-0 flex-1 flex-col">
+        {/* Whisper-Thin Reading Progress Hairline along top viewport edge */}
+        <div className="pointer-events-none fixed left-0 right-0 top-0 z-40 h-[2px] bg-transparent">
+          <div
+            className="h-full bg-[var(--accent-brand)] transition-[width] duration-150"
+            style={{ width: `${Math.round(scrollProgress * 100)}%` }}
+          />
+        </div>
 
-              <span aria-hidden="true" className="h-4 w-px bg-[var(--border-hairline)]" />
-
-              <button
-                type="button"
-                onClick={() => navigate('/queue')}
-                aria-label="Back to Queue"
-                data-testid="reader-back"
-                className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1.5 text-xs font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <ChevronLeft className="h-4 w-4" />
-                <span>Queue</span>
-              </button>
-            </div>
-
-            {/* Center: Compact article title + publisher */}
-            <div className="hidden min-w-0 flex-1 text-center md:block">
-              <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                {item.article.title}
-              </div>
-              <div className="truncate text-[11px] text-[var(--text-muted)]">
-                {publisher}
-              </div>
-            </div>
-
-            {/* Right: Reader Actions + Share + Typography + Notebook */}
-            <div className="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                onClick={() => void handleToggleArchive()}
-                aria-label={item.state === 'archive' ? 'Move to Queue' : 'Archive'}
-                title={item.state === 'archive' ? 'Move to Queue (E)' : 'Archive (E)'}
-                data-testid="reader-archive"
-                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                {item.state === 'archive' ? (
-                  <ArchiveRestore className="h-4 w-4" />
-                ) : (
-                  <Archive className="h-4 w-4" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handleToggleFavorite()}
-                aria-label={item.is_favorite ? 'Remove favorite' : 'Favorite'}
-                title={item.is_favorite ? 'Unfavorite' : 'Favorite'}
-                data-testid="reader-favorite"
-                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <Star
-                  className={[
-                    'h-4 w-4',
-                    item.is_favorite ? 'fill-amber-400 text-amber-400' : '',
-                  ].join(' ')}
-                />
-              </button>
-
-              {safeArticleHref && (
-                <button
-                  type="button"
-                  onClick={() => void handleShareLink(item.article.canonical_url)}
-                  aria-label="Share article link"
-                  title="Copy link"
-                  data-testid="reader-share"
-                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <Share2 className="h-4 w-4" />
-                </button>
+        {/* Matter-Style Distraction-Free Floating Controls (Zero Full-Width Header Bar on Desktop) */}
+        <header className="sticky top-0 z-30 flex items-center justify-between gap-3 bg-[var(--bg-topbar)] px-4 py-3 backdrop-blur-md lg:pointer-events-none lg:fixed lg:inset-x-0 lg:top-0 lg:bg-transparent lg:px-5 lg:py-4 lg:backdrop-blur-none">
+          {/* Top-Left: Quiet Floating Sidebar Toggle + Back to Queue */}
+          <div
+            className={[
+              'pointer-events-auto flex shrink-0 items-center gap-1 transition-all',
+              desktopSidebarOpen ? 'lg:ml-[212px]' : '',
+            ].join(' ')}
+          >
+            <button
+              type="button"
+              onClick={toggleReaderSidebar}
+              aria-label={
+                desktopSidebarOpen || mobileSidebarOpen ? 'Hide sidebar' : 'Show sidebar'
+              }
+              aria-pressed={desktopSidebarOpen || mobileSidebarOpen}
+              title="Toggle sidebar ([)"
+              data-testid="reader-sidebar-toggle"
+              className={[
+                'flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)]/90 text-[var(--text-muted)] backdrop-blur-xs transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                desktopSidebarOpen ? 'lg:hidden' : '',
+              ].join(' ')}
+            >
+              {desktopSidebarOpen || mobileSidebarOpen ? (
+                <PanelLeftClose className="h-3.5 w-3.5" />
+              ) : (
+                <PanelLeft className="h-3.5 w-3.5" />
               )}
+            </button>
 
-              {safeArticleHref && (
-                <a
-                  href={safeArticleHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label="Open original article"
-                  title="Open original"
-                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                >
-                  <ExternalLink className="h-4 w-4" />
-                </a>
-              )}
-
-              <div className="relative">
-                <button
-                  type="button"
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={() => setTypographyOpen((v) => !v)}
-                  aria-label="Typography settings"
-                  aria-expanded={typographyOpen}
-                  title="Typography (Aa)"
-                  data-testid="reader-typography-toggle"
-                  className={[
-                    'flex h-8 w-8 items-center justify-center rounded-full transition-colors',
-                    typographyOpen
-                      ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
-                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-                  ].join(' ')}
-                >
-                  <Type className="h-4 w-4" />
-                </button>
-                <TypographyPopover open={typographyOpen} />
-              </div>
-
-              <button
-                type="button"
-                onClick={toggleNotebook}
-                aria-label="Toggle Notebook"
-                aria-pressed={notebookOpen}
-                data-testid="reader-top-notebook-toggle"
-                className={[
-                  'ml-1 inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition-colors',
-                  notebookOpen
-                    ? 'bg-[var(--bg-control)] text-[var(--text-primary)] ring-1 ring-[var(--border-hairline)]'
-                    : 'border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-                ].join(' ')}
-              >
-                <NotebookPen className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Notebook</span>
-                {annotations.length > 0 && (
-                  <span
-                    className={[
-                      'rounded-full px-1.5 py-0.5 text-[10.5px] font-semibold tabular-nums leading-none',
-                      notebookOpen
-                        ? 'bg-[var(--bg-card)] text-[var(--text-secondary)]'
-                        : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)]',
-                    ].join(' ')}
-                  >
-                    {annotations.length}
-                  </span>
-                )}
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => navigate('/queue')}
+              aria-label="Back to Queue"
+              data-testid="reader-back"
+              className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)]/90 pl-2 pr-3 text-[12px] font-medium text-[var(--text-secondary)] backdrop-blur-xs transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>Queue</span>
+            </button>
           </div>
 
-          {/* Thin reading progress bar along bottom edge */}
-          <div className="h-[2px] w-full bg-transparent">
-            <div
-              className="h-full bg-[var(--accent-link)] transition-[width] duration-150"
-              style={{ width: `${Math.round(scrollProgress * 100)}%` }}
-            />
+          {/* Top-Right: Quiet Floating Notebook Toggle (shifts cleanly left of docked Notebook on xl) */}
+          <div
+            className={[
+              'pointer-events-auto flex shrink-0 items-center gap-1 transition-all',
+              notebookOpen ? 'xl:mr-[356px]' : '',
+            ].join(' ')}
+          >
+            <button
+              type="button"
+              onClick={toggleNotebook}
+              aria-label="Toggle Notebook"
+              aria-pressed={notebookOpen}
+              data-testid="reader-top-notebook-toggle"
+              className={[
+                'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium backdrop-blur-xs transition-colors',
+                notebookOpen
+                  ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-card)]/90 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              <NotebookPen className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Notebook</span>
+              {annotations.length > 0 && (
+                <span className="tabular-nums text-[11px] text-[var(--text-muted)]">
+                  {annotations.length}
+                </span>
+              )}
+            </button>
           </div>
         </header>
 
-        {/* Main Workspace: Pure Un-Boxed Reading Canvas + Seamless Docked Notebook Column */}
+        {/* Matter-Style Quiet Floating Left-Margin Tool Rail (Desktop) / Sticky Action Strip (Mobile) */}
+        <aside
+          aria-label="Reader actions"
+          className={[
+            'sticky top-[56px] z-20 flex items-center justify-center gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] px-4 py-1.5 backdrop-blur-md lg:fixed lg:top-1/2 lg:-translate-y-1/2 lg:flex-col lg:border-b-0 lg:bg-transparent lg:px-0 lg:py-0 lg:backdrop-blur-none',
+            desktopSidebarOpen ? 'lg:left-[232px]' : 'lg:left-5',
+          ].join(' ')}
+        >
+          <button
+            type="button"
+            onClick={() => void handleToggleReadStatus()}
+            aria-label={isItemRead ? 'Mark as unread' : 'Mark as read'}
+            title={isItemRead ? 'Mark as unread' : 'Mark as read'}
+            data-testid="reader-toggle-read"
+            className={[
+              'flex h-8 w-8 items-center justify-center rounded-full transition-colors',
+              isItemRead
+                ? 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                : 'text-[var(--text-faint)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+            ].join(' ')}
+          >
+            {isItemRead ? <CheckCircle2 className="h-4 w-4" /> : <Circle className="h-4 w-4" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleArchive()}
+            aria-label={item.state === 'archive' ? 'Move to Queue' : 'Archive'}
+            title={item.state === 'archive' ? 'Move to Queue (E)' : 'Archive (E)'}
+            data-testid="reader-archive"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            {item.state === 'archive' ? (
+              <ArchiveRestore className="h-4 w-4" />
+            ) : (
+              <Archive className="h-4 w-4" />
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleFavorite()}
+            aria-label={item.is_favorite ? 'Remove favorite' : 'Favorite'}
+            title={item.is_favorite ? 'Unfavorite' : 'Favorite'}
+            data-testid="reader-favorite"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+          >
+            <Star
+              className={[
+                'h-4 w-4',
+                item.is_favorite ? 'fill-[var(--text-primary)] text-[var(--text-primary)]' : '',
+              ].join(' ')}
+            />
+          </button>
+
+          {safeArticleHref && (
+            <button
+              type="button"
+              onClick={() => void handleShareLink(item.article.canonical_url)}
+              aria-label="Share article link"
+              title="Copy link"
+              data-testid="reader-share"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Share2 className="h-4 w-4" />
+            </button>
+          )}
+
+          {safeArticleHref && (
+            <a
+              href={safeArticleHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label="Open original article"
+              title="Open original"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <ExternalLink className="h-4 w-4" />
+            </a>
+          )}
+
+          <div className="relative">
+            <button
+              type="button"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={() => setTypographyOpen((v) => !v)}
+              aria-label="Typography settings"
+              aria-expanded={typographyOpen}
+              title="Typography (Aa)"
+              data-testid="reader-typography-toggle"
+              className={[
+                'flex h-8 w-8 items-center justify-center rounded-full transition-colors',
+                typographyOpen
+                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-faint)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+              ].join(' ')}
+            >
+              <Type className="h-4 w-4" />
+            </button>
+            <TypographyPopover open={typographyOpen} placement="margin-left" />
+          </div>
+        </aside>
+
+        {/* Main Workspace: Pure Infinite Reading Canvas + Seamless Docked Notebook Column */}
         <div className="flex flex-1 items-start">
           <div className="min-w-0 flex-1">
             <article
               ref={articleRef}
               data-testid="editorial-article"
-              className="mx-auto w-full max-w-[680px] px-6 pb-24 pt-10 sm:px-8 sm:pt-12"
+              className="mx-auto w-full max-w-[660px] px-6 pb-28 pt-8 sm:px-8 lg:pt-16"
             >
-              {/* Editorial Masthead */}
+              {/* Matter Editorial Masthead */}
               <header className="mb-8 border-b border-[var(--border-hairline)] pb-6">
-                <div className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[var(--accent-link)]">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-faint)]">
                   {publisher}
                 </div>
 
-                <h1 className="mt-2.5 font-editorial text-[32px] font-bold leading-[1.15] tracking-[-0.025em] text-[var(--reader-ink)] sm:text-[40px]">
+                <h1 className="mt-2 font-editorial text-[30px] font-bold leading-[1.16] tracking-[-0.025em] text-[var(--reader-ink)] sm:text-[36px]">
                   {item.article.title}
                 </h1>
 
-                <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13.5px] text-[var(--reader-muted)]">
+                <div className="mt-3.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-[var(--reader-muted)]">
                   {item.article.authors.length > 0 && (
                     <>
-                      <span className="font-medium text-[var(--text-secondary)]">
-                        {item.article.authors.join(', ')}
-                      </span>
+                      <span>{item.article.authors.join(', ')}</span>
                       <span aria-hidden="true">·</span>
                     </>
                   )}
@@ -1314,7 +1489,72 @@ export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
                     </>
                   )}
                 </div>
+
+                {/* Quiet Inline Matter Tags Strip + Subtle Tag Trigger */}
+                <div className="mt-3.5 flex flex-wrap items-center gap-1.5">
+                  {item.tags.map((tag) => (
+                    <TagPill
+                      key={tag}
+                      tag={tag}
+                      size="sm"
+                      onClick={(clean) => navigate(`/tag/${encodeURIComponent(clean)}`)}
+                      onRemove={(clean) =>
+                        void handleUpdateTags(
+                          item.tags.filter((t) => t.toLowerCase() !== clean.toLowerCase()),
+                        )
+                      }
+                    />
+                  ))}
+                  <div className="relative">
+                    <button
+                      ref={readerTagBtnRef}
+                      type="button"
+                      onClick={() => setTagPickerOpen((v) => !v)}
+                      data-testid="reader-add-tag-btn"
+                      aria-expanded={tagPickerOpen}
+                      className="inline-flex h-[22px] items-center gap-1 rounded-[5px] px-1.5 text-[11.5px] font-medium text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>Add tag</span>
+                    </button>
+                    <TagPickerPopover
+                      open={tagPickerOpen}
+                      anchorRef={readerTagBtnRef}
+                      align="left"
+                      selectedTags={item.tags}
+                      availableTags={availableTags}
+                      onClose={() => setTagPickerOpen(false)}
+                      onChangeTags={(next) => void handleUpdateTags(next)}
+                    />
+                  </div>
+                </div>
               </header>
+
+              {needsReextract && (
+                <div
+                  data-testid="reader-reextract-banner"
+                  className="mb-8 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-4 py-3 text-xs text-[var(--status-warning-fg)]"
+                >
+                  <span>
+                    {content.blocks.length === 0
+                      ? 'This article didn’t finish loading.'
+                      : 'Some parts of this article may be incomplete.'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={reextracting}
+                    onClick={() => void handleReextractArticle()}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-card)] px-3 py-1 font-semibold text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  >
+                    {reextracting ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    <span>Reload article</span>
+                  </button>
+                </div>
+              )}
 
               {/* Canonical Blocks */}
               <div

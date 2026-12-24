@@ -122,8 +122,8 @@ const SHADOW_UI_CSS = `
   max-width: 340px;
   padding: 10px 14px;
   border-radius: 12px;
-  background: #1c1c1e;
-  color: #f4f4f5;
+  background: #111111;
+  color: #FFFFFF;
   border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
   font-size: 13px;
@@ -135,16 +135,16 @@ const SHADOW_UI_CSS = `
   width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: #22c55e;
+  background: #60C38A;
   flex-shrink: 0;
 }
 
 .rp-toast-dot.error {
-  background: #ef4444;
+  background: #F49790;
 }
 
 .rp-toast-dot.info {
-  background: #6bb8ff;
+  background: #D4D4D4;
 }
 
 .rp-popover {
@@ -152,10 +152,10 @@ const SHADOW_UI_CSS = `
   z-index: 2147483647;
   width: 312px;
   border-radius: 16px;
-  background: #ffffff;
-  color: #18181b;
+  background: #FFFFFF;
+  color: #111111;
   border: 1px solid rgba(0, 0, 0, 0.10);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.06);
   padding: 12px;
   font-size: 13px;
 }
@@ -175,14 +175,14 @@ const SHADOW_UI_CSS = `
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  color: #71717a;
+  color: #666666;
 }
 
 .rp-popover-swatch {
   width: 10px;
   height: 10px;
   border-radius: 999px;
-  border: 1px solid #ca8a04;
+  border: 1px solid #B8860B;
 }
 
 .rp-color-row {
@@ -207,18 +207,18 @@ const SHADOW_UI_CSS = `
 }
 
 .rp-color-dot[aria-pressed="true"] {
-  box-shadow: 0 0 0 2px #ffffff, 0 0 0 3.5px #18181b;
+  box-shadow: 0 0 0 2px #FFFFFF, 0 0 0 3.5px #111111;
 }
 
 .rp-popover-close {
   appearance: none;
   border: none;
   background: transparent;
-  color: #71717a;
+  color: #737373;
   cursor: pointer;
   width: 24px;
   height: 24px;
-  border-radius: 6px;
+  border-radius: 999px;
   font-size: 16px;
   line-height: 24px;
   text-align: center;
@@ -226,19 +226,19 @@ const SHADOW_UI_CSS = `
 }
 
 .rp-popover-close:hover {
-  background: #f3f3f5;
-  color: #18181b;
+  background: rgba(0, 0, 0, 0.06);
+  color: #111111;
 }
 
 .rp-popover-quote {
   margin: 0 0 10px 0;
-  padding: 7px 10px;
-  border-left: 3px solid #eab308;
-  background: #fefce8;
-  border-radius: 0 8px 8px 0;
-  font-size: 12px;
-  line-height: 17px;
-  color: #3f3f46;
+  padding: 2px 0 2px 10px;
+  border-left: 2px solid #111111;
+  background: transparent;
+  font-family: Georgia, "Songti SC", serif;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: #525252;
   max-height: 68px;
   overflow: hidden;
   display: -webkit-box;
@@ -252,9 +252,9 @@ const SHADOW_UI_CSS = `
   resize: vertical;
   padding: 8px 10px;
   border-radius: 10px;
-  border: 1px solid #e4e4e7;
-  background: #f3f3f5;
-  color: #18181b;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  background: #FFFFFF;
+  color: #111111;
   font-family: inherit;
   font-size: 13px;
   line-height: 18px;
@@ -262,8 +262,8 @@ const SHADOW_UI_CSS = `
 }
 
 .rp-note-input:focus {
-  border-color: #0052ad;
-  background: #ffffff;
+  border-color: #111111;
+  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.10);
 }
 
 .rp-popover-actions {
@@ -282,11 +282,11 @@ const SHADOW_UI_CSS = `
 
 .rp-btn {
   appearance: none;
-  border: 1px solid rgba(0, 0, 0, 0.10);
-  background: #ffffff;
-  color: #27272a;
-  border-radius: 8px;
-  padding: 6px 10px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  background: #FFFFFF;
+  color: #525252;
+  border-radius: 999px;
+  padding: 6px 11px;
   font-size: 12px;
   font-weight: 500;
   line-height: 16px;
@@ -294,26 +294,30 @@ const SHADOW_UI_CSS = `
 }
 
 .rp-btn:hover {
-  background: #f3f3f5;
+  background: #F5F5F5;
+  color: #111111;
 }
 
 .rp-btn-primary {
-  background: #18181b;
-  color: #ffffff;
-  border-color: #18181b;
+  background: #111111;
+  color: #FFFFFF;
+  border-color: #111111;
+  font-weight: 600;
 }
 
 .rp-btn-primary:hover {
-  background: #27272a;
+  background: #262626;
+  color: #FFFFFF;
 }
 
 .rp-btn-danger {
-  color: #dc2626;
-  border-color: rgba(220, 38, 38, 0.25);
+  color: #B91C1C;
+  border-color: rgba(220, 38, 38, 0.24);
 }
 
 .rp-btn-danger:hover {
-  background: #fef2f2;
+  background: rgba(220, 38, 38, 0.08);
+  color: #B91C1C;
 }
 
 .rp-sel-bar {
@@ -323,11 +327,11 @@ const SHADOW_UI_CSS = `
   align-items: center;
   gap: 6px;
   padding: 5px 8px;
-  border-radius: 12px;
-  background: #1c1c1e;
-  color: #ffffff;
+  border-radius: 999px;
+  background: #111111;
+  color: #FFFFFF;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.26);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
 }
 
 .rp-sel-divider {
@@ -340,9 +344,9 @@ const SHADOW_UI_CSS = `
   appearance: none;
   border: none;
   background: transparent;
-  color: #f4f4f5;
-  padding: 5px 8px;
-  border-radius: 7px;
+  color: #FFFFFF;
+  padding: 5px 9px;
+  border-radius: 999px;
   font-size: 12px;
   font-weight: 500;
   line-height: 16px;
@@ -356,55 +360,62 @@ const SHADOW_UI_CSS = `
 
 @media (prefers-color-scheme: dark) {
   .rp-popover {
-    background: #1c1c1e;
-    color: #f4f4f5;
-    border-color: rgba(255, 255, 255, 0.14);
+    background: #141414;
+    color: #FAFAFA;
+    border-color: rgba(255, 255, 255, 0.12);
   }
   .rp-popover-badge {
-    color: #a1a1aa;
+    color: #8A8A8A;
   }
   .rp-color-dot[aria-pressed="true"] {
-    box-shadow: 0 0 0 2px #1c1c1e, 0 0 0 3.5px #f4f4f5;
+    box-shadow: 0 0 0 2px #141414, 0 0 0 3.5px #FFFFFF;
   }
   .rp-popover-close {
-    color: #a1a1aa;
+    color: #8A8A8A;
   }
   .rp-popover-close:hover {
-    background: #2c2c2e;
-    color: #ffffff;
+    background: rgba(255, 255, 255, 0.08);
+    color: #FAFAFA;
   }
   .rp-popover-quote {
-    background: rgba(255, 255, 255, 0.06) !important;
-    color: #e4e4e7;
+    background: transparent !important;
+    border-left-color: #FAFAFA;
+    color: #B5B5B5;
   }
   .rp-note-input {
-    background: #2c2c2e;
+    background: #0A0A0A;
     border-color: rgba(255, 255, 255, 0.14);
-    color: #f4f4f5;
+    color: #FAFAFA;
   }
   .rp-note-input:focus {
-    background: #0b0b0d;
-    border-color: #6bb8ff;
+    background: #0A0A0A;
+    border-color: #FFFFFF;
+    box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.16);
   }
   .rp-btn {
-    background: #2c2c2e;
-    color: #f4f4f5;
+    background: #1E1E1E;
+    color: #FAFAFA;
     border-color: rgba(255, 255, 255, 0.14);
   }
   .rp-btn:hover {
-    background: #3f3f46;
+    background: #2A2A2A;
+    color: #FAFAFA;
   }
   .rp-btn-primary {
-    background: #f4f4f5;
-    color: #18181b;
-    border-color: #f4f4f5;
+    background: #FFFFFF;
+    color: #0A0A0A;
+    border-color: #FFFFFF;
+  }
+  .rp-btn-primary:hover {
+    background: #E5E5E5;
   }
   .rp-btn-danger {
-    color: #f87171;
-    border-color: rgba(248, 113, 113, 0.3);
+    color: #FCA5A5;
+    border-color: rgba(248, 113, 113, 0.28);
   }
   .rp-btn-danger:hover {
-    background: rgba(220, 38, 38, 0.18);
+    background: rgba(248, 113, 113, 0.15);
+    color: #FCA5A5;
   }
 }
 `;

@@ -31,10 +31,10 @@ export function BrowserSaveGuideModal({ open, onClose }: BrowserSaveGuideModalPr
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
     >
       <div
-        className="fixed inset-0 bg-black/35 backdrop-blur-[2px]"
+        className="fixed inset-0 bg-black/40 backdrop-blur-[2px]"
         onClick={onClose}
       />
-      <div className="rp-card relative z-10 w-full max-w-[500px] p-6 shadow-2xl">
+      <div className="rp-card relative z-10 w-full max-w-[500px] p-6 shadow-[var(--shadow-popover)]">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">
             <img
@@ -60,47 +60,47 @@ export function BrowserSaveGuideModal({ open, onClose }: BrowserSaveGuideModalPr
             type="button"
             onClick={onClose}
             aria-label="Close guide"
-            className="rounded-full p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            className="rounded-full p-1.5 text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <ol className="mt-5 space-y-3.5">
-          <li className="flex items-start gap-3 rounded-xl bg-[var(--bg-subtle)] p-3.5">
-            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-card)] text-[var(--accent-link)] ring-1 ring-[var(--border-hairline)]">
+        <ol className="mt-5 divide-y divide-[var(--border-hairline)] border-y border-[var(--border-hairline)]">
+          <li className="flex items-start gap-3.5 py-3.5">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-brand-soft)] text-[var(--accent-link)]">
               <ShieldCheck className="h-4 w-4" />
             </div>
             <div>
               <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                1. Connect with one-click OAuth 2.0
+                1. Sign in once
               </div>
               <p className="mt-0.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                Pin the ReaderPod Browser Extension to your toolbar and click <strong>Sign in with ReaderPod</strong>. Access is authorized securely with PKCE — no manual tokens to copy or paste.
+                Pin the ReaderPod extension to your browser toolbar and click <strong>Sign in with ReaderPod</strong>.
               </p>
             </div>
           </li>
 
-          <li className="flex items-start gap-3 rounded-xl bg-[var(--bg-subtle)] p-3.5">
-            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-card)] text-[var(--accent-link)] ring-1 ring-[var(--border-hairline)]">
+          <li className="flex items-start gap-3.5 py-3.5">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-brand-soft)] text-[var(--accent-link)]">
               <BookmarkPlus className="h-4 w-4" />
             </div>
             <div>
               <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                2. Save any page in one click
+                2. Add any page to Queue in one click
               </div>
               <p className="mt-0.5 text-xs leading-relaxed text-[var(--text-secondary)]">
                 Click the ReaderPod toolbar icon or press{' '}
-                <kbd className="font-code rounded bg-[var(--bg-card)] px-1.5 py-0.5 text-[11px] ring-1 ring-[var(--border-hairline)]">
+                <kbd className="font-code rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] ring-1 ring-[var(--border-hairline)]">
                   Alt+Shift+S
                 </kbd>{' '}
-                to send articles to your Queue, add tags, or privately save pages you are signed in to.
+                to send any article straight to your Queue.
               </p>
             </div>
           </li>
 
-          <li className="flex items-start gap-3 rounded-xl bg-[var(--bg-subtle)] p-3.5">
-            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-card)] text-[var(--accent-link)] ring-1 ring-[var(--border-hairline)]">
+          <li className="flex items-start gap-3.5 py-3.5">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-brand-soft)] text-[var(--accent-link)]">
               <Highlighter className="h-4 w-4" />
             </div>
             <div>
@@ -109,7 +109,7 @@ export function BrowserSaveGuideModal({ open, onClose }: BrowserSaveGuideModalPr
               </div>
               <p className="mt-0.5 text-xs leading-relaxed text-[var(--text-secondary)]">
                 Select any passage on a webpage and choose <strong>Highlight to ReaderPod</strong> from the right-click menu or press{' '}
-                <kbd className="font-code rounded bg-[var(--bg-card)] px-1.5 py-0.5 text-[11px] ring-1 ring-[var(--border-hairline)]">
+                <kbd className="font-code rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] ring-1 ring-[var(--border-hairline)]">
                   Alt+Shift+H
                 </kbd>
                 . Highlights and notes sync automatically across Web, iPhone, and iPad.
@@ -118,15 +118,15 @@ export function BrowserSaveGuideModal({ open, onClose }: BrowserSaveGuideModalPr
           </li>
         </ol>
 
-        <div className="mt-5 flex items-center justify-between border-t border-[var(--border-hairline)] pt-4">
+        <div className="mt-4 flex items-center justify-between gap-3 pt-1">
           <div className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--text-muted)]">
-            <Keyboard className="h-3.5 w-3.5" />
+            <Keyboard className="h-3.5 w-3.5 shrink-0" />
             <span>Shortcuts can be customized in your browser’s extension settings.</span>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-full bg-[var(--text-primary)] px-4 py-1.5 text-xs font-semibold text-[var(--bg-card)] transition-opacity hover:opacity-90"
+            className="shrink-0 rounded-full bg-[var(--accent-brand)] px-4 py-1.5 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)]"
           >
             Done
           </button>

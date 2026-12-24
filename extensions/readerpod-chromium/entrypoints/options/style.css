@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+:root {
+  --rp-canvas: #FAFAFA;
+  --rp-surface: #FFFFFF;
+  --rp-subtle: #F4F4F5;
+  --rp-ink: #0A0A0A;
+  --rp-ink-secondary: #4A4A52;
+  --rp-ink-muted: #6E6E77;
+  --rp-border: rgba(10, 10, 10, 0.10);
+  --rp-btn-bg: #0A0A0A;
+  --rp-btn-hover: #262626;
+  --rp-btn-fg: #FFFFFF;
+  --rp-danger-border: rgba(185, 28, 28, 0.28);
+  --rp-danger-bg: rgba(185, 28, 28, 0.06);
+  --rp-danger-fg: #B91C1C;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --rp-canvas: #0A0A0A;
+    --rp-surface: #141416;
+    --rp-subtle: #1E1E22;
+    --rp-ink: #FAFAFA;
+    --rp-ink-secondary: #C4C4CC;
+    --rp-ink-muted: #94949E;
+    --rp-border: rgba(255, 255, 255, 0.12);
+    --rp-btn-bg: #FAFAFA;
+    --rp-btn-hover: #E4E4E7;
+    --rp-btn-fg: #0A0A0A;
+    --rp-danger-border: rgba(248, 113, 113, 0.34);
+    --rp-danger-bg: rgba(248, 113, 113, 0.10);
+    --rp-danger-fg: #FCA5A5;
+  }
+}
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "PingFang SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    background-color: var(--rp-canvas);
+    color: var(--rp-ink);
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--rp-ink);
+    outline-offset: 2px;
+  }
+}

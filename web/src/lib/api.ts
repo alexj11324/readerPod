@@ -4,8 +4,13 @@ import type {
   AnnotationListResponse,
   AnnotationUpdateRequest,
   ArticleContentPayload,
+  BulkLibraryActionRequest,
+  BulkLibraryActionResponse,
   DiscoverFeedResponse,
+  FeedDirectoryResponse,
+  FeedResolveResponse,
   FeedSubscription,
+  FeedSubscriptionArticlesResponse,
   FeedSubscriptionListResponse,
   ImportRequest,
   ImportResponse,
@@ -14,11 +19,16 @@ import type {
   LibrarySort,
   LibraryState,
   LibraryTagsResponse,
+  NewsletterAlias,
   NotebookListResponse,
   OAuthAuthorizeRequest,
   OAuthAuthorizeResponse,
+  ReadingProgressUpdateRequest,
+  ReadingProgressUpdateResponse,
   ReadStatus,
   SourceType,
+  SyncSearchResponse,
+  SyncSearchScope,
   UpdateLibraryItemRequest,
   WebExtractResponse,
 } from '../types/api';
@@ -26,12 +36,14 @@ import type {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly details?: Record<string, unknown>;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -169,7 +181,7 @@ export class ReaderPodApiClient {
             (typeof parsed?.message === 'string' && parsed.message) ||
             (typeof parsed?.detail === 'string' && parsed.detail) ||
             `Request failed with status ${res.status}`;
-          throw new ApiError(res.status, code, message);
+          throw new ApiError(res.status, code, message, parsed ?? undefined);
         }
 
         return (parsed ?? undefined) as T;
@@ -239,6 +251,59 @@ export class ReaderPodApiClient {
 
   listTags(): Promise<LibraryTagsResponse> {
     return this.request<LibraryTagsResponse>('/v1/library/tags');
+  }
+
+  bulkUpdateLibraryItems(payload: BulkLibraryActionRequest): Promise<BulkLibraryActionResponse> {
+    return this.request<BulkLibraryActionResponse>('/v1/library/items/bulk', {
+      method: 'POST',
+      body: payload,
+      retryable: false,
+    });
+  }
+
+  reextractLibraryItem(itemId: string): Promise<{ library_item?: LibraryItem }> {
+    return this.request<{ library_item?: LibraryItem }>(
+      `/v1/library/items/${encodeURIComponent(itemId)}/reextract`,
+      {
+        method: 'POST',
+        body: {},
+        retryable: false,
+      },
+    );
+  }
+
+  updateReadingProgress(
+    itemId: string,
+    payload: ReadingProgressUpdateRequest,
+  ): Promise<ReadingProgressUpdateResponse> {
+    return this.request<ReadingProgressUpdateResponse>(
+      `/v1/reader-audio/library/items/${encodeURIComponent(itemId)}/progress`,
+      {
+        method: 'PATCH',
+        body: payload,
+        retryable: false,
+      },
+    );
+  }
+
+  // --- Full-Text Search ---
+
+  searchLibrary(params: {
+    q: string;
+    scope?: SyncSearchScope;
+    state?: LibraryState;
+    limit?: number;
+    offset?: number;
+  }): Promise<SyncSearchResponse> {
+    const qs = new URLSearchParams();
+    qs.set('q', params.q);
+    if (params.scope) qs.set('scope', params.scope);
+    if (params.state) qs.set('state', params.state);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (typeof params.offset === 'number' && params.offset > 0) {
+      qs.set('offset', String(params.offset));
+    }
+    return this.request<SyncSearchResponse>(`/v1/sync/search?${qs.toString()}`);
   }
 
   // --- Annotations & Notebook ---
@@ -332,7 +397,7 @@ export class ReaderPodApiClient {
     return { items: allItems, next_cursor: lastNextCursor };
   }
 
-  // --- Feeds ---
+  // --- Feeds & Subscriptions ---
 
   listFeedSubscriptions(): Promise<FeedSubscriptionListResponse> {
     return this.request<FeedSubscriptionListResponse>('/v1/feeds/subscriptions');
@@ -342,7 +407,49 @@ export class ReaderPodApiClient {
     return this.request<FeedSubscription>('/v1/feeds/subscriptions', {
       method: 'POST',
       body: { feed_url: feedUrl },
+      retryable: false,
     });
+  }
+
+  unsubscribeFeed(subscriptionId: string): Promise<void> {
+    return this.request<void>(`/v1/feeds/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+      method: 'DELETE',
+      retryable: false,
+    });
+  }
+
+  listFeedSubscriptionArticles(
+    subscriptionId: string,
+    limit = 50,
+  ): Promise<FeedSubscriptionArticlesResponse> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    return this.request<FeedSubscriptionArticlesResponse>(
+      `/v1/feeds/subscriptions/${encodeURIComponent(subscriptionId)}/articles?${qs.toString()}`,
+    );
+  }
+
+  getFeedDirectory(
+    params: { langs?: string; category?: string; q?: string; limit?: number } = {},
+  ): Promise<FeedDirectoryResponse> {
+    const qs = new URLSearchParams();
+    if (params.langs) qs.set('langs', params.langs);
+    if (params.category) qs.set('category', params.category);
+    if (params.q) qs.set('q', params.q);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request<FeedDirectoryResponse>(`/v1/feeds/directory${suffix}`);
+  }
+
+  resolveFeed(input: string, langs?: string[]): Promise<FeedResolveResponse> {
+    return this.request<FeedResolveResponse>('/v1/feeds/resolve', {
+      method: 'POST',
+      body: langs && langs.length > 0 ? { input, langs } : { input },
+      retryable: false,
+    });
+  }
+
+  getNewsletterAlias(): Promise<NewsletterAlias> {
+    return this.request<NewsletterAlias>('/v1/extended/newsletters/alias');
   }
 
   // --- Discover ---

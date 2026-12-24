@@ -1,11 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
+  Archive,
+  BookOpen,
   ChevronDown,
+  FileText,
+  Globe,
+  Layers,
   LayoutList,
+  Library,
+  Plus,
   RefreshCw,
   Rows3,
   Rss,
+  Star,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -13,6 +21,8 @@ import { AppShell, type BreadcrumbItem } from '../components/AppShell';
 import { ArticleRow, type RowDensity } from '../components/ArticleRow';
 import { BrowserSaveGuideModal } from '../components/BrowserSaveGuideModal';
 import { SaveUrlModal } from '../components/SaveUrlModal';
+import { SegmentedTabs } from '../components/SegmentedTabs';
+import { getTagTone } from '../lib/tagColors';
 import { useApi } from '../lib/useApi';
 import { useSidebar } from '../lib/sidebar';
 import { useToast } from '../lib/toast';
@@ -111,10 +121,8 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
   const activeFormat = rawFormat ? decodeURIComponent(rawFormat).toLowerCase() : undefined;
 
   const [items, setItems] = useState<LibraryItem[]>([]);
+  const [availableTags, setAvailableTags] = useState<string[]>([]);
   const [highlightCounts, setHighlightCounts] = useState<Record<string, number>>({});
-  const [totalNotebookAnnotations, setTotalNotebookAnnotations] = useState<number | undefined>(
-    undefined,
-  );
   const [subscriptions, setSubscriptions] = useState<FeedSubscription[]>([]);
   const [feedUrlInput, setFeedUrlInput] = useState('');
   const [subscribingFeed, setSubscribingFeed] = useState(false);
@@ -170,7 +178,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
     setLoading(true);
     setError(null);
     try {
-      const [listRes, notebookRes] = await Promise.all([
+      const [listRes, notebookRes, tagsRes] = await Promise.all([
         api.listLibraryItems({
           state: queryState,
           favorite: view === 'favorites' ? true : undefined,
@@ -180,6 +188,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           limit: 100,
         }),
         api.listAllNotebookAnnotations().catch(() => ({ items: [] })),
+        api.listTags().catch(() => ({ tags: [] })),
       ]);
 
       let fetched = listRes.items || [];
@@ -193,6 +202,13 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
 
       setItems(fetched);
 
+      const tagSet = new Set<string>();
+      for (const t of tagsRes.tags || []) tagSet.add(t.name);
+      for (const it of fetched) {
+        for (const t of it.tags || []) tagSet.add(t);
+      }
+      setAvailableTags(Array.from(tagSet));
+
       const counts: Record<string, number> = {};
       const nbItems = notebookRes.items || [];
       for (const entry of nbItems) {
@@ -200,7 +216,6 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
         counts[lid] = (counts[lid] || 0) + 1;
       }
       setHighlightCounts(counts);
-      setTotalNotebookAnnotations(nbItems.length);
 
       if (view === 'feeds') {
         const subsRes = await api.listFeedSubscriptions().catch(() => ({ subscriptions: [] }));
@@ -225,10 +240,19 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
     return items.filter((i) => !i.is_completed && i.progress_ratio < 0.95);
   }, [items, view, segment]);
 
+  const queueUnreadTotal = useMemo(
+    () => items.filter((i) => !i.is_completed && i.progress_ratio < 0.95).length,
+    [items],
+  );
+  const queueReadTotal = useMemo(
+    () => items.filter((i) => i.is_completed || i.progress_ratio >= 0.95).length,
+    [items],
+  );
+
   const queueUnreadCount = useMemo(() => {
     if (view !== 'queue' || loading || sourceType) return undefined;
-    return items.filter((i) => !i.is_completed && i.progress_ratio < 0.95).length;
-  }, [items, view, loading, sourceType]);
+    return queueUnreadTotal;
+  }, [view, loading, sourceType, queueUnreadTotal]);
 
   const hasActiveFilter = Boolean(sourceType);
   const showBrowserSaveTip = view === 'queue' && segment === 'unread' && !tipDismissed && !hasActiveFilter;
@@ -315,6 +339,27 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
     }
   }
 
+  async function handleUpdateTags(item: LibraryItem, nextTags: string[]) {
+    const previous = items;
+    const stillMatchesTagView =
+      view !== 'tag' || !activeTag || nextTags.includes(activeTag.toLowerCase());
+    if (stillMatchesTagView) {
+      setItems((prev) => prev.map((i) => (i.id === item.id ? { ...i, tags: nextTags } : i)));
+    } else {
+      setItems((prev) => prev.filter((i) => i.id !== item.id));
+    }
+    setAvailableTags((prev) => Array.from(new Set([...prev, ...nextTags])));
+    try {
+      const updated = await api.updateLibraryItem(item.id, { tags: nextTags });
+      if (stillMatchesTagView) {
+        setItems((prev) => prev.map((i) => (i.id === item.id ? updated : i)));
+      }
+    } catch {
+      setItems(previous);
+      showToast('Could not update tags');
+    }
+  }
+
   async function handleDelete(item: LibraryItem) {
     const previous = items;
     setItems((prev) => prev.filter((i) => i.id !== item.id));
@@ -345,7 +390,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
   }
 
   const pageTitle = useMemo(() => {
-    if (view === 'tag') return `#${activeTag || ''}`;
+    if (view === 'tag') return activeTag || 'Tag';
     if (view === 'source') return activeDomain || 'Source';
     if (view === 'format') return FORMAT_LABELS[activeFormat || ''] || 'Format';
     return VIEW_TITLE[view];
@@ -373,188 +418,225 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
     return `No items in ${pageTitle} yet`;
   }, [hasActiveFilter, view, segment, items.length, pageTitle]);
 
-  return (
-    <AppShell
-      breadcrumbs={breadcrumbs}
-      queueUnreadCount={queueUnreadCount}
-      notebookEntryCount={totalNotebookAnnotations}
-      onOpenSaveModal={() => setSaveModalOpen(true)}
-    >
-      {/* Clean Single Header Bar: Title + Unread/Read Tabs on Left; Subtle Controls on Right */}
-      <header className="flex flex-wrap items-center justify-between gap-3 pb-4">
-        <div className="flex flex-wrap items-center gap-3.5">
-          <div className="flex items-baseline gap-2">
-            <h1 className="text-[28px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-              {pageTitle}
-            </h1>
-            {!loading && (
-              <span className="text-[13px] font-medium tabular-nums text-[var(--text-faint)]">
-                {visibleItems.length}
-              </span>
-            )}
-          </div>
+  const viewIcon = (() => {
+    if (view === 'tag' && activeTag) {
+      const tone = getTagTone(activeTag);
+      return (
+        <span
+          aria-hidden="true"
+          className={`h-2.5 w-2.5 shrink-0 rounded-full ${tone.dotClass}`}
+        />
+      );
+    }
+    const Icon =
+      view === 'queue'
+        ? Layers
+        : view === 'feeds'
+          ? Rss
+          : view === 'archive'
+            ? Archive
+            : view === 'favorites'
+              ? Star
+              : view === 'source'
+                ? Globe
+                : view === 'format'
+                  ? FileText
+                  : Library;
+    return (
+      <Icon
+        aria-hidden="true"
+        className="hidden h-4 w-4 shrink-0 text-[var(--text-secondary)] sm:inline-block"
+      />
+    );
+  })();
 
-          {view === 'queue' && (
-            <div
-              role="tablist"
-              aria-label="Queue reading status"
-              data-testid="queue-segment-picker"
-              className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5"
-            >
-              {(['unread', 'read'] as const).map((seg) => {
-                const active = segment === seg;
-                return (
-                  <button
-                    key={seg}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-testid={`queue-segment-${seg}`}
-                    onClick={() => setSegment(seg)}
-                    className={[
-                      'rounded-md px-3 py-1 text-xs font-semibold capitalize transition-all',
-                      active
-                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
-                    ].join(' ')}
-                  >
-                    {seg === 'unread' ? 'Unread' : 'Read'}
-                  </button>
-                );
-              })}
-            </div>
+  const topbar = (
+    <>
+      <div className="flex min-w-0 items-center gap-2.5 sm:gap-3">
+        <div className="flex shrink-0 items-center gap-2">
+          {viewIcon}
+          <h1 className="whitespace-nowrap text-[14.5px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] sm:text-[15px]">
+            {pageTitle}
+          </h1>
+          {view !== 'queue' && !loading && (
+            <span className="inline-flex h-[20px] items-center rounded-md bg-[var(--bg-subtle)] px-1.5 text-[11px] font-medium tabular-nums text-[var(--text-muted)]">
+              {visibleItems.length}
+            </span>
           )}
         </div>
 
-        {/* Right Controls: Understated Custom-Styled Filter, Sort, Density */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative inline-flex items-center">
-            <select
-              aria-label="Content type filter"
-              value={sourceType}
-              onChange={(e) => setSourceType(e.target.value as '' | SourceType)}
-              className={[
-                'h-8 cursor-pointer appearance-none rounded-lg border border-[var(--border-hairline)] pl-2.5 pr-7 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-link)]/30',
-                sourceType
-                  ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)]'
-                  : 'bg-[var(--bg-card)] text-[var(--text-secondary)]',
-              ].join(' ')}
-            >
-              {SOURCE_TYPE_OPTIONS.map((opt) => (
-                <option key={opt.value || 'all'} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            <ChevronDown
+        {view === 'queue' && (
+          <>
+            <span
               aria-hidden="true"
-              className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[var(--text-faint)]"
+              className="h-4 w-px shrink-0 bg-[var(--border-hairline)]"
             />
-          </div>
-
-          <div className="relative inline-flex items-center">
-            <select
-              aria-label="Sort order"
-              value={sort}
-              onChange={(e) => setSort(e.target.value as LibrarySort)}
-              className="h-8 cursor-pointer appearance-none rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] pl-2.5 pr-7 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:border-[var(--border-strong)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-link)]/30"
-            >
-              {SORT_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-            <ChevronDown
-              aria-hidden="true"
-              className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-[var(--text-faint)]"
+            <SegmentedTabs<QueueSegment>
+              ariaLabel="Queue reading status"
+              data-testid="queue-segment-picker"
+              size="sm"
+              hideCountsOnMobile
+              value={segment}
+              onChange={setSegment}
+              items={[
+                {
+                  id: 'unread',
+                  label: 'Unread',
+                  count: !loading ? queueUnreadTotal : undefined,
+                  testId: 'queue-segment-unread',
+                },
+                {
+                  id: 'read',
+                  label: 'Read',
+                  count: !loading ? queueReadTotal : undefined,
+                  testId: 'queue-segment-read',
+                },
+              ]}
             />
-          </div>
+          </>
+        )}
+      </div>
 
-          <div
-            role="group"
-            aria-label="List density"
-            className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5"
+      {/* Right Controls: Crisp shadcn/ui outline buttons & recessed density toggle */}
+      <div className="flex shrink-0 items-center gap-1.5">
+        <div
+          className={[
+            'relative inline-flex h-[30px] items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors hover:bg-[var(--bg-subtle)] has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--accent-link)] sm:px-2.5 sm:text-[12px]',
+            sourceType
+              ? 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--text-primary)]'
+              : 'border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--text-primary)]',
+          ].join(' ')}
+        >
+          <span className="pointer-events-none select-none whitespace-nowrap">
+            {SOURCE_TYPE_OPTIONS.find((opt) => opt.value === sourceType)?.label ?? 'All types'}
+          </span>
+          <ChevronDown
+            aria-hidden="true"
+            className="pointer-events-none h-3 w-3 shrink-0 text-[var(--text-muted)]"
+          />
+          <select
+            aria-label="Content type filter"
+            value={sourceType}
+            onChange={(e) => setSourceType(e.target.value as '' | SourceType)}
+            className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
           >
-            <button
-              type="button"
-              onClick={() => updateDensity('compact')}
-              aria-pressed={density === 'compact'}
-              title="Compact view"
-              data-testid="view-density-compact"
-              className={[
-                'flex h-7 w-7 items-center justify-center rounded-md transition-all',
-                density === 'compact'
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
-              ].join(' ')}
-            >
-              <Rows3 className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => updateDensity('summary')}
-              aria-pressed={density === 'summary'}
-              title="Summary view"
-              data-testid="view-density-summary"
-              className={[
-                'flex h-7 w-7 items-center justify-center rounded-md transition-all',
-                density === 'summary'
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
-                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
-              ].join(' ')}
-            >
-              <LayoutList className="h-3.5 w-3.5" />
-            </button>
-          </div>
+            {SOURCE_TYPE_OPTIONS.map((opt) => (
+              <option key={opt.value || 'all'} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
         </div>
-      </header>
+
+        <div className="relative inline-flex h-[30px] items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2 text-[11.5px] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors hover:bg-[var(--bg-subtle)] has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-offset-2 has-[:focus-visible]:outline-[var(--accent-link)] sm:px-2.5 sm:text-[12px]">
+          <span className="pointer-events-none select-none whitespace-nowrap">
+            {SORT_OPTIONS.find((opt) => opt.value === sort)?.label ?? 'Manual'}
+          </span>
+          <ChevronDown
+            aria-hidden="true"
+            className="pointer-events-none h-3 w-3 shrink-0 text-[var(--text-muted)]"
+          />
+          <select
+            aria-label="Sort order"
+            value={sort}
+            onChange={(e) => setSort(e.target.value as LibrarySort)}
+            className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          >
+            {SORT_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div
+          role="group"
+          aria-label="List density"
+          className="hidden h-[30px] items-center rounded-lg bg-[var(--bg-subtle)] p-[3px] ring-1 ring-inset ring-[var(--border-hairline)] sm:inline-flex"
+        >
+          <button
+            type="button"
+            onClick={() => updateDensity('compact')}
+            aria-pressed={density === 'compact'}
+            title="Compact view"
+            data-testid="view-density-compact"
+            className={[
+              'flex h-[24px] w-[26px] items-center justify-center rounded-[5px] transition-all',
+              density === 'compact'
+                ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.08)] ring-1 ring-black/[0.06] dark:bg-[var(--bg-active)] dark:ring-white/[0.10]'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+            ].join(' ')}
+          >
+            <Rows3 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => updateDensity('summary')}
+            aria-pressed={density === 'summary'}
+            title="Show notes"
+            data-testid="view-density-summary"
+            className={[
+              'flex h-[24px] w-[26px] items-center justify-center rounded-[5px] transition-all',
+              density === 'summary'
+                ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.08)] ring-1 ring-black/[0.06] dark:bg-[var(--bg-active)] dark:ring-white/[0.10]'
+                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+            ].join(' ')}
+          >
+            <LayoutList className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setSaveModalOpen(true)}
+          aria-label="Save Link"
+          title="Save Link"
+          className="hidden h-[30px] w-[30px] items-center justify-center rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors hover:bg-[var(--bg-subtle)] lg:inline-flex"
+        >
+          <Plus className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    </>
+  );
+
+  return (
+    <AppShell
+      header={topbar}
+      breadcrumbs={breadcrumbs}
+      queueUnreadCount={queueUnreadCount}
+      onOpenSaveModal={() => setSaveModalOpen(true)}
+    >
 
       {/* Offline Notice */}
       {isOffline && (
         <div
           role="status"
-          className="mb-4 flex items-center gap-2.5 rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]"
+          className="mb-4 flex items-center gap-2.5 rounded-xl border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3.5 py-2.5 text-xs text-[var(--status-warning-fg)]"
         >
-          <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+          <WifiOff className="h-3.5 w-3.5 shrink-0" />
           <span>You’re offline. Saved articles will refresh when your connection returns.</span>
         </div>
       )}
 
-      {/* Ultra-Quiet 1-Line Browser-Neutral Tip Strip (never louder than articles) */}
+      {/* Ultra-Quiet Borderless Single-Line Browser Tip (zero box chrome) */}
       {showBrowserSaveTip && !loading && (
         <section
           aria-label="Browser saving tip"
           data-testid="browser-save-tip"
-          className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-subtle)]/75 px-3.5 py-2 text-xs text-[var(--text-secondary)]"
+          className="mb-1 flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] pb-3 text-[12px] text-[var(--text-muted)]"
         >
-          <div className="flex min-w-0 items-center gap-2">
-            <img
-              src="/app-icon.png"
-              alt=""
-              aria-hidden="true"
-              width={20}
-              height={20}
-              className="h-5 w-5 shrink-0 rounded-[5px] object-cover ring-1 ring-black/10 dark:ring-white/15"
-            />
-            <p className="truncate">
-              <span className="font-medium text-[var(--text-primary)]">Save from your browser</span>
-              <span className="hidden sm:inline">
-                {' '}— click the toolbar button or press{' '}
-                <kbd className="font-code rounded bg-[var(--bg-card)] px-1 py-0.5 text-[10.5px] ring-1 ring-[var(--border-hairline)]">
-                  Alt+Shift+S
-                </kbd>
-                .
-              </span>
-            </p>
-          </div>
+          <p className="truncate">
+            <span>Save from your browser</span>
+            <span className="hidden sm:inline"> · click the toolbar button or press Alt+Shift+S</span>
+          </p>
 
-          <div className="flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2.5">
             <button
               type="button"
               onClick={() => setGuideOpen(true)}
               data-testid="browser-save-tip-see-how"
-              className="font-semibold text-[var(--accent-link)] transition-opacity hover:opacity-80"
+              className="font-medium text-[var(--text-primary)] hover:underline"
             >
               See how
             </button>
@@ -563,7 +645,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               onClick={dismissTip}
               aria-label="Dismiss save from your browser tip"
               data-testid="browser-save-tip-dismiss"
-              className="rounded-md p-1 text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="rounded p-0.5 text-[var(--text-faint)] transition-colors hover:text-[var(--text-primary)]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -597,12 +679,12 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               value={feedUrlInput}
               onChange={(e) => setFeedUrlInput(e.target.value)}
               placeholder="Follow RSS or Atom URL…"
-              className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none sm:w-56 sm:flex-none"
+              className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] transition-colors focus:border-[var(--accent-brand)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-brand-soft)] sm:w-56 sm:flex-none"
             />
             <button
               type="submit"
               disabled={subscribingFeed || !feedUrlInput.trim()}
-              className="h-8 rounded-lg bg-[var(--text-primary)] px-3.5 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-35"
+              className="h-8 rounded-lg bg-[var(--accent-brand)] px-3.5 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)] disabled:opacity-40"
             >
               Follow
             </button>
@@ -622,12 +704,12 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
             ))}
           </div>
         ) : error ? (
-          <div className="border-t border-[var(--border-hairline)] py-12 text-center">
+          <div className="border-t border-[var(--border-hairline)] py-14 text-center">
             <p className="text-sm font-semibold text-[var(--text-primary)]">{error}</p>
             <button
               type="button"
               onClick={() => void loadItems()}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-canvas)] hover:opacity-90"
+              className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-brand)] px-4 py-2 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)]"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Retry
@@ -635,28 +717,41 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           </div>
         ) : visibleItems.length === 0 ? (
           <div
-            className="border-t border-[var(--border-hairline)] px-4 py-16 text-center"
+            className="border-t border-[var(--border-hairline)] px-4 py-20 text-center"
             data-testid="queue-empty-state"
           >
-            <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
+            <div className="mx-auto mb-4 flex h-11 w-11 items-center justify-center rounded-2xl bg-[var(--accent-brand-soft)] text-[var(--accent-link)]">
+              <BookOpen className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <h2 className="font-editorial text-[20px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
               {emptyStateTitle}
             </h2>
+            <p className="mx-auto mt-1.5 max-w-sm text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+              {hasActiveFilter
+                ? 'Try switching content types or clearing your active filter.'
+                : view === 'queue' && segment === 'unread'
+                  ? 'Save essays, newsletters, and web articles to read calmly across Web, iPhone, and iPad.'
+                  : view === 'feeds'
+                    ? 'Follow RSS or Atom feeds above to bring new writing into one quiet inbox.'
+                    : 'Items you organize here will stay synced across your library.'}
+            </p>
 
             {hasActiveFilter ? (
               <button
                 type="button"
                 onClick={() => setSourceType('')}
-                className="mt-4 rounded-full border border-[var(--border-strong)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                className="mt-5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-card)] px-4 py-2 text-xs font-semibold text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
               >
                 Clear Filters
               </button>
             ) : view === 'queue' && segment === 'unread' ? (
-              <div className="mt-4 flex flex-col items-center gap-2.5">
+              <div className="mt-5 flex flex-col items-center gap-3">
                 <button
                   type="button"
                   onClick={() => setSaveModalOpen(true)}
-                  className="inline-flex h-9 items-center rounded-full bg-[var(--text-primary)] px-5 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[var(--accent-brand)] px-5 text-xs font-semibold text-[var(--accent-brand-fg)] shadow-xs transition-colors hover:bg-[var(--accent-brand-hover)] active:scale-[0.98]"
                 >
+                  <Plus className="h-3.5 w-3.5 stroke-[2.5]" aria-hidden="true" />
                   Save a link
                 </button>
                 <button
@@ -673,7 +768,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           <div
             role="list"
             aria-label={`${pageTitle} articles`}
-            className="divide-y divide-[var(--border-hairline)] border-t border-[var(--border-hairline)]"
+            className="divide-y divide-[var(--border-hairline)]"
           >
             {visibleItems.map((item) => (
               <div role="listitem" key={item.id}>
@@ -681,9 +776,11 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
                   item={item}
                   highlightCount={highlightCounts[item.id] || 0}
                   density={density}
+                  availableTags={availableTags}
                   onToggleRead={(it) => void handleToggleRead(it)}
                   onToggleArchive={(it) => void handleToggleArchive(it)}
                   onToggleFavorite={(it) => void handleToggleFavorite(it)}
+                  onUpdateTags={(it, nextTags) => void handleUpdateTags(it, nextTags)}
                   onDelete={(it) => void handleDelete(it)}
                   onTagClick={(tag) => navigate(`/tag/${encodeURIComponent(tag)}`)}
                 />

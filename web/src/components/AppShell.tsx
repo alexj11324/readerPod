@@ -4,7 +4,7 @@ import { ChevronRight, Menu, PanelLeftOpen, Plus } from 'lucide-react';
 import { AppSidebar } from './AppSidebar';
 import { BrandMark } from './BrandMark';
 import { SaveUrlModal } from './SaveUrlModal';
-import { isEditableTarget, useSidebar } from '../lib/sidebar';
+import { computeNotebookEntryCount, isEditableTarget, useSidebar } from '../lib/sidebar';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
 import type { LibraryItem } from '../types/api';
@@ -16,6 +16,7 @@ export interface BreadcrumbItem {
 
 interface AppShellProps {
   children: React.ReactNode;
+  header?: React.ReactNode;
   breadcrumbs?: BreadcrumbItem[];
   queueUnreadCount?: number;
   notebookEntryCount?: number;
@@ -25,21 +26,22 @@ interface AppShellProps {
 }
 
 /**
- * Industry-standard Desktop Left-Sidebar + Main Content Canvas layout.
+ * Matter-inspired Desktop Left-Sidebar + Hairline Topbar + Pure Monochrome Canvas.
  *
- * - Desktop (`>= 1024px`): Fixed/sticky 248px cool-neutral left sidebar rail,
+ * - Desktop (`>= 1024px`): Crisp 212px pure-canvas left rail with 1px hairline divider,
  *   collapsible via button or `[` shortcut, ZERO top floating capsule tab bar.
- * - Narrow (`< 1024px`): Clean compact mobile top bar (`Menu` + brand + `+ Save URL`)
- *   opening the left sidebar as a slide-over drawer.
+ * - Optional `header` slot renders a flush 52px hairline topbar directly above content.
+ * - Narrow (`< 1024px`): Compact mobile top bar opening the left sidebar as a slide-over drawer.
  */
 export function AppShell({
   children,
+  header,
   breadcrumbs,
   queueUnreadCount: queueUnreadCountProp,
   notebookEntryCount: notebookEntryCountProp,
   onItemSaved,
   onOpenSaveModal,
-  maxWidthClass = 'max-w-[900px]',
+  maxWidthClass = '',
 }: AppShellProps) {
   const api = useApi();
   const navigate = useNavigate();
@@ -68,60 +70,55 @@ export function AppShell({
     setMobileOpen(false);
   }, [location.pathname, location.search]);
 
-  // Populate live Queue unread badge once if this page didn't already supply it
+  // Populate live Queue unread & Notebook badges once with canonical shared formula
   useEffect(() => {
-    if (typeof queueUnreadCountProp === 'number') {
-      if (contextUnreadCount !== queueUnreadCountProp) {
-        setQueueUnreadCount(queueUnreadCountProp);
-      }
-      return;
+    if (typeof queueUnreadCountProp === 'number' && contextUnreadCount !== queueUnreadCountProp) {
+      setQueueUnreadCount(queueUnreadCountProp);
     }
-    if (contextUnreadCount !== null) return;
+    if (typeof notebookEntryCountProp === 'number' && contextNotebookCount !== notebookEntryCountProp) {
+      setNotebookEntryCount(notebookEntryCountProp);
+    }
+
+    const needsQueue = typeof queueUnreadCountProp !== 'number' && contextUnreadCount === null;
+    const needsNotebook = typeof notebookEntryCountProp !== 'number' && contextNotebookCount === null;
+    if (!needsQueue && !needsNotebook) return;
 
     let active = true;
-    api
-      .listLibraryItems({ state: 'queue', limit: 100 })
-      .then((res) => {
-        if (!active) return;
-        const unread = (res.items || []).filter(
-          (i) => !i.is_completed && i.progress_ratio < 0.95,
+    Promise.all([
+      needsQueue
+        ? api.listLibraryItems({ state: 'queue', limit: 100 }).catch(() => null)
+        : Promise.resolve(null),
+      needsNotebook
+        ? api.listLibraryItems({ limit: 100 }).catch(() => null)
+        : Promise.resolve(null),
+      needsNotebook
+        ? api.listAllNotebookAnnotations({ maxPages: 3 }).catch(() => null)
+        : Promise.resolve(null),
+    ]).then(([queueRes, allLibRes, nbRes]) => {
+      if (!active) return;
+      if (needsQueue && queueRes) {
+        const unread = (queueRes.items || []).filter(
+          (i) => i.state === 'queue' && !i.is_completed && i.progress_ratio < 0.95,
         ).length;
         setQueueUnreadCount(unread);
-      })
-      .catch(() => {
-        // Silent best-effort badge count; never block page rendering
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [api, queueUnreadCountProp, contextUnreadCount, setQueueUnreadCount]);
-
-  // Populate live Notebook entry badge once if this page didn't already supply it
-  useEffect(() => {
-    if (typeof notebookEntryCountProp === 'number') {
-      if (contextNotebookCount !== notebookEntryCountProp) {
-        setNotebookEntryCount(notebookEntryCountProp);
       }
-      return;
-    }
-    if (contextNotebookCount !== null) return;
-
-    let active = true;
-    api
-      .listAllNotebookAnnotations({ maxPages: 3 })
-      .then((res) => {
-        if (!active) return;
-        setNotebookEntryCount((res.items || []).length);
-      })
-      .catch(() => {
-        // Silent best-effort badge count; never block page rendering
-      });
+      if (needsNotebook && nbRes) {
+        setNotebookEntryCount(computeNotebookEntryCount(allLibRes?.items || [], nbRes.items || []));
+      }
+    });
 
     return () => {
       active = false;
     };
-  }, [api, notebookEntryCountProp, contextNotebookCount, setNotebookEntryCount]);
+  }, [
+    api,
+    queueUnreadCountProp,
+    notebookEntryCountProp,
+    contextUnreadCount,
+    contextNotebookCount,
+    setQueueUnreadCount,
+    setNotebookEntryCount,
+  ]);
 
   // Global keyboard shortcuts: `[` toggles sidebar, `/` or Cmd/Ctrl+K jumps to Search, Esc closes mobile drawer
   useEffect(() => {
@@ -199,7 +196,7 @@ export function AppShell({
         {/* Compact Mobile Top Bar (< 1024px ONLY — zero top bar on desktop) */}
         <header
           data-testid="mobile-topbar"
-          className="sticky top-0 z-30 flex h-13 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] px-3.5 backdrop-blur-md lg:hidden"
+          className="sticky top-0 z-30 flex h-12 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] px-3.5 backdrop-blur-md lg:hidden"
         >
           <div className="flex min-w-0 items-center gap-2.5">
             <button
@@ -224,9 +221,9 @@ export function AppShell({
             type="button"
             onClick={handleSaveTrigger}
             data-testid="mobile-save-url"
-            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full bg-[var(--text-primary)] px-3 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 active:scale-[0.97]"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] px-2.5 text-[12px] font-medium text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors hover:bg-[var(--bg-subtle)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-link)]"
           >
-            <Plus className="h-3.5 w-3.5 stroke-[2.25]" />
+            <Plus className="h-3.5 w-3.5" />
             <span>Save Link</span>
           </button>
         </header>
@@ -239,18 +236,33 @@ export function AppShell({
             aria-label="Expand sidebar"
             title="Show sidebar ([)"
             data-testid="sidebar-expand-btn"
-            className="fixed left-4 top-4 z-20 hidden h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)]/95 text-[var(--text-secondary)] shadow-xs backdrop-blur-sm transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:flex"
+            className="fixed left-3.5 top-2.5 z-30 hidden h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)]/95 text-[var(--text-secondary)] backdrop-blur-sm transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:flex"
           >
             <PanelLeftOpen className="h-4 w-4" />
           </button>
         )}
 
-        {/* Main Content Canvas */}
+        {/* Optional Flush 52px Hairline Topbar — exact horizontal alignment with main workspace */}
+        {header && (
+          <div
+            className={[
+              'sticky top-12 z-20 flex h-[52px] shrink-0 items-center border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] px-4 backdrop-blur-md sm:px-7 lg:top-0 lg:px-8',
+              !desktopOpen ? 'lg:pl-14' : '',
+            ].join(' ')}
+          >
+            <div className="flex w-full min-w-0 items-center justify-between gap-3">
+              {header}
+            </div>
+          </div>
+        )}
+
+        {/* Main Content Canvas — anchored flush with topbar & sidebar across all screen widths */}
         <main
           className={[
-            'mx-auto w-full flex-1 px-4 pb-16 pt-6 sm:px-8 sm:pt-8',
+            'w-full flex-1 px-4 pb-16 sm:px-7 lg:px-8',
+            header ? 'pt-4 sm:pt-5' : 'pt-6 sm:pt-8',
             maxWidthClass,
-            !desktopOpen ? 'lg:pl-16' : '',
+            !desktopOpen ? 'lg:pl-14' : '',
           ].join(' ')}
         >
           {breadcrumbs && breadcrumbs.length > 0 && (

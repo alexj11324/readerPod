@@ -18,18 +18,6 @@ export interface TabHighlighterState {
   hasOptionalHostPermission: boolean;
 }
 
-export interface UpdateItemResult {
-  ok: boolean;
-  authExpired?: boolean;
-  queued?: boolean;
-  error?: string;
-  libraryItemId?: string | null;
-  state?: 'queue' | 'archive' | 'inbox';
-  tags?: string[];
-  note?: string;
-  visibilityZone?: 'public' | 'private';
-}
-
 export interface CaptureDomActionResult {
   ok: boolean;
   authExpired?: boolean;
@@ -85,14 +73,6 @@ export interface ProtocolMap {
     url: string;
     title?: string;
   }): SaveAndLookupResult;
-  updateSavedItem(data: {
-    libraryItemId?: string | null;
-    url: string;
-    title?: string;
-    tags?: string[];
-    note?: string;
-    state?: 'queue' | 'archive';
-  }): UpdateItemResult;
   captureAuthorizedDom(data: {
     tabId: number;
     url: string;

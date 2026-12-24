@@ -2,11 +2,12 @@ import React from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { ProductAccountGate } from './lib/ProductAccountGate';
-import { ReaderPodAuthProvider, useReaderPodAuth } from './lib/auth';
+import { isBillingOriginAvailable, ReaderPodAuthProvider, useReaderPodAuth } from './lib/auth';
 import { SidebarProvider } from './lib/sidebar';
 import { ThemeProvider } from './lib/theme';
 import { ToastProvider } from './lib/toast';
 import { DiscoverPage } from './pages/DiscoverPage';
+import { FeedsPage } from './pages/FeedsPage';
 import { HighlightsPage } from './pages/HighlightsPage';
 import { LibraryListPage } from './pages/LibraryListPage';
 import { OAuthAuthorizePage } from './pages/OAuthAuthorizePage';
@@ -36,10 +37,26 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   return <ProductAccountGate>{children}</ProductAccountGate>;
 }
 
+function SignInRoute() {
+  const { isLoaded, isSignedIn } = useReaderPodAuth();
+  if (!isLoaded) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)]">
+        <Loader2 className="h-5 w-5 animate-spin text-[var(--text-muted)]" />
+      </div>
+    );
+  }
+  if (isSignedIn) {
+    return <Navigate to="/queue" replace />;
+  }
+  return <SignInPage redirectUrl="/queue" />;
+}
+
 export function AppRoutes() {
   return (
     <Routes>
-      {/* Pure OAuth 2.0 + PKCE routes */}
+      {/* Pure OAuth 2.0 + PKCE routes & explicit sign-in entry */}
+      <Route path="/sign-in" element={<SignInRoute />} />
       <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
       <Route path="/oauth/callback" element={<OAuthCallbackPage />} />
 
@@ -57,7 +74,8 @@ export function AppRoutes() {
           path="/discover/read"
           element={<ReaderPage key="discover-preview" mode="discover-preview" />}
         />
-        <Route path="/feeds" element={<LibraryListPage view="feeds" />} />
+        <Route path="/feeds" element={<FeedsPage />} />
+        <Route path="/feeds/:subscriptionId" element={<FeedsPage />} />
         <Route path="/queue" element={<LibraryListPage view="queue" />} />
         <Route path="/search" element={<SearchPage />} />
         <Route path="/all" element={<LibraryListPage view="all" />} />
@@ -72,10 +90,21 @@ export function AppRoutes() {
         <Route path="/article/:id" element={<ReaderPage key="library" />} />
       </Route>
 
-      {typeof window !== 'undefined' && Object.values(BILLING_ORIGINS).some(origin => origin === window.location.origin) && (
-        <Route path="/membership" element={<RequireAuth><MembershipPage mode={
-          window.location.origin === BILLING_ORIGINS.live ? 'live' : 'sandbox'
-        } /></RequireAuth>} />
+      {isBillingOriginAvailable() && (
+        <>
+          <Route
+            path="/membership"
+            element={
+              <RequireAuth>
+                <MembershipPage
+                  mode={window.location.origin === BILLING_ORIGINS.live ? 'live' : 'sandbox'}
+                />
+              </RequireAuth>
+            }
+          />
+          <Route path="/plans" element={<Navigate to="/membership" replace />} />
+          <Route path="/pricing" element={<Navigate to="/membership" replace />} />
+        </>
       )}
       <Route path="*" element={<Navigate to="/queue" replace />} />
     </Routes>

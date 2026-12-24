@@ -256,10 +256,142 @@ export interface FeedSubscription {
   title: string;
   status: 'active' | 'paused' | 'error';
   last_error_code?: string | null;
+  feed_source_id?: string | null;
+  site_url?: string | null;
+  route_kind?: 'direct' | 'rsshub' | null;
+  poll_cadence_tier?: 'free' | 'pro' | null;
+  poll_interval_minutes?: number | null;
+  last_polled_at?: string | null;
+  next_poll_at?: string | null;
+  consecutive_failures?: number;
 }
 
 export interface FeedSubscriptionListResponse {
   subscriptions: FeedSubscription[];
+  subscription_limit?: number | null;
+}
+
+export interface FeedSubscriptionArticle {
+  article: ArticleSummary;
+  feed_source_id: string;
+  published_at?: string | null;
+  discovered_at: string;
+  library_item_id?: string | null;
+  state?: LibraryState | null;
+  import_status?: ImportStatus | null;
+  saved_at?: string | null;
+  is_completed?: boolean | null;
+}
+
+export interface FeedSubscriptionArticlesResponse {
+  subscription_id: string;
+  feed_source_id: string;
+  feed_url: string;
+  title: string;
+  articles: FeedSubscriptionArticle[];
+}
+
+export interface FeedDirectoryItem {
+  id: string;
+  title: string;
+  subtitle: string;
+  feed_url: string;
+  fallback_feed_url?: string | null;
+  site_url: string;
+  site_domain: string;
+  language: string;
+  categories: string[];
+  source_kind: string;
+  transport: string;
+  icon_url?: string | null;
+  featured_rank?: number;
+  subscriber_count?: number | null;
+  recent_posts_7d?: number | null;
+  last_published_at?: string | null;
+}
+
+export interface FeedDirectoryResponse {
+  contract_version: number;
+  available_categories: string[];
+  items: FeedDirectoryItem[];
+  writers: FeedDirectoryItem[];
+  generated_at: string;
+}
+
+export interface FeedResolveCandidate {
+  id: string;
+  title: string;
+  subtitle: string;
+  feed_url: string;
+  fallback_feed_url?: string | null;
+  site_url: string;
+  site_domain: string;
+  language?: string | null;
+  categories: string[];
+  source_kind: string;
+  transport: string;
+  icon_url?: string | null;
+  discovered_via: string;
+}
+
+export interface FeedResolveResponse {
+  contract_version: number;
+  query_kind: 'rsshub' | 'url' | 'keyword';
+  candidates: FeedResolveCandidate[];
+}
+
+export type SyncSearchScope = 'all' | 'articles' | 'highlights' | 'notes';
+export type SyncSearchHitType = 'article' | 'transcript' | 'highlight' | 'note';
+
+export interface SyncSearchHit {
+  hit_type: SyncSearchHitType;
+  library_item_id: string;
+  article_id: string;
+  locator_id?: string | null;
+  title: string;
+  authors: string[];
+  state: LibraryState;
+  snippet: string;
+  score: number;
+}
+
+export interface SyncSearchResponse {
+  query: string;
+  total: number;
+  hits: SyncSearchHit[];
+}
+
+export interface BulkLibraryActionRequest {
+  action: 'archive' | 'queue' | 'delete' | 'add_tags' | 'remove_tags';
+  item_ids: string[];
+  tags?: string[];
+}
+
+export interface BulkLibraryActionResponse {
+  updated_count: number;
+}
+
+export interface ReadingProgressUpdateRequest {
+  progress_locator_id: string;
+  progress_ratio: number;
+  read_revision?: number;
+}
+
+export interface ReadingProgressUpdateResponse {
+  progress_locator_id: string;
+  progress_ratio: number;
+  read_revision: number;
+  is_completed: boolean;
+  updated_at: string;
+}
+
+export interface NewsletterAlias {
+  id: string;
+  address: string;
+  status: 'active' | 'rotated' | 'disabled';
+  blocked_senders: string[];
+  forward_confirmations: boolean;
+  created_at: string;
 }
 
 export interface DiscoverAuthor {
