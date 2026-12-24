@@ -4844,6 +4844,367 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: staleTargetArt) == nil)
     }
 
+    @Test("Review #4 Blockers #1 & #2: applyBackgroundHydratedContent blocks stale downgrades & Zone-C overwrites, and hasSubstantialExtractedBody rejects empty/placeholder .full items")
+    func backgroundHydrationRejectsStaleDowngradesAndZoneCOverwritesAndEmptyFullNeverCountsAsSubstantial() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-r4-blockers-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+        let libStore = LibraryStore(database: db)
+
+        // Blocker #1 Race 1: Stale .partialExtraction & .paywallPreview hydration DTOs MUST NOT downgrade
+        // an open or closed .publicFull item in memory, ArticleDocumentProjectionCache, or SQLite.
+        let openWebID = "019eeeee-eeee-7eee-8eee-eeeeeeeeeee1"
+        let openWebArt = "art-r4-open-web-1"
+        let fullMarkdown = (0..<8).map { "Full extracted article paragraph \($0) with complete prose." }.joined(separator: "\n\n")
+        var openFullWeb = makeExtractedXArticle(
+            id: openWebID,
+            articleID: openWebArt,
+            canonicalURL: "https://example.com/r4-stale-hydration-open",
+            blockCount: 8
+        )
+        openFullWeb.contentVersion = 2
+        let closedWebID = "019eeeee-eeee-7eee-8eee-eeeeeeeeeee2"
+        let closedWebArt = "art-r4-closed-web-2"
+        var closedFullWeb = makeExtractedXArticle(
+            id: closedWebID,
+            articleID: closedWebArt,
+            canonicalURL: "https://example.com/r4-stale-hydration-closed",
+            blockCount: 8
+        )
+        closedFullWeb.contentVersion = 2
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [openFullWeb, closedFullWeb],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.selectedArticleID = openWebID
+        _ = ArticleDocumentProjectionCache.shared.projectAndCache(
+            articleID: openWebArt,
+            contentVersion: 2,
+            markdown: fullMarkdown
+        )
+        _ = ArticleDocumentProjectionCache.shared.projectAndCache(
+            articleID: closedWebArt,
+            contentVersion: 2,
+            markdown: fullMarkdown
+        )
+
+        let staleTeaserMarkdown = "Teaser paragraph 1.\n\nTeaser paragraph 2."
+        let staleTeaserBlocks = MarkdownBlockProjector.project(markdown: staleTeaserMarkdown, sidecar: nil).blocks
+        for (targetID, targetArt, access) in [
+            (openWebID, openWebArt, AccessState.partialExtraction),
+            (openWebID, openWebArt, AccessState.paywallPreview),
+            (closedWebID, closedWebArt, AccessState.partialExtraction),
+            (closedWebID, closedWebArt, AccessState.paywallPreview)
+        ] {
+            let staleDTO = LibraryItemDTO(
+                id: targetID,
+                articleID: targetArt,
+                state: .queue,
+                savedVia: .shareExtension,
+                importStatus: .fallback,
+                savedAt: Date(),
+                article: ArticleSummaryDTO(
+                    id: targetArt,
+                    sourceType: .web,
+                    canonicalURL: "https://example.com/\(targetArt)",
+                    sourceDomain: "example.com",
+                    title: "Stale Teaser",
+                    authors: [],
+                    publishedAt: nil,
+                    detectedLanguage: "en",
+                    accessState: access,
+                    wordCount: 40,
+                    contentVersion: 1
+                )
+            )
+            let stalePayload = ArticleContentPayload(
+                articleID: targetArt,
+                contentVersion: 1,
+                detectedLanguage: "en",
+                blocks: staleTeaserBlocks,
+                contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+                markdownBody: staleTeaserMarkdown,
+                contentSha256: LocatorBuilder.sha256Hex(staleTeaserMarkdown)
+            )
+            store.applyBackgroundHydratedContent(stalePayload, for: staleDTO, preferMarkdown: true)
+            let after = try #require(store.item(for: targetID))
+            #expect(after.blocks.count == 8)
+            #expect(after.bodyCompleteness == .full)
+            #expect(after.contentVersion == 2)
+            #expect(ArticleDocumentProjectionCache.shared.cachedMarkdown(for: targetArt) == fullMarkdown)
+            #expect(try libStore.fetchArticleDocument(articleID: targetArt) == nil)
+        }
+
+        // Blocker #1 Race 2: Zone-C .authorizedFull (both .web and non-web) MUST NEVER be overwritten or
+        // mutated by a non-authorized DTO in applyBackgroundHydratedContent.
+        let zoneCWebID = "019eeeee-eeee-7eee-8eee-eeeeeeeeeee3"
+        let zoneCWebArt = "art-r4-zonec-web-3"
+        let zoneCMarkdown = (0..<6).map { "Zone-C authorized web paragraph \($0) with private subscriber content." }.joined(separator: "\n\n")
+        var zoneCWeb = makeExtractedXArticle(
+            id: zoneCWebID,
+            articleID: zoneCWebArt,
+            canonicalURL: "https://www.wsj.com/articles/r4-zonec-web",
+            blockCount: 6
+        )
+        zoneCWeb.sourceDomain = "wsj.com"
+        zoneCWeb.savedVia = .authorizedWeb
+        zoneCWeb.accessState = .authorizedFull
+
+        let zoneCFeedID = "019eeeee-eeee-7eee-8eee-eeeeeeeeeee4"
+        let zoneCFeedArt = "art-r4-zonec-feed-4"
+        var zoneCFeed = makeExtractedXArticle(
+            id: zoneCFeedID,
+            articleID: zoneCFeedArt,
+            canonicalURL: "https://www.wsj.com/articles/r4-zonec-feed",
+            blockCount: 3
+        )
+        zoneCFeed.sourceDomain = "wsj.com"
+        zoneCFeed.sourceType = .xArticle
+        zoneCFeed.savedVia = .authorizedWeb
+        zoneCFeed.accessState = .authorizedFull
+
+        store.items.append(contentsOf: [zoneCWeb, zoneCFeed])
+        store.persistImportedItem(zoneCWeb, includeContent: true)
+        store.persistImportedItem(zoneCFeed, includeContent: true)
+        _ = ArticleDocumentProjectionCache.shared.projectAndCache(
+            articleID: zoneCWebArt,
+            contentVersion: 1,
+            markdown: zoneCMarkdown
+        )
+
+        let badZoneCWebDTO = LibraryItemDTO(
+            id: zoneCWebID,
+            articleID: zoneCWebArt,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: Date(),
+            article: ArticleSummaryDTO(
+                id: zoneCWebArt,
+                sourceType: .web,
+                canonicalURL: zoneCWeb.canonicalURL,
+                sourceDomain: "wsj.com",
+                title: zoneCWeb.title,
+                authors: [],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .paywallPreview,
+                wordCount: 30,
+                contentVersion: 2
+            )
+        )
+        store.applyBackgroundHydratedContent(
+            ArticleContentPayload(
+                articleID: zoneCWebArt,
+                contentVersion: 2,
+                detectedLanguage: "en",
+                blocks: staleTeaserBlocks,
+                contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+                markdownBody: staleTeaserMarkdown
+            ),
+            for: badZoneCWebDTO,
+            preferMarkdown: true
+        )
+        let keptZoneCWeb = try #require(store.item(for: zoneCWebID))
+        #expect(keptZoneCWeb.accessState == .authorizedFull)
+        #expect(keptZoneCWeb.blocks.count == 6)
+        #expect(keptZoneCWeb.bodyCompleteness == .full)
+        #expect(ArticleDocumentProjectionCache.shared.cachedMarkdown(for: zoneCWebArt) == zoneCMarkdown)
+        #expect(try libStore.fetchArticleDocument(articleID: zoneCWebArt) == nil)
+
+        let badZoneCFeedDTO = LibraryItemDTO(
+            id: zoneCFeedID,
+            articleID: zoneCFeedArt,
+            state: .queue,
+            savedVia: .rss,
+            importStatus: .ready,
+            savedAt: Date(),
+            article: ArticleSummaryDTO(
+                id: zoneCFeedArt,
+                sourceType: .xArticle,
+                canonicalURL: zoneCFeed.canonicalURL,
+                sourceDomain: "wsj.com",
+                title: zoneCFeed.title,
+                authors: [],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 800,
+                contentVersion: 2
+            )
+        )
+        let replacementFeedBlocks = (0..<7).map { idx in
+            ContentBlock(locatorID: "bad_feed_\(idx)", position: idx, blockType: "paragraph", plainText: "Public feed block \(idx) attempting to overwrite Zone-C.")
+        }
+        store.applyBackgroundHydratedContent(
+            ArticleContentPayload(articleID: zoneCFeedArt, contentVersion: 2, detectedLanguage: "en", blocks: replacementFeedBlocks),
+            for: badZoneCFeedDTO,
+            preferMarkdown: true
+        )
+        let keptZoneCFeed = try #require(store.item(for: zoneCFeedID))
+        #expect(keptZoneCFeed.accessState == .authorizedFull)
+        #expect(keptZoneCFeed.blocks.count == 3)
+
+        // Blocker #2: bodyCompleteness == .full with empty or placeholder-only blocks MUST return false
+        // from hasSubstantialExtractedBody and MUST NOT block hydration or overwrite populated rows in reloadFromDatabase / applyImportedCloudLibraryItem.
+        let emptyFullItem = LibraryItemViewModel(
+            id: "empty-full-1",
+            articleID: "art-empty-full-1",
+            sourceType: .web,
+            canonicalURL: "https://example.com/r4-empty-full",
+            sourceDomain: "example.com",
+            title: "Empty Full Row",
+            authors: [],
+            summary: "",
+            state: .queue,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 3,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .shareExtension,
+            bodyCompleteness: .full
+        )
+        var placeholderFullItem = emptyFullItem
+        placeholderFullItem.blocks = [
+            ContentBlock(locatorID: "ph_0", position: 0, blockType: "paragraph", plainText: "Queued for extraction...")
+        ]
+        #expect(ReaderPodAppStore.hasSubstantialExtractedBody(emptyFullItem) == false)
+        #expect(ReaderPodAppStore.hasSubstantialExtractedBody(placeholderFullItem) == false)
+
+        // Open empty-.full item MUST NOT block applyBackgroundHydratedContent
+        store.items.insert(emptyFullItem, at: 0)
+        store.selectedArticleID = emptyFullItem.id
+        let realHydratedBlocks = (0..<5).map { idx in
+            ContentBlock(locatorID: "real_hyd_\(idx)", position: idx, blockType: "paragraph", plainText: "Real hydrated body paragraph \(idx) for previously empty full row.")
+        }
+        let emptyFullDTO = LibraryItemDTO(
+            id: emptyFullItem.id,
+            articleID: emptyFullItem.articleID,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: emptyFullItem.savedAt,
+            article: ArticleSummaryDTO(
+                id: emptyFullItem.articleID,
+                sourceType: .web,
+                canonicalURL: emptyFullItem.canonicalURL,
+                sourceDomain: "example.com",
+                title: emptyFullItem.title,
+                authors: [],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 500,
+                contentVersion: 1
+            )
+        )
+        store.applyBackgroundHydratedContent(
+            ArticleContentPayload(articleID: emptyFullItem.articleID, contentVersion: 1, detectedLanguage: "en", blocks: realHydratedBlocks),
+            for: emptyFullDTO,
+            preferMarkdown: true
+        )
+        #expect(store.item(for: emptyFullItem.id)?.blocks.map(\.locatorID) == realHydratedBlocks.map(\.locatorID))
+
+        // applyImportedCloudLibraryItem: empty-.full localItem MUST NOT override a populated remoteItem or set preservedExistingBody = true
+        let emptyLocalID = UUID().uuidString
+        let emptyLocal = LibraryItemViewModel(
+            id: emptyLocalID,
+            articleID: "art-empty-local-dup",
+            sourceType: .web,
+            canonicalURL: "https://example.com/r4-empty-local-vs-remote",
+            sourceDomain: "example.com",
+            title: "Empty Local Full",
+            authors: [],
+            summary: "",
+            state: .queue,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 3,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .shareExtension,
+            bodyCompleteness: .full
+        )
+        let populatedRemoteID = "019eeeee-eeee-7eee-8eee-eeeeeeeeeee5"
+        let populatedRemoteArt = "art-populated-remote-5"
+        let populatedRemote = makeExtractedXArticle(
+            id: populatedRemoteID,
+            articleID: populatedRemoteArt,
+            canonicalURL: emptyLocal.canonicalURL,
+            blockCount: 6
+        )
+        store.items = [emptyLocal, populatedRemote]
+        store.selectedArticleID = emptyLocalID
+        let popDTO = LibraryItemDTO(
+            id: populatedRemoteID,
+            articleID: populatedRemoteArt,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: Date(),
+            article: ArticleSummaryDTO(
+                id: populatedRemoteArt,
+                sourceType: .web,
+                canonicalURL: emptyLocal.canonicalURL,
+                sourceDomain: "example.com",
+                title: populatedRemote.title,
+                authors: populatedRemote.authors,
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 900,
+                contentVersion: 1
+            )
+        )
+        let popApplied = store.applyImportedCloudLibraryItem(
+            dto: popDTO,
+            content: nil,
+            localID: emptyLocalID,
+            fallbackItem: emptyLocal,
+            preferMarkdown: true
+        )
+        #expect(popApplied.synced.blocks.count == 6)
+
+        // reloadFromDatabase: vanished empty-.full oldItem MUST NOT wipe populated SQLite target.blocks with []
+        store.items = [emptyLocal]
+        store.selectedArticleID = emptyLocalID
+        for existing in (try? libStore.fetchItems(sort: .manual)) ?? [] {
+            try? libStore.deleteItem(id: existing.id)
+        }
+        try libStore.upsert(populatedRemote.toLocalRecord)
+        try libStore.saveContentBlocks(articleID: populatedRemote.articleID, blocks: populatedRemote.blocks)
+        store.reloadFromDatabase()
+        let reloadedTarget = try #require(store.item(for: populatedRemoteID))
+        #expect(reloadedTarget.blocks.count == 6)
+    }
+
     @Test("Whole-family toast/banner & Reader navigation surfaces uphold structural isolation contracts")
     func wholeFamilyToastAndNavigationIsolationContracts() throws {
         let appSource = try loadAppSource("ReaderPodApp.swift")

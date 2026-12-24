@@ -1451,6 +1451,15 @@ public extension ReaderPodAppStore {
         return false
     }
 
+    internal static func hasReadableNonPlaceholderBlock(_ blocks: [ContentBlock]) -> Bool {
+        blocks.contains { block in
+            !["image", "video", "cover", "divider"].contains(block.blockType)
+                && !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !block.plainText.hasPrefix("Queued for extraction")
+                && !block.plainText.hasPrefix("Extraction failed")
+        }
+    }
+
     internal static func hasSubstantialBlocks(_ blocks: [ContentBlock]) -> Bool {
         let proseBlocks = blocks.filter {
             !["image", "video", "cover", "divider"].contains($0.blockType)
@@ -1468,7 +1477,10 @@ public extension ReaderPodAppStore {
               item.importStatus != "failed" else {
             return false
         }
-        return item.bodyCompleteness == .full || hasSubstantialBlocks(item.blocks)
+        if item.bodyCompleteness == .full {
+            return hasReadableNonPlaceholderBlock(item.blocks)
+        }
+        return hasSubstantialBlocks(item.blocks)
     }
 
     /// Atomically reconciles every active Reader & store dependency when an item's local identity

@@ -1575,10 +1575,41 @@ public final class ReaderPodAppStore {
     ) {
         guard let idx = items.firstIndex(where: { $0.id == dto.id }) else { return }
         let existing = items[idx]
-        if isArticleCurrentlyOpen(id: existing.id, articleID: existing.articleID, canonicalURL: existing.canonicalURL),
-           existing.accessState == dto.article.accessState,
-           Self.hasSubstantialExtractedBody(existing) {
+        let dtoIsProtected = dto.savedVia == .authorizedWeb
+            || dto.article.accessState == .authorizedFull
+            || dto.savedVia == .fileImport
+            || FeedSubscriptionArticleMatcher.isEmailNewsletterItem(
+                itemID: dto.id,
+                articleID: dto.articleID,
+                sourceDomain: dto.article.sourceDomain,
+                canonicalURL: dto.article.canonicalURL
+            )
+        // Constitution IV/V (Zone C): never overwrite or downgrade a protected/authorized row.
+        guard Self.canMatchProtectedBoundary(
+            existing: existing,
+            incomingProtected: dtoIsProtected,
+            incomingSavedVia: dto.savedVia
+        ) else {
             return
+        }
+        let existingHasFullBody = Self.hasSubstantialExtractedBody(existing)
+        if existing.accessState == .authorizedFull && existingHasFullBody && dto.article.accessState != .authorizedFull {
+            return
+        }
+        let isCurrentlyOpen = isArticleCurrentlyOpen(
+            id: existing.id,
+            articleID: existing.articleID,
+            canonicalURL: existing.canonicalURL
+        )
+        // Protect a substantial full body from being wiped while open, or downgraded by a stale
+        // non-publicFull hydration DTO (.partialExtraction/.paywallPreview/.fetchFailed).
+        if existingHasFullBody {
+            if isCurrentlyOpen {
+                return
+            }
+            if dto.article.accessState != .authorizedFull && dto.article.accessState != .publicFull {
+                return
+            }
         }
         if dto.article.sourceType == .web {
             guard content.articleID == dto.articleID,
@@ -1618,7 +1649,9 @@ public final class ReaderPodAppStore {
                 persistArticleDocumentIfMarkdown(content)
                 updated.blocks = projected.blocks
                 updated.contentVersion = max(updated.contentVersion, dto.article.contentVersion)
-                if updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
+                if !Self.isProtectedPrivateOrAuthorizedItem(existing),
+                   updated.accessState != .authorizedFull,
+                   updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
                     updated.accessState = .publicFull
                     updated.fallbackReason = nil
                 }
