@@ -40,6 +40,7 @@ import {
 import {
   loadDiscoverOperatingPolicy,
 } from "./discover-operating-policy";
+import { compareRecommendationValue } from "./discover-ranking";
 import { buildAndWriteDiscoverCardChrome } from "./discover-card-chrome";
 
 type Stage = "free" | "recovery";
@@ -204,10 +205,9 @@ export async function scheduleDailyReading(
   if (day === today()) await env.IMPORT_QUEUE.send({ kind: "discover_cycle", day } satisfies DailyReadingJob);
 }
 
-const compareValue = (a: Item, b: Item) =>
-  Number(isArchive(a)) - Number(isArchive(b)) ||
-  (b.jev_composite_score ?? 0) - (a.jev_composite_score ?? 0) ||
-  a.canonical_url.localeCompare(b.canonical_url);
+// Recommendation ordering lives in discover-ranking.ts (`compareRecommendationValue`)
+// so flagship evergreen_deep essays compete alongside fresh articles while stale
+// non-evergreen news stays behind fresh items.
 
 async function reusable(item: Item) {
   return item.jev_assessed && item.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
@@ -401,7 +401,7 @@ async function select(env: DailyEnv, day: string, input: DailyPublicationInput):
       cursors[lane] = from[lane];
     }
   }
-  const qualified = items.filter(item => !undecided.has(item)).sort(compareValue);
+  const qualified = items.filter(item => !undecided.has(item)).sort(compareRecommendationValue);
   const bodyEligible = qualified.filter(item => item.content_kind !== "article" || canReadLink(item, env));
   const bodyIds = new Set(bodyEligible);
   const metadataDecisions = qualified.filter(item => !bodyIds.has(item) && item.catalog_source_id);
@@ -520,7 +520,7 @@ async function chooseRecovery(env: DailyEnv, day: string, items: Item[], receipt
   const recent = await objects(env.CONTENT_BUCKET, "ops/firecrawl-recovery/v1/recent/").catch(() => null);
   const plan: RecoveryPlan = { selected: [], deferred: [], eligible: 0, cooling: 0 };
   let history = 0;
-  for (const item of [...items].sort(compareValue)) {
+  for (const item of [...items].sort(compareRecommendationValue)) {
     const digest = digestOf(item);
     const status = outcome(receipts.get(digest));
     if (!isRecoverableOriginReason(status) || !await qualifiesForRecovery(item)) continue;
@@ -645,7 +645,7 @@ async function publish(
     ...PUBLICATION_INDEXES.map(source => source.domain),
   ], operatingPolicy);
   const recommendations = buildDiscoverRecommendations(
-    [...stored].sort(compareValue), day, ordinary, previous?.recommendations, operatingPolicy,
+    [...stored].sort(compareRecommendationValue), day, ordinary, previous?.recommendations, operatingPolicy,
   );
   if (day !== today()) throw new Error("cycle_expired");
   const released: DiscoverCatalogSnapshot = {

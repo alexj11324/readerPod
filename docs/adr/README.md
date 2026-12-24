@@ -58,5 +58,6 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0930` | `#930` | Proposed | [Root-Cause Performance Architecture & 6-Pillar Mechanical Governance](ADR-0930-root-cause-perf-architecture-and-ci-gates.md) |
 | `ADR-0957` | `#957` | Proposed | [Server-Scheduled Cloud Feed Polling & Pure Cloud-Sync iOS Feeds](ADR-0957-server-scheduled-cloud-feed-polling-and-sync.md) |
 | `ADR-0966` | `#966` | Accepted | [First-Party Web App (Cloudflare Workers Static Assets), Chromium MV3 Extension, Pure OAuth 2.0 PKCE, Strict Environment Isolation, and Unified Cross-Surface Highlighting](ADR-0966-web-app-chromium-extension-oauth-and-highlights.md) |
+| `ADR-1037` | `#1037` | Accepted | [Discover 3-Stage Ranking Funnel, Editorial Reach Calibration & Evergreen Interleaving](ADR-1037-discover-three-stage-ranking-and-reach-calibration.md) |
 
 - [ADR-1015 — Stripe Managed Payments for ReaderPod web memberships](ADR-1015-readerpod-stripe-managed-web-membership.md)

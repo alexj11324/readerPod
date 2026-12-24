@@ -145,6 +145,18 @@ import {
   discoverExposureIdentity, discoverExposureKey, discoverExposurePublisher, finalDiscoverRecommendations,
   liveRecommendationKeys, readDiscoverRecommendationGate, type DiscoverRecommendations,
 } from "./discover-exposure";
+import {
+  computeEditorialReachMultiplier,
+  EFFECTIVE_QUALITY_JEV_WEIGHT,
+  EFFECTIVE_QUALITY_SOURCE_WEIGHT,
+  FLAGSHIP_EVERGREEN_FRESHNESS_FLOOR,
+  interleaveDiscoverHomePools,
+  isFlagshipEvergreen,
+  resolveCalibratedQualityWeight,
+  resolveEditorialReach,
+  STANDARD_EVERGREEN_FRESHNESS_FLOOR,
+  type EditorialReach,
+} from "./discover-ranking";
 
 export interface DiscoverEnv extends PostHogEnv, JevEnv, OperatingPolicyEnv {
   DISCOVER_PUBLIC_READING?: string;
@@ -218,6 +230,7 @@ export interface DiscoverSourceDef {
   defaultAuthor?: string;
   kind: "publisher" | "author" | "newsletter" | "podcast" | "curator";
   qualityWeight: number;
+  editorialReach?: EditorialReach;
   typicalReadMinutes: number;
   adapter?: DiscoverSourceAdapter;
   sourceCategory?:
@@ -649,6 +662,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     kind: "publisher",
     sourceCategory: "traditional_media",
     qualityWeight: 0.98,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 14,
   },
   {
@@ -659,7 +673,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["psychology", "philosophy", "culture"],
     kind: "publisher",
     sourceCategory: "traditional_media",
-    qualityWeight: 0.92,
+    qualityWeight: 0.93,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 7,
   },
   {
@@ -671,6 +686,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     kind: "publisher",
     sourceCategory: "traditional_media",
     qualityWeight: 0.99,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 11,
   },
   {
@@ -681,7 +697,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["economics", "science", "history"],
     kind: "publisher",
     sourceCategory: "traditional_media",
-    qualityWeight: 0.97,
+    qualityWeight: 0.98,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 16,
   },
   {
@@ -693,6 +710,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     kind: "publisher",
     sourceCategory: "traditional_media",
     qualityWeight: 0.96,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 18,
   },
   {
@@ -702,7 +720,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
     topics: ["news", "culture", "society"],
     kind: "publisher",
-    qualityWeight: 0.95,
+    qualityWeight: 0.96,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 8,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -716,7 +735,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://feeds.bbci.co.uk/news/rss.xml",
     topics: ["news", "society", "science"],
     kind: "publisher",
-    qualityWeight: 0.93,
+    qualityWeight: 0.95,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 6,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -730,7 +750,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://feeds.npr.org/1001/rss.xml",
     topics: ["news", "culture", "society"],
     kind: "publisher",
-    qualityWeight: 0.91,
+    qualityWeight: 0.94,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 6,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -745,6 +766,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["culture", "society", "politics"],
     kind: "publisher",
     qualityWeight: 0.96,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 14,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -758,7 +780,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.theatlantic.com/feed/all/",
     topics: ["culture", "society", "politics"],
     kind: "publisher",
-    qualityWeight: 0.95,
+    qualityWeight: 0.96,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -851,7 +874,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["philosophy", "society", "ai"],
     kind: "publisher",
     sourceCategory: "traditional_media",
-    qualityWeight: 0.95,
+    qualityWeight: 0.96,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 13,
   },
   {
@@ -862,7 +886,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["ai", "tech", "science"],
     kind: "publisher",
     sourceCategory: "traditional_media",
-    qualityWeight: 0.94,
+    qualityWeight: 0.95,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 6,
   },
   {
@@ -874,6 +899,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     defaultAuthor: "Paul Graham",
     kind: "author",
     qualityWeight: 0.97,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 12,
   },
   {
@@ -884,7 +910,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["science", "engineering", "history"],
     kind: "publisher",
     sourceCategory: "traditional_media",
-    qualityWeight: 0.94,
+    qualityWeight: 0.96,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 15,
   },
   {
@@ -962,7 +989,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://rootsofprogress.org/feed.xml",
     topics: ["history", "technology", "economics"],
     kind: "publisher",
-    qualityWeight: 0.94,
+    qualityWeight: 0.95,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 18,
     sourceCategory: "independent_blog",
   },
@@ -973,7 +1001,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.wired.com/feed/rss",
     topics: ["technology", "science", "culture"],
     kind: "publisher",
-    qualityWeight: 0.88,
+    qualityWeight: 0.94,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 10,
     sourceCategory: "traditional_media",
   },
@@ -1062,7 +1091,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["engineering", "economics", "history"],
     defaultAuthor: "Brian Potter",
     kind: "newsletter",
-    qualityWeight: 0.94,
+    qualityWeight: 0.95,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 14,
   },
   {
@@ -1073,7 +1103,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["science", "philosophy", "culture"],
     kind: "publisher",
     sourceCategory: "traditional_media",
-    qualityWeight: 0.91,
+    qualityWeight: 0.93,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 10,
   },
   {
@@ -1084,7 +1115,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     topics: ["science", "economics", "society"],
     kind: "publisher",
     sourceCategory: "traditional_media",
-    qualityWeight: 0.93,
+    qualityWeight: 0.95,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 13,
   },
   {
@@ -1362,7 +1394,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://thequietus.com/feed",
     topics: ["culture", "arts", "media"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.72,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 8,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1407,7 +1440,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.3ammagazine.com/3am/feed/",
     topics: ["culture", "arts", "media"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.70,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 8,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1422,7 +1456,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.angrymetalguy.com/feed/",
     topics: ["culture", "arts", "media"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.68,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 8,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -1437,7 +1472,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://daily.bandcamp.com/feed",
     topics: ["culture", "arts", "media"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.84,
+    editorialReach: "specialist_beat",
     typicalReadMinutes: 8,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1452,7 +1488,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://aquariumdrunkard.com/feed/",
     topics: ["culture", "arts", "media"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.70,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 8,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -1512,7 +1549,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://twocoatsofpaint.com/feed",
     topics: ["culture", "arts", "media"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.70,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 8,
     adapter: "rss",
     sourceCategory: "independent_blog",
@@ -1741,7 +1779,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://thenarwhal.ca/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.74,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1756,7 +1795,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://news.mongabay.com/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.76,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1801,7 +1841,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.cleanenergywire.org/rss.xml",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.73,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1816,7 +1857,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://knowablemagazine.org/rss",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.90,
+    editorialReach: "flagship_longform",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1831,7 +1873,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://dialogue.earth/en/feed/",
     topics: ["science", "climate", "environment"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.74,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -1981,7 +2024,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://balkaninsight.com/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.88,
+    qualityWeight: 0.73,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2071,7 +2115,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.thenewhumanitarian.org/rss.xml",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.88,
+    qualityWeight: 0.75,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2086,7 +2131,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.opendemocracy.net/rss/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.88,
+    qualityWeight: 0.82,
+    editorialReach: "specialist_beat",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2101,7 +2147,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://globalvoices.org/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.88,
+    qualityWeight: 0.72,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2147,7 +2194,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.aspistrategist.org.au/feed/",
     topics: ["world", "politics", "society"],
     kind: "publisher",
-    qualityWeight: 0.88,
+    qualityWeight: 0.73,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 9,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2285,7 +2333,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://africasacountry.com/feed",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.74,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2409,7 +2458,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.vittlesmagazine.com/feed",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.72,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2424,7 +2474,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.eurozine.com/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.74,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2439,7 +2490,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.madamasr.com/en/feed/",
     topics: ["classic-longform", "culture", "philosophy"],
     kind: "publisher",
-    qualityWeight: 0.89,
+    qualityWeight: 0.73,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 12,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2592,7 +2644,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.pbs.org/newshour/feeds/rss/politics",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.90,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2607,7 +2660,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://meduza.io/rss/en/all",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.74,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2622,7 +2676,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://hongkongfp.com/feed/",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.73,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2637,7 +2692,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://kyivindependent.com/news-archive/rss/",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.74,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2652,7 +2708,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.themoscowtimes.com/rss/news",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.73,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2667,7 +2724,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.rferl.org/rss/",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.73,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2682,7 +2740,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://rss.dw.com/rdf/rss-en-all",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.90,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2697,7 +2756,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://mg.co.za/rss/",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.73,
+    editorialReach: "regional_niche",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -2712,7 +2772,8 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
     feedUrl: "https://www.semafor.com/rss.xml",
     topics: ["news", "world", "society"],
     kind: "publisher",
-    qualityWeight: 0.87,
+    qualityWeight: 0.90,
+    editorialReach: "global_mainstream",
     typicalReadMinutes: 5,
     adapter: "rss",
     sourceCategory: "traditional_media",
@@ -6630,7 +6691,16 @@ function scoreArticleHybridDetailed(
       ? Math.min(timelinessHalfLifeDays, halfLifeDays)
       : timelinessHalfLifeDays
     : halfLifeDays;
-  const evergreenFloor = item.jev_timeliness_type === "evergreen_deep" && halfLifeDays >= 10 ? 0.35 : 0;
+  const calibratedQw = resolveCalibratedQualityWeight(item);
+  const reach = resolveEditorialReach(item);
+  const reachMultiplier = computeEditorialReachMultiplier(item, reach, preferredTopics, profile);
+  const flagshipEvergreen = isFlagshipEvergreen(item);
+  const evergreenFloor =
+    item.jev_timeliness_type === "evergreen_deep" && halfLifeDays >= 10
+      ? flagshipEvergreen
+        ? FLAGSHIP_EVERGREEN_FRESHNESS_FLOOR
+        : STANDARD_EVERGREEN_FRESHNESS_FLOOR
+      : 0;
   const rawFreshness = Math.max(
     evergreenFloor,
     Math.exp((-Math.log(2) * ageDays) / effectiveHalfLifeDays)
@@ -6654,18 +6724,18 @@ function scoreArticleHybridDetailed(
     ? Math.max(-0.15, Math.min(0.15, profile.source_weights[item.source_domain.toLowerCase()] * 0.05))
     : 0;
 
-  // Apply qualified cover bonus once, BEFORE multiplicative fatigue decay.
+  // Apply qualified cover bonus once, BEFORE multiplicative reach and fatigue decay.
   // Keep cover bonus modest (0.025) so missing RSS thumbnails never outweigh +0.25 Jev quality.
   const mediaBonus = hasQualifiedDiscoverCover(item) ? 0.025 : 0;
   const isJevVerified =
     item.jev_assessed === true &&
     typeof item.jev_composite_score === "number" &&
     item.jev_triage_action !== "unassessed";
-  // Fix unassessed score inversion: unassessed items get a conservative scaled prior (`quality_weight * 0.72`)
+  // Fix unassessed score inversion: unassessed items get a conservative scaled prior (`calibratedQw * 0.72`)
   // so Jev-verified substantive articles reliably outrank unassessed candidates while preserving source order.
   const effectiveQuality = isJevVerified
-    ? item.jev_composite_score! * 0.72 + item.quality_weight * 0.28
-    : item.quality_weight * 0.72;
+    ? item.jev_composite_score! * EFFECTIVE_QUALITY_JEV_WEIGHT + calibratedQw * EFFECTIVE_QUALITY_SOURCE_WEIGHT
+    : calibratedQw * 0.72;
   const downrankFactor =
     item.jev_triage_action === "downrank"
       ? 0.45
@@ -6675,6 +6745,7 @@ function scoreArticleHybridDetailed(
   const rawScore = Math.max(
     0.01,
     (effectiveQuality * 0.45 + freshness * 0.35 + topicBoost * 0.25 + sourceAffinity + mediaBonus) *
+      reachMultiplier *
       downrankFactor
   );
   const fatigueFactor = fatigueLookup
@@ -8138,6 +8209,16 @@ export async function handleDiscoverFeed(
     hasExposureFatigueSignals(profile)
   );
   const homeWindowCap = recommendationKeys ? recommendationWindowCap(20, operatingPolicy, editionIndex) : null;
+  const interleaveHome = (
+    entries: SectionEntries,
+    topics: ReadonlySet<string> = preferredTopics,
+    userProfile: UserSignalProfile | null = profile,
+  ) =>
+    interleaveDiscoverHomePools(entries, {
+      nowMs: rankTime,
+      preferredTopics: topics,
+      profile: userProfile,
+    });
   const diversifyRankedHome = (entries: SectionEntries) =>
     homeWindowCap
       ? discoverWindows(entries, 20, homeWindowCap, operatingPolicy, editionIndex).flat()
@@ -8150,21 +8231,57 @@ export async function handleDiscoverFeed(
     applyExposureFatigue: candidateExposureFatigue,
     editionIndex,
   });
-  // Always diversify the Home candidate order when exposure ceilings are active
-  // so the initial 96-item window spans wide publisher diversity upfront.
-  let rankedHome = diversifyRankedHome(rawRankedHome);
+  // Stage 3 deterministic 3-pool Home interleaving strictly BEFORE ADR-0299 discoverWindows,
+  // preserving a 1:1 permutation for ADR-0294 cursor traversal while surfacing mainstream +
+  // flagship evergreen + specialist/personalized cards upfront.
+  // During Home Scan (`scanToken !== null`), exclude mutable R2 `profile` weights from
+  // interleaving so mid-scan opens/saves cannot shift `rankedHome` and invalidate `home.1.*`
+  // cursors, and match cold-start vs personalized scan order cleanly against `optedOut`.
+  const initialInterleaveProfile = scanToken !== null ? null : profile;
+  const rankedHomePersonalized = diversifyRankedHome(
+    interleaveHome(rawRankedHome, preferredTopics, initialInterleaveProfile),
+  );
+  const rankedHomeColdStart =
+    scanToken !== null && preferredTopics.size > 0
+      ? diversifyRankedHome(interleaveHome(rawRankedHome, new Set(), null))
+      : rankedHomePersonalized;
+  let rankedHome = rankedHomePersonalized;
   if (start && start >= rankedHome.length) return invalidDiscoverCursor();
-  let top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
-  let initialEnd = start + top.length;
-  let initialMore = initialEnd < rankedHome.length;
   // A hidden server reserve cannot safely change the final denominator
   // when swapped into an independently filtered client view.
   const wantsRefill = !recommendationKeys && url.searchParams.get("top_reserve") === "1";
-  const scan = scanToken === null ? undefined : await prepareHomeScan(
-    scanToken, start, rankedHome, snapshot, userId, preferredTopics,
-    limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
-  );
-  if (scan === null) return invalidDiscoverCursor();
+  let scan: Awaited<ReturnType<typeof prepareHomeScan>> | undefined;
+  if (scanToken !== null) {
+    if (start && rankedHomeColdStart !== rankedHomePersonalized) {
+      const personalizedScan = await prepareHomeScan(
+        scanToken, start, rankedHomePersonalized, snapshot, userId, preferredTopics,
+        limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+      );
+      if (personalizedScan && personalizedScan.previous === false) {
+        scan = personalizedScan;
+      } else {
+        const coldStartScan = await prepareHomeScan(
+          scanToken, start, rankedHomeColdStart, snapshot, userId, preferredTopics,
+          limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+        );
+        if (coldStartScan && coldStartScan.previous === true) {
+          rankedHome = rankedHomeColdStart;
+          scan = coldStartScan;
+        } else {
+          return invalidDiscoverCursor();
+        }
+      }
+    } else {
+      scan = await prepareHomeScan(
+        scanToken, start, rankedHome, snapshot, userId, preferredTopics,
+        limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+      );
+      if (scan === null) return invalidDiscoverCursor();
+    }
+  }
+  let top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
+  let initialEnd = start + top.length;
+  let initialMore = initialEnd < rankedHome.length;
   // Legacy deployments with no publication gate and a single cohort may
   // still admit Django's own, independently read-filtered archive recall.
   let scoped = !!loadProjection && (scanToken !== null || initialMore || env.DISCOVER_PUBLIC_READING === "true");
@@ -8318,20 +8435,41 @@ export async function handleDiscoverFeed(
   let authority: ReadingFilter | null | undefined = initialAuthority;
   const optedOut = backend?.personalization_state === "personalization_disabled";
 
-  if (candidateExposureFatigue && optedOut) {
+  const hasInterleavePersonalization =
+    (scanToken === null &&
+      (preferredTopics.size > 0 ||
+        Object.values(profile?.source_weights ?? {}).some((w) => w > 0) ||
+        Object.values(profile?.topic_weights ?? {}).some((w) => w > 0))) ||
+    (scanToken !== null && start === 0 && rankedHome !== rankedHomeColdStart);
+  if (optedOut && (candidateExposureFatigue || hasInterleavePersonalization)) {
     const previousShortlistSet = new Set(shortlist);
-    rawRankedHome = buildSectionItems("top_picks", recommendationItems, {
-      nowMs: rankTime,
-      preferredTopics,
-      profile,
-      preFiltered: true,
-      applyExposureFatigue: false,
-      editionIndex,
-    });
-    rankedHome = diversifyRankedHome(rawRankedHome);
-    initialEnd = Math.min(MAX_REFRESH_WINDOW, rankedHome.length);
+    if (candidateExposureFatigue) {
+      rawRankedHome = buildSectionItems("top_picks", recommendationItems, {
+        nowMs: rankTime,
+        preferredTopics,
+        profile,
+        preFiltered: true,
+        applyExposureFatigue: false,
+        editionIndex,
+      });
+      rankedHome = diversifyRankedHome(interleaveHome(rawRankedHome, new Set(), null));
+    } else {
+      rankedHome =
+        scanToken !== null
+          ? rankedHomeColdStart
+          : diversifyRankedHome(interleaveHome(rawRankedHome, new Set(), null));
+    }
+    if (scanToken !== null && start === 0) {
+      const rebuiltScan = await prepareHomeScan(
+        scanToken, 0, rankedHome, snapshot, userId, preferredTopics,
+        limitPerSection, userPullRefresh, wantsRefill, url.searchParams.get("preferred_lang"),
+      );
+      if (rebuiltScan === null) return invalidDiscoverCursor();
+      scan = rebuiltScan;
+    }
+    initialEnd = Math.min(start + MAX_REFRESH_WINDOW, rankedHome.length);
     initialMore = initialEnd < rankedHome.length;
-    scoped = !!loadProjection && (initialMore || env.DISCOVER_PUBLIC_READING === "true");
+    scoped = !!loadProjection && (scanToken !== null || initialMore || env.DISCOVER_PUBLIC_READING === "true");
     const nextCohort = buildBalancedHomeCohort(rankedHome, recommendationItems, false);
     top = nextCohort.topEntries;
     homeItems = nextCohort.cohortItems.filter(item => {
