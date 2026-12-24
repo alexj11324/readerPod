@@ -193,3 +193,11 @@ Phase 1, Phase 1.5 research (`specs/007-extended-sources-and-epub/research-chrom
 
 ## #1015 Web membership
 Use exact-origin, environment-specific Workers and restricted Stripe credentials. Keep prices in the Stripe catalog. Send the canonical Clerk identity attested by the existing Gateway RevenueCat V2 read as both Stripe metadata fields. Rely on the exact RevenueCat Stripe app's paid-invoice recognition and new-purchase metadata setting, verified before exposure. Do not implement a redirect-based receipt/grant or a standard Stripe Tax fallback. See the billing acceptance runbook and ADR-1015 for release constraints.
+
+## #1054 Web acquisition measurement
+
+Use the existing homepage CTA, Web environment, signed-in product-account receipt and PostHog project. The CTA supplies a fixed marker; the Web app reduces it and the referrer to a known source bucket before capture. The product-account transaction supplies a positive creation-only header that Edge forwards only after validating its existing private, no-store receipt. The app emits activation only after the normal readiness check passes. The header is additive; old Edge/Backend/Web combinations degrade to no activation measurement rather than changing auth actions or inventing a signup.
+
+The PostHog transport omits credentials and referrer and sends two fixed events only after the reader's affirmative Web preference. An unavailable token or telemetry failure does not block product use. For reporting, build the funnel using `web_app_landed` and `web_account_activated`, filtered to `platform=web` and optionally `entry=website_home`. Do not infer raw CTA clicks or count existing sign-ins. Do not enable or use automatic captures to widen this funnel.
+
+Verification: replay authorized, first and repeated account creation in Django and paired Edge fixtures; exercise opt-in, opt-out, elapsed or reloaded visits, private/OAuth paths and nonproduction through Web tests. Use a synthetic browser funnel with intercepted third-party transport. Require protected Web and Backend CI plus independent review before release; never generate fake production signups or include production user data in evidence.
