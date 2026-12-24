@@ -2999,6 +2999,8 @@ def test_upsert_author_registry_retries_transient_deadlock(author_api_client, mo
         calls["count"] += 1
         if calls["count"] == 1:
             raise OperationalError("Deadlock found when trying to get lock; try restarting transaction")
+        if calls["count"] == 2:
+            raise OperationalError("canceling statement due to lock timeout")
         return real_apply(screened)
 
     monkeypatch.setattr(author_api, "_apply_author_snapshot", flaky_apply)
@@ -3017,7 +3019,7 @@ def test_upsert_author_registry_retries_transient_deadlock(author_api_client, mo
         },
     )
     assert resp.status_code == 200
-    assert calls["count"] == 2
+    assert calls["count"] == 3
     assert AuthorProfile.objects.filter(id=author_id, display_name="Retry Writer").exists()
 
     # Non-transient identity conflicts must fail closed immediately as 409 without retrying.

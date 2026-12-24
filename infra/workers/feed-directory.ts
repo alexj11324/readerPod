@@ -22,6 +22,7 @@
 
 import { IsolateSingleFlightCoordinator } from "./single-flight";
 import {
+  isRssHubContainerUnsupportedSocialRoute,
   loadRssHubRadarRules,
   matchRssHubRadarRoute,
   resolveRssHubTransport,
@@ -1279,6 +1280,7 @@ export async function handleFeedResolvePost(
   const candidates: FeedResolveCandidateDTO[] = [];
   const seenFeedUrls = new Set<string>();
   const rsshubEnabled = isRssHubEnabled(env);
+  const skipSocialContainerRoutes = resolveRssHubTransport(env).kind === "container";
 
   const pushCandidate = (candidate: FeedResolveCandidateDTO) => {
     const key = canonicalFeedKey(candidate.feed_url);
@@ -1419,6 +1421,13 @@ export async function handleFeedResolvePost(
 
     // 2c. Protocol-level routes (YouTube @handle, GitHub repo/trending, Telegram, Bilibili, Reddit, Medium, Substack)
     for (const proto of matchProtocolRssHubRoutes(normalizedUrl)) {
+      if (
+        proto.transport === "rsshub" &&
+        skipSocialContainerRoutes &&
+        isRssHubContainerUnsupportedSocialRoute(proto.feedUrl)
+      ) {
+        continue;
+      }
       pushCandidate({
         id: `proto-${proto.feedUrl.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase()}`,
         title: proto.title,
@@ -1443,6 +1452,9 @@ export async function handleFeedResolvePost(
           for (const radarMatch of matchAllRadarRoutesForUrl(rules, normalizedUrl)) {
             const parsedRoute = parseSafeRssHubUrl(radarMatch.canonicalUrl);
             if (!parsedRoute) continue;
+            if (skipSocialContainerRoutes && isRssHubContainerUnsupportedSocialRoute(parsedRoute.routePath)) {
+              continue;
+            }
             const origin = resolveRssHubUpstreamOrigin(parsedRoute.namespace, normalizedUrl);
             pushCandidate({
               id: `radar-${parsedRoute.namespace}-${parsedRoute.routePath.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase()}`,
@@ -1581,6 +1593,9 @@ export async function handleFeedResolvePost(
         radarKeywordCandidates = searchRssHubRadarRules(rules, rawInput, {
           limit: MAX_RADAR_KEYWORD_CANDIDATES,
         }).filter((candidate) => {
+          if (skipSocialContainerRoutes && isRssHubContainerUnsupportedSocialRoute(candidate.feed_url)) {
+            return false;
+          }
           const key = canonicalFeedKey(candidate.feed_url);
           return Boolean(key && !seenFeedUrls.has(key));
         });

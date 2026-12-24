@@ -1630,3 +1630,110 @@ it("directory entries expire at the cache boundary, on clock rollback and indepe
     assert.deepEqual(counts, [age < 0 || age >= 90_000 ? 2 : 1, 1], "age " + age);
   }
 });
+
+it("POST /v1/feeds/resolve omits container-unsupported social Radar routes on RSSHUB_CONTAINER while keeping HTTP RSSHUB_BASE_URL routes", async () => {
+  const bucket = createMemoryR2([
+    [
+      RADAR_CACHE_R2_KEY,
+      {
+        base_url: RSSHUB_CONTAINER_CACHE_SOURCE,
+        cached_at: Date.now(),
+        rules: {
+          "x.com": {
+            _name: "Twitter",
+            ".": [
+              { title: "Twitter User", source: ["/:id"], target: "/twitter/user/:id" },
+            ],
+          },
+          "facebook.com": {
+            _name: "Facebook",
+            www: [
+              { title: "Facebook Page", source: ["/:page"], target: "/facebook/page/:page" },
+            ],
+          },
+          "sspai.com": {
+            _name: "少数派",
+            ".": [
+              { title: "首页", source: ["/"], target: "/sspai/index" },
+            ],
+          },
+        },
+      },
+    ],
+  ]);
+
+  const fakeContainer = {
+    idFromName: () => ({}),
+    get: () => ({ fetch: async () => new Response("unused", { status: 200 }) }),
+  };
+
+  const urlResp = await handleFeedResolvePost(
+    new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "https://x.com/paulg" }),
+    }),
+    { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: fakeContainer, RSSHUB_BASE_URL: "" },
+    { fetchImpl: async () => new Response("Not Found", { status: 404 }) }
+  );
+  assert.equal(urlResp.status, 200);
+  const urlData = await urlResp.json();
+  assert.equal(
+    urlData.candidates.some((c) => c.feed_url.startsWith("rsshub://twitter/")),
+    false,
+    "RssHubContainer resolve must omit rsshub://twitter/* Radar candidates"
+  );
+
+  const kwResp = await handleFeedResolvePost(
+    new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "Twitter" }),
+    }),
+    { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: fakeContainer, RSSHUB_BASE_URL: "" }
+  );
+  assert.equal(kwResp.status, 200);
+  const kwData = await kwResp.json();
+  assert.equal(
+    kwData.candidates.some((c) => c.feed_url.startsWith("rsshub://twitter/")),
+    false,
+    "RssHubContainer keyword resolve must omit rsshub://twitter/* Radar candidates"
+  );
+
+  // Non-social container Radar candidates still resolve normally.
+  const sspaiKwResp = await handleFeedResolvePost(
+    new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "sspai" }),
+    }),
+    { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: fakeContainer, RSSHUB_BASE_URL: "" }
+  );
+  assert.equal(sspaiKwResp.status, 200);
+  const sspaiKwData = await sspaiKwResp.json();
+  assert.ok(sspaiKwData.candidates.some((c) => c.feed_url === "rsshub://sspai/index"));
+
+  // HTTP RSSHUB_BASE_URL preserves social Radar candidates.
+  const httpBucket = createMemoryR2([
+    [
+      RADAR_CACHE_R2_KEY,
+      {
+        base_url: "https://rsshub.custom.internal",
+        cached_at: Date.now(),
+        rules: JSON.parse(JSON.stringify(bucket.store.get(RADAR_CACHE_R2_KEY))).rules,
+      },
+    ],
+  ]);
+  const httpUrlResp = await handleFeedResolvePost(
+    new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: "https://x.com/paulg" }),
+    }),
+    { CONTENT_BUCKET: httpBucket, RSSHUB_BASE_URL: "https://rsshub.custom.internal" },
+    { fetchImpl: async () => new Response("Not Found", { status: 404 }) }
+  );
+  assert.equal(httpUrlResp.status, 200);
+  const httpUrlData = await httpUrlResp.json();
+  assert.ok(httpUrlData.candidates.some((c) => c.feed_url === "rsshub://twitter/user/paulg"));
+});

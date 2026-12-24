@@ -1287,7 +1287,13 @@ export function isXTimelineRssHubRoute(route: string | null | undefined): boolea
  * keep full support.
  */
 export function isRssHubContainerUnsupportedSocialRoute(route: string | null | undefined): boolean {
-  return Boolean(route && /^\/(?:twitter|x|facebook)\//i.test(route));
+  if (!route) return false;
+  let normalized = route.trim();
+  if (/^rsshub:\/\//i.test(normalized)) {
+    normalized = normalized.slice("rsshub://".length);
+  }
+  normalized = `/${normalized.replace(/^\/+/, "")}`;
+  return /^\/(?:twitter|x|facebook)(?:\/|$)/i.test(normalized);
 }
 
 function layer1ArticleDedupKey(url: string): string {
@@ -1457,6 +1463,7 @@ async function fetchAndParseRssHubContainerFeed(
   parseBaseUrl: string,
   options: { timeoutMs?: number; maxArticles?: number; keepWarm?: boolean; authorName?: string | null; isPersonalSite?: boolean } = {}
 ): Promise<ParsedFeedDocument | null> {
+  if (isRssHubContainerUnsupportedSocialRoute(routePath)) return null;
   const resp = await fetchFromRssHubContainer(env, routePath, {
     keepWarm: options.keepWarm,
     timeoutMs: options.timeoutMs ?? CONTAINER_FEED_FETCH_TIMEOUT_MS,

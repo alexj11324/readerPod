@@ -671,6 +671,7 @@ def resolve_author(
 _AUTHOR_UPSERT_MAX_ATTEMPTS = 3
 _TRANSIENT_LOCK_ERROR_MARKERS = (
     "deadlock",
+    "lock timeout",
     "lock wait timeout",
     "try restarting transaction",
     "could not serialize access",

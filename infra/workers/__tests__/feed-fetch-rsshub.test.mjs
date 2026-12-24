@@ -1473,4 +1473,71 @@ describe("Edge RSSHub R2 Stale-While-Revalidate, Stale-If-Error & Single-Flight 
     assert.equal((await recoveryResp.json()).entries[0].title, "晚失败后恢复成功");
     assert.equal(recoveryHarness.calls.length, 1);
   });
+
+  it("refuses container-unsupported social routes (/twitter/*, /facebook/*) on RSSHUB_CONTAINER without waking it", async () => {
+    const bucket = createMemoryR2();
+    await bucket.put(
+      RADAR_CACHE_R2_KEY,
+      JSON.stringify({
+        base_url: RSSHUB_CONTAINER_CACHE_SOURCE,
+        cached_at: Date.now(),
+        rules: {
+          "x.com": {
+            ".": [
+              {
+                title: "Twitter User",
+                source: ["/:id"],
+                target: "/twitter/user/:id",
+              },
+            ],
+          },
+          "facebook.com": {
+            www: [
+              {
+                title: "Facebook Page",
+                source: ["/:page"],
+                target: "/facebook/page/:page",
+              },
+            ],
+          },
+        },
+      })
+    );
+
+    const harness = createRssHubTestHarness(async () => {
+      throw new Error("RssHubContainer must not be invoked for /twitter/* or /facebook/*");
+    });
+
+    // 1. Direct rsshub://twitter/... and rsshub://facebook/... routes fail closed without waking container.
+    for (const socialRoute of ["rsshub://twitter/user/paulg", "rsshub://facebook/page/example"]) {
+      const resp = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: socialRoute, max_entries: 5 }),
+        }),
+        { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" }
+      );
+      assert.equal(resp.status, 503);
+      assert.equal((await resp.json()).error_category, "rsshub_unavailable");
+    }
+
+    // 2. HTTP URL fallback via Radar skips social routes when transport is container.
+    const originalFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async () => new Response("Not Found", { status: 404 });
+      const fallbackResp = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: "https://x.com/paulg", max_entries: 5 }),
+        }),
+        { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" }
+      );
+      assert.notEqual(fallbackResp.status, 200);
+      assert.equal(harness.calls.length, 0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
