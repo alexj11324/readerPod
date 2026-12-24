@@ -1076,6 +1076,9 @@ public final class ReaderPodAppStore {
         } else if (art.accessState == .publicFull || art.accessState == .authorizedFull),
                   Self.hasSubstantialBlocks(blocks) {
             vm.bodyCompleteness = .full
+        } else if (art.accessState == .partialExtraction || art.accessState == .paywallPreview),
+                  !blocks.isEmpty {
+            vm.bodyCompleteness = .partial
         }
         return normalizeAuthors(for: vm)
     }
@@ -5334,7 +5337,11 @@ public final class ReaderPodAppStore {
                 )
             if shouldPreserveOpenBody {
                 target.blocks = oldItem.blocks
-                target.bodyCompleteness = oldItem.bodyCompleteness == .unknown ? .full : oldItem.bodyCompleteness
+                if target.accessState == .publicFull || target.accessState == .authorizedFull {
+                    target.bodyCompleteness = oldItem.bodyCompleteness == .unknown ? .full : oldItem.bodyCompleteness
+                } else {
+                    target.bodyCompleteness = oldItem.bodyCompleteness == .unknown ? .partial : oldItem.bodyCompleteness
+                }
                 reconciledAnyBody = true
             }
             reconcileItemIdentity(from: oldItem, to: &target)

@@ -1463,7 +1463,11 @@ public extension ReaderPodAppStore {
     }
 
     internal static func hasSubstantialExtractedBody(_ item: LibraryItemViewModel) -> Bool {
-        guard item.importStatus != "queued", item.importStatus != "failed" else { return false }
+        guard item.accessState == .publicFull || item.accessState == .authorizedFull,
+              item.importStatus != "queued",
+              item.importStatus != "failed" else {
+            return false
+        }
         return item.bodyCompleteness == .full || hasSubstantialBlocks(item.blocks)
     }
 
@@ -1788,8 +1792,6 @@ public extension ReaderPodAppStore {
             }
         }
         if preserveExistingBody, let bodySourceItem {
-            synced.bodyCompleteness = .full
-            synced.contentVersion = max(synced.contentVersion, bodySourceItem.contentVersion)
             if openPublicFullResistsServerDowngrade || publicFullResistsBackendFailure {
                 // Keep the lawful client-extracted full public body intact instead of stamping
                 // a server-side bot-block/paywall/fetch-failure status onto an open full article.
@@ -1797,6 +1799,12 @@ public extension ReaderPodAppStore {
                 synced.importStatus = "ready"
                 synced.fallbackReason = nil
             }
+            if synced.accessState == .publicFull || synced.accessState == .authorizedFull {
+                synced.bodyCompleteness = .full
+            } else {
+                synced.bodyCompleteness = bodySourceItem.bodyCompleteness == .unknown ? .partial : bodySourceItem.bodyCompleteness
+            }
+            synced.contentVersion = max(synced.contentVersion, bodySourceItem.contentVersion)
         }
 
         // Reconcile every prior identity (local provisional, fallback, and any merged remote/URL row).

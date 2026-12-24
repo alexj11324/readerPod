@@ -4616,6 +4616,234 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(coldItem.bodyCompleteness == .full)
     }
 
+    @Test("Review #3 Blocker & Hardening: partialExtraction and paywallPreview teasers never promote to .full, stay eligible for supplementation/hydration, and rekeyArticle(overwrite:) evicts stale target projection")
+    func partialExtractionAndPaywallPreviewTeasersNeverPromoteToFullAndStillHydrateOrHandoff() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-r3-partial-paywall-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+
+        let teaserBlocks = (0..<3).map { idx in
+            ContentBlock(
+                locatorID: "teaser_\(idx)",
+                position: idx,
+                blockType: "paragraph",
+                plainText: "Teaser paragraph \(idx) with enough characters to exceed two hundred forty total characters across three short teaser paragraphs."
+            )
+        }
+
+        // 1. Open .partialExtraction with >= 2 teaser blocks: MUST NOT promote to .full, keeps preservedExistingBody == false,
+        //    resolves .showSkeletonAndFetchFull across cold restart, and remains eligible for background hydration.
+        let partialLocalID = UUID().uuidString
+        let partialLocal = LibraryItemViewModel(
+            id: partialLocalID,
+            articleID: "art-partial-local-1",
+            sourceType: .web,
+            canonicalURL: "https://example.com/partial-story-1",
+            sourceDomain: "example.com",
+            title: "Partial Story",
+            authors: ["Author"],
+            summary: "Partial teaser",
+            state: .queue,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .partialExtraction,
+            fallbackReason: "http200_incomplete",
+            importStatus: "fallback",
+            estimatedMinutes: 2,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: teaserBlocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .shareExtension,
+            bodyCompleteness: .partial
+        )
+        #expect(ReaderPodAppStore.hasSubstantialExtractedBody(partialLocal) == false)
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [partialLocal],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.selectedArticleID = partialLocalID
+
+        let partialServerID = "019ddddd-dddd-7ddd-8ddd-ddddddddddd1"
+        let partialServerArt = "art-partial-server-1"
+        let partialDTO = LibraryItemDTO(
+            id: partialServerID,
+            articleID: partialServerArt,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .fallback,
+            savedAt: partialLocal.savedAt,
+            article: ArticleSummaryDTO(
+                id: partialServerArt,
+                sourceType: .web,
+                canonicalURL: partialLocal.canonicalURL,
+                sourceDomain: "example.com",
+                title: "Partial Story",
+                authors: ["Author"],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .partialExtraction,
+                wordCount: 90,
+                contentVersion: 1
+            )
+        )
+        let partialApplied = store.applyImportedCloudLibraryItem(
+            dto: partialDTO,
+            content: ArticleContentPayload(
+                articleID: partialServerArt,
+                contentVersion: 1,
+                detectedLanguage: "en",
+                blocks: teaserBlocks
+            ),
+            localID: partialLocalID,
+            fallbackItem: partialLocal,
+            preferMarkdown: true
+        )
+        #expect(partialApplied.preservedExistingBody == false)
+        #expect(partialApplied.synced.accessState == .partialExtraction)
+        #expect(partialApplied.synced.bodyCompleteness == .partial)
+        let partialAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: partialApplied.synced.accessState,
+            bodyCompleteness: partialApplied.synced.bodyCompleteness,
+            importStatus: partialApplied.synced.importStatus,
+            proseBlockCount: partialApplied.synced.blocks.count,
+            isTranscriptOrMedia: false
+        )
+        #expect(partialAction == .showSkeletonAndFetchFull)
+
+        // Open .partialExtraction item MUST still accept background hydration updates (not blocked by open-body guard!)
+        let hydratedBlocks = (0..<5).map { idx in
+            ContentBlock(
+                locatorID: "hydrated_partial_\(idx)",
+                position: idx,
+                blockType: "paragraph",
+                plainText: "Hydrated paragraph \(idx) replacing partial teaser with richer body content."
+            )
+        }
+        store.applyBackgroundHydratedContent(
+            ArticleContentPayload(articleID: partialServerArt, contentVersion: 1, detectedLanguage: "en", blocks: hydratedBlocks),
+            for: partialDTO,
+            preferMarkdown: true
+        )
+        #expect(store.item(for: partialServerID)?.blocks.map(\.locatorID) == hydratedBlocks.map(\.locatorID))
+
+        // 2. Open .paywallPreview with >= 2 teaser blocks: MUST stay .partial (NEVER .full) and resolve .showPaywallHandoff
+        let paywallLocalID = UUID().uuidString
+        let paywallLocal = LibraryItemViewModel(
+            id: paywallLocalID,
+            articleID: "art-paywall-local-1",
+            sourceType: .web,
+            canonicalURL: "https://example.com/paywall-story-1",
+            sourceDomain: "example.com",
+            title: "Paywalled Story",
+            authors: ["Author"],
+            summary: "Paywall teaser",
+            state: .queue,
+            queueOrder: 1,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .paywallPreview,
+            fallbackReason: "paywall_domain",
+            importStatus: "ready",
+            estimatedMinutes: 1,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: teaserBlocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .shareExtension,
+            bodyCompleteness: .partial
+        )
+        #expect(ReaderPodAppStore.hasSubstantialExtractedBody(paywallLocal) == false)
+        store.items.insert(paywallLocal, at: 0)
+        store.selectedArticleID = paywallLocalID
+
+        let paywallServerID = "019ddddd-dddd-7ddd-8ddd-ddddddddddd2"
+        let paywallServerArt = "art-paywall-server-1"
+        let paywallDTO = LibraryItemDTO(
+            id: paywallServerID,
+            articleID: paywallServerArt,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: paywallLocal.savedAt,
+            article: ArticleSummaryDTO(
+                id: paywallServerArt,
+                sourceType: .web,
+                canonicalURL: paywallLocal.canonicalURL,
+                sourceDomain: "example.com",
+                title: "Paywalled Story",
+                authors: ["Author"],
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .paywallPreview,
+                wordCount: 90,
+                contentVersion: 1
+            )
+        )
+        let paywallApplied = store.applyImportedCloudLibraryItem(
+            dto: paywallDTO,
+            content: ArticleContentPayload(
+                articleID: paywallServerArt,
+                contentVersion: 1,
+                detectedLanguage: "en",
+                blocks: teaserBlocks
+            ),
+            localID: paywallLocalID,
+            fallbackItem: paywallLocal,
+            preferMarkdown: true
+        )
+        #expect(paywallApplied.preservedExistingBody == false)
+        #expect(paywallApplied.synced.accessState == .paywallPreview)
+        #expect(paywallApplied.synced.bodyCompleteness == .partial)
+        let paywallAction = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: paywallApplied.synced.accessState,
+            bodyCompleteness: paywallApplied.synced.bodyCompleteness,
+            importStatus: paywallApplied.synced.importStatus,
+            proseBlockCount: paywallApplied.synced.blocks.count,
+            isTranscriptOrMedia: false
+        )
+        #expect(paywallAction == .showPaywallHandoff)
+
+        // Cold restart confirms neither .partialExtraction nor .paywallPreview persisted as .full
+        let reopenedDB = try ReaderPodDatabase.atPath(tempURL.path)
+        let coldStore = ReaderPodAppStore(
+            database: reopenedDB,
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        #expect(coldStore.item(for: partialServerID)?.bodyCompleteness == .partial)
+        #expect(coldStore.item(for: paywallServerID)?.bodyCompleteness == .partial)
+
+        // 3. Hardening Note A: ArticleDocumentProjectionCache.rekeyArticle(overwrite: true) evicts stale target when old has no cache entry
+        let staleTargetArt = "art-stale-proj-target-\(UUID().uuidString)"
+        let emptySourceArt = "art-uncached-source-\(UUID().uuidString)"
+        _ = ArticleDocumentProjectionCache.shared.projectAndCache(
+            articleID: staleTargetArt,
+            contentVersion: 1,
+            markdown: "Stale target markdown that must be evicted."
+        )
+        #expect(ArticleDocumentProjectionCache.shared.cachedMarkdown(for: staleTargetArt) != nil)
+        ArticleDocumentProjectionCache.shared.rekeyArticle(from: emptySourceArt, to: staleTargetArt, overwrite: true)
+        #expect(ArticleDocumentProjectionCache.shared.cachedMarkdown(for: staleTargetArt) == nil)
+        #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: staleTargetArt) == nil)
+    }
+
     @Test("Whole-family toast/banner & Reader navigation surfaces uphold structural isolation contracts")
     func wholeFamilyToastAndNavigationIsolationContracts() throws {
         let appSource = try loadAppSource("ReaderPodApp.swift")

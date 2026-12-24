@@ -1475,6 +1475,9 @@ public final class ArticleDocumentProjectionCache {
         guard !oldArticleID.isEmpty, !newArticleID.isEmpty, oldArticleID != newArticleID else { return }
         guard let oldKey = latestKeyByArticleID[oldArticleID],
               let entry = entriesByKey[oldKey] else {
+            if overwrite, let staleKey = latestKeyByArticleID.removeValue(forKey: newArticleID) {
+                entriesByKey.removeValue(forKey: staleKey)
+            }
             return
         }
         if !overwrite, latestKeyByArticleID[newArticleID] != nil {
@@ -2052,19 +2055,22 @@ public final class LiveTranslationCache {
                     }
                 }
                 if let token = activeTaskTokensByFlightKey.removeValue(forKey: oldFlightKey),
+                   !targetAlreadyHasTask,
                    activeTaskTokensByFlightKey[newFlightKey] == nil {
                     activeTaskTokensByFlightKey[newFlightKey] = token
                 }
                 if let activeReq = activeRequestByFlightKey.removeValue(forKey: oldFlightKey),
+                   !targetAlreadyHasTask,
                    activeRequestByFlightKey[newFlightKey] == nil {
                     activeRequestByFlightKey[newFlightKey] = activeReq
                 }
                 if let pendingReq = pendingRequestByFlightKey.removeValue(forKey: oldFlightKey),
+                   !targetAlreadyHasTask,
                    pendingRequestByFlightKey[newFlightKey] == nil {
                     pendingRequestByFlightKey[newFlightKey] = pendingReq
                 }
                 if let cycle = activeCycleByFlightKey.removeValue(forKey: oldFlightKey) {
-                    if activeCycleByFlightKey[newFlightKey] == nil {
+                    if !targetAlreadyHasTask && activeCycleByFlightKey[newFlightKey] == nil {
                         activeCycleByFlightKey[newFlightKey] = cycle
                     } else {
                         cycle.cycleTask?.cancel()
