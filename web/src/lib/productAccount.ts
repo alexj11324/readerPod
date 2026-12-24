@@ -33,7 +33,7 @@ export async function initializeProductAccount(
   getToken: SessionToken,
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
-): Promise<void> {
+): Promise<boolean> {
   const token = await getToken();
   if (!token || signal.aborted) throw new Error('Sign in again to finish setup.');
   const response = await fetcher(SETUP, {
@@ -89,4 +89,5 @@ export async function initializeProductAccount(
   ) {
     throw new Error('ReaderPod received an unexpected setup response.');
   }
+  return response.headers.get('X-ReaderPod-Account-Created') === 'true';
 }

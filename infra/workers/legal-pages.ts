@@ -169,6 +169,7 @@ export function handlePublicSiteRoute(pathname: string, webCheckoutListed = fals
        <h2>6. Product Analytics &amp; Crash Diagnostics</h2>
        <ul>
          <li><strong>PostHog Product Analytics (In-App Opt-Out):</strong> We use PostHog to understand feature usage and service reliability, linked to your ReaderPod user ID when signed in (never for third-party advertising or cross-app tracking). You can opt out of usage analytics at any time directly inside the app in <strong>Settings</strong> via the <strong>Share Usage Analytics</strong> toggle.</li>
+         <li><strong>Optional Web Analytics:</strong> If you turn on <strong>Share web analytics</strong> on the Web App, we send PostHog the Web App arrival source (homepage or other) and first ReaderPod account activation, linked only by a temporary visit ID. Your browser stores this choice. Turn it off at any time in the Web App. We do not send your account ID, email, page URLs, or library content in these events.</li>
          <li><strong>Apple MetricKit Diagnostics:</strong> We use Apple MetricKit to receive aggregated crash reports, hang metrics, memory usage, and performance diagnostics so we can fix stability issues without collecting your private reading content.</li>
        </ul>
        <h2>7. In-App Account Deletion &amp; Data Export</h2>

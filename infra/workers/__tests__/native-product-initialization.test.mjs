@@ -109,6 +109,7 @@ test("the ordinary production native setup uses only the pinned production Clerk
     assert.equal(request.headers.get("X-ReaderPod-Expected-Django-Artifact"), null);
     return Response.json({ policy: "readerpod-account-v1", ready: true }, { headers: {
       "Cache-Control": "private, no-store", "X-ReaderPod-Native-Setup": "readerpod-native-setup-v1",
+      ...(forwarded === 1 ? {"X-ReaderPod-Account-Created":"true"} : {}),
     } });
   });
   t.after(() => { resetClerkJwksCacheForTests(); setContainerFetchForTests(null); });
@@ -129,5 +130,9 @@ test("the ordinary production native setup uses only the pinned production Clerk
   assert.equal(ready.status, 200);
   assert.deepEqual(await ready.json(), { policy: "readerpod-account-v1", ready: true });
   assert.equal(forwardedBearer, signedFixture);
+  assert.equal(ready.headers.get("X-ReaderPod-Account-Created"), "true");
   assert.deepEqual({ fetches, forwarded }, { fetches: 1, forwarded: 1 });
+  const retry = await initialize(signedFixture);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.headers.get("X-ReaderPod-Account-Created"), null);
 });

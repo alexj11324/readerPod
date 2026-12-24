@@ -31,7 +31,7 @@ describe('ReaderPod product account setup', () => {
     const fetcher = vi
       .fn<typeof fetch>()
       .mockResolvedValue(json({ policy: 'readerpod-account-v1', ready: true }, { headers: varyHeaders }));
-    await expect(initializeProductAccount(token, signal(), fetcher)).resolves.toBeUndefined();
+    await expect(initializeProductAccount(token, signal(), fetcher)).resolves.toBe(false);
     expect(fetcher).toHaveBeenCalledExactlyOnceWith(
       '/v1/users/session/initialize',
       expect.objectContaining({
@@ -42,6 +42,14 @@ describe('ReaderPod product account setup', () => {
         redirect: 'error',
       }),
     );
+  });
+
+  it('accepts new account creation only from the trusted no-store response header', async () => {
+    const receipt = { policy: 'readerpod-account-v1', ready: true };
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(json(receipt, {
+      headers: { ...varyHeaders, 'X-ReaderPod-Account-Created': 'true' },
+    }));
+    await expect(initializeProductAccount(token, signal(), fetcher)).resolves.toBe(true);
   });
 
   it('rejects an unauthorized, invalid, or publicly cached receipt', async () => {

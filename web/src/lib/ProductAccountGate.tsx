@@ -1,8 +1,10 @@
+import { WebAnalyticsPreference } from '../components/WebAnalyticsPreference';
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, Loader2 } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark';
 import { CompactThemeToggle } from '../components/CompactThemeToggle';
 import { useReaderPodAuth, type AuthContextValue, type ReaderPodUser } from './auth';
+import { webFunnel } from './webFunnel';
 import { initializeProductAccount, productAccountReady } from './productAccount';
 
 type State = 'checking' | 'setup' | 'initializing' | 'ready' | 'failed';
@@ -70,11 +72,14 @@ function BoundAccountGate({
     setError('');
     setState('initializing');
     try {
-      await initializeProductAccount(() => token.current(), controller.signal);
+      const created = await initializeProductAccount(() => token.current(), controller.signal);
       if (!(await productAccountReady(() => token.current(), controller.signal))) {
         throw new Error('ReaderPod did not confirm the account after setup.');
       }
-      if (!controller.signal.aborted) setState('ready');
+      if (!controller.signal.aborted) {
+        if (created === true) webFunnel().record('web_account_activated');
+        setState('ready');
+      }
     } catch (err: unknown) {
       if (controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : 'Could not finish ReaderPod account setup.');
@@ -182,7 +187,8 @@ function BoundAccountGate({
         </div>
       </main>
 
-      <footer className="mx-auto flex w-full max-w-[460px] items-center justify-between gap-3 text-[12px] text-[var(--text-faint)]">
+      <footer className="mx-auto flex w-full max-w-[460px] flex-wrap items-center justify-between gap-3 text-[12px] text-[var(--text-faint)]">
+        <WebAnalyticsPreference />
         <span>ReaderPod</span>
         <div className="flex items-center gap-4">
           <a

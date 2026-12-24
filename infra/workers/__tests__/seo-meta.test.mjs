@@ -377,7 +377,7 @@ test("enrichHomepageHtml injects SoftwareApplication + Organization JSON-LD and 
   assert.ok(enrichedAstro.includes('<astro-island uid="abc"><main>Hero</main></astro-island>'), "must never mutate inside astro-island");
   assert.ok(enrichedAstro.indexOf('id="readerpod-web-bar"') < enrichedAstro.indexOf("<astro-island"));
   assert.ok(enrichedAstro.indexOf('id="readerpod-seo-links"') > enrichedAstro.indexOf("</astro-island>"));
-  assert.ok(enrichedAstro.includes('href="https://app.getreaderpod.app"'));
+  assert.ok(enrichedAstro.includes('class="rp-bar-cta" href="https://app.getreaderpod.app?rp_entry=home"'));
   assert.doesNotMatch(enrichedAstro.replace(/<head>[\s\S]*?<\/head>/i, ""), /producthunt/i);
   for (const page of ALL_SEO_PAGES) {
     assert.ok(

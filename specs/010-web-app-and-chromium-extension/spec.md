@@ -180,3 +180,11 @@ As a reader using the **ReaderPod Browser Extension**, **ReaderPod Web App**, an
 ### #1015 Web membership acceptance
 
 A signed-in ReaderPod account can choose one of four Stripe recurring plans, see the Stripe USD base prices, and continue to a matching, verified Stripe Managed Checkout session. Staging only admits named test users/keys; live is closed until the reviewed provider prerequisites are confirmed. Existing paid or grace-period memberships cannot launch a second checkout from this page. A payment redirect only reports submission or dismissal; the current tier is always read from the ReaderPod membership authority. Apple billing stays managed through Apple; Link manages website billing.
+
+## #1054 Web acquisition and first account activation
+
+Readers may opt in to share two Web App metrics without sharing their identity or reading activity. The default is off. Sign-in, account setup and the app sidebar offer the same Web analytics choice, and turning it off ends capture and clears the current tab’s visit identifier. A later opt-in cannot reuse a visit from the prior grant, including in other open tabs.
+
+- **Arrival:** a visit from the official homepage CTA is attributed only when the fixed source marker and first-party referring origin agree. A destination arrival is not a raw click count. A verified homepage arrival after a direct visit starts a new visit; reloading the attributed arrival does not.
+- **Activation:** count only a newly created ReaderPod product account after the signed-in readiness check succeeds, never a returning sign-in or a Clerk-only signup. A visit can have at most one event of each kind; reports represent the opted-in cohort and same-tab visits up to 30 minutes.
+- **Privacy:** collect only consented production Web arrivals and activations. Send the allowlisted source and platform buckets plus a random visit identifier, never account identifiers, email, full URL, referrer text, content, or payment details. No automatic capture, replay, analytics cookies, or PostHog person profiles. Extension OAuth and nonproduction remain outside capture; the Web App's existing indexing policy remains unchanged.

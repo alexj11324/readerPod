@@ -1,3 +1,4 @@
+import { WebAnalyticsPreference } from '../components/WebAnalyticsPreference';
 import {
   BookOpen,
   Check,
@@ -187,7 +188,10 @@ export function SignInPage({ redirectUrl = '/queue' }: { redirectUrl?: string })
         </main>
 
         <footer className="flex flex-wrap items-center justify-between gap-3 text-[12px] text-[var(--text-faint)]">
-          <span>ReaderPod</span>
+          <div className="flex flex-wrap items-center gap-3">
+            <span>ReaderPod</span>
+            <WebAnalyticsPreference />
+          </div>
           <div className="flex items-center gap-4">
             <a
               href="https://getreaderpod.app/terms"

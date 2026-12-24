@@ -38,12 +38,14 @@ def initialize_native_product_account(request):
     """A no-data, same-artifact receipt for a genuine first or returning Clerk session."""
     mounted = mounted_artifact_id()
 
-    def reply(status, payload):
+    def reply(status, payload, *, newly_created=False):
         result = api.create_response(request, payload, status=status)
         result["Cache-Control"] = "private, no-store"
         result["Vary"] = "Authorization"
         if status == 200:
             result["X-ReaderPod-Native-Setup"] = "readerpod-native-setup-v1"
+            if newly_created:
+                result["X-ReaderPod-Account-Created"] = "true"
             if mounted is not None:
                 result["X-ReaderPod-Django-Artifact"] = mounted
         if status == 401:
@@ -58,6 +60,7 @@ def initialize_native_product_account(request):
         return reply(400, {"code": "invalid_account_initialization"})
 
     subject, email = request.auth
+    newly_created = False
     with transaction.atomic():
         # Serialize with deletion of the existing profile when there is one.
         existing = UserProfile.objects.select_for_update().filter(clerk_user_id=subject).first()
@@ -69,10 +72,10 @@ def initialize_native_product_account(request):
             # that a missing identity is new when those receipts are present.
             if ErasureRequest.objects.filter(clerk_user_id="", status=ErasureRequest.Status.COMPLETED).exists():
                 return reply(503, unavailable)
-            UserProfile.objects.get_or_create(clerk_user_id=subject, defaults={
+            _, newly_created = UserProfile.objects.get_or_create(clerk_user_id=subject, defaults={
                 "email": email, "onboarding_pending": request.headers.get("X-ReaderPod-Onboarding") == "account-v1",
             })
-    return reply(200, {"policy": "readerpod-account-v1", "ready": True})
+    return reply(200, {"policy": "readerpod-account-v1", "ready": True}, newly_created=newly_created)
 
 
 class OnboardingStatus(Schema):

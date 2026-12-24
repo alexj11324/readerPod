@@ -1,3 +1,4 @@
+import { WebAnalyticsPreference } from './WebAnalyticsPreference';
 import { Link, NavLink } from 'react-router-dom';
 import {
   Archive,
@@ -247,6 +248,7 @@ export function AppSidebar({
 
         {/* Bottom Quiet Footer: Subtle Save Link + Plans + Borderless Theme & Account */}
         <div className="border-t border-[var(--border-hairline)] px-3 py-3 space-y-2">
+          <WebAnalyticsPreference />
           <button
             type="button"
             onClick={() => {
