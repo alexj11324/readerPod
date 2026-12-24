@@ -13,6 +13,11 @@
  */
 
 import { Container } from "@cloudflare/containers";
+import {
+  bufferContainerProxyResponse,
+  drainContainerResponseBody,
+  isUpstreamTimeoutError,
+} from "./django-container";
 import type { Env } from "./index";
 
 export const RSSHUB_CONTAINER_PORT = 1200;
@@ -24,7 +29,7 @@ export const DEFAULT_CONTAINER_FETCH_TIMEOUT_MS = 28_000;
 
 const RSSHUB_INTERNAL_ORIGIN = "http://rsshub.internal";
 const DEFAULT_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)";
-const DEFAULT_STOP_TIMEOUT_MS = 5_000;
+const DEFAULT_STOP_TIMEOUT_MS = 10_000;
 
 export interface RssHubContainerStub {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -62,22 +67,6 @@ export type RssHubContainerFetchFailureReason =
 export type RssHubContainerFetchResult =
   | { ok: true; response: Response }
   | { ok: false; reason: RssHubContainerFetchFailureReason };
-
-function isTimeoutOrAbortError(err: unknown): boolean {
-  if (err instanceof Error) {
-    const msg = err.message.toLowerCase();
-    return (
-      err.name === "AbortError" ||
-      err.name === "TimeoutError" ||
-      msg.includes("abort") ||
-      msg.includes("timeout")
-    );
-  }
-  if (typeof DOMException !== "undefined" && err instanceof DOMException) {
-    return err.name === "AbortError" || err.name === "TimeoutError";
-  }
-  return false;
-}
 
 export class RssHubContainer extends Container<Env> {
   defaultPort = RSSHUB_CONTAINER_PORT;
@@ -150,23 +139,43 @@ export class RssHubContainer extends Container<Env> {
       }
     }
 
+    if (forwardController.signal.aborted) {
+      incomingSignal?.removeEventListener("abort", onIncomingAbort);
+      return Response.json(
+        {
+          code: "RSSHUB_CONTAINER_TIMEOUT",
+          message: "RSSHub container request aborted before dispatch.",
+        },
+        {
+          status: 504,
+          headers: { "Cache-Control": "no-store", "X-ReaderPod-Container-Error": "timeout" },
+        }
+      );
+    }
+
     this.#activeRequests += 1;
     try {
       const upstream = await this.containerFetch(forwardRequest, this.defaultPort);
-
       // Fully buffer the upstream response body so zero unread ReadableStream handles
       // linger open against the container (Cloudflare Containers requirement).
-      const body = await upstream.arrayBuffer();
-      const responseHeaders = new Headers(upstream.headers);
-      responseHeaders.delete("transfer-encoding");
-      const isNullBodyStatus =
-        upstream.status === 204 || upstream.status === 205 || upstream.status === 304;
-
-      return new Response(isNullBodyStatus ? null : body, {
-        status: upstream.status,
-        statusText: upstream.statusText,
-        headers: responseHeaders,
-      });
+      return await bufferContainerProxyResponse(upstream);
+    } catch (error) {
+      const aborted = forwardController.signal.aborted || isUpstreamTimeoutError(error);
+      return Response.json(
+        {
+          code: aborted ? "RSSHUB_CONTAINER_TIMEOUT" : "RSSHUB_CONTAINER_UNAVAILABLE",
+          message: aborted
+            ? "RSSHub container request timed out or was aborted."
+            : "RSSHub container proxy error.",
+        },
+        {
+          status: aborted ? 504 : 502,
+          headers: {
+            "Cache-Control": "no-store",
+            "X-ReaderPod-Container-Error": aborted ? "timeout" : "unavailable",
+          },
+        }
+      );
     } finally {
       this.#activeRequests = Math.max(0, this.#activeRequests - 1);
       incomingSignal?.removeEventListener("abort", onIncomingAbort);
@@ -231,9 +240,18 @@ export async function fetchFromRssHubContainerDetailed(
   try {
     const stub = getRssHubContainerStub(binding, options.instanceName);
     const response = await stub.fetch(outboundRequest);
+    const containerError = response.headers.get("X-ReaderPod-Container-Error");
+    if (timedOut || controller.signal.aborted || containerError === "timeout") {
+      await drainContainerResponseBody(response);
+      return { ok: false, reason: "timeout" };
+    }
+    if (containerError === "unavailable") {
+      await drainContainerResponseBody(response);
+      return { ok: false, reason: "unavailable" };
+    }
     return { ok: true, response };
   } catch (err) {
-    const isTimeout = timedOut || controller.signal.aborted || isTimeoutOrAbortError(err);
+    const isTimeout = timedOut || controller.signal.aborted || isUpstreamTimeoutError(err);
     return { ok: false, reason: isTimeout ? "timeout" : "unavailable" };
   } finally {
     clearTimeout(timer);

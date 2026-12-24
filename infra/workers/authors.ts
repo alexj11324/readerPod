@@ -13357,7 +13357,7 @@ export async function handleAuthorEnrichQueue(
       // Worker does not cancel in-flight container fetches or pile requests onto author-sync.
       if (pendingSyncTasks.length > 0) {
         const remainingForSyncMs =
-          typeof deadlineMs === "number" ? Math.max(250, deadlineMs - Date.now()) : 30_000;
+          typeof deadlineMs === "number" ? Math.min(30_000, Math.max(250, deadlineMs - Date.now())) : 30_000;
         let syncTimer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           Promise.allSettled(pendingSyncTasks),

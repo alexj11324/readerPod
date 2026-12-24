@@ -7,6 +7,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  CONTAINER_FEED_FETCH_TIMEOUT_MS,
   RADAR_CACHE_R2_KEY,
   RSSHUB_CONTAINER_CACHE_SOURCE,
   discoverAuthorViaLayer1,
@@ -1012,5 +1013,42 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("aligns feed timeout above 24s REQUEST_TIMEOUT and handles container proxy aborts without unhandled throws", async () => {
+    const doCtx = createWaitUntilCtx();
+    const container = new RssHubContainer(doCtx, {});
+    assert.ok(
+      CONTAINER_FEED_FETCH_TIMEOUT_MS > Number(container.envVars.REQUEST_TIMEOUT),
+      "Worker feed fetch timeout must exceed RSSHub REQUEST_TIMEOUT (24s) so upstream timeouts return cleanly"
+    );
+    assert.ok(
+      CONTAINER_FEED_FETCH_TIMEOUT_MS < DEFAULT_CONTAINER_FETCH_TIMEOUT_MS,
+      "Worker feed fetch timeout must fit within DEFAULT_CONTAINER_FETCH_TIMEOUT_MS (28s)"
+    );
+
+    let containerFetchCalls = 0;
+    container.containerFetch = async () => {
+      containerFetchCalls += 1;
+      throw new DOMException("The operation was aborted", "AbortError");
+    };
+
+    const abortedController = new AbortController();
+    abortedController.abort();
+    const preAbortedResp = await container.fetch(
+      new Request("http://rsshub.internal/youtube/user/%40BradFeld", {
+        method: "GET",
+        signal: abortedController.signal,
+      })
+    );
+    assert.equal(preAbortedResp.status, 504);
+    assert.equal(containerFetchCalls, 0, "Pre-aborted requests must not wake or call containerFetch");
+
+    const proxyAbortResp = await container.fetch(
+      new Request("http://rsshub.internal/youtube/user/%40BradFeld", { method: "GET" })
+    );
+    assert.equal(proxyAbortResp.status, 504);
+    const proxyAbortJson = await proxyAbortResp.json();
+    assert.equal(proxyAbortJson.code, "RSSHUB_CONTAINER_TIMEOUT");
   });
 });

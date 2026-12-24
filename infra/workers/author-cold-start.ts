@@ -3,6 +3,7 @@ import { getContainer } from "@cloudflare/containers";
 import { parseHTML } from "linkedom/worker";
 
 import {
+  AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS,
   computeCompositeAuthorId,
   enqueueAuthorEnrichJob,
   lookupAuthorRegistry,
@@ -4065,7 +4066,7 @@ export async function runColdStartAuthorSelection(
   const rawCandidates: ColdStartCandidate[] = [];
   const rejectedInputs: ColdStartCandidateRejection[] = [];
   const sourceDurationMs: Record<string, number> = {};
-  const deadline = options.invocationDeadlineMs ?? Date.now() + 900_000;
+  const deadline = options.invocationDeadlineMs ?? Date.now() + AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS;
   const harvestEnd = deadline - 180_000;
   const selectionEnd = deadline - 60_000;
   const timedHarvest = async <T>(name: string, promise: Promise<T>): Promise<T> => {
@@ -4753,7 +4754,7 @@ async function resumeRevalidations(
 export async function processAuthorColdStartQueueMessage(
   message: Message<AuthorColdStartQueueMessage>,
   env: AuthorRegistryEnv,
-  invocationDeadlineMs = Date.now() + 900_000
+  invocationDeadlineMs = Date.now() + AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS
 ): Promise<void> {
   const body = message.body;
   if (!body || body.kind !== "author_cold_start" || !body.runId) {
@@ -4827,7 +4828,7 @@ export async function processAuthorColdStartQueueMessage(
 export async function handleAuthorColdStartQueue(
   messages: ReadonlyArray<Message<AuthorColdStartQueueMessage>>,
   env: AuthorRegistryEnv,
-  invocationDeadlineMs = Date.now() + 900_000
+  invocationDeadlineMs = Date.now() + AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS
 ): Promise<void> {
   for (const message of messages) {
     await processAuthorColdStartQueueMessage(message, env, invocationDeadlineMs);

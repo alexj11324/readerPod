@@ -1,13 +1,19 @@
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { replayDjangoAuthorSync, scheduleDjangoAuthorSync } from "../author-registry.ts";
+import {
+  AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS,
+  replayDjangoAuthorSync,
+  scheduleDjangoAuthorSync,
+} from "../author-registry.ts";
 import { handleAuthorEnrichQueue } from "../authors.ts";
 import {
   DJANGO_ALL_CONTAINER_INSTANCES,
   DJANGO_AUTHOR_SYNC_CONTAINER_INSTANCE,
   DJANGO_AUTHOR_SYNC_FALLBACK_INSTANCE,
   DJANGO_PRIMARY_CONTAINER_INSTANCE,
+  bufferContainerProxyResponse,
+  drainContainerResponseBody,
   selectAuthorSyncContainerInstance,
 } from "../django-container.ts";
 
@@ -286,4 +292,68 @@ test("handleAuthorEnrichQueue awaits waitUntil Django sync fetches before resolv
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("queue batch wall-clock deadline reserves headroom under 15m limit and drains container responses without canceling streams", async () => {
+  assert.ok(
+    AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS <= 11 * 60 * 1000,
+    "Queue batch wall-clock ceiling must leave multi-minute headroom below Cloudflare's 15m hard kill"
+  );
+
+  const workerIndex = readFileSync(new URL("../index.ts", import.meta.url), "utf8");
+  assert.match(workerIndex, /Date\.now\(\)\s*\+\s*AUTHOR_ENRICH_BATCH_WALL_CLOCK_MS/);
+  assert.match(workerIndex, /bufferContainerProxyResponse\(upstream,\s*\{\s*preserveStreaming:\s*true\s*\}\)/);
+
+  const sync = readFileSync(new URL("../author-registry.ts", import.meta.url), "utf8");
+  assert.match(sync, /await drainContainerResponseBody\(response\)/);
+
+  // Buffered JSON responses must finish reading inside bufferContainerProxyResponse while SSE stays streaming.
+  let canceledJson = false;
+  const jsonStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(JSON.stringify({ ok: true })));
+      controller.close();
+    },
+    cancel() {
+      canceledJson = true;
+    },
+  });
+  const buffered = await bufferContainerProxyResponse(
+    new Response(jsonStream, {
+      status: 200,
+      headers: { "Content-Type": "application/json", "Transfer-Encoding": "chunked" },
+    }),
+    { preserveStreaming: true }
+  );
+  assert.equal(canceledJson, false);
+  assert.equal(buffered.headers.has("transfer-encoding"), false);
+  assert.deepEqual(await buffered.json(), { ok: true });
+
+  const sseStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("data: ping\n\n"));
+      controller.close();
+    },
+  });
+  const rawSse = new Response(sseStream, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream" },
+  });
+  const preservedSse = await bufferContainerProxyResponse(rawSse, { preserveStreaming: true });
+  assert.equal(preservedSse, rawSse, "Streaming SSE responses must not be buffered");
+
+  let canceledDrain = false;
+  const drainStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"synced":true}'));
+      controller.close();
+    },
+    cancel() {
+      canceledDrain = true;
+    },
+  });
+  const drainResp = new Response(drainStream, { status: 200 });
+  await drainContainerResponseBody(drainResp);
+  assert.equal(canceledDrain, false, "drainContainerResponseBody must read to EOF instead of canceling the stream");
+  assert.equal(drainResp.bodyUsed, true);
 });
