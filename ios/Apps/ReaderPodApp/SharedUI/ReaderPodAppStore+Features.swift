@@ -1611,17 +1611,11 @@ public extension ReaderPodAppStore {
         fallbackItem: LibraryItemViewModel,
         preferMarkdown: Bool
     ) -> ImportedCloudApplyResult {
-        let backendBlocks: [ContentBlock]
-        if let content {
-            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                payload: content,
-                preferMarkdown: preferMarkdown
-            )
-            backendBlocks = projected.blocks
-            persistArticleDocumentIfMarkdown(content)
-        } else {
-            backendBlocks = []
-        }
+        // Project backend blocks read-only first; NEVER mutate `ArticleDocumentProjectionCache` or
+        // SQLite `article_documents` before Zone-C/boundary checks and `preserveExistingBody` resolve.
+        let backendBlocks: [ContentBlock] = content.map {
+            MarkdownBlockProjector.resolveBlocks(from: $0, preferMarkdown: preferMarkdown).blocks
+        } ?? []
         let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
         let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
         let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
@@ -1819,6 +1813,26 @@ public extension ReaderPodAppStore {
         }
         for source in reconciliationSources {
             reconcileItemIdentity(from: source, to: &synced)
+        }
+        if preserveExistingBody {
+            // Keep projection cache and SQLite `article_documents` aligned with preserved client blocks;
+            // NEVER write discarded server markdown_v1 payloads over preserved content.
+            if let sourceArticleID = bodySourceItem?.articleID,
+               !sourceArticleID.isEmpty,
+               sourceArticleID != synced.articleID {
+                ArticleDocumentProjectionCache.shared.rekeyArticle(
+                    from: sourceArticleID,
+                    to: synced.articleID,
+                    overwrite: true
+                )
+                migrateOrClearPersistedArticleDocument(from: sourceArticleID, to: synced)
+            }
+        } else if let content, !backendBlocks.isEmpty {
+            ArticleDocumentProjectionCache.shared.projectAndCache(
+                payload: content,
+                preferMarkdown: preferMarkdown
+            )
+            persistArticleDocumentIfMarkdown(content)
         }
 
         if let localIdx, let remoteIdx, localIdx != remoteIdx {

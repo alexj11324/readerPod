@@ -3628,9 +3628,62 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
             #expect(store.folioMessages(for: serverID).count == 1)
             #expect(store.folioMessages(for: localID).count == 1)
 
-            // Polish #5: deleteItem called with pre-reconciliation localID clears selectedArticleID via isSameReconciledItem
+            // Review #2 Finding #4: deleteItem called with pre-reconciliation localID deletes the reconciled server row across memory, SQLite, Folio, and selection
             store.deleteItem(localID)
             #expect(store.selectedArticleID == nil)
+            #expect(store.item(for: serverID) == nil)
+            #expect(store.item(for: localID) == nil)
+            #expect(store.folioMessages(for: serverID).isEmpty)
+            let persistedAfterDelete = try LibraryStore(database: db).fetchItems(sort: .manual)
+            #expect(persistedAfterDelete.contains(where: { $0.id == serverID || $0.id == localID }) == false)
+
+            // Also verify bulkDelete with pre-reconciliation localID removes the reconciled server row completely
+            let bulkLocalID = UUID().uuidString
+            let bulkServerID = "01999999-9999-7999-8999-99999999998\(localFirst ? "1" : "2")"
+            let bulkLocal = makeExtractedXArticle(
+                id: bulkLocalID,
+                articleID: "art-bulk-local-\(localFirst ? "1" : "2")",
+                canonicalURL: "https://x.com/katelyn/status/80808\(localFirst ? "1" : "2")",
+                blockCount: 4
+            )
+            store.items = [bulkLocal]
+            store.selectedArticleID = bulkLocalID
+            store.folioThreads[bulkLocalID] = [FolioMessage(isUser: true, text: "Bulk Folio")]
+            let bulkDTO = LibraryItemDTO(
+                id: bulkServerID,
+                articleID: "art-bulk-server-\(localFirst ? "1" : "2")",
+                state: .queue,
+                savedVia: .shareExtension,
+                importStatus: .ready,
+                savedAt: bulkLocal.savedAt,
+                article: ArticleSummaryDTO(
+                    id: "art-bulk-server-\(localFirst ? "1" : "2")",
+                    sourceType: .web,
+                    canonicalURL: bulkLocal.canonicalURL,
+                    sourceDomain: "x.com",
+                    title: bulkLocal.title,
+                    authors: bulkLocal.authors,
+                    publishedAt: bulkLocal.publishedAt,
+                    detectedLanguage: "en",
+                    accessState: .publicFull,
+                    wordCount: 600,
+                    contentVersion: 1
+                )
+            )
+            _ = store.applyImportedCloudLibraryItem(
+                dto: bulkDTO,
+                content: nil,
+                localID: bulkLocalID,
+                fallbackItem: bulkLocal,
+                preferMarkdown: true
+            )
+            #expect(store.item(for: bulkServerID) != nil)
+            store.bulkDelete([bulkLocalID])
+            #expect(store.selectedArticleID == nil)
+            #expect(store.item(for: bulkServerID) == nil)
+            #expect(store.folioMessages(for: bulkServerID).isEmpty)
+            let persistedAfterBulk = try LibraryStore(database: db).fetchItems(sort: .manual)
+            #expect(persistedAfterBulk.contains(where: { $0.id == bulkServerID || $0.id == bulkLocalID }) == false)
         }
     }
 
@@ -4037,6 +4090,530 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         await gate2.open()
         await runningSrcTask.value
         await runningDstTask.value
+    }
+
+    @Test("Review #2 Finding #1: markdown_v1 SQLite article_documents & projection cache are never poisoned by rejected Zone-C or discarded open-body imports across cold restart")
+    func markdownV1ProjectionAndSQLiteDocumentsNeverPoisonedByRejectedOrDiscardedCloudImport() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-r2-f1-markdown-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+        let libStore = LibraryStore(database: db)
+
+        // Part A: Zone-C .authorizedFull item with markdown_v1 rejects same-ID paywall markdown_v1 without poisoning cache or SQLite
+        let zoneCID = "019bbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbb1"
+        let zoneCArticleID = "art-zone-c-md-guard-1"
+        let authorizedMarkdown = (0..<6).map { "Authorized subscriber paragraph \($0) with full private content." }.joined(separator: "\n\n")
+        let authorizedBlocks = MarkdownBlockProjector.project(markdown: authorizedMarkdown, sidecar: nil).blocks
+        var zoneCItem = makeExtractedXArticle(
+            id: zoneCID,
+            articleID: zoneCArticleID,
+            canonicalURL: "https://www.wsj.com/articles/zone-c-markdown-guard",
+            title: "Authorized Subscriber Feature",
+            blockCount: 6
+        )
+        zoneCItem.sourceDomain = "wsj.com"
+        zoneCItem.savedVia = .authorizedWeb
+        zoneCItem.accessState = .authorizedFull
+        zoneCItem.blocks = authorizedBlocks
+
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [zoneCItem],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        try libStore.saveArticleDocument(
+            articleID: zoneCArticleID,
+            contentVersion: 1,
+            contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+            markdownBody: authorizedMarkdown,
+            contentSha256: LocatorBuilder.sha256Hex(authorizedMarkdown),
+            sidecar: nil
+        )
+        _ = ArticleDocumentProjectionCache.shared.projectAndCache(
+            articleID: zoneCArticleID,
+            contentVersion: 1,
+            markdown: authorizedMarkdown
+        )
+
+        let paywallMarkdown = "Subscribe now to continue reading this article."
+        let paywallContent = ArticleContentPayload(
+            articleID: zoneCArticleID,
+            contentVersion: 2,
+            detectedLanguage: "en",
+            blocks: [],
+            contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+            markdownBody: paywallMarkdown,
+            contentSha256: LocatorBuilder.sha256Hex(paywallMarkdown)
+        )
+        let rejectedPaywallDTO = LibraryItemDTO(
+            id: zoneCID,
+            articleID: zoneCArticleID,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: Date(),
+            article: ArticleSummaryDTO(
+                id: zoneCArticleID,
+                sourceType: .web,
+                canonicalURL: zoneCItem.canonicalURL,
+                sourceDomain: "wsj.com",
+                title: zoneCItem.title,
+                authors: zoneCItem.authors,
+                publishedAt: nil,
+                detectedLanguage: "en",
+                accessState: .paywallPreview,
+                wordCount: 7,
+                contentVersion: 2
+            )
+        )
+        _ = store.applyImportedCloudLibraryItem(
+            dto: rejectedPaywallDTO,
+            content: paywallContent,
+            localID: "local-zone-c-attempt",
+            fallbackItem: zoneCItem,
+            preferMarkdown: true
+        )
+
+        #expect(ArticleDocumentProjectionCache.shared.cachedMarkdown(for: zoneCArticleID) == authorizedMarkdown)
+        let storedZoneCDoc = try libStore.fetchArticleDocument(articleID: zoneCArticleID)
+        #expect(storedZoneCDoc?.markdownBody == authorizedMarkdown)
+
+        // Part B: Open .publicFull article resisting server bot-block .paywallPreview markdown_v1 stub survives cold restart
+        let openLocalID = UUID().uuidString
+        let openLocalArticleID = "art-open-md-local-1"
+        let openServerID = "019bbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbb2"
+        let openServerArticleID = "art-open-md-server-1"
+        let openItem = makeExtractedXArticle(
+            id: openLocalID,
+            articleID: openLocalArticleID,
+            canonicalURL: "https://x.com/katelyn/status/515151",
+            blockCount: 6
+        )
+        store.items.insert(openItem, at: 0)
+        store.selectedArticleID = openLocalID
+        let botBlockMarkdown = "Log in to X to see this post."
+        let botBlockContent = ArticleContentPayload(
+            articleID: openServerArticleID,
+            contentVersion: 1,
+            detectedLanguage: "en",
+            blocks: [],
+            contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+            markdownBody: botBlockMarkdown,
+            contentSha256: LocatorBuilder.sha256Hex(botBlockMarkdown)
+        )
+        let botBlockDTO = LibraryItemDTO(
+            id: openServerID,
+            articleID: openServerArticleID,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: openItem.savedAt,
+            article: ArticleSummaryDTO(
+                id: openServerArticleID,
+                sourceType: .web,
+                canonicalURL: openItem.canonicalURL,
+                sourceDomain: "x.com",
+                title: openItem.title,
+                authors: openItem.authors,
+                publishedAt: openItem.publishedAt,
+                detectedLanguage: "en",
+                accessState: .paywallPreview,
+                wordCount: 7,
+                contentVersion: 1
+            )
+        )
+        let appliedOpen = store.applyImportedCloudLibraryItem(
+            dto: botBlockDTO,
+            content: botBlockContent,
+            localID: openLocalID,
+            fallbackItem: openItem,
+            preferMarkdown: true
+        )
+        #expect(appliedOpen.preservedExistingBody == true)
+        #expect(try libStore.fetchArticleDocument(articleID: openServerArticleID) == nil)
+
+        // Part C: Same-access preserveExistingBody keeps client projection cache aligned instead of server markdown
+        let sameLocalID = UUID().uuidString
+        let sameLocalArt = "art-same-proj-local"
+        let sameServerID = "019bbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbb3"
+        let sameServerArt = "art-same-proj-server"
+        let clientMarkdown = (0..<6).map { "Client markdown body paragraph \($0) with rich prose." }.joined(separator: "\n\n")
+        let sameLocalItem = makeExtractedXArticle(
+            id: sameLocalID,
+            articleID: sameLocalArt,
+            canonicalURL: "https://x.com/katelyn/status/616161",
+            blockCount: 6
+        )
+        ArticleDocumentProjectionCache.shared.cacheExtracted(
+            articleID: sameLocalArt,
+            blocks: sameLocalItem.blocks,
+            markdownBody: clientMarkdown,
+            contentSha256: LocatorBuilder.sha256Hex(clientMarkdown),
+            tables: [:],
+            codeLanguages: ["client_blk_0": "swift"]
+        )
+        store.items.insert(sameLocalItem, at: 0)
+        store.selectedArticleID = sameLocalID
+        let serverAltMarkdown = (0..<6).map { "Different server markdown paragraph \($0)." }.joined(separator: "\n\n")
+        let serverAltContent = ArticleContentPayload(
+            articleID: sameServerArt,
+            contentVersion: 1,
+            detectedLanguage: "en",
+            blocks: [],
+            contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+            markdownBody: serverAltMarkdown,
+            contentSha256: LocatorBuilder.sha256Hex(serverAltMarkdown)
+        )
+        let sameAccessDTO = LibraryItemDTO(
+            id: sameServerID,
+            articleID: sameServerArt,
+            state: .queue,
+            savedVia: .shareExtension,
+            importStatus: .ready,
+            savedAt: sameLocalItem.savedAt,
+            article: ArticleSummaryDTO(
+                id: sameServerArt,
+                sourceType: .web,
+                canonicalURL: sameLocalItem.canonicalURL,
+                sourceDomain: "x.com",
+                title: sameLocalItem.title,
+                authors: sameLocalItem.authors,
+                publishedAt: sameLocalItem.publishedAt,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 900,
+                contentVersion: 1
+            )
+        )
+        let sameApplied = store.applyImportedCloudLibraryItem(
+            dto: sameAccessDTO,
+            content: serverAltContent,
+            localID: sameLocalID,
+            fallbackItem: sameLocalItem,
+            preferMarkdown: true
+        )
+        #expect(sameApplied.preservedExistingBody == true)
+        #expect(ArticleDocumentProjectionCache.shared.cachedMarkdown(for: sameServerArt) == clientMarkdown)
+        #expect(ArticleDocumentProjectionCache.shared.codeLanguage(for: sameServerArt, locatorID: "client_blk_0") == "swift")
+
+        // Cold restart verifies BOTH Zone-C item and open publicFull item reload full blocks (zero stub override!)
+        let reopenedDB = try ReaderPodDatabase.atPath(tempURL.path)
+        let coldStore = ReaderPodAppStore(
+            database: reopenedDB,
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        let coldZoneC = try #require(coldStore.item(for: zoneCID))
+        #expect(coldZoneC.accessState == .authorizedFull)
+        #expect(coldZoneC.blocks.count == authorizedBlocks.count)
+        #expect(coldZoneC.blocks.first?.plainText.contains("Authorized subscriber paragraph 0") == true)
+
+        let coldOpen = try #require(coldStore.item(for: openServerID))
+        #expect(coldOpen.accessState == .publicFull)
+        #expect(coldOpen.blocks.count == openItem.blocks.count)
+        #expect(coldOpen.blocks.map(\.plainText) == openItem.blocks.map(\.plainText))
+    }
+
+    @Test("Review #2 Findings #2 & #3: rekeyArticleTranslation collision preserves surviving streaming deltas, clears old deltas, and never poisons changed canonical title slots")
+    func rekeyArticleTranslationCollisionPreservesSurvivingStreamAndNeverPoisonsChangedTitle() async throws {
+        let tempCacheURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-r2-f2-f3-stream-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempCacheURL) }
+
+        let oldDeltaSent = SignalLatch()
+        let newDeltaSent = SignalLatch()
+        let oldGate = CancellationSafeGate()
+        let newGate = CancellationSafeGate()
+
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            if locators.contains("old_delta_0") {
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseDeltaEvent(locatorID: id, translatedText: "旧流式-\(id)"))
+                }
+                await oldDeltaSent.signal()
+                try await oldGate.wait()
+            } else if locators.contains("new_delta_0") {
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseDeltaEvent(locatorID: id, translatedText: "新流式-\(id)"))
+                }
+                await newDeltaSent.signal()
+                try await newGate.wait()
+            }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempCacheURL,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: transport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+
+        let oldBlock = ContentBlock(locatorID: "old_delta_0", position: 0, blockType: "paragraph", plainText: "Old worker paragraph with enough prose to translate.")
+        let newBlock = ContentBlock(locatorID: "new_delta_0", position: 0, blockType: "paragraph", plainText: "New worker paragraph with enough prose to translate.")
+
+        let oldTask = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-stream-old",
+                blocks: [oldBlock],
+                targetLanguage: .zhHans,
+                articleTitle: "Shared Stream Title",
+                priorityLocatorID: "old_delta_0",
+                sourceLanguage: "en"
+            )
+        }
+        let newTask = Task { @MainActor in
+            await cache.requestArticleTranslation(
+                articleID: "art-stream-new",
+                blocks: [newBlock],
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "new_delta_0",
+                sourceLanguage: "en"
+            )
+        }
+        defer {
+            Task {
+                await oldGate.open()
+                await newGate.open()
+            }
+            oldTask.cancel()
+            newTask.cancel()
+        }
+
+        await oldDeltaSent.wait()
+        await newDeltaSent.wait()
+        await Task.yield()
+
+        // Title is index 0 in the ordered reveal frontier for art-stream-old, so its streaming delta is live;
+        // new_delta_0 is index 0 for art-stream-new, so its streaming delta is live.
+        let oldTitleBeforeRekey = cache.translatedTitle(
+            for: "art-stream-old",
+            originalTitle: "Shared Stream Title",
+            targetLanguage: .zhHans
+        )
+        #expect(oldTitleBeforeRekey?.hasPrefix("旧流式-") == true)
+        #expect(cache.isStreaming(block: newBlock, targetLanguage: .zhHans))
+        #expect(cache.translatedText(for: newBlock, targetLanguage: .zhHans) == "新流式-new_delta_0")
+
+        // Collide old -> new while BOTH are actively streaming deltas
+        cache.rekeyArticleTranslation(
+            fromArticleID: "art-stream-old",
+            toArticleID: "art-stream-new",
+            oldTitle: "Shared Stream Title",
+            newTitle: "Shared Stream Title"
+        )
+        await oldTask.value
+
+        // Surviving target stream MUST remain intact; cancelled old title delta MUST be cleared and NOT copied onto target!
+        #expect(cache.isStreaming(block: newBlock, targetLanguage: .zhHans))
+        #expect(cache.translatedText(for: newBlock, targetLanguage: .zhHans) == "新流式-new_delta_0")
+        #expect(cache.translatedTitle(for: "art-stream-old", originalTitle: "Shared Stream Title", targetLanguage: .zhHans) == nil)
+        #expect(cache.translatedTitle(for: "art-stream-new", originalTitle: "Shared Stream Title", targetLanguage: .zhHans) == nil)
+        #expect(await oldGate.cancellationCount >= 1)
+
+        await newGate.open()
+        await newTask.value
+        #expect(cache.committedTranslatedText(for: newBlock, targetLanguage: .zhHans) == "译-new_delta_0")
+
+        // Also test block-to-block streaming delta collision (no title ahead of frontier)
+        let oldBlkDeltaSent = SignalLatch()
+        let newBlkDeltaSent = SignalLatch()
+        let oldBlkGate = CancellationSafeGate()
+        let newBlkGate = CancellationSafeGate()
+        let blkTransport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            if locators.first == "old_blk_0" {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDeltaEvent(locatorID: "old_blk_0", translatedText: "旧块流式"))
+                await oldBlkDeltaSent.signal()
+                try await oldBlkGate.wait()
+            } else if locators.first == "new_blk_0" {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDeltaEvent(locatorID: "new_blk_0", translatedText: "新块流式"))
+                await newBlkDeltaSent.signal()
+                try await newBlkGate.wait()
+            }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+        let tempBlkCacheURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-r2-f2-blk-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempBlkCacheURL) }
+        let blkCache = LiveTranslationCache(
+            cacheFileURL: tempBlkCacheURL,
+            persistenceDebounce: .milliseconds(40),
+            migrateLegacyUserDefaults: false,
+            networkTransport: blkTransport,
+            firstBlockStallTimeout: .seconds(5)
+        )
+        let oldBlk = ContentBlock(locatorID: "old_blk_0", position: 0, blockType: "paragraph", plainText: "Old colliding block paragraph with prose.")
+        let newBlk = ContentBlock(locatorID: "new_blk_0", position: 0, blockType: "paragraph", plainText: "New colliding block paragraph with prose.")
+        let oldBlkTask = Task { @MainActor in
+            await blkCache.requestArticleTranslation(
+                articleID: "art-blk-old",
+                blocks: [oldBlk],
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "old_blk_0",
+                sourceLanguage: "en"
+            )
+        }
+        let newBlkTask = Task { @MainActor in
+            await blkCache.requestArticleTranslation(
+                articleID: "art-blk-new",
+                blocks: [newBlk],
+                targetLanguage: .zhHans,
+                articleTitle: "",
+                priorityLocatorID: "new_blk_0",
+                sourceLanguage: "en"
+            )
+        }
+        defer {
+            Task {
+                await oldBlkGate.open()
+                await newBlkGate.open()
+            }
+            oldBlkTask.cancel()
+            newBlkTask.cancel()
+        }
+        await oldBlkDeltaSent.wait()
+        await newBlkDeltaSent.wait()
+        await Task.yield()
+        #expect(blkCache.isStreaming(block: oldBlk, targetLanguage: .zhHans))
+        #expect(blkCache.isStreaming(block: newBlk, targetLanguage: .zhHans))
+
+        blkCache.rekeyArticleTranslation(fromArticleID: "art-blk-old", toArticleID: "art-blk-new")
+        await oldBlkTask.value
+        #expect(blkCache.isStreaming(block: newBlk, targetLanguage: .zhHans))
+        #expect(blkCache.translatedText(for: newBlk, targetLanguage: .zhHans) == "新块流式")
+        #expect(!blkCache.isStreaming(block: oldBlk, targetLanguage: .zhHans))
+        #expect(blkCache.translatedText(for: oldBlk, targetLanguage: .zhHans) == nil)
+        await newBlkGate.open()
+        await newBlkTask.value
+        #expect(blkCache.committedTranslatedText(for: newBlk, targetLanguage: .zhHans) == "译-new_blk_0")
+
+        // Finding #3: Changing title from provisional slug to canonical title MUST NOT poison the canonical title's slot
+        let slugBlock = ContentBlock(locatorID: "slug_blk_0", position: 0, blockType: "paragraph", plainText: "Provisional slug article paragraph with prose.")
+        await cache.requestArticleTranslation(
+            articleID: "art-slug-local",
+            blocks: [slugBlock],
+            targetLanguage: .zhHans,
+            articleTitle: "status-200001",
+            priorityLocatorID: "slug_blk_0",
+            sourceLanguage: "en"
+        )
+        let slugTranslatedTitle = try #require(
+            cache.translatedTitle(for: "art-slug-local", originalTitle: "status-200001", targetLanguage: .zhHans)
+        )
+        cache.rekeyArticleTranslation(
+            fromArticleID: "art-slug-local",
+            toArticleID: "art-canon-server",
+            oldTitle: "status-200001",
+            newTitle: "The Real Engineering Essay Title"
+        )
+        #expect(
+            cache.translatedTitle(for: "art-canon-server", originalTitle: "The Real Engineering Essay Title", targetLanguage: .zhHans) == nil,
+            "Provisional slug translation must NEVER poison a changed canonical title's content-addressed cache slot"
+        )
+        #expect(
+            cache.translatedTitle(for: "art-canon-server", originalTitle: "status-200001", targetLanguage: .zhHans) == slugTranslatedTitle
+        )
+
+        // Matching trimmed title across IDs DOES migrate seamlessly
+        let sameBlock = ContentBlock(locatorID: "same_blk_0", position: 0, blockType: "paragraph", plainText: "Matching title article paragraph with prose.")
+        await cache.requestArticleTranslation(
+            articleID: "art-same-local",
+            blocks: [sameBlock],
+            targetLanguage: .zhHans,
+            articleTitle: "  Same Essay Title  ",
+            priorityLocatorID: "same_blk_0",
+            sourceLanguage: "en"
+        )
+        let expectedSameTitle = try #require(
+            cache.translatedTitle(for: "art-same-local", originalTitle: "Same Essay Title", targetLanguage: .zhHans)
+        )
+        cache.rekeyArticleTranslation(
+            fromArticleID: "art-same-local",
+            toArticleID: "art-same-server",
+            oldTitle: "  Same Essay Title  ",
+            newTitle: "Same Essay Title"
+        )
+        #expect(
+            cache.translatedTitle(for: "art-same-server", originalTitle: "Same Essay Title", targetLanguage: .zhHans) == expectedSameTitle
+        )
+    }
+
+    @Test("Review #2 Finding #5: applyFetchedCloudLibraryDTOs preserves open .shareExtension web body when cloud DTO has .manual savedVia")
+    func cloudSyncPreservesOpenShareExtensionWebBodyWhenDTOHasManualSavedVia() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-r2-f5-savedvia-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+
+        let localID = UUID().uuidString
+        let localItem = makeExtractedXArticle(
+            id: localID,
+            articleID: "art-share-ext-local",
+            canonicalURL: "https://x.com/katelyn/status/717171",
+            blockCount: 6
+        )
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [localItem],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        store.selectedArticleID = localID
+
+        let serverID = "019ccccc-cccc-7ccc-8ccc-ccccccccccc1"
+        let serverArticleID = "art-manual-cloud-717171"
+        let manualCloudDTO = LibraryItemDTO(
+            id: serverID,
+            articleID: serverArticleID,
+            state: .queue,
+            savedVia: .manual,
+            importStatus: .ready,
+            savedAt: localItem.savedAt,
+            article: ArticleSummaryDTO(
+                id: serverArticleID,
+                sourceType: .web,
+                canonicalURL: localItem.canonicalURL,
+                sourceDomain: "x.com",
+                title: localItem.title,
+                authors: localItem.authors,
+                publishedAt: localItem.publishedAt,
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                wordCount: 900,
+                contentVersion: 2
+            )
+        )
+        var backgroundQueue: [LibraryItemDTO] = []
+        #expect(store.applyFetchedCloudLibraryDTOs([manualCloudDTO], dtosNeedingBackgroundContent: &backgroundQueue))
+
+        let synced = try #require(store.item(for: serverID))
+        #expect(synced.blocks.count == localItem.blocks.count)
+        #expect(synced.bodyCompleteness == .full)
+
+        // Verify persisted to SQLite across cold restart
+        let reopenedDB = try ReaderPodDatabase.atPath(tempURL.path)
+        let coldStore = ReaderPodAppStore(
+            database: reopenedDB,
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        let coldItem = try #require(coldStore.item(for: serverID))
+        #expect(coldItem.blocks.count == localItem.blocks.count)
+        #expect(coldItem.bodyCompleteness == .full)
     }
 
     @Test("Whole-family toast/banner & Reader navigation surfaces uphold structural isolation contracts")

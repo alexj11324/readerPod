@@ -2031,9 +2031,10 @@ public final class LiveTranslationCache {
         for language in SupportedLanguage.allCases {
             let oldKeys = Array(Set(["\(language.rawValue)::\(oldArticleID)", "\(language.rawValue)::\(canonicalOld)"]))
             let newFlightKey = "\(language.rawValue)::\(canonicalNew)"
+            let targetHadTaskBeforeRekey = activeTasksByFlightKey[newFlightKey] != nil
 
             for oldFlightKey in oldKeys where oldFlightKey != newFlightKey {
-                let hadExistingTargetTask = activeTasksByFlightKey[newFlightKey] != nil
+                let targetAlreadyHasTask = activeTasksByFlightKey[newFlightKey] != nil
                 let movedInFlight = inFlightArticleKeys.remove(oldFlightKey) != nil
                 if movedInFlight {
                     inFlightArticleKeys.insert(newFlightKey)
@@ -2069,8 +2070,17 @@ public final class LiveTranslationCache {
                         cycle.cycleTask?.cancel()
                     }
                 }
-                if hadExistingTargetTask {
-                    clearStreamingKeys(for: oldFlightKey)
+                if targetAlreadyHasTask {
+                    // Clear ONLY the raw oldFlightKey's streaming entries directly (without
+                    // resolvedFlightKey indirection) so the surviving target stream stays intact
+                    // and cancelled old deltas never leak.
+                    if let staleKeys = streamingKeysByFlightKey.removeValue(forKey: oldFlightKey), !staleKeys.isEmpty {
+                        let survivingKeys = streamingKeysByFlightKey[newFlightKey] ?? []
+                        for key in staleKeys where !survivingKeys.contains(key) {
+                            streamingTranslations.removeValue(forKey: key)
+                            syncSlot(forKey: key)
+                        }
+                    }
                 } else if let streamingKeys = streamingKeysByFlightKey.removeValue(forKey: oldFlightKey), !streamingKeys.isEmpty {
                     streamingKeysByFlightKey[newFlightKey, default: []].formUnion(streamingKeys)
                 }
@@ -2088,22 +2098,28 @@ public final class LiveTranslationCache {
                 }
             }
 
-            // Migrate and alias title cache slots so translated headers stay intact mid-stream.
+            // Migrate and alias title cache slots ONLY for matching title text across reconciled IDs
+            // so a provisional/slug title's translation can never poison a changed canonical title's slot.
             var titlePairs: [(old: String, new: String)] = []
-            let resolvedNewTitle = newTitle ?? oldTitle
+            let trimmedOldTitle = oldTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedNewTitle = newTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedOldTitle = (trimmedOldTitle?.isEmpty == false) ? trimmedOldTitle : nil
+            let normalizedNewTitle = (trimmedNewTitle?.isEmpty == false) ? trimmedNewTitle : nil
             for sourceID in Set([oldArticleID, canonicalOld]) {
-                titlePairs.append((
-                    old: titleLocatorID(for: sourceID, originalTitle: oldTitle),
-                    new: titleLocatorID(for: canonicalNew, originalTitle: resolvedNewTitle)
-                ))
+                if let normalizedOldTitle {
+                    titlePairs.append((
+                        old: titleLocatorID(for: sourceID, originalTitle: normalizedOldTitle),
+                        new: titleLocatorID(for: canonicalNew, originalTitle: normalizedOldTitle)
+                    ))
+                }
                 titlePairs.append((
                     old: titleLocatorID(for: sourceID, originalTitle: nil),
                     new: titleLocatorID(for: canonicalNew, originalTitle: nil)
                 ))
-                if let newTitle, newTitle != oldTitle {
+                if let normalizedNewTitle, normalizedNewTitle != normalizedOldTitle {
                     titlePairs.append((
-                        old: titleLocatorID(for: sourceID, originalTitle: newTitle),
-                        new: titleLocatorID(for: canonicalNew, originalTitle: newTitle)
+                        old: titleLocatorID(for: sourceID, originalTitle: normalizedNewTitle),
+                        new: titleLocatorID(for: canonicalNew, originalTitle: normalizedNewTitle)
                     ))
                 }
             }
@@ -2120,7 +2136,8 @@ public final class LiveTranslationCache {
                     syncSlot(forKey: newKey)
                     didMutateBuckets = true
                 }
-                if let streaming = streamingTranslations[oldKey],
+                if !targetHadTaskBeforeRekey,
+                   let streaming = streamingTranslations[oldKey],
                    translations[newKey] == nil,
                    streamingTranslations[newKey] == nil {
                     streamingTranslations[newKey] = streaming

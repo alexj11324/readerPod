@@ -1403,10 +1403,15 @@ public final class ReaderPodAppStore {
                        (isArticleCurrentlyOpen(id: existing.id, articleID: existing.articleID, canonicalURL: existing.canonicalURL)
                            || provisionalLocalItemIDs.contains(existing.id)
                            || !Self.isCloudLibraryItemID(existing.id)),
-                       !Self.isProtectedPrivateOrAuthorizedItem(existing),
-                       existing.sourceType == .web,
-                       existing.savedVia == updated.savedVia,
-                       existing.accessState == .publicFull,
+                        !Self.isProtectedPrivateOrAuthorizedItem(existing),
+                        !Self.isProtectedPrivateOrAuthorizedItem(updated),
+                        Self.canMatchProtectedBoundary(
+                            existing: existing,
+                            incomingProtected: Self.isProtectedPrivateOrAuthorizedItem(updated),
+                            incomingSavedVia: updated.savedVia
+                        ),
+                        existing.sourceType == .web,
+                        existing.accessState == .publicFull,
                        updated.accessState == .publicFull,
                        Self.hasSubstantialExtractedBody(existing) {
                         updated.blocks = existing.blocks
@@ -1582,11 +1587,12 @@ public final class ReaderPodAppStore {
                 && existing.contentVersion > dto.article.contentVersion {
                 return
             }
+            let readOnlyProjected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
+            guard LibraryItemViewModel.hasReadableWebBody(readOnlyProjected.blocks) else { return }
             let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
                 payload: content,
                 preferMarkdown: preferMarkdown
             )
-            guard LibraryItemViewModel.hasReadableWebBody(projected.blocks) else { return }
             var updated = existing
             updated.blocks = projected.blocks
             updated.contentVersion = dto.article.contentVersion
@@ -1598,14 +1604,15 @@ public final class ReaderPodAppStore {
                 // Keep previous body intact on persistence failure
             }
         } else {
-            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                payload: content,
-                preferMarkdown: preferMarkdown
-            )
-            guard !projected.blocks.isEmpty else { return }
-            persistArticleDocumentIfMarkdown(content)
+            let readOnlyProjected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
+            guard !readOnlyProjected.blocks.isEmpty else { return }
             var updated = existing
-            if updated.blocks.count < projected.blocks.count {
+            if updated.blocks.count < readOnlyProjected.blocks.count {
+                let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                    payload: content,
+                    preferMarkdown: preferMarkdown
+                )
+                persistArticleDocumentIfMarkdown(content)
                 updated.blocks = projected.blocks
                 updated.contentVersion = max(updated.contentVersion, dto.article.contentVersion)
                 if updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
@@ -3930,23 +3937,50 @@ public final class ReaderPodAppStore {
 
     public func deleteItem(_ id: String) {
         recordUndo(actionLabel: String(localized: "Deleted item"))
-        pendingProgressSyncTasks.removeValue(forKey: id)?.cancel()
-        pendingNoteSyncTasks.removeValue(forKey: id)?.cancel()
-        let removedArticleID = items.first(where: { $0.id == id })?.articleID
-        items.removeAll { $0.id == id }
-        lastReadTimestamps.removeValue(forKey: id)
-        if let removedArticleID {
-            lastReadTimestamps.removeValue(forKey: removedArticleID)
+        let matchedItem = itemIndex(matching: id).map { items[$0] }
+        let resolvedID = matchedItem?.id ?? canonicalItemID(for: id)
+        let targetItemIDs = Array(Set([id, resolvedID].filter { !$0.isEmpty }))
+        let removedArticleID = matchedItem?.articleID
+        for targetID in targetItemIDs {
+            pendingProgressSyncTasks.removeValue(forKey: targetID)?.cancel()
+            pendingNoteSyncTasks.removeValue(forKey: targetID)?.cancel()
+            lastReadTimestamps.removeValue(forKey: targetID)
+            folioThreads.removeValue(forKey: targetID)
         }
-        annotations.removeAll { $0.itemID == id || (removedArticleID != nil && $0.articleID == removedArticleID) }
+        items.removeAll { item in
+            targetItemIDs.contains(item.id) || isSameReconciledItem(item.id, id)
+        }
+        if let removedArticleID, !removedArticleID.isEmpty {
+            lastReadTimestamps.removeValue(forKey: removedArticleID)
+            let canonicalArt = canonicalArticleID(for: removedArticleID)
+            if canonicalArt != removedArticleID {
+                lastReadTimestamps.removeValue(forKey: canonicalArt)
+            }
+        }
+        let canonicalRemovedArticleID = removedArticleID.flatMap { $0.isEmpty ? nil : canonicalArticleID(for: $0) }
+        annotations.removeAll { annotation in
+            targetItemIDs.contains(annotation.itemID)
+                || isSameReconciledItem(annotation.itemID, id)
+                || (canonicalRemovedArticleID != nil
+                    && !annotation.articleID.isEmpty
+                    && canonicalArticleID(for: annotation.articleID) == canonicalRemovedArticleID)
+        }
         if let selected = selectedArticleID, isSameReconciledItem(selected, id) {
             selectedArticleID = nil
         }
-        try? libraryStore?.deleteItem(id: id)
-        scheduleSpotlightDelete(canonicalIDs: [id, removedArticleID].compactMap { $0 })
-        if let apiClient, Self.isCloudLibraryItemID(id) {
-            Task {
-                try? await apiClient.deleteLibraryItem(itemID: id)
+        for targetID in targetItemIDs {
+            try? libraryStore?.deleteItem(id: targetID)
+        }
+        scheduleSpotlightDelete(canonicalIDs: targetItemIDs + [removedArticleID].compactMap { $0 })
+        if let apiClient {
+            let cloudIDs = targetItemIDs.filter { Self.isCloudLibraryItemID($0) }
+            let serverDeleteID = Self.isCloudLibraryItemID(resolvedID) && !provisionalLocalItemIDs.contains(resolvedID)
+                ? resolvedID
+                : cloudIDs.first(where: { !provisionalLocalItemIDs.contains($0) }) ?? cloudIDs.first
+            if let serverDeleteID {
+                Task {
+                    try? await apiClient.deleteLibraryItem(itemID: serverDeleteID)
+                }
             }
         }
     }
@@ -4319,25 +4353,44 @@ public final class ReaderPodAppStore {
     public func bulkDelete(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
         recordUndo(actionLabel: String(localized: "Deleted \(ids.count) items"))
-        for id in ids {
-            pendingProgressSyncTasks.removeValue(forKey: id)?.cancel()
-            pendingNoteSyncTasks.removeValue(forKey: id)?.cancel()
+        var resolvedIDs = Set<String>()
+        var allTargetIDs = Set<String>()
+        for id in ids where !id.isEmpty {
+            allTargetIDs.insert(id)
+            let resolved = itemIndex(matching: id).map { items[$0].id } ?? canonicalItemID(for: id)
+            if !resolved.isEmpty {
+                allTargetIDs.insert(resolved)
+                resolvedIDs.insert(resolved)
+            }
         }
-        let removedArticleIDs = Set(items.filter { ids.contains($0.id) }.map(\.articleID))
-        items.removeAll { ids.contains($0.id) }
-        for id in ids {
-            lastReadTimestamps.removeValue(forKey: id)
+        for targetID in allTargetIDs {
+            pendingProgressSyncTasks.removeValue(forKey: targetID)?.cancel()
+            pendingNoteSyncTasks.removeValue(forKey: targetID)?.cancel()
+            lastReadTimestamps.removeValue(forKey: targetID)
+            folioThreads.removeValue(forKey: targetID)
         }
-        for articleID in removedArticleIDs {
+        let matchedItems = items.filter { item in
+            allTargetIDs.contains(item.id) || ids.contains(where: { isSameReconciledItem(item.id, $0) })
+        }
+        let removedArticleIDs = Set(matchedItems.map(\.articleID).filter { !$0.isEmpty })
+        let removedCanonicalArticleIDs = Set(removedArticleIDs.map { canonicalArticleID(for: $0) })
+        items.removeAll { item in
+            allTargetIDs.contains(item.id) || ids.contains(where: { isSameReconciledItem(item.id, $0) })
+        }
+        for articleID in removedArticleIDs.union(removedCanonicalArticleIDs) {
             lastReadTimestamps.removeValue(forKey: articleID)
         }
-        annotations.removeAll { ids.contains($0.itemID) || removedArticleIDs.contains($0.articleID) }
+        annotations.removeAll { annotation in
+            allTargetIDs.contains(annotation.itemID)
+                || ids.contains(where: { isSameReconciledItem(annotation.itemID, $0) })
+                || (!annotation.articleID.isEmpty && removedCanonicalArticleIDs.contains(canonicalArticleID(for: annotation.articleID)))
+        }
         if let selected = selectedArticleID, ids.contains(where: { isSameReconciledItem(selected, $0) }) {
             selectedArticleID = nil
         }
-        _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(ids))
-        scheduleSpotlightDelete(canonicalIDs: Array(ids) + Array(removedArticleIDs))
-        syncBulkLibraryAction(.delete, itemIDs: ids)
+        _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(allTargetIDs))
+        scheduleSpotlightDelete(canonicalIDs: Array(allTargetIDs) + Array(removedArticleIDs))
+        syncBulkLibraryAction(.delete, itemIDs: resolvedIDs.isEmpty ? ids : resolvedIDs)
     }
 
     public func performUndo() {
@@ -5332,6 +5385,36 @@ public final class ReaderPodAppStore {
             contentSha256: content.contentSha256,
             sidecar: content.sidecar
         )
+    }
+
+    /// Migrates a preserved client markdown document from `sourceArticleID` to `synced.articleID`,
+    /// or clears any stale pre-existing markdown document under `synced.articleID` so preserved
+    /// client-extracted `content_blocks` are never shadowed on cold restart.
+    internal func migrateOrClearPersistedArticleDocument(
+        from sourceArticleID: String,
+        to synced: LibraryItemViewModel
+    ) {
+        guard let store = libraryStore,
+              !sourceArticleID.isEmpty,
+              !synced.articleID.isEmpty,
+              sourceArticleID != synced.articleID else {
+            return
+        }
+        if let existingDoc = try? store.fetchArticleDocument(articleID: sourceArticleID),
+           existingDoc.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
+           let mdBody = existingDoc.markdownBody,
+           !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            try? store.saveArticleDocument(
+                articleID: synced.articleID,
+                contentVersion: synced.contentVersion,
+                contentFormat: existingDoc.contentFormat,
+                markdownBody: mdBody,
+                contentSha256: existingDoc.contentSha256,
+                sidecar: existingDoc.decodedSidecar()
+            )
+        } else {
+            try? store.database.saveLibraryEdition(synced.toLocalRecord, blocks: synced.blocks, document: nil)
+        }
     }
 
     internal func persistExtractedMarkdownDocument(
