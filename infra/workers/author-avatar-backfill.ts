@@ -109,6 +109,7 @@ export interface AuthorAvatarBackfillTickResult {
     | "lease_contention"
     | "tick_completed"
     | "sweep_completed"
+    | "queue_error"
     | "r2_error";
   phase: AuthorAvatarBackfillPhase | null;
   target_version: number;
@@ -170,17 +171,33 @@ export function isBackfillEligibleAuthorName(
   const tokens = lower.split(/\s+/).filter(Boolean);
   const domCore = (cleanDomain.split(".")[0] || "").replace(/[^a-z0-9]/g, "");
   const compactName = lower.replace(/^the\s+/i, "").replace(/[^a-z0-9]/g, "");
+  const normalizedWordTokens = tokens.map((tok) => tok.replace(/[^a-z0-9]/g, "")).filter(Boolean);
 
   // Single-token publication acronyms/brands (e.g. brand-only byline matching the domain core).
   if (tokens.length === 1 && domCore.length >= 2 && compactName === domCore) {
     return false;
   }
 
-  // Multi-word publisher masthead matching the domain core (e.g. "The <Pub>" or multi-author masthead).
-  if (domCore.length >= 3 && compactName && (compactName === domCore || compactName.includes(domCore))) {
+  // Exact compact masthead match (e.g. "The <Pub>" or multi-author masthead matching the domain core).
+  const domCoreNoThe = domCore.replace(/^the(?=[a-z]{4,})/, "");
+  const exactDomainMatch = compactName === domCore || (domCoreNoThe.length >= 4 && compactName === domCoreNoThe);
+  if (domCore.length >= 3 && exactDomainMatch) {
     if (lower.startsWith("the ")) return false;
     if (INSTITUTIONAL_PUBLICATION_TOKEN_RE.test(lower)) return false;
-    if (options.isMultiAuthorDomain === true && options.isPersonalSite !== true) return false;
+    if (domCore.length >= 4 && options.isMultiAuthorDomain === true && options.isPersonalSite !== true) {
+      return false;
+    }
+  }
+
+  // Multi-word institutional masthead (requires an institutional token AND either a whole-word
+  // match to the domain label or a >=5-char domain core match, never a 3-4 letter substring inside
+  // a person's name like "John Smith"@mit.edu, "Devin Brooks"@dev.to, or "Ted Chiang"@ted.com).
+  if (
+    domCore.length >= 2 &&
+    INSTITUTIONAL_PUBLICATION_TOKEN_RE.test(lower) &&
+    (normalizedWordTokens.includes(domCore) || (domCore.length >= 5 && compactName.includes(domCore)))
+  ) {
+    return false;
   }
 
   // Explicit masthead match against the article's source_name on a multi-author domain.
@@ -608,6 +625,7 @@ export async function maybeRunAuthorAvatarBackfill(
 
     let scannedThisTick = 0;
     let enqueuedThisTick = 0;
+    let queueErrorEncountered = false;
     const backfillReason = `avatar_backfill_v${targetVersion}`;
     const enqueuedThisTickIds = new Set<string>();
 
@@ -629,11 +647,11 @@ export async function maybeRunAuthorAvatarBackfill(
       profileUrl?: string | null;
       feedUrl?: string | null;
       backfillPhase: "discover_priority" | "full_registry";
-    }): Promise<void> => {
+    }): Promise<"enqueued" | "dedup_skipped" | "failed"> => {
       const dedupeIdentity = params.authorId
         ? `id:${params.authorId.toLowerCase()}`
         : `key:${params.domain}::${normalizeAuthorKeySlug(params.authorName)}`;
-      if (enqueuedThisTickIds.has(dedupeIdentity)) return;
+      if (enqueuedThisTickIds.has(dedupeIdentity)) return "dedup_skipped";
 
       const enq = await enqueueAuthorEnrichJob(
         env,
@@ -653,11 +671,17 @@ export async function maybeRunAuthorAvatarBackfill(
       );
       // enqueueAuthorEnrichJob does 1 dedup GET; on enqueue it adds 1 queue send + 1 dedup PUT.
       subrequestsUsed += enq.enqueued ? 3 : enq.reason === "dedup_cooldown" ? 1 : 2;
-      enqueuedThisTickIds.add(dedupeIdentity);
       if (enq.enqueued) {
+        enqueuedThisTickIds.add(dedupeIdentity);
         enqueuedThisTick += 1;
         workingState.enqueued_count += 1;
+        return "enqueued";
       }
+      if (enq.reason === "dedup_cooldown") {
+        enqueuedThisTickIds.add(dedupeIdentity);
+        return "dedup_skipped";
+      }
+      return "failed";
     };
 
     try {
@@ -668,7 +692,9 @@ export async function maybeRunAuthorAvatarBackfill(
       if (workingState.phase === "discover_priority") {
         let discoverCandidates: DiscoverCandidate[] = [];
         if (subrequestsUsed + 1 <= loopSubrequestLimit) {
-          const publishedObj = await bucket.get(PUBLISHED_READING_KEY).catch(() => null);
+          // Do NOT swallow transient R2 read errors as missing: let outer catch abort cleanly
+          // and release the lease without skipping Pass 1.
+          const publishedObj = await bucket.get(PUBLISHED_READING_KEY);
           subrequestsUsed += 1;
           if (publishedObj) {
             const parsedPublished = await publishedObj.json().catch(() => null);
@@ -694,19 +720,22 @@ export async function maybeRunAuthorAvatarBackfill(
             }
             const cand = discoverCandidates[offset];
             const compositeKey = authorRegistryByCompositeKey(cand.domain, cand.authorName);
-            const recordObj = await bucket.get(compositeKey).catch(() => null);
+            // Transient R2 read errors abort cleanly via finally/catch without advancing discover_offset.
+            const recordObj = await bucket.get(compositeKey);
             subrequestsUsed += 1;
-            scannedThisTick += 1;
-            workingState.scanned_count += 1;
 
             if (!recordObj) {
               // Missing registry record for a live Discover author -> enqueue free creation + portrait heal.
-              await enqueueCandidate({
+              const outcome = await enqueueCandidate({
                 domain: cand.domain,
                 authorName: cand.authorName,
                 articleUrl: cand.articleUrl,
                 backfillPhase: "discover_priority",
               });
+              if (outcome === "failed") {
+                queueErrorEncountered = true;
+                break;
+              }
             } else {
               const parsedRecord = await recordObj.json().catch(() => null);
               if (
@@ -714,7 +743,7 @@ export async function maybeRunAuthorAvatarBackfill(
                   isMultiAuthorDomain: cand.isMultiAuthorDomain,
                 })
               ) {
-                await enqueueCandidate({
+                const outcome = await enqueueCandidate({
                   authorId: parsedRecord.author_id,
                   domain: normalizeRegistryDomain(parsedRecord.domain) || cand.domain,
                   authorName: (parsedRecord.display_name || cand.authorName).trim(),
@@ -723,13 +752,19 @@ export async function maybeRunAuthorAvatarBackfill(
                   feedUrl: parsedRecord.feed_url ?? null,
                   backfillPhase: "discover_priority",
                 });
+                if (outcome === "failed") {
+                  queueErrorEncountered = true;
+                  break;
+                }
               }
             }
+            scannedThisTick += 1;
+            workingState.scanned_count += 1;
             offset += 1;
+            workingState.discover_offset = offset;
           }
 
-          workingState.discover_offset = offset;
-          if (offset >= discoverCandidates.length) {
+          if (!queueErrorEncountered && offset >= discoverCandidates.length) {
             workingState.phase = "full_registry";
             workingState.cursor = null;
           }
@@ -739,7 +774,7 @@ export async function maybeRunAuthorAvatarBackfill(
       // ======================================================================
       // Pass 2: Full R2 `authors/by-key/` Sweep (`phase: "full_registry"`)
       // ======================================================================
-      if (workingState.phase === "full_registry" && (runPass2Immediately || existingState?.phase === "full_registry")) {
+      if (!queueErrorEncountered && workingState.phase === "full_registry" && (runPass2Immediately || existingState?.phase === "full_registry")) {
         for (let pageIdx = 0; pageIdx < MAX_LIST_PAGES_PER_TICK; pageIdx += 1) {
           const remainingEnqueue = maxEnqueuePerTick - enqueuedThisTick;
           const remainingScan = maxScanPerTick - scannedThisTick;
@@ -783,22 +818,31 @@ export async function maybeRunAuthorAvatarBackfill(
               continue;
             }
 
-            scannedThisTick += 1;
-            workingState.scanned_count += 1;
-            const recordObj = await bucket.get(key).catch(() => null);
+            // Transient R2 read errors abort cleanly via finally/catch without advancing cursor.
+            const recordObj = await bucket.get(key);
             subrequestsUsed += 1;
-            if (!recordObj) continue;
+            if (!recordObj) {
+              scannedThisTick += 1;
+              workingState.scanned_count += 1;
+              continue;
+            }
 
             const parsedRecord = await recordObj.json().catch(() => null);
             if (!shouldBackfillAuthorRecord(parsedRecord, targetVersion, learnedRssOnly)) {
+              scannedThisTick += 1;
+              workingState.scanned_count += 1;
               continue;
             }
 
             const cleanDomain = normalizeRegistryDomain(parsedRecord.domain) || keyDomain;
             const cleanName = (parsedRecord.display_name || parsedRecord.normalized_name || "").trim();
-            if (!cleanDomain || !cleanName) continue;
+            if (!cleanDomain || !cleanName) {
+              scannedThisTick += 1;
+              workingState.scanned_count += 1;
+              continue;
+            }
 
-            await enqueueCandidate({
+            const outcome = await enqueueCandidate({
               authorId: parsedRecord.author_id,
               domain: cleanDomain,
               authorName: cleanName,
@@ -807,6 +851,13 @@ export async function maybeRunAuthorAvatarBackfill(
               feedUrl: parsedRecord.feed_url ?? null,
               backfillPhase: "full_registry",
             });
+            if (outcome === "failed") {
+              processedAllOnPage = false;
+              queueErrorEncountered = true;
+              break;
+            }
+            scannedThisTick += 1;
+            workingState.scanned_count += 1;
           }
 
           if (!processedAllOnPage) {
@@ -835,8 +886,12 @@ export async function maybeRunAuthorAvatarBackfill(
 
     const persistedState = stripLeaseFields(workingState);
     return {
-      ran: true,
-      reason: persistedState.phase === "complete" ? "sweep_completed" : "tick_completed",
+      ran: !queueErrorEncountered || enqueuedThisTick > 0,
+      reason: queueErrorEncountered
+        ? "queue_error"
+        : persistedState.phase === "complete"
+          ? "sweep_completed"
+          : "tick_completed",
       phase: persistedState.phase,
       target_version: targetVersion,
       completed_version: persistedState.completed_version,

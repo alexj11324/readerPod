@@ -4445,8 +4445,10 @@ async function postDjangoAuthorSync(
 // Async `kind: "author_enrich"` Queue Producer & Consumer
 // ============================================================================
 
-async function enrichDedupKey(domain: string, authorName: string): Promise<string> {
-  const hash = await sha256Hex(`${normalizeRegistryDomain(domain)}::${normalizeAuthorKeySlug(authorName)}`);
+async function enrichDedupKey(domain: string, authorName: string, scope?: string | null): Promise<string> {
+  const cleanScope = (scope || "").trim().toLowerCase();
+  const prefix = cleanScope ? `${cleanScope}::` : "";
+  const hash = await sha256Hex(`${prefix}${normalizeRegistryDomain(domain)}::${normalizeAuthorKeySlug(authorName)}`);
   return `authors/enqueue-dedup/${hash}.json`;
 }
 
@@ -4511,7 +4513,8 @@ export async function enqueueAuthorEnrichJob(
   }
 
   const bucket = env?.CONTENT_BUCKET;
-  const dedupKey = await enrichDedupKey(cleanDomain, cleanName || job.handle || "");
+  const dedupScope = job.trigger === "avatar_backfill" && job.reason ? job.reason : null;
+  const dedupKey = await enrichDedupKey(cleanDomain, cleanName || job.handle || "", dedupScope);
   const evidenceKey = await authorEnrichJobEvidenceKey(job);
   if (bucket && job.bypassDedup !== true) {
     try {
@@ -4593,12 +4596,13 @@ async function writeAuthorEnrichDedupStatus(
   authorName: string,
   handle: string | null | undefined,
   status: "completed" | "failed" | "queued",
-  evidenceKey?: string
+  evidenceKey?: string,
+  scope?: string | null
 ): Promise<void> {
   const bucket = env?.CONTENT_BUCKET;
   if (!bucket) return;
   try {
-    const key = await enrichDedupKey(domain, authorName || handle || "");
+    const key = await enrichDedupKey(domain, authorName || handle || "", scope);
     await bucket.put(
       key,
       JSON.stringify({ enqueued_at: Date.now(), status, ...(evidenceKey ? { evidence_key: evidenceKey } : {}) }),
@@ -4640,6 +4644,8 @@ export async function enqueueAuthorDeadlineContinuation(
     seedFeedUrls?: string[] | null;
     seedArticleUrls?: string[] | null;
     disablePaidFallback?: boolean;
+    reason?: string;
+    backfillPhase?: AuthorEnrichQueueMessage["backfillPhase"];
     checkpointFingerprint: string;
     continuationDepth?: number;
     delaySeconds?: number;
@@ -4647,8 +4653,8 @@ export async function enqueueAuthorDeadlineContinuation(
 ): Promise<{ enqueued: boolean; reason: string }> {
   const checkpoint = job.checkpointFingerprint.trim();
   if (!checkpoint) return { enqueued: false, reason: "missing_checkpoint" };
-  // Original job shaping is preserved EXACTLY: a free-validation/cold-start chunk must
-  // continuation-chain into the same free-source contract, never into a paid fallback run.
+  // Original job shaping is preserved EXACTLY: a free-validation/cold-start/backfill chunk must
+  // continuation-chain into the same free-source contract and backfill phase, never into paid fallback or card-chrome bloat.
   const result = await enqueueAuthorEnrichJob(env, {
     authorId: job.authorId,
     domain: job.domain,
@@ -4661,6 +4667,8 @@ export async function enqueueAuthorDeadlineContinuation(
     seedFeedUrls: job.seedFeedUrls ?? null,
     seedArticleUrls: job.seedArticleUrls ?? null,
     ...(job.disablePaidFallback ? { disablePaidFallback: true } : {}),
+    ...(job.reason ? { reason: job.reason } : {}),
+    ...(job.backfillPhase ? { backfillPhase: job.backfillPhase } : {}),
     trigger: "deadline_continuation",
     continuationCheckpoint: checkpoint,
     continuationDepth: job.continuationDepth ?? 1,
@@ -4732,10 +4740,11 @@ export async function processAuthorEnrichQueueBatch(
     const messageStart = Date.now();
     const chunkDeadlineMs = invocationDeadlineMs - chunkStopReserveMs;
 
+    const dedupScope = body.trigger === "avatar_backfill" && body.reason ? body.reason : null;
     try {
       await enricher(body, env, ctx, chunkDeadlineMs, message.id);
       message.ack();
-      await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed", await authorEnrichJobEvidenceKey(body));
+      await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "completed", await authorEnrichJobEvidenceKey(body), dedupScope);
       succeeded += 1;
     } catch (error) {
       const attempts = typeof message.attempts === "number" ? message.attempts : 1;
@@ -4751,7 +4760,7 @@ export async function processAuthorEnrichQueueBatch(
         retried += 1;
       } else if (attempts >= AUTHOR_ENRICH_MAX_ATTEMPTS) {
         message.ack();
-        await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "failed", await authorEnrichJobEvidenceKey(body));
+        await writeAuthorEnrichDedupStatus(env, body.domain, body.authorName, body.handle, "failed", await authorEnrichJobEvidenceKey(body), dedupScope);
         dropped += 1;
       } else {
         message.retry({ delaySeconds: Math.min(300, 30 * attempts) });

@@ -13178,6 +13178,8 @@ export async function handleAuthorEnrichQueue(
         seedFeedUrls: msg.seedFeedUrls ?? null,
         seedArticleUrls: msg.seedArticleUrls ?? null,
         disablePaidFallback: msg.trigger === "cold_start" || msg.trigger === "avatar_backfill" || msg.disablePaidFallback === true,
+        ...(msg.reason ? { reason: msg.reason } : {}),
+        ...(msg.backfillPhase ? { backfillPhase: msg.backfillPhase } : {}),
         checkpointFingerprint,
         delaySeconds: archiveContinuationDelay(ledger),
       });

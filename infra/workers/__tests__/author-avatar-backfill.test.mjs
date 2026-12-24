@@ -21,6 +21,9 @@ import {
   authorRegistryByCompositeKey,
   authorRegistrySummaryByCompositeKey,
   computeCompositeAuthorId,
+  continuationLedgerFingerprint,
+  enqueueAuthorDeadlineContinuation,
+  enqueueAuthorEnrichJob,
   lookupAuthorRegistry,
   resetAuthorCardCacheForTests,
   saveAuthorRegistryRecord,
@@ -994,5 +997,463 @@ describe("Cloud Author Avatar Backfill Sweep", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it("Finding #1: isolates avatar_backfill dedup from non-backfill triggers and halts without advancing offset/cursor on IMPORT_QUEUE.send() failure", async () => {
+    resetRssOnlyCacheForTests();
+    resetAuthorCardCacheForTests();
+
+    // Part A: Shared dedup isolation — recent non-backfill discover_refresh cooldown must NEVER drop avatar_backfill
+    {
+      const bucket = createPaginatedCountingR2Bucket();
+      const queue = createQueueMock();
+      const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue };
+
+      const rec = await makeAuthorRecord("wired.example", "Steven Levy");
+      await saveAuthorRegistryRecord(env, rec);
+      await bucket.put(
+        PUBLISHED_READING_KEY,
+        JSON.stringify({
+          automated: true,
+          items: [
+            {
+              content_kind: "article",
+              source_domain: "wired.example",
+              source_name: "WIRED",
+              author_name: "Steven Levy",
+              canonical_url: "https://www.wired.example/story/1",
+            },
+          ],
+        })
+      );
+
+      // Non-backfill trigger writes the default 15m dedup key
+      const nonBackfill = await enqueueAuthorEnrichJob(env, {
+        domain: "wired.example",
+        authorName: "Steven Levy",
+        articleUrl: "https://www.wired.example/story/1",
+        trigger: "discover_refresh",
+      });
+      assert.equal(nonBackfill.enqueued, true);
+      queue.sent.length = 0;
+
+      // Pass 1 avatar_backfill_v2 MUST NOT be blocked by discover_refresh dedup cooldown
+      const tick1 = await maybeRunAuthorAvatarBackfill(env, new Date("2026-12-24T06:00:00Z"));
+      assert.equal(tick1.phase, "full_registry");
+      assert.equal(tick1.enqueued_this_tick, 1);
+      assert.equal(queue.sent.length, 1);
+      assert.equal(queue.sent[0].body.trigger, "avatar_backfill");
+      assert.equal(queue.sent[0].body.reason, `avatar_backfill_v${AUTHOR_AVATAR_ENRICHMENT_VERSION}`);
+
+      // Pass 2 visiting the same still-queued author within 15m hits same-version dedup cleanly (0 duplicate sends)
+      const tick2 = await maybeRunAuthorAvatarBackfill(env, new Date("2026-12-24T06:05:00Z"));
+      assert.equal(tick2.phase, "complete");
+      assert.equal(tick2.enqueued_this_tick, 0);
+      assert.equal(queue.sent.length, 1);
+
+      // Bumping version to v3 uses a fresh dedup namespace and enqueues immediately even within 15m!
+      const bumpedVersion = AUTHOR_AVATAR_ENRICHMENT_VERSION + 1;
+      const tickV3 = await maybeRunAuthorAvatarBackfill(env, new Date("2026-12-24T06:06:00Z"), undefined, {
+        targetVersion: bumpedVersion,
+      });
+      assert.equal(tickV3.enqueued_this_tick, 1);
+      assert.equal(queue.sent.length, 2);
+      assert.equal(queue.sent[1].body.reason, `avatar_backfill_v${bumpedVersion}`);
+    }
+
+    // Part B: Pass 1 transient IMPORT_QUEUE.send() failure halts without advancing discover_offset or skipping Pass 1
+    {
+      const bucket = createPaginatedCountingR2Bucket();
+      const sent = [];
+      let failSecond = true;
+      const flakyQueue = {
+        async send(body, options) {
+          if (failSecond && body.authorName === "Reporter Two") {
+            throw new Error("simulated_queue_outage");
+          }
+          sent.push({ body, options });
+        },
+      };
+      const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: flakyQueue };
+      await bucket.put(
+        PUBLISHED_READING_KEY,
+        JSON.stringify({
+          automated: true,
+          items: [
+            { content_kind: "article", source_domain: "p1.example", author_name: "Reporter One", canonical_url: "https://www.p1.example/a/1" },
+            { content_kind: "article", source_domain: "p2.example", author_name: "Reporter Two", canonical_url: "https://www.p2.example/a/2" },
+            { content_kind: "article", source_domain: "p3.example", author_name: "Reporter Three", canonical_url: "https://www.p3.example/a/3" },
+          ],
+        })
+      );
+
+      const failTick = await maybeRunAuthorAvatarBackfill(env, new Date("2026-12-24T06:00:00Z"));
+      assert.equal(failTick.reason, "queue_error");
+      assert.equal(failTick.phase, "discover_priority", "Pass 1 must stay in discover_priority on queue failure");
+      assert.equal(failTick.state?.discover_offset, 1, "discover_offset must stop BEFORE the failed candidate");
+      assert.deepEqual(sent.map((m) => m.body.authorName), ["Reporter One"]);
+
+      // Queue recovers on next tick -> resumes cleanly at Reporter Two, then Reporter Three
+      failSecond = false;
+      const recoveryTick = await maybeRunAuthorAvatarBackfill(env, new Date("2026-12-24T06:15:00Z"));
+      assert.equal(recoveryTick.reason, "tick_completed");
+      assert.equal(recoveryTick.phase, "full_registry");
+      assert.deepEqual(sent.map((m) => m.body.authorName), ["Reporter One", "Reporter Two", "Reporter Three"]);
+    }
+
+    // Part C: Pass 2 transient IMPORT_QUEUE.send() failure halts without advancing cursor or marking complete
+    {
+      const bucket = createPaginatedCountingR2Bucket();
+      const sent = [];
+      let failAuthor2 = true;
+      const flakyQueue = {
+        async send(body, options) {
+          if (failAuthor2 && body.authorName === "Registry Author 02") {
+            throw new Error("simulated_queue_outage");
+          }
+          sent.push({ body, options });
+        },
+      };
+      const env = { CONTENT_BUCKET: bucket, IMPORT_QUEUE: flakyQueue };
+      for (const n of ["01", "02", "03", "04"]) {
+        const rec = await makeAuthorRecord(`reg-${n}.example`, `Registry Author ${n}`);
+        await bucket.put(authorRegistryByCompositeKey(rec.domain, rec.display_name), JSON.stringify(rec));
+      }
+
+      const failTick = await maybeRunAuthorAvatarBackfill(env, new Date("2026-12-24T06:00:00Z"));
+      assert.equal(failTick.reason, "queue_error");
+      assert.equal(failTick.phase, "full_registry", "Pass 2 must NEVER mark complete after queue failure");
+      assert.equal(failTick.completed_version, 0);
+      assert.equal(failTick.state?.cursor, null, "Pass 2 must not advance cursor past failed page");
+      assert.deepEqual(sent.map((m) => m.body.authorName), ["Registry Author 01"]);
+
+      // Queue recovers -> Author 01 skipped via avatar_backfill_v2 dedup (no duplicate), 02..04 enqueued, sweep completes!
+      failAuthor2 = false;
+      const recoveryTick = await maybeRunAuthorAvatarBackfill(env, new Date("2026-12-24T06:05:00Z"));
+      assert.equal(recoveryTick.reason, "sweep_completed");
+      assert.equal(recoveryTick.phase, "complete");
+      assert.equal(recoveryTick.completed_version, AUTHOR_AVATAR_ENRICHMENT_VERSION);
+      assert.deepEqual(sent.map((m) => m.body.authorName), [
+        "Registry Author 01",
+        "Registry Author 02",
+        "Registry Author 03",
+        "Registry Author 04",
+      ]);
+    }
+  });
+
+  it("Finding #2: transient R2 bucket.get errors never skip Pass 1, Pass 1 authors, or Pass 2 pages", async () => {
+    resetRssOnlyCacheForTests();
+    resetAuthorCardCacheForTests();
+
+    // Part A: Transient R2 error reading PUBLISHED_READING_KEY keeps phase in discover_priority (does not skip Pass 1!)
+    {
+      const bucket = createPaginatedCountingR2Bucket();
+      const queue = createQueueMock();
+      await bucket.put(
+        PUBLISHED_READING_KEY,
+        JSON.stringify({
+          automated: true,
+          items: [
+            { content_kind: "article", source_domain: "pub-a.example", author_name: "Alice Writer", canonical_url: "https://www.pub-a.example/a/1" },
+          ],
+        })
+      );
+      let failPublishedRead = true;
+      const origGet = bucket.get.bind(bucket);
+      bucket.get = async (key, opts) => {
+        if (failPublishedRead && key === PUBLISHED_READING_KEY) {
+          throw new Error("simulated_r2_transient_get");
+        }
+        return origGet(key, opts);
+      };
+
+      const errTick = await maybeRunAuthorAvatarBackfill({ CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }, new Date("2026-12-24T06:00:00Z"));
+      assert.equal(errTick.ran, false);
+      assert.equal(errTick.reason, "r2_error");
+      const savedAfterErr = await (await origGet(AUTHOR_AVATAR_BACKFILL_STATE_KEY)).json();
+      assert.equal(savedAfterErr.phase, "discover_priority", "Transient error reading current.json must NOT jump to full_registry");
+      assert.equal(savedAfterErr.lease_until_ms, undefined, "Lease must be released in finally");
+      assert.equal(queue.sent.length, 0);
+
+      failPublishedRead = false;
+      const okTick = await maybeRunAuthorAvatarBackfill({ CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }, new Date("2026-12-24T06:15:00Z"));
+      assert.equal(okTick.ran, true);
+      assert.equal(okTick.phase, "full_registry");
+      assert.deepEqual(queue.sent.map((m) => m.body.authorName), ["Alice Writer"]);
+    }
+
+    // Part B: Transient R2 error reading Pass 1 author composite key aborts without treating as missing or skipping offset
+    {
+      const bucket = createPaginatedCountingR2Bucket();
+      const queue = createQueueMock();
+      const rec1 = await makeAuthorRecord("d1.example", "First Author");
+      const rec2 = await makeAuthorRecord("d2.example", "Second Author", {
+        avatar_r2_key: `authors/avatars/${"b".repeat(64)}.png`,
+      });
+      await bucket.put(authorRegistryByCompositeKey(rec1.domain, rec1.display_name), JSON.stringify(rec1));
+      await bucket.put(authorRegistryByCompositeKey(rec2.domain, rec2.display_name), JSON.stringify(rec2));
+      await bucket.put(
+        PUBLISHED_READING_KEY,
+        JSON.stringify({
+          automated: true,
+          items: [
+            { content_kind: "article", source_domain: "d1.example", author_name: "First Author", canonical_url: "https://www.d1.example/1" },
+            { content_kind: "article", source_domain: "d2.example", author_name: "Second Author", canonical_url: "https://www.d2.example/2" },
+          ],
+        })
+      );
+      let failKey2 = true;
+      const origGet = bucket.get.bind(bucket);
+      const key2 = authorRegistryByCompositeKey("d2.example", "Second Author");
+      bucket.get = async (key, opts) => {
+        if (failKey2 && key === key2) throw new Error("simulated_r2_key_read_error");
+        return origGet(key, opts);
+      };
+
+      const errTick = await maybeRunAuthorAvatarBackfill({ CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }, new Date("2026-12-24T06:00:00Z"));
+      assert.equal(errTick.reason, "r2_error");
+      // Must NOT treat Second Author's R2 error as a missing record (Second Author already has avatar!)
+      assert.deepEqual(queue.sent.map((m) => m.body.authorName), ["First Author"]);
+      const savedAfterErr = await (await origGet(AUTHOR_AVATAR_BACKFILL_STATE_KEY)).json();
+      assert.equal(savedAfterErr.phase, "discover_priority");
+      assert.equal(savedAfterErr.discover_offset, 1);
+
+      failKey2 = false;
+      const okTick = await maybeRunAuthorAvatarBackfill({ CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }, new Date("2026-12-24T06:15:00Z"));
+      assert.equal(okTick.phase, "full_registry");
+      assert.equal(okTick.state?.discover_offset, 2);
+      assert.deepEqual(queue.sent.map((m) => m.body.authorName), ["First Author"]);
+    }
+
+    // Part C: Transient R2 error reading Pass 2 authors/by-key entry aborts without advancing cursor or marking complete
+    {
+      const bucket = createPaginatedCountingR2Bucket();
+      const queue = createQueueMock();
+      const recA = await makeAuthorRecord("p2a.example", "Archive A");
+      const recB = await makeAuthorRecord("p2b.example", "Archive B");
+      const recC = await makeAuthorRecord("p2c.example", "Archive C");
+      await bucket.put(authorRegistryByCompositeKey(recA.domain, recA.display_name), JSON.stringify(recA));
+      await bucket.put(authorRegistryByCompositeKey(recB.domain, recB.display_name), JSON.stringify(recB));
+      await bucket.put(authorRegistryByCompositeKey(recC.domain, recC.display_name), JSON.stringify(recC));
+
+      let failB = true;
+      const origGet = bucket.get.bind(bucket);
+      const keyB = authorRegistryByCompositeKey("p2b.example", "Archive B");
+      bucket.get = async (key, opts) => {
+        if (failB && key === keyB) throw new Error("simulated_r2_pass2_get_error");
+        return origGet(key, opts);
+      };
+
+      const errTick = await maybeRunAuthorAvatarBackfill({ CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }, new Date("2026-12-24T06:00:00Z"));
+      assert.equal(errTick.reason, "r2_error");
+      const savedAfterErr = await (await origGet(AUTHOR_AVATAR_BACKFILL_STATE_KEY)).json();
+      assert.equal(savedAfterErr.phase, "full_registry");
+      assert.equal(savedAfterErr.completed_version, 0);
+      assert.equal(savedAfterErr.cursor, null);
+      assert.deepEqual(queue.sent.map((m) => m.body.authorName), ["Archive A"]);
+
+      failB = false;
+      const okTick = await maybeRunAuthorAvatarBackfill({ CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue }, new Date("2026-12-24T06:05:00Z"));
+      assert.equal(okTick.phase, "complete");
+      assert.equal(okTick.completed_version, AUTHOR_AVATAR_ENRICHMENT_VERSION);
+      assert.deepEqual(queue.sent.map((m) => m.body.authorName), ["Archive A", "Archive B", "Archive C"]);
+    }
+  });
+
+  it("Finding #3: full_registry deadline_continuation preserves backfillPhase and routes to onlyExistingAuthorKeys without card-chrome bloat", async () => {
+    resetRssOnlyCacheForTests();
+    resetAuthorCardCacheForTests();
+    resetDiscoverCardChromeCacheForTests();
+    resetDiscoverCacheForTests();
+
+    const bucket = createPaginatedCountingR2Bucket();
+    const queue = createQueueMock();
+    const ctx = createExecutionContextMock();
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      PUBLIC_API_ORIGIN: "https://api.readerpod.example",
+    };
+
+    const nonDiscover = await makeAuthorRecord("archive-cont.example", "Nadia Cho", {
+      profile_url: "https://www.archive-cont.example/author/nadia-cho/",
+      same_as: ["https://www.archive-cont.example/author/nadia-cho/"],
+      next_archive_urls: ["https://www.archive-cont.example/author/nadia-cho/?page=2"],
+    });
+    const discoverExisting = await makeAuthorRecord("discover-cont.example", "Owen Reed", {
+      profile_url: "https://www.discover-cont.example/author/owen-reed/",
+      same_as: ["https://www.discover-cont.example/author/owen-reed/"],
+      next_archive_urls: ["https://www.discover-cont.example/author/owen-reed/?page=2"],
+    });
+    const savedNonDiscover = await saveAuthorRegistryRecord(env, nonDiscover);
+    const savedDiscover = await saveAuthorRegistryRecord(env, discoverExisting);
+    await buildAndWriteDiscoverCardChrome(env, [
+      { source_domain: "discover-cont.example", author_name: "Owen Reed" },
+    ]);
+
+    // Verify handleAuthorEnrichQueue's own deadline-continuation dispatch preserves backfillPhase, reason, and disablePaidFallback
+    const dispatchOrigFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.archive-cont.example/author/nadia-cho/") {
+          return new Response(
+            `<!doctype html><html><head><title>Nadia Cho</title><link rel="next" href="https://www.archive-cont.example/author/nadia-cho/?page=3"></head><body><h1>Nadia Cho</h1></body></html>`,
+            { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+      await worker.queue(
+        {
+          queue: "readerpod-import-jobs",
+          messages: [
+            {
+              id: "initial-full-reg-dispatch-1",
+              attempts: 1,
+              body: {
+                kind: "author_enrich",
+                authorId: savedNonDiscover.author_id,
+                domain: savedNonDiscover.domain,
+                authorName: savedNonDiscover.display_name,
+                profileUrl: savedNonDiscover.profile_url,
+                trigger: "avatar_backfill",
+                reason: `avatar_backfill_v${AUTHOR_AVATAR_ENRICHMENT_VERSION}`,
+                backfillPhase: "full_registry",
+                disablePaidFallback: true,
+                idempotencyKey: "init-full-reg-dispatch-1",
+                enqueuedAt: "2026-12-24T06:00:00.000Z",
+              },
+              ack() {},
+              retry() {
+                assert.fail("Unexpected retry for initial full_registry dispatch test");
+              },
+            },
+          ],
+          ackAll() {},
+          retryAll() {},
+        },
+        env,
+        ctx
+      );
+      await ctx.flush();
+      const dispatchedCont = queue.sent.find((m) => m.body.trigger === "deadline_continuation");
+      assert.ok(dispatchedCont, "Expected handleAuthorEnrichQueue to dispatch a deadline_continuation for open next_archive_urls");
+      assert.equal(dispatchedCont.body.backfillPhase, "full_registry");
+      assert.equal(dispatchedCont.body.reason, `avatar_backfill_v${AUTHOR_AVATAR_ENRICHMENT_VERSION}`);
+      assert.equal(dispatchedCont.body.disablePaidFallback, true);
+      queue.sent.length = 0;
+    } finally {
+      globalThis.fetch = dispatchOrigFetch;
+    }
+
+    const updatedNonDiscover = (await lookupAuthorRegistry(env, { authorId: savedNonDiscover.author_id })).record;
+    const fpNonDiscover = await continuationLedgerFingerprint(updatedNonDiscover.next_archive_urls);
+    const fpDiscover = await continuationLedgerFingerprint(savedDiscover.next_archive_urls);
+
+    const contEnq1 = await enqueueAuthorDeadlineContinuation(env, {
+      authorId: nonDiscover.author_id,
+      domain: nonDiscover.domain,
+      authorName: nonDiscover.display_name,
+      profileUrl: nonDiscover.profile_url,
+      disablePaidFallback: true,
+      reason: `avatar_backfill_v${AUTHOR_AVATAR_ENRICHMENT_VERSION}`,
+      backfillPhase: "full_registry",
+      checkpointFingerprint: fpNonDiscover,
+      continuationDepth: 1,
+    });
+    const contEnq2 = await enqueueAuthorDeadlineContinuation(env, {
+      authorId: discoverExisting.author_id,
+      domain: discoverExisting.domain,
+      authorName: discoverExisting.display_name,
+      profileUrl: discoverExisting.profile_url,
+      disablePaidFallback: true,
+      reason: `avatar_backfill_v${AUTHOR_AVATAR_ENRICHMENT_VERSION}`,
+      backfillPhase: "full_registry",
+      checkpointFingerprint: fpDiscover,
+      continuationDepth: 1,
+    });
+    assert.equal(contEnq1.enqueued, true);
+    assert.equal(contEnq2.enqueued, true);
+    assert.equal(queue.sent[0].body.trigger, "deadline_continuation");
+    assert.equal(queue.sent[0].body.backfillPhase, "full_registry");
+    assert.equal(queue.sent[0].body.reason, `avatar_backfill_v${AUTHOR_AVATAR_ENRICHMENT_VERSION}`);
+    assert.equal(queue.sent[0].body.disablePaidFallback, true);
+
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = async (input) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://www.archive-cont.example/author/nadia-cho/") {
+          return new Response(
+            buildHydrationProfileHtml("Nadia Cho", "https://cdn.archive-cont.example/nadia.png", "Nadia Cho writes on urban transit."),
+            { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+          );
+        }
+        if (url === "https://cdn.archive-cont.example/nadia.png") {
+          return new Response(TINY_PNG_BYTES, { status: 200, headers: { "Content-Type": "image/png" } });
+        }
+        if (url === "https://www.discover-cont.example/author/owen-reed/") {
+          return new Response(
+            buildHydrationProfileHtml("Owen Reed", "https://cdn.discover-cont.example/owen.png", "Owen Reed covers energy markets."),
+            { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }
+          );
+        }
+        if (url === "https://cdn.discover-cont.example/owen.png") {
+          return new Response(TINY_PNG_BYTES, { status: 200, headers: { "Content-Type": "image/png" } });
+        }
+        return new Response("Not Found", { status: 404 });
+      };
+
+      const msgs = queue.sent.splice(0).map((item, idx) => ({
+        id: `cont-msg-${idx}`,
+        attempts: 1,
+        body: item.body,
+        ack() {},
+        retry() {
+          assert.fail(`Unexpected retry for ${item.body.authorName}`);
+        },
+      }));
+      await worker.queue({ queue: "readerpod-import-jobs", messages: msgs, ackAll() {}, retryAll() {} }, env, ctx);
+      await ctx.flush();
+
+      const nadiaSummary = await (await bucket.get(authorRegistrySummaryByCompositeKey("archive-cont.example", "Nadia Cho"))).json();
+      assert.ok(
+        nadiaSummary.avatar_r2_key?.startsWith("authors/avatars/"),
+        "full_registry deadline_continuation must actually heal and update non-Discover author by-summary"
+      );
+      const chrome = await (await bucket.get(DISCOVER_CARD_CHROME_KEY)).json();
+      assert.equal(
+        chrome.authors["archive-cont.example::nadia-cho"],
+        undefined,
+        "full_registry deadline_continuation must NOT insert non-Discover author into card-chrome.json"
+      );
+      assert.ok(
+        chrome.authors["discover-cont.example::owen-reed"]?.avatar_r2_key?.startsWith("authors/avatars/"),
+        "full_registry deadline_continuation MUST refresh existing Discover author in card-chrome.json"
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("Finding #4: isBackfillEligibleAuthorName keeps real writers on short 3-4 char domains while excluding institutional mastheads", () => {
+    // Real writers whose names happen to contain 3-4 letter domain labels as substrings MUST stay eligible!
+    assert.equal(isBackfillEligibleAuthorName("John Smith", "mit.edu", { isMultiAuthorDomain: true }), true);
+    assert.equal(isBackfillEligibleAuthorName("Vincent Vega", "inc.com", { isMultiAuthorDomain: true }), true);
+    assert.equal(isBackfillEligibleAuthorName("Devin Brooks", "dev.to", { isMultiAuthorDomain: true }), true);
+    assert.equal(isBackfillEligibleAuthorName("Ted Chiang", "ted.com", { isMultiAuthorDomain: true }), true);
+    assert.equal(isBackfillEligibleAuthorName("Peng Chen", "eng.uber.com", { isMultiAuthorDomain: true }), true);
+    assert.equal(isBackfillEligibleAuthorName("Troy Hunt", "troyhunt.com", { isPersonalSite: true }), true);
+
+    // Institutional mastheads, editorial desks, and single-token publisher brands MUST be excluded
+    assert.equal(isBackfillEligibleAuthorName("MIT Technology Review", "technologyreview.com", { isMultiAuthorDomain: true }), false);
+    assert.equal(isBackfillEligibleAuthorName("BBC News", "bbc.com", { isMultiAuthorDomain: true }), false);
+    assert.equal(isBackfillEligibleAuthorName("MIT News", "mit.edu", { isMultiAuthorDomain: true }), false);
+    assert.equal(isBackfillEligibleAuthorName("WIRED Staff", "wired.com", { isMultiAuthorDomain: true }), false);
+    assert.equal(isBackfillEligibleAuthorName("The Atlantic", "theatlantic.com", { isMultiAuthorDomain: true }), false);
+    assert.equal(isBackfillEligibleAuthorName("The Verge", "theverge.com", { isMultiAuthorDomain: true }), false);
+    assert.equal(isBackfillEligibleAuthorName("Vanity Fair", "vanityfair.com", { isMultiAuthorDomain: true }), false);
   });
 });

@@ -9412,10 +9412,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             .map((m) => m.body)
             .filter((b) => Boolean(b?.domain) && Boolean(b?.authorName));
           const standardPairs = validBodies
-            .filter((b) => !(b.trigger === "avatar_backfill" && b.backfillPhase === "full_registry"))
+            .filter((b) => b.backfillPhase !== "full_registry")
             .map((b) => ({ domain: b.domain, authorName: b.authorName, handle: b.handle ?? null }));
           const fullRegistryBackfillPairs = validBodies
-            .filter((b) => b.trigger === "avatar_backfill" && b.backfillPhase === "full_registry")
+            .filter((b) => b.backfillPhase === "full_registry")
             .map((b) => ({ domain: b.domain, authorName: b.authorName, handle: b.handle ?? null }));
           if (standardPairs.length > 0) {
             const refreshed = await lookupAuthorCardSummariesBatch(env, standardPairs, {
