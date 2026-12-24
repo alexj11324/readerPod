@@ -154,7 +154,7 @@ function HighlightNoteEntry({
             <div
               role="menu"
               onMouseLeave={() => setMenuOpen(false)}
-              className="rp-card absolute right-0 top-full z-30 mt-1 w-44 p-1 text-xs shadow-xl"
+              className="rp-card absolute right-0 top-full z-30 mt-1 w-44 p-1 text-xs shadow-[var(--shadow-popover)]"
             >
               {!isUnresolvedOpenWeb && (
                 <button
@@ -212,7 +212,7 @@ function HighlightNoteEntry({
                       setDraft('');
                       void submitNote('');
                     }}
-                    className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-red-600 hover:bg-[var(--bg-hover)] dark:text-red-400"
+                    className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)]"
                   >
                     Delete note
                   </button>
@@ -226,7 +226,7 @@ function HighlightNoteEntry({
                   setMenuOpen(false);
                   void onDelete(annotation.id);
                 }}
-                className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-red-600 hover:bg-[var(--bg-hover)] dark:text-red-400"
+                className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[var(--status-danger-fg)] hover:bg-[var(--status-danger-bg)]"
               >
                 Delete highlight
               </button>
@@ -277,7 +277,7 @@ function HighlightNoteEntry({
           className={[
             'flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all',
             dirty
-              ? 'bg-[var(--text-primary)] text-[var(--bg-canvas)] hover:opacity-90 active:scale-95'
+              ? 'bg-[var(--accent-brand)] text-[var(--accent-brand-fg)] hover:bg-[var(--accent-brand-hover)] active:scale-95'
               : 'bg-[var(--bg-control)] text-[var(--text-faint)]',
           ].join(' ')}
         >
@@ -417,7 +417,7 @@ export function NotebookDrawer({
                 className={[
                   'rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition-all',
                   articleNoteDirty
-                    ? 'bg-[var(--text-primary)] text-[var(--bg-canvas)] hover:opacity-90 active:scale-95'
+                    ? 'bg-[var(--accent-brand)] text-[var(--accent-brand-fg)] hover:bg-[var(--accent-brand-hover)] active:scale-95'
                     : 'bg-[var(--bg-control)] text-[var(--text-faint)]',
                 ].join(' ')}
               >
@@ -480,14 +480,14 @@ export function NotebookDrawer({
       <div
         aria-hidden="true"
         onClick={onClose}
-        className="fixed inset-0 z-30 bg-black/30 backdrop-blur-[1px] xl:hidden"
+        className="fixed inset-0 z-30 bg-black/35 backdrop-blur-[2px] xl:hidden"
       />
 
       {/* Single mounted Notebook panel: slide-over on narrow viewports, seamless full-height docked column on desktop */}
       <aside
         aria-label="Notebook panel"
         data-testid="notebook-drawer"
-        className="fixed inset-y-0 right-0 z-40 w-full max-w-[360px] shrink-0 overflow-hidden border-l border-[var(--border-hairline)] bg-[var(--bg-sidebar)] shadow-2xl xl:sticky xl:top-14 xl:z-10 xl:h-[calc(100vh-56px)] xl:w-[356px] xl:max-w-none xl:border-l xl:shadow-none"
+        className="fixed inset-y-0 right-0 z-40 w-full max-w-[360px] shrink-0 overflow-hidden border-l border-[var(--border-hairline)] bg-[var(--bg-sidebar)] shadow-2xl xl:sticky xl:top-0 xl:z-10 xl:h-screen xl:w-[356px] xl:max-w-none xl:border-l xl:shadow-none"
       >
         {panelBody}
       </aside>

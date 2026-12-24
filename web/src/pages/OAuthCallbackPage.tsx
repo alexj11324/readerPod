@@ -152,9 +152,9 @@ export function OAuthCallbackPage() {
         {status.kind === 'connecting' && (
           <div data-testid="oauth-callback-connecting">
             <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-              <Loader2 className="h-5 w-5 animate-spin" />
+              <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
             </div>
-            <h1 className="mt-5 text-[22px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
+            <h1 className="font-editorial mt-5 text-[24px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
               Connecting ReaderPod Browser Extension…
             </h1>
             <p className="mt-2.5 text-[13.5px] leading-[1.6] text-[var(--text-muted)]">
@@ -165,19 +165,19 @@ export function OAuthCallbackPage() {
 
         {status.kind === 'connected' && (
           <div data-testid="oauth-callback-connected">
-            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400">
-              <CheckCircle2 className="h-5 w-5" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--status-success-bg)] text-[var(--status-success-fg)]">
+              <CheckCircle2 className="h-5 w-5" aria-hidden="true" />
             </div>
-            <h1 className="mt-5 text-[22px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
+            <h1 className="font-editorial mt-5 text-[24px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
               Connected to ReaderPod Browser Extension
             </h1>
             <p className="mt-2.5 text-[13.5px] leading-[1.6] text-[var(--text-secondary)]">
               You can close this tab and start saving articles or highlighting from your browser.
             </p>
-            <div className="mt-7 flex justify-end">
+            <div className="mt-7 flex flex-wrap items-center justify-end gap-3">
               <Link
                 to="/queue"
-                className="inline-flex h-10 items-center justify-center rounded-full bg-[var(--text-primary)] px-6 text-[13.5px] font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
+                className="inline-flex h-10 items-center justify-center rounded-full bg-[var(--accent-brand)] px-6 text-[13.5px] font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-link)]"
               >
                 Open ReaderPod Queue
               </Link>
@@ -188,23 +188,31 @@ export function OAuthCallbackPage() {
         {status.kind === 'cancelled' && (
           <div data-testid="oauth-callback-cancelled">
             <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)]">
-              <AlertCircle className="h-5 w-5" />
+              <AlertCircle className="h-5 w-5" aria-hidden="true" />
             </div>
-            <h1 className="mt-5 text-[22px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
+            <h1 className="font-editorial mt-5 text-[24px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
               Authorization Cancelled
             </h1>
             <p className="mt-2.5 text-[13.5px] leading-[1.6] text-[var(--text-secondary)]">
               No access was granted to the ReaderPod Browser Extension. You can close this tab or start again from the extension icon anytime.
             </p>
+            <div className="mt-7 flex justify-end">
+              <Link
+                to="/queue"
+                className="inline-flex h-10 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)] px-6 text-[13.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-link)]"
+              >
+                Return to ReaderPod
+              </Link>
+            </div>
           </div>
         )}
 
         {status.kind === 'error' && (
           <div role="alert" data-testid="oauth-callback-error">
-            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-red-50 text-red-600 dark:bg-red-950/50 dark:text-red-400">
-              <AlertCircle className="h-5 w-5" />
+            <div className="flex h-10 w-10 items-center justify-center rounded-full bg-[var(--status-danger-bg)] text-[var(--status-danger-fg)]">
+              <AlertCircle className="h-5 w-5" aria-hidden="true" />
             </div>
-            <h1 className="mt-5 text-[22px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
+            <h1 className="font-editorial mt-5 text-[24px] font-semibold leading-[1.2] tracking-[-0.02em] text-[var(--text-primary)]">
               Could Not Connect Extension
             </h1>
             <p className="mt-2.5 text-[13.5px] leading-[1.6] text-[var(--text-secondary)]">
@@ -213,7 +221,7 @@ export function OAuthCallbackPage() {
             <div className="mt-7 flex justify-end">
               <Link
                 to="/queue"
-                className="inline-flex h-10 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)] px-6 text-[13.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                className="inline-flex h-10 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)] px-6 text-[13.5px] font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-link)]"
               >
                 Return to ReaderPod
               </Link>

@@ -295,9 +295,34 @@ describe('OAuthAuthorizePage desktop 2-column consent screen', () => {
       'https://getreaderpod.app/terms',
     );
 
-    // Cancel & Authorize actions
+    // Cancel, Authorize, and Switch Account actions
     expect(screen.getByTestId('oauth-cancel-button')).toBeInTheDocument();
     expect(screen.getByTestId('oauth-authorize-button')).toBeInTheDocument();
+    expect(screen.getByTestId('oauth-switch-account')).toBeInTheDocument();
+  });
+
+  it('allows switching accounts directly from the consent screen without losing PKCE parameters', async () => {
+    const user = userEvent.setup();
+    const signOutSpy = vi.fn(async () => {});
+    mockAuthValue = {
+      ...mockAuthValue,
+      signOut: signOutSpy,
+    };
+
+    const query = makeValidParams({
+      redirect_uri: `${window.location.origin}/oauth/callback`,
+    }).toString();
+
+    render(
+      <MemoryRouter initialEntries={[`/oauth/authorize?${query}`]}>
+        <Routes>
+          <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
+        </Routes>
+      </MemoryRouter>,
+    );
+
+    await user.click(screen.getByTestId('oauth-switch-account'));
+    expect(signOutSpy).toHaveBeenCalledOnce();
   });
 
   it('redirects with error=access_denied on Cancel and redirects with code on Authorize', async () => {

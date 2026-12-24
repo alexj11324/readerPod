@@ -12,16 +12,27 @@ const FONT_FAMILIES: Array<{ value: ReaderFontFamily; label: string; sampleClass
 ];
 
 const SURFACES: Array<{ value: ReaderSurface; label: string; swatch: string }> = [
-  { value: 'match', label: 'Auto', swatch: 'bg-gradient-to-br from-white to-zinc-800' },
-  { value: 'light', label: 'Paper', swatch: 'bg-white' },
-  { value: 'sepia', label: 'Sepia', swatch: 'bg-[#F8F3E8]' },
-  { value: 'dark', label: 'Dark', swatch: 'bg-[#161618]' },
+  { value: 'match', label: 'Auto', swatch: 'bg-gradient-to-br from-[#FFFFFF] to-[#0A0A0A]' },
+  { value: 'light', label: 'Paper', swatch: 'bg-[#FFFFFF]' },
+  { value: 'sepia', label: 'Sepia', swatch: 'bg-[#F3EAD8]' },
+  { value: 'dark', label: 'Dark', swatch: 'bg-[#0A0A0A]' },
 ];
 
-export function TypographyPopover({ open }: { open: boolean }) {
+export function TypographyPopover({
+  open,
+  placement = 'bottom-right',
+}: {
+  open: boolean;
+  placement?: 'bottom-right' | 'margin-left';
+}) {
   const { readerSettings, updateReaderSettings, setTheme } = useTheme();
 
   if (!open) return null;
+
+  const positionClass =
+    placement === 'margin-left'
+      ? 'right-0 top-full mt-2 lg:left-full lg:right-auto lg:top-0 lg:ml-2.5 lg:mt-0'
+      : 'right-0 top-full mt-2';
 
   return (
     <div
@@ -29,7 +40,7 @@ export function TypographyPopover({ open }: { open: boolean }) {
       aria-label="Reader typography settings"
       data-testid="typography-popover"
       onMouseDown={(e) => e.stopPropagation()}
-      className="rp-card absolute right-0 top-full z-40 mt-2 w-[264px] p-4 shadow-xl"
+      className={`rp-card absolute z-40 w-[264px] p-4 shadow-[var(--shadow-popover)] ${positionClass}`}
     >
       {/* Typeface */}
       <div>

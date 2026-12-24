@@ -33,6 +33,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     context = await chromium.launchPersistentContext(userDataDir, {
       channel: 'chromium',
       headless: true,
+      deviceScaleFactor: 2,
       viewport: { width: 1280, height: 840 },
       args: [
         `--disable-extensions-except=${EXTENSION_DIR}`,
@@ -54,23 +55,23 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     }
   });
 
-  test('completes full OAuth PKCE sign-in, auto-save + authorized_dom capture, and CSS.highlights open-web lifecycle', async () => {
+  test('completes pure OAuth PKCE sign-in, minimal 2-state Queue save popover, and CSS.highlights open-web lifecycle', async () => {
     // -------------------------------------------------------------------------
     // 1. Signed-Out Popup + Pure OAuth 2.0 + PKCE (S256) Handoff
     // -------------------------------------------------------------------------
     const signInPopup = await context.newPage();
-    await signInPopup.setViewportSize({ width: 344, height: 320 });
+    await signInPopup.setViewportSize({ width: 228, height: 180 });
     await signInPopup.goto(`chrome-extension://${extensionId}/popup.html`);
 
     await expect(signInPopup.getByTestId('popup-signed-out')).toBeVisible();
     await expect(signInPopup.getByTestId('oauth-signin-btn')).toHaveText(/Sign in with ReaderPod/);
 
-    // Assert ZERO manual token paste input and ZERO raw OAuth/PKCE jargon in signed-out popup!
+    // Assert ZERO manual token paste input and ZERO raw OAuth/PKCE jargon in signed-out popup
     expect(await signInPopup.locator('input, textarea').count()).toBe(0);
     const signedOutText = await signInPopup.getByTestId('popup-signed-out').innerText();
     expect(signedOutText).not.toMatch(/OAuth|PKCE|127\.0\.0\.1/i);
 
-    await saveScreenshotIfConfigured(signInPopup.locator('body'), 'ext-popup-signin.png');
+    await saveScreenshotIfConfigured(signInPopup.locator('body'), 'ext-v4-signin.png');
 
     // Click Sign in with ReaderPod -> launches /oauth/authorize tab
     const authorizePagePromise = context.waitForEvent('page');
@@ -88,7 +89,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     expect(authUrl.searchParams.get('extension_id')).toBe(extensionId);
     expect(authUrl.searchParams.get('redirect_uri')).toBe(`${mockServer.baseUrl}/oauth/callback`);
 
-    // First test that a mismatched state callback is strictly rejected (fail-closed)
+    // Mismatched state callback is strictly rejected (fail-closed)
     const forgedCallbackPage = await context.newPage();
     await forgedCallbackPage.goto(
       `${mockServer.baseUrl}/oauth/callback?code=rp_code_forged&state=tampered_state&extension_id=${extensionId}`,
@@ -99,14 +100,13 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     await forgedCallbackPage.close();
     expect(mockServer.tokenExchanges.length).toBe(0);
 
-    // Since state_mismatch deleted the single-use session, launch a fresh OAuth sign-in
+    // Launch a fresh OAuth sign-in and approve
     await authorizePage.close();
     const freshAuthPagePromise = context.waitForEvent('page');
     await signInPopup.getByTestId('oauth-signin-btn').click();
     const freshAuthPage = await freshAuthPagePromise;
     await freshAuthPage.waitForLoadState('domcontentloaded');
 
-    // Click Approve -> redirects to /oauth/callback -> sends externally_connectable message
     await freshAuthPage.click('#approve-oauth');
     await freshAuthPage.waitForFunction(
       () => document.getElementById('oauth-status')?.textContent === 'CONNECTED',
@@ -119,7 +119,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     await signInPopup.close();
 
     // -------------------------------------------------------------------------
-    // 2. Open Realistic Article Page -> Auto-Save Popup + Tags/Note + authorized_dom
+    // 2. Minimal 2-State Queue Popover: "Added to Queue" vs "Couldn't add to Queue"
     // -------------------------------------------------------------------------
     const articlePage = await context.newPage();
     await articlePage.setViewportSize({ width: 1200, height: 820 });
@@ -135,210 +135,83 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
     }, `${mockServer.baseUrl}/articles/calm-software`);
     expect(articleTabId).not.toBeNull();
 
-    // Open Popup targeting the live article tab -> triggers instant auto-save!
+    // 2a. Failure state when backend rejects import -> "Can't save this page" (ZERO technical leak!)
+    mockServer.setNextImportError(422, 'This URL cannot be archived.');
+    const failedPopup = await context.newPage();
+    await failedPopup.setViewportSize({ width: 228, height: 160 });
+    await failedPopup.goto(
+      `chrome-extension://${extensionId}/popup.html?targetTabId=${articleTabId}`,
+    );
+    await expect(failedPopup.getByTestId('popup-failed')).toBeVisible();
+    await expect(failedPopup.getByTestId('save-status-banner')).toHaveText('Can’t save this page');
+    const failedText = await failedPopup.getByTestId('popup-failed').innerText();
+    expect(failedText).not.toMatch(/127\.0\.0\.1|URL|archived|422/i);
+    await saveScreenshotIfConfigured(failedPopup.locator('body'), 'ext-v4-failed.png');
+    await failedPopup.close();
+
+    // 2b. Success state -> instant auto-save to Queue ("Saved to Queue") with ZERO extra UI or IP/URL leak
     const savedPopup = await context.newPage();
-    await savedPopup.setViewportSize({ width: 344, height: 480 });
+    await savedPopup.setViewportSize({ width: 228, height: 160 });
     await savedPopup.goto(
       `chrome-extension://${extensionId}/popup.html?targetTabId=${articleTabId}`,
     );
 
     await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
-    await expect(savedPopup.getByTestId('save-status-banner')).toHaveText(/Saved to ReaderPod/);
+    await expect(savedPopup.getByTestId('save-status-banner')).toHaveText('Saved to Queue');
 
-    // Sculptural single-surface height regression guard: default saved height must stay <= 360px
+    // Pure minimal confirmation popover guard: height <= 150px, ZERO buttons/inputs, ZERO raw host/IP
     const compactBox = await savedPopup.getByTestId('popup-saved').boundingBox();
     expect(compactBox).not.toBeNull();
-    expect(compactBox!.height).toBeLessThanOrEqual(360);
-
-    // Native sculptural craft guards: zero raw shortcuts, zero byte counts, all 5 action circles visible
-    const mainSavedText = await savedPopup.getByTestId('popup-saved').innerText();
-    expect(mainSavedText).not.toMatch(/Alt\+Shift|KB\b/i);
-    await expect(savedPopup.getByTestId('expand-tags-btn')).toBeVisible();
-    await expect(savedPopup.getByTestId('expand-note-btn')).toBeVisible();
-    await expect(savedPopup.getByTestId('highlighter-mode-toggle')).toBeVisible();
-    await expect(savedPopup.getByTestId('capture-dom-btn')).toBeVisible();
-    await expect(savedPopup.getByTestId('archive-toggle-btn')).toBeVisible();
-    await expect(savedPopup.getByTestId('tag-input')).toBeHidden();
-    await expect(savedPopup.getByTestId('note-textarea')).toBeHidden();
+    expect(compactBox!.height).toBeLessThanOrEqual(150);
+    expect(await savedPopup.locator('button, input, textarea').count()).toBe(0);
+    const savedText = await savedPopup.getByTestId('popup-saved').innerText();
+    expect(savedText).not.toMatch(/127\.0\.0\.1|http|URL|Staging/i);
 
     // Verify URL normalization stripped tracking params and Idempotency-Key was sent
-    expect(mockServer.importCalls.length).toBeGreaterThanOrEqual(1);
+    expect(mockServer.importCalls.length).toBe(1);
     const firstImport = mockServer.importCalls[0]!;
     expect(firstImport.body.url).toBe(`${mockServer.baseUrl}/articles/calm-software`);
     expect(firstImport.body.capture_mode).toBe('url_only');
     expect(firstImport.idempotencyKey).toMatch(/^ext_/);
 
-    // Verify "Read Now" CTA pill points to /item/<library_item_id>
-    await expect(savedPopup.getByTestId('open-in-readerpod-link')).toHaveText('Read Now');
-    const openLinkHref = await savedPopup
-      .getByTestId('open-in-readerpod-link')
-      .getAttribute('href');
-    expect(openLinkHref).toMatch(new RegExp(`^${mockServer.baseUrl}/item/22222222-`));
-
-    // Dedicated Tag sub-view & Note sub-view — must use PATCH /items/:id (NOT POST /imports!)
-    const importCountBeforeMetaEdits = mockServer.importCalls.length;
-    await savedPopup.getByTestId('expand-tags-btn').click();
-    await expect(savedPopup.getByTestId('popup-tags-view')).toBeVisible();
-    await savedPopup.getByTestId('tag-input').fill('craft');
-    await savedPopup.getByTestId('tag-input').press('Enter');
-    await savedPopup.getByTestId('tag-input').fill('reading');
-    await savedPopup.getByTestId('tag-input').press('Enter');
-    await expect(savedPopup.getByTestId('tag-chip')).toHaveCount(2);
-    await savedPopup.getByTestId('tags-done-btn').click();
-    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
-    await expect(savedPopup.getByTestId('tag-chip')).toHaveCount(2);
-
-    await savedPopup.getByTestId('expand-note-btn').click();
-    await expect(savedPopup.getByTestId('popup-note-view')).toBeVisible();
-    await savedPopup
-      .getByTestId('note-textarea')
-      .fill('Essential reading on zero-DOM-mutation highlighting.');
-    await savedPopup.getByTestId('save-note-btn').click();
-    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
-    await expect(savedPopup.getByTestId('note-preview-btn')).toContainText(
-      'Essential reading on zero-DOM-mutation highlighting.',
-    );
-    expect(mockServer.importCalls.length).toBe(importCountBeforeMetaEdits);
-    expect(mockServer.itemPatchCalls.length).toBeGreaterThanOrEqual(3);
-
-    // Trigger explicit "Full Page" capture (authorized_dom) — zero raw byte count shown
-    const liveDomBeforeCapture = await articlePage.evaluate(
-      () => document.getElementById('essay-article')?.innerHTML ?? '',
-    );
-
-    await savedPopup.getByTestId('capture-dom-btn').click();
-    await expect(savedPopup.getByTestId('save-status-banner')).toHaveText(/Saved Privately/);
-    await expect(savedPopup.getByTestId('capture-dom-btn')).toHaveAttribute('aria-pressed', 'true');
-    expect(await savedPopup.getByTestId('popup-saved').innerText()).not.toMatch(/\d+(?:\.\d+)?\s*(?:KB|B)\b/);
-
-    const savedItem = mockServer.itemsByUrl.get(`${mockServer.baseUrl}/articles/calm-software`)!;
-    expect(savedItem.visibility_zone).toBe('private');
-    expect(savedItem.tags).toEqual(['craft', 'reading']);
-    expect(savedItem.note).toBe('Essential reading on zero-DOM-mutation highlighting.');
-    expect(savedItem.dom_html).toBeTruthy();
-    expect(savedItem.dom_html!).toContain('Shadow DOM callout paragraph preserved privately.');
-    expect(savedItem.dom_html!).toContain(`${mockServer.baseUrl}/media/calm-diagram.svg`);
-    expect(savedItem.dom_html!).not.toContain('HIDDEN_BANNER_SHOULD_NOT_BE_CAPTURED');
-    expect(savedItem.dom_html!).not.toContain('<script');
-    expect(savedItem.dom_html!).not.toContain('__unsafeScriptMarker');
-    expect(Buffer.byteLength(savedItem.dom_html!, 'utf8')).toBeLessThanOrEqual(2 * 1024 * 1024);
-
-    // Live article DOM was NEVER mutated by authorized_dom capture!
-    const liveDomAfterCapture = await articlePage.evaluate(
-      () => document.getElementById('essay-article')?.innerHTML ?? '',
-    );
-    expect(liveDomAfterCapture).toBe(liveDomBeforeCapture);
-
-    // Toggle Archive circle on and back off via PATCH /items/:id
-    await savedPopup.getByTestId('archive-toggle-btn').click();
-    await expect(savedPopup.getByTestId('save-status-banner')).toHaveText(/Archived/);
-    await expect(savedPopup.getByTestId('archive-toggle-btn')).toHaveAttribute('aria-pressed', 'true');
-    await savedPopup.getByTestId('archive-toggle-btn').click();
-    await expect(savedPopup.getByTestId('save-status-banner')).toHaveText(/Saved Privately/);
-    await expect(savedPopup.getByTestId('archive-toggle-btn')).toHaveAttribute('aria-pressed', 'false');
-
-    // Enable Highlighter Mode directly via the circular Highlight button
-    await savedPopup.getByTestId('highlighter-mode-toggle').click();
-    await expect(savedPopup.getByTestId('highlighter-mode-toggle')).toHaveAttribute(
-      'aria-checked',
-      'true',
-    );
-
-    await saveScreenshotIfConfigured(savedPopup.locator('body'), 'ext-popup-saved.png');
-
-    // Open inset-grouped Preferences sub-view -> verify email, zero <kbd> table, toggle auto-restore, return
-    await savedPopup.getByTestId('popup-settings-btn').click();
-    await expect(savedPopup.getByTestId('popup-settings-view')).toBeVisible();
-    await expect(savedPopup.getByTestId('connected-email')).toHaveText('alex@getreaderpod.app');
-    expect(await savedPopup.locator('kbd').count()).toBe(0);
-
-    await savedPopup.getByTestId('auto-restore-toggle').click();
-    await expect(savedPopup.getByTestId('auto-restore-toggle')).toHaveAttribute(
-      'aria-checked',
-      'true',
-    );
-
-    await savedPopup.getByTestId('popup-settings-back-btn').click();
-    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
-
-    // Error-path regressions: failed PATCH inside Note & Tags sub-views must render visible role="alert"
-    // errors without closing the sub-view, mutating persisted state, or prematurely flashing "Tags saved"!
-    mockServer.setNextPatchError(422, 'Note exceeds maximum allowed length.');
-    await savedPopup.getByTestId('note-preview-btn').click();
-    await expect(savedPopup.getByTestId('popup-note-view')).toBeVisible();
-    await savedPopup.getByTestId('note-textarea').fill('Trigger validation error on note save.');
-    await savedPopup.getByTestId('save-note-btn').click();
-    await expect(savedPopup.getByTestId('popup-note-view')).toBeVisible();
-    await expect(savedPopup.getByTestId('note-error-alert')).toHaveText(
-      'Note exceeds maximum allowed length.',
-    );
-    await savedPopup.getByTestId('subview-back-btn').click();
-    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
-    await expect(savedPopup.getByTestId('note-preview-btn')).toContainText(
-      'Essential reading on zero-DOM-mutation highlighting.',
-    );
-
-    mockServer.setNextPatchError(422, 'Tag limit reached for this item.');
-    await savedPopup.getByTestId('expand-tags-btn').click();
-    await expect(savedPopup.getByTestId('popup-tags-view')).toBeVisible();
-    await savedPopup.getByTestId('tag-input').fill('overflow-tag');
-    await savedPopup.getByTestId('tags-done-btn').click();
-    await expect(savedPopup.getByTestId('popup-tags-view')).toBeVisible();
-    await expect(savedPopup.getByTestId('tags-error-alert')).toHaveText(
-      'Tag limit reached for this item.',
-    );
-    await expect(savedPopup.getByTestId('tag-chip')).toHaveCount(2);
-    await expect(savedPopup.getByTestId('status-whisper')).toHaveCount(0);
-    await savedPopup.getByTestId('subview-back-btn').click();
-    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
-    await expect(savedPopup.getByTestId('status-whisper')).toHaveCount(0);
-
-    // Regression: removing tags all the way down to [] and clearing note to "" on a
-    // Zone C authorized_dom item MUST use PATCH /items/:id, never re-trigger POST /imports,
-    // and persist cleanly across popup reload / GET /lookup!
-    const importCountAfterDomCapture = mockServer.importCalls.length;
-    const patchCountBeforeClear = mockServer.itemPatchCalls.length;
-
-    await savedPopup.getByRole('button', { name: 'Remove tag craft' }).click();
-    await savedPopup.getByRole('button', { name: 'Remove tag reading' }).click();
-    await expect(savedPopup.getByTestId('tag-chip')).toHaveCount(0);
-
-    await savedPopup.getByTestId('note-preview-btn').click();
-    await expect(savedPopup.getByTestId('popup-note-view')).toBeVisible();
-    await savedPopup.getByTestId('note-textarea').fill('');
-    await savedPopup.getByTestId('save-note-btn').click();
-    await expect(savedPopup.getByTestId('popup-saved')).toBeVisible();
-    await expect(savedPopup.getByTestId('note-preview-btn')).toBeHidden();
-
-    // Verify ZERO POST /imports fired on metadata edits to Zone C item!
-    expect(mockServer.importCalls.length).toBe(importCountAfterDomCapture);
-    expect(mockServer.itemPatchCalls.length).toBeGreaterThanOrEqual(patchCountBeforeClear + 3);
-    expect(savedItem.tags).toEqual([]);
-    expect(savedItem.note).toBe('');
-    expect(savedItem.visibility_zone).toBe('private');
-
-    // Re-open popup to verify empty tags [] & empty note "" persist across lookup
-    const clearedRevisitPopup = await context.newPage();
-    await clearedRevisitPopup.setViewportSize({ width: 344, height: 420 });
-    await clearedRevisitPopup.goto(
-      `chrome-extension://${extensionId}/popup.html?targetTabId=${articleTabId}`,
-    );
-    await expect(clearedRevisitPopup.getByTestId('save-status-banner')).toHaveText(/Saved Privately/);
-    await expect(clearedRevisitPopup.getByTestId('tag-chip')).toHaveCount(0);
-    await expect(clearedRevisitPopup.getByTestId('note-preview-btn')).toBeHidden();
-    await expect(clearedRevisitPopup.getByTestId('expand-tags-btn')).toBeVisible();
-    await expect(clearedRevisitPopup.getByTestId('expand-note-btn')).toBeVisible();
-    await clearedRevisitPopup.getByTestId('expand-note-btn').click();
-    await expect(clearedRevisitPopup.getByTestId('note-textarea')).toHaveValue('');
-    await clearedRevisitPopup.close();
+    await saveScreenshotIfConfigured(savedPopup.locator('body'), 'ext-v4-saved.png');
     await savedPopup.close();
 
+    // 2c. Re-opening popup on already-saved page -> "Already in Queue" (idempotent HTTP 200 deduplicated)
+    const revisitPopup = await context.newPage();
+    await revisitPopup.setViewportSize({ width: 228, height: 160 });
+    await revisitPopup.goto(
+      `chrome-extension://${extensionId}/popup.html?targetTabId=${articleTabId}`,
+    );
+    await expect(revisitPopup.getByTestId('popup-saved')).toBeVisible();
+    await expect(revisitPopup.getByTestId('save-status-banner')).toHaveText('Already in Queue');
+    expect(mockServer.importCalls.at(-1)?.status).toBe(200);
+    await revisitPopup.close();
+
+    // 2d. Restricted URL (chrome-extension://) -> "Can't save this page"
+    const restrictedPopup = await context.newPage();
+    await restrictedPopup.setViewportSize({ width: 228, height: 160 });
+    await restrictedPopup.goto(`chrome-extension://${extensionId}/popup.html`);
+    await expect(restrictedPopup.getByTestId('popup-restricted-url')).toBeVisible();
+    await expect(restrictedPopup.getByTestId('save-status-banner')).toHaveText(
+      'Can’t save this page',
+    );
+    await restrictedPopup.close();
+
     // -------------------------------------------------------------------------
-    // 3. Direct Open-Web CSS.highlights Highlighting + Shadow DOM Popover + Revisit + Delete
+    // 3. Direct Open-Web CSS.highlights Highlighting + Shadow DOM Popover + Delete
     // -------------------------------------------------------------------------
     await articlePage.bringToFront();
 
-    // Create Highlight #1 (will have a note attached) on paragraph 2 via real extension command
+    // Inject the open-web highlighter content script on the article tab (mirrors context-menu / shortcut activation)
+    await serviceWorker.evaluate(async (tabId: number) => {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ['highlighter.js'],
+      });
+    }, articleTabId!);
+
+    // Create Highlight #1 (will have a note attached) on paragraph 2
     await articlePage.evaluate(() => {
       const p = document.getElementById('para-2')!;
       const textNode = p.firstChild as Text;
@@ -386,7 +259,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
 
     await expect.poll(() => mockServer.highlightsById.size).toBe(2);
 
-    // Assert ZERO DOM mutation on the article AND 4-color CSS.highlights populated!
+    // Assert ZERO DOM mutation on the article AND 4-color CSS.highlights populated
     const highlightStateBeforeNote = await articlePage.evaluate(() => ({
       markCount: document.querySelectorAll('#essay-article mark').length,
       yellowPlain: CSS.highlights.get('readerpod-highlight-yellow')?.size ?? 0,
@@ -398,7 +271,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
       yellowNoted: 0,
     });
 
-    // Hit-test click directly on Highlight #1 -> opens Shadow DOM Note & 4-Color Popover!
+    // Hit-test click directly on Highlight #1 -> opens Shadow DOM Note & 4-Color Popover
     const hl1Point = await articlePage.evaluate(() => {
       const p = document.getElementById('para-2')!;
       const textNode = p.firstChild as Text;
@@ -412,11 +285,10 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
 
     await articlePage.mouse.click(hl1Point.x, hl1Point.y);
 
-    // Playwright pierces open Shadow DOM automatically!
     const popover = articlePage.getByTestId('readerpod-highlight-popover');
     await expect(popover).toBeVisible();
 
-    // Switch Highlight #1 to Blue via the 4-color picker dot in the Shadow DOM popover!
+    // Switch Highlight #1 to Blue via the 4-color picker dot in the Shadow DOM popover
     await articlePage.getByTestId('readerpod-color-btn-blue').click();
     await expect
       .poll(() =>
@@ -427,7 +299,7 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
       )
       .toEqual({ yellowPlain: 1, bluePlain: 1 });
 
-    // Attach a note -> upgrades Highlight #1 to blue + dotted underline (`readerpod-highlight-blue-noted`)!
+    // Attach a note -> upgrades Highlight #1 to blue + dotted underline
     await articlePage
       .getByTestId('readerpod-highlight-note-input')
       .fill('Zero DOM mutation keeps React & Next.js hydration intact.');
@@ -443,39 +315,12 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
       )
       .toEqual({ yellowPlain: 1, blueNoted: 1 });
 
-    // Re-click Highlight #1 so screenshot shows BOTH plain yellow + blue dotted-note highlight + 4-color Shadow DOM Popover!
+    // Re-click Highlight #1 for live screenshot, then delete it
     await articlePage.mouse.click(hl1Point.x, hl1Point.y);
     await expect(popover).toBeVisible();
     await saveScreenshotIfConfigured(articlePage, 'ext-live-highlights-popover.png');
 
-    // Reload page (true revisit!) -> dynamic auto-restore content script repaints BOTH highlights automatically!
-    await articlePage.reload({ waitUntil: 'networkidle' });
-    await expect
-      .poll(() =>
-        articlePage.evaluate(() => ({
-          markCount: document.querySelectorAll('#essay-article mark').length,
-          yellowPlain: CSS.highlights.get('readerpod-highlight-yellow')?.size ?? 0,
-          blueNoted: CSS.highlights.get('readerpod-highlight-blue-noted')?.size ?? 0,
-        })),
-      )
-      .toEqual({ markCount: 0, yellowPlain: 1, blueNoted: 1 });
-
-    // Click restored Highlight #1 and Delete it -> removed from server AND CSS.highlights!
-    const restoredPoint = await articlePage.evaluate(() => {
-      const p = document.getElementById('para-2')!;
-      const textNode = p.firstChild as Text;
-      const idx = (textNode.nodeValue ?? '').indexOf('CSS Custom Highlight API');
-      const range = document.createRange();
-      range.setStart(textNode, idx);
-      range.setEnd(textNode, idx + 12);
-      const rect = range.getClientRects()[0]!;
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    });
-
-    await articlePage.mouse.click(restoredPoint.x, restoredPoint.y);
-    await expect(articlePage.getByTestId('readerpod-highlight-popover')).toBeVisible();
     await articlePage.getByTestId('readerpod-highlight-delete-btn').click();
-
     await expect.poll(() => mockServer.highlightsById.size).toBe(1);
     await expect
       .poll(() =>
@@ -485,18 +330,5 @@ test.describe('ReaderPod Chromium MV3 Extension E2E', () => {
         })),
       )
       .toEqual({ yellowPlain: 1, blueNoted: 0 });
-
-    // Verify restricted URL guard renders friendly UI without crashing
-    // (opening popup directly without targetTabId inspects its own chrome-extension:// tab URL!)
-    const restrictedPopup = await context.newPage();
-    await restrictedPopup.setViewportSize({ width: 344, height: 320 });
-    await restrictedPopup.goto(`chrome-extension://${extensionId}/popup.html`);
-    await expect(restrictedPopup.getByTestId('popup-restricted-url')).toBeVisible();
-
-    // Sign out -> revokes token on server and returns to pure OAuth Sign-In view
-    await restrictedPopup.getByTestId('signout-btn').click();
-    await expect(restrictedPopup.getByTestId('popup-signed-out')).toBeVisible();
-    expect(mockServer.revokeCount).toBe(1);
-    await restrictedPopup.close();
   });
 });

@@ -86,10 +86,10 @@ export function SaveUrlModal({ open, onClose, onSaved }: SaveUrlModalProps) {
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
     >
       <div
-        className="fixed inset-0 bg-black/35 backdrop-blur-[2px]"
+        className="fixed inset-0 bg-black/40 backdrop-blur-[2px]"
         onClick={onClose}
       />
-      <div className="rp-card relative z-10 w-full max-w-[460px] p-5 shadow-2xl">
+      <div className="rp-card relative z-10 w-full max-w-[460px] p-5 shadow-[var(--shadow-popover)]">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Link2 className="h-4 w-4 text-[var(--accent-link)]" />
@@ -126,7 +126,7 @@ export function SaveUrlModal({ open, onClose, onSaved }: SaveUrlModalProps) {
               placeholder="https://example.com/article"
               value={url}
               onChange={(e) => setUrl(e.target.value)}
-              className="mt-1.5 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none"
+              className="mt-1.5 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] transition-colors focus:border-[var(--accent-brand)] focus:bg-[var(--bg-card)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-brand-soft)]"
             />
           </div>
 
@@ -143,7 +143,7 @@ export function SaveUrlModal({ open, onClose, onSaved }: SaveUrlModalProps) {
               placeholder="essays, design, systems"
               value={tagsRaw}
               onChange={(e) => setTagsRaw(e.target.value)}
-              className="mt-1.5 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none"
+              className="mt-1.5 w-full rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] transition-colors focus:border-[var(--accent-brand)] focus:bg-[var(--bg-card)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-brand-soft)]"
             />
           </div>
 
@@ -160,12 +160,12 @@ export function SaveUrlModal({ open, onClose, onSaved }: SaveUrlModalProps) {
               placeholder="Add a note about this article…"
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              className="mt-1.5 w-full resize-none rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none"
+              className="mt-1.5 w-full resize-none rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] transition-colors focus:border-[var(--accent-brand)] focus:bg-[var(--bg-card)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-brand-soft)]"
             />
           </div>
 
           {error && (
-            <p role="alert" className="text-xs font-medium text-red-600 dark:text-red-400">
+            <p role="alert" className="text-xs font-medium text-[var(--status-danger-fg)]">
               {error}
             </p>
           )}
@@ -174,14 +174,14 @@ export function SaveUrlModal({ open, onClose, onSaved }: SaveUrlModalProps) {
             <button
               type="button"
               onClick={onClose}
-              className="rounded-full px-4 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)]"
+              className="rounded-full px-4 py-2 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-card)] transition-opacity hover:opacity-90 disabled:opacity-50 active:scale-[0.98]"
+              className="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-brand)] px-4 py-2 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)] disabled:opacity-50 active:scale-[0.98]"
             >
               {submitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               Save to Queue

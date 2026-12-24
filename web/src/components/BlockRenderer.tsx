@@ -150,7 +150,7 @@ export function BlockRenderer({
               <blockquote
                 key={block.locator_id}
                 data-locator-id={block.locator_id}
-                className="my-6 rounded-r-xl border-l-[3px] border-[var(--accent-link)]/55 bg-[var(--bg-subtle)]/70 py-3 pl-5 pr-4 italic text-[var(--text-secondary)]"
+                className="my-6 border-l-2 border-[var(--accent-brand-border)] py-1 pl-5 italic text-[var(--text-secondary)]"
               >
                 <span data-block-text="true">{textContent}</span>
               </blockquote>

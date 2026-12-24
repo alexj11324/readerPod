@@ -47,6 +47,7 @@ export interface MockServerState {
   tokenExchanges: Array<Record<string, unknown>>;
   revokeCount: number;
   setNextPatchError: (status: number, message: string) => void;
+  setNextImportError: (status: number, message: string) => void;
   close: () => Promise<void>;
 }
 
@@ -217,7 +218,7 @@ const ARTICLE_HTML = `<!doctype html>
       const callout = document.getElementById('shadow-callout');
       if (callout && !callout.shadowRoot) {
         const sr = callout.attachShadow({ mode: 'open' });
-        sr.innerHTML = '<div style="margin-top:20px;padding:14px 18px;border-left:3px solid #d6d3d1;background:#f5f5f4;border-radius:0 8px 8px 0;font-family:-apple-system,sans-serif;font-size:14px;"><strong><slot name="heading"></slot>:</strong> Shadow DOM callout paragraph preserved privately.</div>';
+        sr.innerHTML = '<div style="margin-top:20px;padding:14px 18px;border:1px solid #d6d3d1;background:#f5f5f4;border-radius:8px;font-family:-apple-system,sans-serif;font-size:14px;"><strong><slot name="heading"></slot>:</strong> Shadow DOM callout paragraph preserved privately.</div>';
       }
     </script>
   </body>
@@ -236,6 +237,7 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
   const tokenExchanges: Array<Record<string, unknown>> = [];
   let revokeCount = 0;
   let nextPatchError: { status: number; message: string } | null = null;
+  let nextImportError: { status: number; message: string } | null = null;
   let seq = 1;
 
   const requireAuth = (req: http.IncomingMessage, res: http.ServerResponse): boolean => {
@@ -416,6 +418,12 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
     // 6. POST /v1/extended/extensions/imports
     if (req.method === 'POST' && pathname === '/v1/extended/extensions/imports') {
       if (!requireAuth(req, res)) return;
+      if (nextImportError) {
+        const err = nextImportError;
+        nextImportError = null;
+        sendJson(res, err.status, { error_code: 'import_rejected', message: err.message });
+        return;
+      }
       const idemKey = String(req.headers['idempotency-key'] ?? '');
       if (idemKey.length < 8) {
         sendJson(res, 400, { error_code: 'invalid_idempotency_key', message: 'Missing key' });
@@ -639,6 +647,9 @@ export async function startMockReaderPodServer(port = 18923): Promise<MockServer
     },
     setNextPatchError(status: number, message: string) {
       nextPatchError = { status, message };
+    },
+    setNextImportError(status: number, message: string) {
+      nextImportError = { status, message };
     },
     close: () =>
       new Promise<void>((resolve, reject) => {

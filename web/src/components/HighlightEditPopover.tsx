@@ -51,7 +51,7 @@ export function HighlightEditPopover({
       className="z-40 select-none"
       onMouseDown={(e) => e.stopPropagation()}
     >
-      <div className="flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-popover)] px-2.5 py-1.5 text-[var(--text-primary)] shadow-xl">
+      <div className="flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-popover)] px-2.5 py-1.5 text-[var(--text-primary)] shadow-[var(--shadow-popover)]">
         <div className="flex items-center gap-1.5 px-1" role="group" aria-label="Highlight color">
           {COLOR_SWATCHES.map(({ color, label, dotVar }) => {
             const active = annotation.color === color;
@@ -123,7 +123,7 @@ export function HighlightEditPopover({
           aria-label="Remove highlight"
           title="Remove"
           data-testid="edit-popover-delete"
-          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-red-500/15 hover:text-red-600 dark:hover:text-red-400 active:scale-95"
+          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--status-danger-bg)] hover:text-[var(--status-danger-fg)] active:scale-95"
         >
           <Trash2 className="h-3.5 w-3.5" />
         </button>

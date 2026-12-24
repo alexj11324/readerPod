@@ -31,6 +31,21 @@ export function formatPublishDate(publishedAt?: string | null): string | null {
   });
 }
 
+export function formatRelativeTime(isoDate?: string | null, nowMs: number = Date.now()): string | null {
+  if (!isoDate) return null;
+  const parsed = Date.parse(isoDate);
+  if (Number.isNaN(parsed)) return null;
+  const diffSec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 14) return `${diffDay}d ago`;
+  return formatPublishDate(isoDate);
+}
+
 export function formatReadStatus(item: Pick<LibraryItem, 'is_completed' | 'progress_ratio'>): string {
   if (item.is_completed || item.progress_ratio >= 0.98) return 'Read';
   if (item.progress_ratio > 0.02) return `${Math.round(item.progress_ratio * 100)}%`;
@@ -50,12 +65,9 @@ export function getDomainMonogram(domain: string, label?: string): string {
 }
 
 const MONOGRAM_PALETTES = [
-  'bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-200',
-  'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300',
-  'bg-sky-50 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300',
-  'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300',
-  'bg-rose-50 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300',
-  'bg-indigo-50 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300',
+  'bg-zinc-100 text-zinc-900 ring-1 ring-inset ring-black/[0.07] dark:bg-zinc-800/90 dark:text-zinc-100 dark:ring-white/[0.10]',
+  'bg-neutral-100 text-neutral-900 ring-1 ring-inset ring-black/[0.07] dark:bg-neutral-800/90 dark:text-neutral-100 dark:ring-white/[0.10]',
+  'bg-stone-100 text-stone-900 ring-1 ring-inset ring-black/[0.07] dark:bg-stone-800/90 dark:text-stone-100 dark:ring-white/[0.10]',
 ];
 
 export function getDomainMonogramStyle(domain: string): string {

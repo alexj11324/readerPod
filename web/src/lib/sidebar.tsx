@@ -24,6 +24,22 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
+/**
+ * Canonical sidebar Notebook count: highlights + standalone article-note-only items.
+ * Shared across AppShell, HighlightsPage, SearchPage, and ReaderPage so sidebar badges
+ * never jump between routes.
+ */
+export function computeNotebookEntryCount(
+  libraryItems: Array<{ id: string; note: string }>,
+  annotations: Array<{ annotation: { library_item_id: string } }>,
+): number {
+  const annotatedItemIds = new Set(annotations.map((entry) => entry.annotation.library_item_id));
+  const noteOnlyCount = libraryItems.filter(
+    (item) => item.note.trim().length > 0 && !annotatedItemIds.has(item.id),
+  ).length;
+  return annotations.length + noteOnlyCount;
+}
+
 export interface SidebarContextValue {
   desktopOpen: boolean;
   setDesktopOpen: (next: boolean) => void;

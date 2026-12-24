@@ -59,7 +59,7 @@ export function SelectionToolbar({
         e.preventDefault();
       }}
     >
-      <div className="relative flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-popover)] px-2.5 py-1.5 text-[var(--text-primary)] shadow-xl">
+      <div className="relative flex items-center gap-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-popover)] px-2.5 py-1.5 text-[var(--text-primary)] shadow-[var(--shadow-popover)]">
         {/* 4 one-click native highlight color dots */}
         <div className="flex items-center gap-1.5 px-1" role="group" aria-label="Highlight colors">
           {READERPOD_COLORS.map(({ color, label, dotVar }) => (

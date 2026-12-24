@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  BookOpenText,
   Check,
   ChevronDown,
   ChevronRight,
@@ -13,17 +14,18 @@ import {
   Trash2,
 } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
+import { TagPill } from '../components/TagPill';
 import { useApi } from '../lib/useApi';
 import { getDomainMonogram, getDomainMonogramStyle } from '../lib/format';
 import { useToast } from '../lib/toast';
 import type { HighlightColor, LibraryItem, NotebookEntry } from '../types/api';
 
-const LEFT_BORDER_COLOR: Record<HighlightColor, string> = {
-  yellow: 'border-l-[var(--hl-yellow-dot)]',
-  blue: 'border-l-[var(--hl-blue-dot)]',
-  green: 'border-l-[var(--hl-green-dot)]',
-  pink: 'border-l-[var(--hl-pink-dot)]',
-  purple: 'border-l-[var(--hl-purple-dot)]',
+const DOT_COLOR: Record<HighlightColor, string> = {
+  yellow: 'bg-[var(--hl-yellow-dot)]',
+  blue: 'bg-[var(--hl-blue-dot)]',
+  green: 'bg-[var(--hl-green-dot)]',
+  pink: 'bg-[var(--hl-pink-dot)]',
+  purple: 'bg-[var(--hl-purple-dot)]',
 };
 
 interface GroupedNotebookArticle {
@@ -181,59 +183,64 @@ export function HighlightsPage() {
     return visibleHighlights + noteOnly;
   }, [groups]);
 
+  const notebookTopbar = (
+    <>
+      <div className="flex items-center gap-2">
+        <BookOpenText aria-hidden="true" className="h-4 w-4 text-[var(--text-secondary)]" />
+        <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+          Notebook
+        </h1>
+        {!loading && (
+          <span className="inline-flex h-[20px] items-center rounded-md bg-[var(--bg-subtle)] px-1.5 text-[11px] font-medium tabular-nums text-[var(--text-muted)]">
+            {totalCount}
+          </span>
+        )}
+      </div>
+
+      <div className="relative w-48 sm:w-60">
+        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+        <input
+          type="search"
+          value={filterQuery}
+          onChange={(e) => setFilterQuery(e.target.value)}
+          placeholder="Filter highlights…"
+          aria-label="Filter highlights"
+          className="h-[30px] w-full rounded-md border border-[var(--border-strong)] bg-[var(--bg-card)] pl-8 pr-2.5 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-faint)] shadow-[0_1px_2px_rgba(0,0,0,0.04)] transition-colors focus:border-[var(--accent-brand)] focus:outline-none"
+        />
+      </div>
+    </>
+  );
+
   return (
-    <AppShell notebookEntryCount={loading ? undefined : unfilteredNotebookCount}>
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-baseline gap-2.5">
-          <h1 className="text-[28px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-            Notebook
-          </h1>
-          {!loading && (
-            <span className="text-[13px] font-medium tabular-nums text-[var(--text-faint)]">
-              {totalCount}
-            </span>
-          )}
-        </div>
-
-        <div className="relative w-full sm:w-64">
-          <Search className="pointer-events-none absolute left-3.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-faint)]" />
-          <input
-            type="search"
-            value={filterQuery}
-            onChange={(e) => setFilterQuery(e.target.value)}
-            placeholder="Filter highlights & notes…"
-            aria-label="Filter highlights"
-            className="h-9 w-full rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] transition-colors focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none"
-          />
-        </div>
-      </header>
-
-      <div className="mt-5">
+    <AppShell
+      header={notebookTopbar}
+      notebookEntryCount={loading ? undefined : unfilteredNotebookCount}
+    >
+      <div>
         {loading ? (
-          <div className="space-y-4">
+          <div className="divide-y divide-[var(--border-hairline)]">
             {[0, 1, 2].map((idx) => (
-              <div
-                key={idx}
-                className="rp-card h-32 animate-pulse bg-[var(--bg-card)]/70"
-              />
+              <div key={idx} className="space-y-3 py-5">
+                <div className="h-4 w-56 animate-pulse rounded bg-[var(--bg-subtle)]" />
+                <div className="h-12 w-full animate-pulse rounded bg-[var(--bg-subtle)]" />
+              </div>
             ))}
           </div>
         ) : error ? (
-          <div className="rp-card p-6 text-center text-sm text-[var(--text-secondary)]">
+          <div className="py-12 text-center text-sm text-[var(--text-secondary)]">
             {error}
           </div>
         ) : groups.length === 0 ? (
-          <div className="rp-card px-6 py-16 text-center" data-testid="highlights-empty-state">
-            <Highlighter className="mx-auto h-6 w-6 text-[var(--text-faint)]" />
-            <h2 className="mt-3 text-[16px] font-semibold text-[var(--text-primary)]">
+          <div className="px-6 py-20 text-center" data-testid="highlights-empty-state">
+            <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
               No Highlights or Notes Yet
             </h2>
-            <p className="mt-1.5 text-xs text-[var(--text-muted)]">
-              Highlights and notes you capture across your library will appear here.
+            <p className="mx-auto mt-1.5 max-w-sm text-[13px] leading-relaxed text-[var(--text-muted)]">
+              Highlights and margin notes you capture across your library will appear here.
             </p>
           </div>
         ) : (
-          <div className="space-y-4">
+          <div className="divide-y divide-[var(--border-hairline)]">
             {groups.map((group) => {
               const isCollapsed = Boolean(collapsed[group.libraryItemId]);
               const monogram = getDomainMonogram(group.domain);
@@ -244,10 +251,10 @@ export function HighlightsPage() {
                 <section
                   key={group.libraryItemId}
                   data-testid={`highlights-group-${group.libraryItemId}`}
-                  className="rp-card overflow-hidden shadow-xs"
+                  className="py-5 first:pt-2"
                 >
-                  {/* Article Card Header */}
-                  <div className="flex items-center justify-between gap-3 border-b border-[var(--border-hairline)] px-4 py-3.5 sm:px-5">
+                  {/* Borderless Article Row Header (Matter style) */}
+                  <div className="flex items-center justify-between gap-3">
                     <div className="flex min-w-0 items-center gap-3">
                       <button
                         type="button"
@@ -259,19 +266,19 @@ export function HighlightsPage() {
                         }
                         aria-expanded={!isCollapsed}
                         aria-label={`Toggle notes and highlights for ${group.articleTitle}`}
-                        className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+                        className="rounded p-1 text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                       >
                         {isCollapsed ? (
-                          <ChevronRight className="h-4 w-4" />
+                          <ChevronRight className="h-3.5 w-3.5" />
                         ) : (
-                          <ChevronDown className="h-4 w-4" />
+                          <ChevronDown className="h-3.5 w-3.5" />
                         )}
                       </button>
 
                       <span
                         aria-hidden="true"
                         className={[
-                          'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-xs font-semibold',
+                          'flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-lg text-[12px] font-semibold',
                           monogramStyle,
                         ].join(' ')}
                       >
@@ -281,51 +288,55 @@ export function HighlightsPage() {
                       <div className="min-w-0">
                         <Link
                           to={`/item/${group.libraryItemId}?notebook=1`}
-                          className="block truncate text-[15px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] hover:text-[var(--accent-link)]"
+                          className="block truncate text-[14.5px] font-semibold tracking-[-0.012em] text-[var(--text-primary)] hover:underline"
                         >
                           {group.articleTitle}
                         </Link>
-                        <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-                          <span>{group.domain.replace(/^www\./, '')}</span>
-                          {group.tags.slice(0, 2).map((tag) => (
-                            <span
-                              key={tag}
-                              className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px]"
-                            >
-                              #{tag}
-                            </span>
-                          ))}
+                        <div className="mt-0.5 text-[12px] text-[var(--text-muted)]">
+                          {group.domain.replace(/^www\./, '')}
                         </div>
                       </div>
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
+                      <div className="hidden items-center gap-1.5 sm:flex">
+                        {group.tags.slice(0, 2).map((tag) => (
+                          <TagPill key={tag} tag={tag} size="xs" />
+                        ))}
+                      </div>
                       {group.articleNote && group.entries.length === 0 && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-link-bg)] px-2.5 py-0.5 text-xs font-semibold text-[var(--accent-link)]">
-                          <StickyNote className="h-3 w-3" />
+                        <span className="inline-flex items-center gap-1 rounded-[5px] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                          <StickyNote className="h-2.5 w-2.5" />
                           Note
                         </span>
                       )}
                       {group.entries.length > 0 && (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-[var(--badge-hl-bg)] px-2.5 py-0.5 text-xs font-semibold tabular-nums text-[var(--badge-hl-fg)]">
-                          <Highlighter className="h-3 w-3" />
+                        <span className="inline-flex items-center gap-1 rounded-[5px] bg-[var(--badge-hl-bg)] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-[var(--badge-hl-fg)]">
+                          <Highlighter className="h-2.5 w-2.5" />
                           {group.entries.length}
                         </span>
                       )}
                     </div>
                   </div>
 
-                  {/* Expanded Body: Article Note FIRST, then Highlights */}
+                  {group.tags.length > 0 && (
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-9 sm:hidden">
+                      {group.tags.slice(0, 2).map((tag) => (
+                        <TagPill key={tag} tag={tag} size="xs" />
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Expanded Body: Clean Indented Open Editorial Passages (capped measure so controls stay close on wide screens) */}
                   {!isCollapsed && (
-                    <div className="space-y-3 p-4 sm:p-5">
+                    <div className="mt-3.5 max-w-[780px] space-y-3 pl-9 sm:pl-[54px]">
                       {group.articleNote && (
                         <div
                           data-testid={`highlights-article-note-${group.libraryItemId}`}
-                          className="rounded-xl border border-[var(--border-hairline)] border-l-[3px] border-l-[var(--accent-link)] bg-[var(--bg-subtle)]/70 p-3.5"
+                          className="border-l-2 border-[var(--border-strong)] pl-3.5 py-0.5"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--accent-link)]">
-                              <StickyNote className="h-3 w-3" />
+                            <span className="text-[11px] font-medium uppercase tracking-[0.04em] text-[var(--text-faint)]">
                               Article Note
                             </span>
                             <div className="flex items-center gap-1">
@@ -338,7 +349,7 @@ export function HighlightsPage() {
                                   }}
                                   aria-label="Edit article note"
                                   title="Edit note"
-                                  className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                  className="rounded p-1 text-[var(--text-faint)] transition-colors hover:text-[var(--text-primary)]"
                                 >
                                   <Pencil className="h-3.5 w-3.5" />
                                 </button>
@@ -351,7 +362,7 @@ export function HighlightsPage() {
                                 }}
                                 aria-label="Copy article note"
                                 title="Copy note"
-                                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                className="rounded p-1 text-[var(--text-faint)] transition-colors hover:text-[var(--text-primary)]"
                               >
                                 <Copy className="h-3.5 w-3.5" />
                               </button>
@@ -360,7 +371,7 @@ export function HighlightsPage() {
                                 onClick={() => void saveArticleNote(group.libraryItemId, '')}
                                 aria-label="Delete article note"
                                 title="Delete note"
-                                className="rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-red-600 dark:hover:text-red-400"
+                                className="rounded p-1 text-[var(--text-faint)] transition-colors hover:text-[var(--status-danger-fg)]"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
@@ -373,20 +384,20 @@ export function HighlightsPage() {
                                 rows={2}
                                 value={noteDraft}
                                 onChange={(e) => setNoteDraft(e.target.value)}
-                                className="w-full resize-none rounded-lg border border-[var(--accent-link)] bg-[var(--bg-card)] p-2 text-sm text-[var(--text-primary)] focus:outline-none"
+                                className="w-full resize-none rounded-lg border border-[var(--border-strong)] bg-[var(--bg-card)] p-2.5 text-sm text-[var(--text-primary)] focus:outline-none"
                               />
                               <div className="flex justify-end gap-2">
                                 <button
                                   type="button"
                                   onClick={() => setEditingNoteItemId(null)}
-                                  className="rounded-full px-3 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+                                  className="rounded-md px-3 py-1 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
                                 >
                                   Cancel
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => void saveArticleNote(group.libraryItemId, noteDraft)}
-                                  className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-link)] px-3 py-1 text-xs font-semibold text-white"
+                                  className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-brand)] px-3 py-1 text-xs font-semibold text-[var(--accent-brand-fg)] transition-colors hover:bg-[var(--accent-brand-hover)]"
                                 >
                                   <Check className="h-3 w-3" />
                                   Save
@@ -394,7 +405,7 @@ export function HighlightsPage() {
                               </div>
                             </div>
                           ) : (
-                            <p className="mt-1.5 text-[13.5px] leading-relaxed text-[var(--text-primary)]">
+                            <p className="mt-1 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
                               {group.articleNote}
                             </p>
                           )}
@@ -409,31 +420,39 @@ export function HighlightsPage() {
                             key={annotation.id}
                             to={`/item/${annotation.library_item_id}?highlight=${annotation.id}&notebook=1`}
                             data-testid={`highlight-index-card-${annotation.id}`}
-                            className={[
-                              'block rounded-xl border border-[var(--border-hairline)] border-l-[3px] bg-[var(--bg-card)] px-4 py-3 transition-colors hover:bg-[var(--bg-hover)]',
-                              LEFT_BORDER_COLOR[annotation.color] || LEFT_BORDER_COLOR.yellow,
-                            ].join(' ')}
+                            className="-mx-2.5 block rounded-lg px-2.5 py-2 transition-colors hover:bg-[var(--bg-hover)]"
                           >
-                            <div className="flex items-start justify-between gap-3">
-                              <p className="font-editorial text-[15px] leading-[1.6] text-[var(--text-primary)]">
-                                “{annotation.quoted_text}”
-                              </p>
-                              {isOpenWeb && (
-                                <span
-                                  data-testid={`highlight-open-web-badge-${annotation.id}`}
-                                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]"
-                                >
-                                  <Globe className="h-2.5 w-2.5" />
-                                  Open Web
-                                </span>
-                              )}
-                            </div>
+                            <div className="flex items-start gap-2.5">
+                              <span
+                                aria-hidden="true"
+                                className={[
+                                  'mt-2 h-1.5 w-1.5 shrink-0 rounded-full',
+                                  DOT_COLOR[annotation.color] || DOT_COLOR.yellow,
+                                ].join(' ')}
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-start justify-between gap-3">
+                                  <p className="max-w-[74ch] font-editorial text-[15px] leading-[1.6] text-[var(--text-primary)]">
+                                    “{annotation.quoted_text}”
+                                  </p>
+                                  {isOpenWeb && (
+                                    <span
+                                      data-testid={`highlight-open-web-badge-${annotation.id}`}
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-[5px] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]"
+                                    >
+                                      <Globe className="h-2.5 w-2.5" />
+                                      Open Web
+                                    </span>
+                                  )}
+                                </div>
 
-                            {annotation.note_body.trim() && (
-                              <div className="mt-2 rounded-lg bg-[var(--bg-subtle)] px-3 py-2 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
-                                {annotation.note_body}
+                                {annotation.note_body.trim() && (
+                                  <p className="mt-1.5 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                                    {annotation.note_body}
+                                  </p>
+                                )}
                               </div>
-                            )}
+                            </div>
                           </Link>
                         );
                       })}
