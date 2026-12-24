@@ -6966,7 +6966,7 @@ export async function handleCachedTtsSynthesize(
   }
 
   const fetchUpstream = (req: Request): Promise<Response> =>
-    upstreamFetcher ? upstreamFetcher(req) : getContainer(env.DJANGO_BACKEND, "primary").fetch(req);
+    upstreamFetcher ? upstreamFetcher(req) : fetchDjangoContainer(env, req);
 
   const persistBytesAndReturn = async (
     audioBytes: ArrayBuffer,

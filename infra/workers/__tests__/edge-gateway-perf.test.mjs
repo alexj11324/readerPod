@@ -43,7 +43,8 @@ import {
   shouldForwardVerifiedSubjectToDjango,
 } from "../product-access.ts";
 import { handleAuthorAvatarServe } from "../author-registry.ts";
-import { handlePublisherAssetServe } from "../publisher-brand.ts";
+import { handlePublisherAssetServe, scheduleDjangoPublisherSync } from "../publisher-brand.ts";
+import { RssIngestionWorkflow } from "../../workflows/rss-ingestion.ts";
 import { extractArticleFromHtml, extractOriginMetadataFromHtml } from "../extract.ts";
 import {
   NON_PRO_TIER_CACHE_TTL_MS,
@@ -1199,7 +1200,8 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
       null
     );
 
-    // 4. Whole-family sibling callers (author-cold-start, directory-sync, editorial-backfill) recover cleanly on primary disconnect / start failure.
+    // 4. Whole-family sibling callers (author-cold-start, directory-sync, editorial-backfill,
+    // publisher-brand, and RssIngestionWorkflow GET) recover cleanly on primary disconnect / start failure.
     resetWorkflowDjangoContainerPoolCursorForTests();
     const siblingCalls = [];
     const siblingEnv = {
@@ -1209,6 +1211,8 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
         async put() { return { etag: "etag-1" }; },
       },
       IMPORT_QUEUE: { async send() {} },
+      RSS_QUEUE: { async send() {} },
+      INGESTION_DLQ: { async send() {} },
       DJANGO_BACKEND: {
         __getContainer(name) {
           return {
@@ -1216,7 +1220,7 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
               const pathname = new URL(req.url).pathname;
               siblingCalls.push({ name, pathname });
               if (name === "primary") {
-                return pathname.endsWith("/editorial-backfill")
+                return pathname.endsWith("/editorial-backfill") || pathname.endsWith("/publishers/upsert")
                   ? new Response("Failed to start container: boot timeout", { status: 500 })
                   : new Response("Container suddenly disconnected, try again", { status: 500 });
               }
@@ -1225,6 +1229,12 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
               }
               if (pathname.endsWith("/directory-authority")) {
                 return Response.json({ sources: [{ feed_url: "https://example.org/rss.xml" }], writers: [] });
+              }
+              if (pathname.endsWith("/v1/internal/feeds/due")) {
+                return Response.json({ feeds: [] });
+              }
+              if (pathname.endsWith("/publishers/upsert")) {
+                return Response.json({ ok: true });
               }
               return Response.json({ next_cursor: "", scanned: 0, updated: 0, with_subtopics: 0, with_entities: 0 });
             },
@@ -1239,10 +1249,48 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
     assert.equal(authorityRes.sources.length, 1);
     resetWorkflowDjangoContainerPoolCursorForTests();
     await runEditorialBackfill(siblingEnv, { kind: "editorial_backfill", runId: "sib-1", cursor: "", step: 0 });
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    const pendingSyncs = [];
+    scheduleDjangoPublisherSync(
+      siblingEnv,
+      {
+        schema_version: 1,
+        domain: "example.org",
+        site_name: "Example",
+        brand_color_hex: null,
+        brand_color_source: "none",
+        brand_colors: [],
+        logo_light_r2_key: null,
+        logo_dark_r2_key: null,
+        logo_light_svg_r2_key: null,
+        logo_dark_svg_r2_key: null,
+        symbol_svg_r2_key: null,
+        symbol_light_svg_r2_key: null,
+        symbol_dark_svg_r2_key: null,
+        icon_r2_key: null,
+        quality_status: "partial",
+        fetch_status: "cached",
+        fetched_at: "2026-12-24T00:00:00Z",
+        updated_at: "2026-12-24T00:00:00Z",
+      },
+      { waitUntil(p) { pendingSyncs.push(p); } }
+    );
+    await Promise.all(pendingSyncs);
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    const workflowSummary = await new RssIngestionWorkflow({}, siblingEnv).run(
+      {
+        instanceId: "sib-due-1",
+        payload: { kind: "poll_due_feeds", triggeredAt: "2026-12-24T00:00:00Z", idempotencyKey: "sib-due-1" },
+      },
+      { do: async (_n, _o, fn) => fn() }
+    );
+    assert.equal(workflowSummary.feedsProcessed, 0);
     assert.ok(
       siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/catalog-candidates")) &&
         siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/directory-authority")) &&
-        siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/editorial-backfill"))
+        siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/editorial-backfill")) &&
+        siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/publishers/upsert")) &&
+        siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/v1/internal/feeds/due"))
     );
   });
 
@@ -1964,13 +2012,28 @@ describe("P1-7: extract.ts DOM reuse preserves exact raw_img_count and extractio
 describe("Catalog sync & author-arrivals container pool distribution and DB connection budget", () => {
   it("distributes reading-catalog and discover-catalog-sync calls across DJANGO_INTERACTIVE_POOL with capacity fallback and respects staging single-instance pinning", async (t) => {
     const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
-    for (const rel of ["infra/workers/reading-catalog.ts", "infra/workers/discover-catalog-sync.ts"]) {
-      const src = fs.readFileSync(path.join(repoRoot, rel), "utf8");
-      assert.doesNotMatch(
-        src,
-        /\bgetContainer\s*\([^,]+,\s*["']primary["']\s*\)/,
-        `${rel} must never hardcode the single "primary" container instance`
-      );
+    // Whole-family static guard: across all infra/workers/*.ts and infra/workflows/*.ts,
+    // no production caller may hardcode getContainer(..., "primary") directly (only the
+    // explicit nativeReleaseFetch probe on index.ts is allowlisted).
+    for (const dir of ["infra/workers", "infra/workflows"]) {
+      for (const entry of fs.readdirSync(path.join(repoRoot, dir))) {
+        if (!entry.endsWith(".ts")) continue;
+        const rel = `${dir}/${entry}`;
+        const src = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+        const matches = [...src.matchAll(/\bgetContainer\s*\([^,]+,\s*["']primary["']\s*\)[^\n]*/g)].map(
+          (m) => m[0]
+        );
+        if (rel === "infra/workers/index.ts") {
+          assert.equal(matches.length, 1, "Only nativeReleaseFetch may pin primary directly in index.ts");
+          assert.match(matches[0], /\.nativeReleaseFetch\(/);
+        } else {
+          assert.equal(
+            matches.length,
+            0,
+            `${rel} must never hardcode the single "primary" container instance: ${matches.join(", ")}`
+          );
+        }
+      }
     }
 
     // Gunicorn default thread count * prod max_instances must stay strictly below PlanetScale max_connections (25)
