@@ -455,9 +455,20 @@ class RuntimeInputTests(unittest.TestCase):
                             if len(parts) == 3:
                                 self.assertIn(parts[2], real_classes[parts[1]], f"Unknown UI test method in shard {mode}: {sel}")
                         explicit_only.extend(only_sel)
-            # Fail-closed partition invariant: zero overlap between explicit shards, and
-            # `remaining` skips the exact union of explicit selectors (never silently dropping tests).
+            # Fail-closed partition invariant: zero exact or class-vs-method overlap between
+            # explicit shards, and `remaining` skips the exact union of explicit selectors
+            # (never silently dropping tests).
             self.assertEqual(len(explicit_only), len(set(explicit_only)), "Duplicate UI test selector across shards")
+            explicit_classes = {sel for sel in explicit_only if len(sel.split("/")) == 2}
+            for sel in explicit_only:
+                parts = sel.split("/")
+                if len(parts) == 3:
+                    parent = f"{parts[0]}/{parts[1]}"
+                    self.assertNotIn(
+                        parent,
+                        explicit_classes,
+                        f"Class-vs-method overlap across UI shards: {parent} and {sel}",
+                    )
             self.assertEqual(set(explicit_only), remaining_skips)
 
     def test_xctestproducts_tar_excludes_only_compile_intermediates_and_keeps_symbols_and_fonts(self):

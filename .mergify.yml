@@ -89,6 +89,7 @@ scopes:
       backend:
         include:
           - backend/**/*
+          - shared/**/*
           - .github/workflows/backend-ci.yml
           - .github/workflows/build-readerpod-release.yml
           - .github/workflows/deploy-readerpod-paired-protected.yml
