@@ -16,6 +16,7 @@ import { DISCOVER_CATALOG_R2_KEY, discoverCatalogWitnessKey } from "./discover-m
 import { isBlocklistedDomain } from "./extract";
 import { cachedRssOnlyOrigins, firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL, type DiscoverRequestProofCache } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
+import { streamCatalogSnapshot } from "./r2-catalog-stream";
 import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import { READING_VERIFY_INTERNAL_ORIGIN, READING_VERIFY_TRACE, observeReadingVerify } from "./reading-verify-observation";
 
@@ -364,24 +365,42 @@ async function parseCatalogObject(
   object: R2ObjectBody | R2Object | null | undefined,
   expectedKey: string,
   prior?: CatalogPin["prior"],
-): Promise<DiscoverCatalogSnapshot | undefined> {
+  wantedUrls?: ReadonlySet<string>,
+): Promise<{ snapshot: DiscoverCatalogSnapshot; hasAnyItems: boolean } | undefined> {
   if (object && "json" in object && typeof object.json === "function") {
     if ((object.range !== undefined || object.key) && object.key !== expectedKey) {
       throw new Error("invalid_catalog_object", { cause: "key" });
     }
     if (!coversCatalog(object, expectedKey)) throw new Error("invalid_catalog_object", { cause: "range" });
+    if (wantedUrls && (object as { body?: ReadableStream<Uint8Array> | null }).body) {
+      const matchedItems: DiscoverCatalogArticle[] = [];
+      const streamed = await streamCatalogSnapshot<DiscoverCatalogArticle, DiscoverCatalogSnapshot>(object, {
+        expectedKey,
+        verifyByteLength: object.range !== undefined ? object.size : undefined,
+        onItem: (item) => {
+          if (item && typeof item.canonical_url === "string" && wantedUrls.has(item.canonical_url)) {
+            matchedItems.push(item);
+          }
+        },
+      });
+      if (!streamed.header) throw new Error("invalid_catalog_object");
+      const snapshot: DiscoverCatalogSnapshot = { ...streamed.header, items: matchedItems };
+      return { snapshot, hasAnyItems: streamed.totalItems > 0 };
+    }
     if (object.range !== undefined) {
       // Check the received length independently of the reported coverage.
       const bytes = await object.arrayBuffer();
       if (bytes.byteLength !== object.size) throw new Error("invalid_catalog_object", { cause: "bytes" });
-      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as DiscoverCatalogSnapshot;
+      const snapshot = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as DiscoverCatalogSnapshot;
+      return { snapshot, hasAnyItems: Boolean(snapshot?.items?.length) };
     }
-    return await object.json<DiscoverCatalogSnapshot>();
+    const snapshot = await object.json<DiscoverCatalogSnapshot>();
+    return snapshot ? { snapshot, hasAnyItems: Boolean(snapshot?.items?.length) } : undefined;
   }
   if (prior && object && !("body" in object && object.body != null) &&
       strongCatalogObject(object, expectedKey) && prior.version === object.version &&
       prior.etag === object.etag && prior.size === object.size) {
-    return prior.snapshot;
+    return { snapshot: prior.snapshot, hasAnyItems: true };
   }
   return undefined;
 }
@@ -390,7 +409,7 @@ async function readCatalogEvidence(
   env: DiscoverEnv,
   day: string,
   pin?: CatalogPin,
-  options?: { preferWitness?: boolean },
+  options?: { preferWitness?: boolean; wantedUrls?: ReadonlySet<string> },
 ) {
   const prior = pin?.prior;
   if (pin) pin.prior = undefined;
@@ -402,9 +421,9 @@ async function readCatalogEvidence(
     const witnessKey = discoverCatalogWitnessKey(day);
     const witnessObj = await bucket.get(witnessKey).catch(() => null);
     if (witnessObj) {
-      const witnessSnapshot = await parseCatalogObject(witnessObj, witnessKey);
-      assertCurrentCatalog(witnessSnapshot, day);
-      return witnessSnapshot;
+      const witnessParsed = await parseCatalogObject(witnessObj, witnessKey, undefined, options?.wantedUrls);
+      assertCurrentCatalog(witnessParsed?.snapshot, day, witnessParsed?.hasAnyItems);
+      return witnessParsed.snapshot;
     }
   }
 
@@ -413,17 +432,23 @@ async function readCatalogEvidence(
     : await bucket?.get(DISCOVER_CATALOG_R2_KEY);
   // R2 returns metadata, not an HTTP 304 response, when a precondition fails.
   // The raw ETag alone is insufficient: require the very same upload.
-  const snapshot = await parseCatalogObject(object, DISCOVER_CATALOG_R2_KEY, prior);
-  assertCurrentCatalog(snapshot, day);
+  const parsed = await parseCatalogObject(object, DISCOVER_CATALOG_R2_KEY, prior, options?.wantedUrls);
+  assertCurrentCatalog(parsed?.snapshot, day, parsed?.hasAnyItems);
+  const snapshot = parsed.snapshot;
   if (pin && object && strongCatalogObject(object, DISCOVER_CATALOG_R2_KEY)) {
     pin.prior = { version: object.version, etag: object.etag, size: object.size, snapshot };
   }
   return snapshot;
 }
 
-function assertCurrentCatalog(snapshot: DiscoverCatalogSnapshot | undefined, day: string): asserts snapshot is DiscoverCatalogSnapshot {
+function assertCurrentCatalog(
+  snapshot: DiscoverCatalogSnapshot | undefined,
+  day: string,
+  hasAnyItems?: boolean,
+): asserts snapshot is DiscoverCatalogSnapshot {
   const age = Date.now() - Date.parse(snapshot?.run_completed_at || "");
-  if (!snapshot?.items?.length || snapshot.daily_run_date !== day || !(age >= 0 && age < READING_TTL)) {
+  const nonEmpty = hasAnyItems ?? Boolean(snapshot?.items?.length);
+  if (!snapshot || !nonEmpty || snapshot.daily_run_date !== day || !(age >= 0 && age < READING_TTL)) {
     throw new Error("reading_catalog_not_current");
   }
 }
@@ -462,9 +487,15 @@ function cachedRssOnlyFacts(env: DiscoverEnv, requestCache?: DiscoverRequestProo
   return cachedRssOnlyOrigins(env.CONTENT_BUCKET, requestCache);
 }
 
-function cachedDailyCatalogEvidence(env: DiscoverEnv, day: string, requestCache?: DiscoverRequestProofCache, pin?: CatalogPin) {
-  if (pin) return readCatalogEvidence(env, day, pin);
-  if (!requestCache) return readCatalogEvidence(env, day, undefined, { preferWitness: true });
+function cachedDailyCatalogEvidence(
+  env: DiscoverEnv,
+  day: string,
+  requestCache?: DiscoverRequestProofCache,
+  pin?: CatalogPin,
+  wantedUrls?: ReadonlySet<string>,
+) {
+  if (pin) return readCatalogEvidence(env, day, pin, { wantedUrls });
+  if (!requestCache) return readCatalogEvidence(env, day, undefined, { preferWitness: true, wantedUrls });
   const existing = requestCache.dailyCatalog.get(day);
   if (existing) return existing;
   const pending = readCatalogEvidence(env, day, undefined, { preferWitness: true }).catch(error => {
@@ -492,7 +523,16 @@ async function verifyArticles(
   const candidates = articles.filter(i => !rssOnlyItem(i, facts));
   const imported = candidates.filter(x => x.catalog_source_id);
   if (imported.length !== candidates.length) {
-    const snapshot = publication ? undefined : await cachedDailyCatalogEvidence(env, day, requestCache, pin);
+    const wantedUrls = !publication && !requestCache
+      ? new Set(
+          candidates
+            .filter((item) => !item.catalog_source_id)
+            .map((item) => item.canonical_url),
+        )
+      : undefined;
+    const snapshot = publication
+      ? undefined
+      : await cachedDailyCatalogEvidence(env, day, requestCache, pin, wantedUrls);
     const active = directory === undefined
       ? await (publication?.directory() ?? activeReadingSources(env, facts, purpose))
       : directory;

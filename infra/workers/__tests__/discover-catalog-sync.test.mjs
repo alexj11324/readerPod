@@ -1713,3 +1713,149 @@ it("a cold backend backs off monotonically without losing an unreplicated job", 
   assert.equal(delays.length, 12);
   assert.ok(delays.slice(3).every(delay => delay === 300));
 });
+
+describe("Streaming / OOM-safe outbox & isolate batch bounds", () => {
+  it("skips re-reading large outbox payloads during drain when fresh outbox_meta exists, and backfills missing meta", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const syncKey = "full:2026-12-25";
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json";
+    const metaKey = "discover/pg_sync_outbox_meta/" + encodeURIComponent(syncKey) + ".json";
+    const nowIso = new Date().toISOString();
+    await bucket.put(outboxKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-25",
+      queued_at: nowIso,
+      queue_publish_state: "sent",
+      last_enqueued_at: nowIso,
+      captured_items: [catalogItem],
+    }));
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+    };
+
+    // First drain backfills outbox_meta without re-writing outboxKey.
+    assert.equal(await drainDiscoverCatalogPgSyncOutbox(env), 0);
+    assert.equal(queue.messages.length, 0);
+    const meta = JSON.parse(bucket.store.get(metaKey));
+    assert.equal(meta.queue_publish_state, "sent");
+
+    // Second drain must skip bucket.get(outboxKey) completely while meta is fresh.
+    const originalGet = bucket.get.bind(bucket);
+    let outboxReads = 0;
+    bucket.get = async (key, options) => {
+      if (key === outboxKey) outboxReads += 1;
+      return originalGet(key, options);
+    };
+    assert.equal(await drainDiscoverCatalogPgSyncOutbox(env), 0);
+    assert.equal(outboxReads, 0, "drainDiscoverCatalogPgSyncOutbox should rely on outbox_meta without reading large outbox");
+  });
+
+  it("matches baseline canonical JSON hash for catalogItemsFingerprint", async () => {
+    const sample = [
+      { ...catalogItem, canonical_url: "https://b.example/2", title: "中文标题 B" },
+      { ...catalogItem, canonical_url: "https://a.example/1", title: "Essay A 🚀", word_count: 1500 },
+    ];
+    const sortedPayloads = [...sample]
+      .sort((a, b) => a.canonical_url.localeCompare(b.canonical_url))
+      .map(itemPayload);
+    const expectedDigest = Array.from(
+      new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(sortedPayloads)))),
+    )
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    assert.equal(await catalogItemsFingerprint(sample), expectedDigest);
+  });
+
+  it("skips discover/catalog_v1.json when outbox has captured_items+run, avoids >512KB outbox rewrite on yield, cleans up meta, and isolates heavy full-syncs", async t => {
+    const bucket = makeMemoryR2Bucket();
+    const queue = makeQueue();
+    const baseBucket = bucket;
+    // Provide head() returning accurate byte sizes on stored payloads so MAX_INLINE_OUTBOX_REWRITE_BYTES triggers.
+    baseBucket.head = async (key) => {
+      const value = baseBucket.store.get(key);
+      if (value === undefined) return null;
+      return { key, size: Buffer.byteLength(value, "utf8") };
+    };
+
+    const bigPadding = "x".repeat(2600);
+    const heavyItems = Array.from({ length: 220 }, (_, i) => ({
+      ...catalogItem,
+      id: `heavy-${i}`,
+      canonical_url: `https://heavy.example/articles/${i}`,
+      summary: bigPadding,
+    }));
+    const run = { generated_at: "2026-12-25T05:00:00.000Z", completion_time_source: "run_completed_at" };
+    const syncKey1 = "full:2026-12-25";
+    const syncKey2 = "full:2026-12-24";
+    const outboxKey1 = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey1) + ".json";
+    const metaKey1 = "discover/pg_sync_outbox_meta/" + encodeURIComponent(syncKey1) + ".json";
+    const outboxKey2 = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey2) + ".json";
+
+    const msg1 = { kind: "discover_catalog_pg_sync", sync_key: syncKey1, run_date: "2026-12-25", queued_at: "2026-12-25T05:01:00.000Z", run };
+    const msg2 = { kind: "discover_catalog_pg_sync", sync_key: syncKey2, run_date: "2026-12-24", queued_at: "2026-12-24T05:01:00.000Z", run };
+    await baseBucket.put(outboxKey1, JSON.stringify({ ...msg1, captured_items: heavyItems }));
+    await baseBucket.put(outboxKey2, JSON.stringify({ ...msg2, captured_items: [catalogItem] }));
+    assert.ok(Buffer.byteLength(baseBucket.store.get(outboxKey1), "utf8") > 512 * 1024);
+
+    let catalogGets = 0;
+    let outbox1PutsAfterSetup = 0;
+    const origGet = baseBucket.get.bind(baseBucket);
+    const origPut = baseBucket.put.bind(baseBucket);
+    baseBucket.get = async (key, options) => {
+      if (key === "discover/catalog_v1.json") catalogGets += 1;
+      return origGet(key, options);
+    };
+    baseBucket.put = async (key, val, options) => {
+      if (key === outboxKey1) outbox1PutsAfterSetup += 1;
+      return origPut(key, val, options);
+    };
+
+    const mock = t.mock.method(globalThis, "fetch", async (_url, init) => {
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
+    });
+    try {
+      const env = {
+        CONTENT_BUCKET: baseBucket,
+        IMPORT_QUEUE: queue,
+        BACKEND_ORIGIN: "https://django.example.internal",
+        WORKER_SHARED_SECRET: "test-secret",
+      };
+      const events1 = [];
+      const events2 = [];
+      await handleDiscoverCatalogPgSyncQueue(
+        [
+          { body: msg1, ack() { events1.push("ack"); }, retry(opts) { events1.push(`retry:${opts?.delaySeconds ?? 0}`); } },
+          { body: msg2, ack() { events2.push("ack"); }, retry(opts) { events2.push(`retry:${opts?.delaySeconds ?? 0}`); } },
+        ],
+        env,
+        [source],
+        { maxChunksPerInvocation: 1 },
+      );
+
+      // Message 1 yielded after 1 chunk (and wrote metaKey1 without rewriting >512KB outboxKey1); message 2 deferred to clean isolate!
+      assert.equal(catalogGets, 0, "must not read discover/catalog_v1.json when outbox already has captured_items+run");
+      assert.equal(outbox1PutsAfterSetup, 0, "must not rewrite >512KB outbox payload on yield");
+      assert.deepEqual(events1, ["ack"]);
+      assert.deepEqual(events2, ["retry:10"]);
+      assert.ok(baseBucket.store.has(metaKey1));
+
+      // Drain remaining chunks with default maxChunksPerInvocation -> deletes outbox, meta, and progress.
+      const completionEvents = [];
+      await handleDiscoverCatalogPgSyncQueue(
+        [{ body: msg1, ack() { completionEvents.push("ack"); }, retry() { completionEvents.push("retry"); } }],
+        env,
+        [source],
+      );
+      assert.deepEqual(completionEvents, ["ack"]);
+      assert.equal(baseBucket.store.has(outboxKey1), false);
+      assert.equal(baseBucket.store.has(metaKey1), false);
+    } finally {
+      mock.mock.restore();
+    }
+  });
+});

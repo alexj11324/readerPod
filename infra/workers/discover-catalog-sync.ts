@@ -60,6 +60,28 @@ function catalogSyncLeaseKey(syncKey: string): string {
   return `discover/pg_sync_lease/${encodeURIComponent(syncKey)}.json`;
 }
 
+function catalogSyncOutboxMetaKey(syncKey: string): string {
+  return `discover/pg_sync_outbox_meta/${encodeURIComponent(syncKey)}.json`;
+}
+
+interface DiscoverCatalogSyncOutboxMeta {
+  kind: "discover_catalog_pg_sync_outbox_meta";
+  sync_key: string;
+  queue_publish_state?: "pending" | "sent";
+  last_enqueued_at?: string;
+}
+
+function syncKeyFromOutboxKey(objectKey: string): string | null {
+  const prefix = "discover/pg_sync_outbox/";
+  const suffix = ".json";
+  if (!objectKey.startsWith(prefix) || !objectKey.endsWith(suffix)) return null;
+  try {
+    return decodeURIComponent(objectKey.slice(prefix.length, -suffix.length));
+  } catch {
+    return null;
+  }
+}
+
 interface DiscoverCatalogSyncOutboxRecord extends DiscoverCatalogPgSyncQueueMessage {
   captured_items?: DiscoverCatalogArticle[];
   queue_publish_state?: "pending" | "sent";
@@ -191,17 +213,49 @@ async function readCatalogSyncOutboxRecord(
   return parsed && parsed.kind === "discover_catalog_pg_sync" ? parsed : null;
 }
 
-function catalogSyncOutboxDueForRepublish(payload: DiscoverCatalogSyncOutboxRecord, nowMs = Date.now()): boolean {
+function catalogSyncOutboxDueForRepublish(
+  payload: Pick<DiscoverCatalogSyncOutboxRecord, "queue_publish_state" | "last_enqueued_at">,
+  nowMs = Date.now(),
+): boolean {
   if (payload.queue_publish_state !== "sent") return true;
   const lastEnqueuedAt = Date.parse(payload.last_enqueued_at || "");
   return !Number.isFinite(lastEnqueuedAt) || nowMs - lastEnqueuedAt >= CATALOG_SYNC_OUTBOX_REPUBLISH_AFTER_MS;
 }
 
+async function readCatalogSyncOutboxMeta(
+  env: DiscoverCatalogPgSyncEnv,
+  syncKey: string,
+): Promise<DiscoverCatalogSyncOutboxMeta | null> {
+  if (!env.CONTENT_BUCKET) return null;
+  const obj = await env.CONTENT_BUCKET.get(catalogSyncOutboxMetaKey(syncKey)).catch(() => null);
+  if (!obj) return null;
+  const parsed = (await obj.json().catch(() => null)) as DiscoverCatalogSyncOutboxMeta | null;
+  return parsed && parsed.kind === "discover_catalog_pg_sync_outbox_meta" && parsed.sync_key === syncKey
+    ? parsed
+    : null;
+}
+
+const MAX_INLINE_OUTBOX_REWRITE_BYTES = 512 * 1024;
+
 async function markCatalogSyncOutboxSent(
   env: DiscoverCatalogPgSyncEnv,
-  syncKey: string
+  syncKey: string,
+  options?: { updateInlineIfSmall?: boolean },
 ): Promise<void> {
   if (!env.CONTENT_BUCKET) return;
+  const nowIso = new Date().toISOString();
+  const meta: DiscoverCatalogSyncOutboxMeta = {
+    kind: "discover_catalog_pg_sync_outbox_meta",
+    sync_key: syncKey,
+    queue_publish_state: "sent",
+    last_enqueued_at: nowIso,
+  };
+  await env.CONTENT_BUCKET.put(catalogSyncOutboxMetaKey(syncKey), JSON.stringify(meta));
+  if (!options?.updateInlineIfSmall) return;
+  const headObj = typeof env.CONTENT_BUCKET.head === "function"
+    ? await env.CONTENT_BUCKET.head(catalogSyncOutboxKey(syncKey)).catch(() => null)
+    : null;
+  if (headObj && typeof headObj.size === "number" && headObj.size > MAX_INLINE_OUTBOX_REWRITE_BYTES) return;
   const record = await readCatalogSyncOutboxRecord(env, syncKey);
   if (!record) return;
   await env.CONTENT_BUCKET.put(
@@ -209,7 +263,7 @@ async function markCatalogSyncOutboxSent(
     JSON.stringify({
       ...record,
       queue_publish_state: "sent",
-      last_enqueued_at: new Date().toISOString(),
+      last_enqueued_at: nowIso,
     })
   );
 }
@@ -271,10 +325,20 @@ async function writeCatalogSyncProgressRecord(
 }
 
 export async function catalogItemsFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
-  const payloads = items
-    .map((item) => itemPayload(item))
-    .sort((left, right) => String(left.canonical_url).localeCompare(String(right.canonical_url)));
-  return sha256Hex(JSON.stringify(payloads));
+  const ordered = items
+    .map((item, idx) => ({ url: String(item.canonical_url || ""), idx }))
+    .sort((left, right) => left.url.localeCompare(right.url));
+  const jsonParts: string[] = ["["];
+  for (let i = 0; i < ordered.length; i += 1) {
+    if (i > 0) jsonParts.push(",");
+    jsonParts.push(JSON.stringify(itemPayload(items[ordered[i].idx])));
+  }
+  jsonParts.push("]");
+  const bytes = await new Blob(jsonParts).arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 export async function catalogItemOrderFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
@@ -467,7 +531,7 @@ export async function enqueueDiscoverCatalogPgSync(
   }
   try {
     await queue.send(payload);
-    await markCatalogSyncOutboxSent(env, payload.sync_key).catch(() => undefined);
+    await markCatalogSyncOutboxSent(env, payload.sync_key, { updateInlineIfSmall: true }).catch(() => undefined);
     return true;
   } catch {
     return false;
@@ -486,6 +550,11 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
     });
     for (const object of page.objects) {
       try {
+        const inferredSyncKey = syncKeyFromOutboxKey(object.key);
+        if (inferredSyncKey) {
+          const meta = await readCatalogSyncOutboxMeta(env, inferredSyncKey);
+          if (meta && !catalogSyncOutboxDueForRepublish(meta)) continue;
+        }
         const stored = await env.CONTENT_BUCKET.get(object.key);
         if (!stored) continue;
         const payload = (await stored.json()) as DiscoverCatalogSyncOutboxRecord;
@@ -493,7 +562,18 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
           await env.CONTENT_BUCKET.delete(object.key).catch(() => undefined);
           continue;
         }
-        if (!catalogSyncOutboxDueForRepublish(payload)) continue;
+        if (!catalogSyncOutboxDueForRepublish(payload)) {
+          await env.CONTENT_BUCKET.put(
+            catalogSyncOutboxMetaKey(payload.sync_key),
+            JSON.stringify({
+              kind: "discover_catalog_pg_sync_outbox_meta",
+              sync_key: payload.sync_key,
+              queue_publish_state: "sent",
+              last_enqueued_at: payload.last_enqueued_at,
+            } satisfies DiscoverCatalogSyncOutboxMeta)
+          ).catch(() => undefined);
+          continue;
+        }
         if (payload.run?.source_capture &&
             exactSupersededSourceCapture(payload, await readCatalogSyncProgressRecord(env, payload.sync_key))) continue;
         const queueMessage = { ...payload } as Record<string, unknown>;
@@ -1279,6 +1359,8 @@ export async function handleDiscoverUserSignalQueue(
   }
 }
 
+const HEAVY_SYNC_ISOLATE_ITEM_THRESHOLD = 200;
+
 export async function handleDiscoverCatalogPgSyncQueue(
   messages: Message<DiscoverCatalogPgSyncQueueMessage>[],
   env: DiscoverCatalogPgSyncEnv,
@@ -1291,16 +1373,28 @@ export async function handleDiscoverCatalogPgSyncQueue(
     return;
   }
 
-  const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
-  const snapshot = object ? ((await object.json()) as DiscoverCatalogSnapshot) : null;
-  const catalogItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
+  let legacyCatalogCache: DiscoverCatalogSnapshot | null | undefined;
+  const loadLegacyCatalogSnapshot = async (): Promise<DiscoverCatalogSnapshot | null> => {
+    if (legacyCatalogCache !== undefined) return legacyCatalogCache;
+    const object = await env.CONTENT_BUCKET!.get("discover/catalog_v1.json");
+    legacyCatalogCache = object ? ((await object.json()) as DiscoverCatalogSnapshot) : null;
+    return legacyCatalogCache;
+  };
+  let processedHeavySync = false;
 
   for (const message of messages) {
     let leaseOwner: string | null = null;
     try {
       const body = message.body;
+      const isFullCatalogSync = !Array.isArray(body.canonical_urls) || body.canonical_urls.length === 0;
+      if (processedHeavySync && isFullCatalogSync) {
+        // Defer additional full-catalog syncs to a clean isolate so sequential 13MB+ outbox parses
+        // never stack inside one 128 MB Cloudflare Worker isolate.
+        message.retry({ delaySeconds: 10 });
+        continue;
+      }
       const successRecord = await readCatalogSyncSuccessRecord(env, body.sync_key);
-      const outboxRecord = await readCatalogSyncOutboxRecord(env, body.sync_key);
+      let outboxRecord = await readCatalogSyncOutboxRecord(env, body.sync_key);
       const effectiveMessage: DiscoverCatalogPgSyncQueueMessage = {
         ...body,
         items_fingerprint: outboxRecord?.items_fingerprint || body.items_fingerprint,
@@ -1334,7 +1428,11 @@ export async function handleDiscoverCatalogPgSyncQueue(
         continue;
       }
       if (isCompletedCatalogSyncRedelivery(effectiveMessage, successRecord)) {
-        await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
+        await env.CONTENT_BUCKET.delete([
+          catalogSyncOutboxKey(body.sync_key),
+          catalogSyncOutboxMetaKey(body.sync_key),
+          catalogSyncProgressKey(body.sync_key),
+        ]);
         message.ack();
         continue;
       }
@@ -1375,17 +1473,28 @@ export async function handleDiscoverCatalogPgSyncQueue(
       const explicitEmpty = Array.isArray(outboxRecord?.captured_items) && !capturedItems.length &&
         body.sync_key === "full:" + body.run_date && evidence?.completion === "verified_empty" &&
         typeof outboxRecord?.items_fingerprint === "string" && evidence.outbox_fingerprint === outboxRecord.items_fingerprint;
+      const projectionVersion = outboxRecord?.queued_at || body.queued_at;
+      // Release full outbox wrapper reference so GC can reclaim unused fields before chunking.
+      outboxRecord = null;
+      const runFromMessage = effectiveMessage.run && typeof effectiveMessage.run === "object"
+        ? effectiveMessage.run
+        : null;
+      const needSnapshotForItems = !explicitEmpty && capturedItems.length === 0;
+      const needSnapshotForRun = !runFromMessage && isFullCatalogSync;
+      const snapshot = needSnapshotForItems || needSnapshotForRun
+        ? await loadLegacyCatalogSnapshot()
+        : null;
+      const catalogItems = Array.isArray(snapshot?.items) ? snapshot.items : [];
       const recoverableItems = explicitEmpty || capturedItems.length > 0 ? capturedItems : catalogItems;
       const items = wanted
         ? recoverableItems.filter((item) => wanted.has(item.canonical_url))
         : recoverableItems;
       if (!items.length && !explicitEmpty) throw new Error("catalog_sync_items_unavailable");
+      if (items.length >= HEAVY_SYNC_ISOLATE_ITEM_THRESHOLD) {
+        processedHeavySync = true;
+      }
       const itemsFingerprint = verifiedCaptureFingerprint || await catalogItemsFingerprint(items);
       const snapshotRunDate = (snapshot?.daily_run_date || snapshot?.generated_at || "").slice(0, 10);
-      const isFullCatalogSync = !Array.isArray(body.canonical_urls) || body.canonical_urls.length === 0;
-      const runFromMessage = effectiveMessage.run && typeof effectiveMessage.run === "object"
-        ? effectiveMessage.run
-        : null;
       const replicatedRunBase = runFromMessage
         ? effectiveMessage.run
         : isFullCatalogSync && snapshot?.generated_at && snapshotRunDate === body.run_date
@@ -1396,15 +1505,20 @@ export async function handleDiscoverCatalogPgSyncQueue(
           ? capturedItems
           : null
         : items;
-      const replicatedRun = identityItems
-        ? withCatalogRunItemIdentityFingerprint(replicatedRunBase, await catalogItemIdentityFingerprint(identityItems)) || null
-        : replicatedRunBase || null;
+      const replicatedRun =
+        replicatedRunBase && !catalogRunItemIdentityFingerprint(replicatedRunBase) && identityItems
+          ? withCatalogRunItemIdentityFingerprint(replicatedRunBase, await catalogItemIdentityFingerprint(identityItems)) || null
+          : replicatedRunBase || null;
       const runFingerprint = await catalogRunFingerprint(replicatedRun);
       if (
         successRecord?.items_fingerprint === itemsFingerprint &&
         isCatalogRunCovered(successRecord, replicatedRun)
       ) {
-        await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
+        await env.CONTENT_BUCKET.delete([
+          catalogSyncOutboxKey(body.sync_key),
+          catalogSyncOutboxMetaKey(body.sync_key),
+          catalogSyncProgressKey(body.sync_key),
+        ]);
         message.ack();
         continue;
       }
@@ -1451,7 +1565,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
             && progressRecord?.run_replicated === true
             && progressRecord?.run_fingerprint === runFingerprint,
           runFingerprint,
-          projectionVersion: outboxRecord?.queued_at || body.queued_at,
+          projectionVersion,
           maxChunksPerInvocation: options?.maxChunksPerInvocation,
         }
       );
@@ -1487,7 +1601,11 @@ export async function handleDiscoverCatalogPgSyncQueue(
       await writeCatalogSyncSuccess(env, body, items.length, itemsFingerprint, replicatedRun);
       // Cleanup is part of successful completion. If R2 delete fails, the success marker lets a retry
       // finish cleanup without rewriting every PostgreSQL row.
-      await env.CONTENT_BUCKET.delete([catalogSyncOutboxKey(body.sync_key), catalogSyncProgressKey(body.sync_key)]);
+      await env.CONTENT_BUCKET.delete([
+        catalogSyncOutboxKey(body.sync_key),
+        catalogSyncOutboxMetaKey(body.sync_key),
+        catalogSyncProgressKey(body.sync_key),
+      ]);
       message.ack();
     } catch {
       message.retry({ delaySeconds: catalogSyncRetryDelaySeconds(message.attempts) });

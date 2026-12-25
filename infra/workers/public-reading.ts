@@ -5,6 +5,7 @@ import { decodeSafePublicPath, publicArticleUrl } from "./article-address";
 import { canonicalizeUrl } from "./article-identity";
 export { publicArticleUrl, firstPartyArticle } from "./article-address";
 import { sha256HexSync } from "./markdown-content";
+import { streamCatalogSnapshot } from "./r2-catalog-stream";
 import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 
 // Reviewed anonymous article paths only. The URL itself, never the curator's domain,
@@ -337,9 +338,19 @@ export async function storedArticleDigests(bucket?: R2Bucket): Promise<ReadonlyS
         current.etag === prior.etag && current.size === prior.size) return prior.digests;
     throw new Error("invalid_reading_publication");
   }
-  const snapshot = await current.json<DiscoverCatalogSnapshot>();
-  validatePublication(snapshot);
-  const digests = publicationDigests(snapshot);
+  const digests = new Set<string>();
+  const streamed = await streamCatalogSnapshot<DiscoverCatalogArticle, DiscoverCatalogSnapshot>(current, {
+    onItem: (item) => {
+      if (item?.content_kind !== "article" || !item.canonical_url) return;
+      digests.add(readingDigest(item.canonical_url));
+      const canonical = canonicalizeUrl(item.canonical_url);
+      if (canonical && canonical !== item.canonical_url) digests.add(readingDigest(canonical));
+    },
+  });
+  if (!streamed.header) throw new Error("invalid_publication");
+  validatePublication(streamed.header);
+  for (const digest of streamed.header.withdrawn_article_digests ?? []) digests.add(digest);
+  for (const digest of Object.keys(streamed.header.unproved_prior_approvals ?? {})) digests.add(digest);
   if (current.key === PUBLISHED_READING_KEY && current.etag && current.version && current.size > 0) {
     storedIndexes.set(bucket, { etag: current.etag, version: current.version, size: current.size, digests });
   }
