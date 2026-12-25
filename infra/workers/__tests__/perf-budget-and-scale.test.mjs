@@ -30,7 +30,19 @@ import {
   DJANGO_INTERACTIVE_POOL,
   warmDjangoInteractivePool,
 } from "../django-container.ts";
-import { createDiscoverRequestProofCache } from "../public-reading.ts";
+import {
+  fetchR2CatalogArticlesForAuthor,
+  countDistinctCatalogAuthorsForDomain,
+} from "../authors.ts";
+import {
+  PUBLISHED_READING_KEY,
+  createDiscoverRequestProofCache,
+  readingDigest,
+  storedArticleDigests,
+} from "../public-reading.ts";
+import { streamCatalogSnapshot } from "../r2-catalog-stream.ts";
+import { discoverCatalogWitnessKey } from "../discover-metadata.ts";
+import { revalidateArticles } from "../reading-catalog.ts";
 import {
   DIRECTORY_LIVE_SCHEMA_VERSION,
   DIRECTORY_LIVE_SNAPSHOT_R2_KEY,
@@ -1211,5 +1223,367 @@ describe("Pillar 1 + Pillar 2: Worker Counting-Mock Budgets & 10x Scale-Shape Te
     );
     assert.equal(sparseResp.status, 200);
     assert.equal(aiCalls, 1, "Expected Edge Jev rerank to run when backend for_you is sparse");
+  });
+});
+
+function makeChunkedR2Body(text, chunkSize) {
+  const bytes = new TextEncoder().encode(text);
+  let offset = 0;
+  let chunksPulled = 0;
+  const totalChunks = Math.ceil(bytes.byteLength / chunkSize);
+  const body = new ReadableStream({
+    pull(controller) {
+      if (offset >= bytes.byteLength) {
+        controller.close();
+        return;
+      }
+      chunksPulled += 1;
+      controller.enqueue(bytes.slice(offset, offset + chunkSize));
+      offset += chunkSize;
+    },
+  });
+  return {
+    body,
+    size: bytes.byteLength,
+    getChunksPulled: () => chunksPulled,
+    totalChunks,
+  };
+}
+
+describe("Streaming R2 catalog reader & queue OOM bounds", () => {
+  it("streams UTF-8 multi-byte chunks, escaped strings, nested items arrays, and validates EOF", async () => {
+    const fixture = {
+      version: 1,
+      daily_run_date: "2026-12-25",
+      recommendations: {
+        keys: ["ai"],
+        items: [{ nested: "should_not_emit", url: "https://ignored.example/nested" }],
+      },
+      items: [
+        {
+          canonical_url: "https://a.example/post-1",
+          title: '中文测试 🚀 "quoted {braces} \\ slash"',
+          tags: ["ai", "systems"],
+        },
+        {
+          canonical_url: "https://b.example/post-2",
+          title: "Second essay with 😀 emoji",
+        },
+        {
+          canonical_url: "https://c.example/post-3",
+          title: "Final essay",
+        },
+      ],
+      tail_flag: true,
+    };
+    const raw = JSON.stringify(fixture);
+    const { body, size } = makeChunkedR2Body(raw, 7);
+    const seen = [];
+    const result = await streamCatalogSnapshot(
+      {
+        key: "discover/catalog_v1.json",
+        size,
+        body,
+        async json() {
+          throw new Error("should not call json() when body stream is present");
+        },
+      },
+      {
+        verifyByteLength: size,
+        onItem(item) {
+          seen.push(item);
+        },
+      },
+    );
+    assert.equal(result.stoppedEarly, false);
+    assert.equal(result.totalItems, 3);
+    assert.equal(result.bytesRead, size);
+    assert.deepEqual(seen, fixture.items);
+    assert.equal(result.header.daily_run_date, "2026-12-25");
+    assert.equal(result.header.tail_flag, true);
+    assert.deepEqual(result.header.recommendations.items, fixture.recommendations.items);
+
+    const largeItems = Array.from({ length: 120 }, (_, i) => ({
+      canonical_url: `https://scale.example/post-${i}`,
+      title: `Article number ${i} padding payload to span multiple stream chunks cleanly`,
+    }));
+    const largeChunked = makeChunkedR2Body(JSON.stringify({ version: 1, items: largeItems }), 256);
+    const stopped = [];
+    const early = await streamCatalogSnapshot(
+      {
+        key: "discover/catalog_v1.json",
+        size: largeChunked.size,
+        body: largeChunked.body,
+        async json() {
+          throw new Error("should not call json()");
+        },
+      },
+      {
+        allowEarlyStop: true,
+        onItem(item) {
+          stopped.push(item.canonical_url);
+          if (stopped.length >= 3) return false;
+        },
+      },
+    );
+    assert.equal(early.stoppedEarly, true);
+    assert.equal(early.header, null);
+    assert.equal(early.totalItems, 3);
+    assert.ok(
+      largeChunked.getChunksPulled() < largeChunked.totalChunks,
+      `Expected early stop before reading all ${largeChunked.totalChunks} chunks (pulled ${largeChunked.getChunksPulled()})`,
+    );
+
+    const malformedStreams = [
+      '{"version":1,"items":[{"id":1},]}',
+      '{"version":1,"items":[{"id":1}',
+    ];
+    for (const bad of malformedStreams) {
+      const streamBad = makeChunkedR2Body(bad, 5);
+      await assert.rejects(
+        () =>
+          streamCatalogSnapshot(
+            { key: "bad.json", size: streamBad.size, body: streamBad.body, async json() { return {}; } },
+            { onItem() {} },
+          ),
+        SyntaxError,
+      );
+    }
+
+    const mismatch = makeChunkedR2Body(JSON.stringify({ version: 1, items: [{ id: 1 }] }), 10);
+    await assert.rejects(
+      () =>
+        streamCatalogSnapshot(
+          { key: "bad-len.json", size: mismatch.size + 5, body: mismatch.body, async json() { return {}; } },
+          { verifyByteLength: mismatch.size + 5, onItem() {} },
+        ),
+      /invalid_catalog_object/,
+    );
+
+    // Non-object primitives & malformed JSON inside "items" MUST reject with SyntaxError.
+    const invalidElementStreams = [
+      '{"version":1,"items":["foo"]}',
+      '{"version":1,"items":["foo" {"a":1}]}',
+      '{"version":1,"items":[123]}',
+      '{"version":1,"items":[null]}',
+      '{"version":1,"items":[true]}',
+      '{"version":1,"items":[[{"nested":1}]]}',
+    ];
+    for (const badElem of invalidElementStreams) {
+      const s = makeChunkedR2Body(badElem, 4);
+      await assert.rejects(
+        () => streamCatalogSnapshot({ key: "bad-elem.json", size: s.size, body: s.body, async json() { return {}; } }, { onItem() {} }),
+        SyntaxError,
+        `Expected SyntaxError for ${badElem}`,
+      );
+    }
+
+    // Empty "items": [], "items": null, and missing "items" parity between streaming and .json() fallback.
+    for (const shape of [
+      { version: 1, items: [] },
+      { version: 1, items: null },
+      { version: 1, note: "missing items key" },
+    ]) {
+      const s = makeChunkedR2Body(JSON.stringify(shape), 5);
+      const streamedItems = [];
+      const resStream = await streamCatalogSnapshot(
+        { key: "shape.json", size: s.size, body: s.body, async json() { throw new Error("should stream"); } },
+        { onItem(it) { streamedItems.push(it); } },
+      );
+      const resFallback = await streamCatalogSnapshot(
+        { key: "shape.json", size: s.size, async json() { return structuredClone(shape); } },
+        { onItem() {} },
+      );
+      assert.equal(streamedItems.length, 0);
+      assert.equal(resStream.totalItems, 0);
+      assert.equal(resFallback.totalItems, 0);
+      assert.deepEqual(resStream.header, shape);
+      assert.deepEqual(resFallback.header, shape);
+    }
+
+    // verifyByteLength + allowEarlyStop succeeds on early exit without false length mismatch,
+    // and truncates fail when allowEarlyStop is false.
+    const earlyWithLen = makeChunkedR2Body(
+      JSON.stringify({ version: 1, items: [{ a: 1 }, { a: 2 }, { a: 3 }] }),
+      16,
+    );
+    const earlyRes = await streamCatalogSnapshot(
+      { key: "early-len.json", size: earlyWithLen.size, body: earlyWithLen.body, async json() { return {}; } },
+      {
+        allowEarlyStop: true,
+        verifyByteLength: earlyWithLen.size,
+        onItem() {
+          return false;
+        },
+      },
+    );
+    assert.equal(earlyRes.stoppedEarly, true);
+    assert.equal(earlyRes.totalItems, 1);
+
+    const truncatedStream = makeChunkedR2Body('{"version":1,"items":[{"a":1}]', 8);
+    await assert.rejects(
+      () =>
+        streamCatalogSnapshot(
+          { key: "trunc.json", size: truncatedStream.size + 1, body: truncatedStream.body, async json() { return {}; } },
+          { onItem() {} },
+        ),
+      SyntaxError,
+    );
+  });
+
+  it("streams author catalog lookups and stops early once author/domain caps fill", async () => {
+    const items = [];
+    for (let i = 0; i < 12; i += 1) {
+      items.push({
+        canonical_url: `https://multi-writer.example/articles/piece-${i}`,
+        title: `Piece ${i}`,
+        author_name: `Writer ${String.fromCharCode(65 + i)} Person`,
+        source_domain: "multi-writer.example",
+        source_name: "Multi Writer",
+        content_kind: "article",
+      });
+    }
+    const raw = JSON.stringify({ version: 1, daily_run_date: "2026-12-25", items });
+    let lastChunkInfo = null;
+    const fakeBucket = {
+      async get(key) {
+        if (key !== "discover/catalog_v1.json") return null;
+        lastChunkInfo = makeChunkedR2Body(raw, 128);
+        return {
+          key,
+          size: lastChunkInfo.size,
+          body: lastChunkInfo.body,
+          async json() {
+            throw new Error("should stream instead of json()");
+          },
+        };
+      },
+    };
+    const distinct = await countDistinctCatalogAuthorsForDomain(
+      { CONTENT_BUCKET: fakeBucket },
+      "multi-writer.example",
+    );
+    assert.equal(distinct.distinctCount, 5);
+    assert.ok(lastChunkInfo.getChunksPulled() < lastChunkInfo.totalChunks);
+
+    const matched = await fetchR2CatalogArticlesForAuthor(
+      { CONTENT_BUCKET: fakeBucket },
+      { authorName: "Writer B Person", domain: "multi-writer.example" },
+    );
+    assert.equal(matched.length, 1);
+    assert.equal(matched[0].url, "https://multi-writer.example/articles/piece-1");
+  });
+
+  it("streams catalog witness during revalidateArticles (including carried_from) and storedArticleDigests", async () => {
+    const day = "2026-12-25";
+    const nowIso = new Date().toISOString();
+    const otherItem = {
+      canonical_url: "https://other.example/essay-1",
+      source_domain: "other.example",
+      source_slug: "other",
+      content_kind: "article",
+    };
+    const carriedItem = {
+      id: "carried-1",
+      canonical_url: "https://carried.example/essay-prior",
+      title: "Carried Essay About Distributed Systems",
+      summary: "Substantive long-form technical analysis retained from prior publication.",
+      source_name: "Carried Journal",
+      source_domain: "carried.example",
+      source_slug: "carried",
+      detected_language: "en",
+      topics: ["systems"],
+      reading_time_minutes: 8,
+      published_at: nowIso,
+      discovered_at: nowIso,
+      quality_weight: 0.9,
+      content_kind: "article",
+      carried_from: nowIso,
+    };
+    const witnessRaw = JSON.stringify({
+      version: 1,
+      daily_run_date: day,
+      generated_at: nowIso,
+      run_completed_at: nowIso,
+      items: [otherItem],
+    });
+    const withdrawnDigest = "a".repeat(64);
+    const heldDigest = "b".repeat(64);
+    const pubRaw = JSON.stringify({
+      version: 1,
+      automated: true,
+      daily_run_date: day,
+      generated_at: nowIso,
+      withdrawn_article_digests: [withdrawnDigest],
+      unproved_prior_approvals: { [heldDigest]: true },
+      items: [
+        { canonical_url: "https://pub.example/a?utm_source=x", content_kind: "article" },
+        { canonical_url: "https://pub.example/ep1", content_kind: "podcast_episode" },
+      ],
+    });
+
+    const streamNoJsonBucket = (entries) => ({
+      async get(key) {
+        const text = entries.get(key);
+        if (text === undefined) return null;
+        const { body, size } = makeChunkedR2Body(text, 64);
+        return {
+          key,
+          etag: "a".repeat(32),
+          httpEtag: `"${"a".repeat(32)}"`,
+          version: "v1",
+          size,
+          body,
+          async json() {
+            throw new Error(`Unexpected full json() call on ${key}`);
+          },
+        };
+      },
+      async head() { return null; },
+      async list() { return { objects: [], truncated: false }; },
+    });
+
+    const witnessKey = discoverCatalogWitnessKey(day);
+    const entries = new Map([[witnessKey, witnessRaw]]);
+    const validCarried = await revalidateArticles(
+      { CONTENT_BUCKET: streamNoJsonBucket(entries) },
+      day,
+      [carriedItem],
+      () => true,
+      false,
+      undefined,
+      new Set(),
+    );
+    assert.equal(validCarried.has(carriedItem.canonical_url), true);
+
+    entries.set(witnessKey, JSON.stringify({
+      version: 1,
+      daily_run_date: day,
+      generated_at: nowIso,
+      run_completed_at: nowIso,
+      items: [],
+    }));
+    await assert.rejects(
+      () =>
+        revalidateArticles(
+          { CONTENT_BUCKET: streamNoJsonBucket(entries) },
+          day,
+          [carriedItem],
+          () => true,
+          false,
+          undefined,
+          new Set(),
+        ),
+      /reading_catalog_not_current/,
+    );
+
+    const digests = await storedArticleDigests(
+      streamNoJsonBucket(new Map([[PUBLISHED_READING_KEY, pubRaw]])),
+    );
+    assert.equal(digests.has(readingDigest("https://pub.example/a?utm_source=x")), true);
+    assert.equal(digests.has(readingDigest("https://pub.example/a")), true);
+    assert.equal(digests.has(withdrawnDigest), true);
+    assert.equal(digests.has(heldDigest), true);
+    assert.equal(digests.has(readingDigest("https://pub.example/ep1")), false);
   });
 });

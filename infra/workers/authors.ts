@@ -17,6 +17,7 @@ import { archiveStartPage, authorFetch, authorDeadlineReached, withAuthorBudget,
 import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed, type CanonicalFeedEntry } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
+import { streamCatalogSnapshot } from "./r2-catalog-stream";
 import { isRetiredSubstackArchive, sanitizeArticleUrlForPersistence } from "./author-url";
 import {
   sanitizeAuthorDisplayName,
@@ -5093,7 +5094,7 @@ function isUnverifiedXWork(article: RegistryAuthorArticle): boolean {
   return kind === "x_article" && !hasVerifiedXArticleEvidence(article);
 }
 
-async function fetchR2CatalogArticlesForAuthor(
+export async function fetchR2CatalogArticlesForAuthor(
   env: AuthorResolveEnv | undefined,
   query: { xHandle?: string | null; authorName?: string | null; domain?: string | null }
 ): Promise<ResolvedAuthorArticle[]> {
@@ -5102,68 +5103,69 @@ async function fetchR2CatalogArticlesForAuthor(
   try {
     const obj = await bucket.get("discover/catalog_v1.json");
     if (!obj) return [];
-    const snap = (await obj.json()) as {
-      items?: Array<{
-        canonical_url?: string;
-        title?: string;
-        summary?: string;
-        author_name?: string;
-        source_name?: string;
-        source_domain?: string;
-        cover_image_url?: string | null;
-        published_at?: string | null;
-        reading_time_minutes?: number | null;
-        content_kind?: string | null;
-        audio_url?: string | null;
-      }>;
-    };
-    const items = Array.isArray(snap?.items) ? snap.items : [];
     const lowerHandle = query.xHandle?.trim().toLowerCase() || "";
     const lowerAuthor =
       query.authorName?.trim().toLowerCase().replace(/^@+/, "").replace(/\s+/g, " ") || "";
 
+    type CatalogAuthorItem = {
+      canonical_url?: string;
+      title?: string;
+      summary?: string;
+      author_name?: string;
+      source_name?: string;
+      source_domain?: string;
+      cover_image_url?: string | null;
+      published_at?: string | null;
+      reading_time_minutes?: number | null;
+      content_kind?: string | null;
+      audio_url?: string | null;
+    };
+
     const matched: ResolvedAuthorArticle[] = [];
-    for (const item of items) {
-      const url = (item.canonical_url || "").trim();
-      const title = (item.title || "").trim();
-      if (!url || !title) continue;
+    await streamCatalogSnapshot<CatalogAuthorItem>(obj, {
+      allowEarlyStop: true,
+      onItem: (item) => {
+        const url = (item.canonical_url || "").trim();
+        const title = (item.title || "").trim();
+        if (!url || !title) return;
 
-      let isMatch = false;
-      if (lowerHandle) {
-        const urlHandle = extractXHandleFromAnyUrl(url);
-        const itemAuthorClean = (item.author_name || "").trim().toLowerCase().replace(/^@+/, "");
-        if (urlHandle?.toLowerCase() === lowerHandle || itemAuthorClean === lowerHandle) {
-          isMatch = true;
+        let isMatch = false;
+        if (lowerHandle) {
+          const urlHandle = extractXHandleFromAnyUrl(url);
+          const itemAuthorClean = (item.author_name || "").trim().toLowerCase().replace(/^@+/, "");
+          if (urlHandle?.toLowerCase() === lowerHandle || itemAuthorClean === lowerHandle) {
+            isMatch = true;
+          }
         }
-      }
-      if (!isMatch && lowerAuthor && lowerAuthor.length >= 3) {
-        const itemAuthorNorm = (item.author_name || "").trim().toLowerCase().replace(/\s+/g, " ");
-        if (itemAuthorNorm === lowerAuthor) {
-          isMatch = true;
+        if (!isMatch && lowerAuthor && lowerAuthor.length >= 3) {
+          const itemAuthorNorm = (item.author_name || "").trim().toLowerCase().replace(/\s+/g, " ");
+          if (itemAuthorNorm === lowerAuthor) {
+            isMatch = true;
+          }
         }
-      }
-      if (!isMatch) continue;
+        if (!isMatch) return;
 
-      matched.push(
-        normalizeRegistryArticle({
-          title,
-          url,
-          published_at: item.published_at ?? null,
-          summary: item.summary ? cleanBioText(item.summary) : null,
-          cover_image_url: item.cover_image_url ?? null,
-          reading_time_minutes: item.reading_time_minutes ?? null,
-          source_domain: extractArticleOwnDomain(url, item.source_domain),
-          source_name: item.source_name || item.source_domain || query.authorName || null,
-          content_kind: normalizeAuthorContentKind(item.content_kind, {
-            url,
+        matched.push(
+          normalizeRegistryArticle({
             title,
-            audioUrl: item.audio_url,
-          }),
-          audio_url: item.audio_url ?? null,
-        })
-      );
-      if (matched.length >= MAX_RESOLVED_ARTICLES) break;
-    }
+            url,
+            published_at: item.published_at ?? null,
+            summary: item.summary ? cleanBioText(item.summary) : null,
+            cover_image_url: item.cover_image_url ?? null,
+            reading_time_minutes: item.reading_time_minutes ?? null,
+            source_domain: extractArticleOwnDomain(url, item.source_domain),
+            source_name: item.source_name || item.source_domain || query.authorName || null,
+            content_kind: normalizeAuthorContentKind(item.content_kind, {
+              url,
+              title,
+              audioUrl: item.audio_url,
+            }),
+            audio_url: item.audio_url ?? null,
+          })
+        );
+        if (matched.length >= MAX_RESOLVED_ARTICLES) return false;
+      },
+    });
     return matched;
   } catch {
     return [];
@@ -5270,7 +5272,7 @@ export function authorMatchesSiteIdentity(
   return checkAgainst(siteName) || checkAgainst(homepageTitle);
 }
 
-async function countDistinctCatalogAuthorsForDomain(
+export async function countDistinctCatalogAuthorsForDomain(
   env: AuthorResolveEnv | undefined,
   domain: string
 ): Promise<{ distinctCount: number; matchingAuthors: string[] }> {
@@ -5279,20 +5281,19 @@ async function countDistinctCatalogAuthorsForDomain(
   try {
     const obj = await bucket.get("discover/catalog_v1.json");
     if (!obj) return { distinctCount: 0, matchingAuthors: [] };
-    const snap = (await obj.json()) as {
-      items?: Array<{ source_domain?: string; author_name?: string }>;
-    };
-    const items = Array.isArray(snap?.items) ? snap.items : [];
     const target = domain.toLowerCase().replace(/^www\./, "");
     const seen = new Set<string>();
-    for (const item of items) {
-      const itemDomain = (item.source_domain || "").toLowerCase().replace(/^www\./, "");
-      if (itemDomain !== target && !itemDomain.endsWith(`.${target}`)) continue;
-      const author = (item.author_name || "").trim().toLowerCase().replace(/\s+/g, " ");
-      if (!author || author.includes(".") || looksLikePublicationName(author, target)) continue;
-      seen.add(author);
-      if (seen.size >= 5) break;
-    }
+    await streamCatalogSnapshot<{ source_domain?: string; author_name?: string }>(obj, {
+      allowEarlyStop: true,
+      onItem: (item) => {
+        const itemDomain = (item.source_domain || "").toLowerCase().replace(/^www\./, "");
+        if (itemDomain !== target && !itemDomain.endsWith(`.${target}`)) return;
+        const author = (item.author_name || "").trim().toLowerCase().replace(/\s+/g, " ");
+        if (!author || author.includes(".") || looksLikePublicationName(author, target)) return;
+        seen.add(author);
+        if (seen.size >= 5) return false;
+      },
+    });
     return { distinctCount: seen.size, matchingAuthors: Array.from(seen) };
   } catch {
     return { distinctCount: 0, matchingAuthors: [] };
