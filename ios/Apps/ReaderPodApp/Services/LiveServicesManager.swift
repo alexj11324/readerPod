@@ -53,23 +53,68 @@ public enum LiveServicesManager {
     private static let purchasesLogger = Logger(subsystem: "app.readerpod.ios", category: "Purchases")
     private static var isConfigured = false
     private static var isClerkConfigured = false
-    private static var isPostHogConfigured = false
+    static private(set) var isPostHogConfigured = false
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
     private static var featureFlagPayloadOverrides: [ReaderPodFeatureFlag: Data] = [:]
     private nonisolated static let postHogFeatureFlagCache = FeatureFlagCache()
     private static let accountEmailDefaultsKey = "readerpod.account.email"
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
 
+    /// Suppresses live PostHog SDK initialization and event capture during XCTest,
+    /// XCUITest/acceptance runs, and Xcode Previews so automated test failures never
+    /// pollute PostHog project telemetry.
+    nonisolated static func shouldSuppressTelemetryInProcess(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        arguments: [String] = ProcessInfo.processInfo.arguments,
+        hasXCTestClass: Bool = NSClassFromString("XCTestCase") != nil
+    ) -> Bool {
+        if hasXCTestClass
+            || environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+            || environment["XCTestSessionIdentifier"] != nil
+            || environment["XCInjectBundleInto"] != nil
+            || environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
+        {
+            return true
+        }
+        if arguments.contains("--acceptance-screen")
+            || arguments.contains("--marketing-mode")
+            || arguments.contains("--uitesting")
+            || arguments.contains("-uitesting")
+            || environment.keys.contains(where: {
+                $0.hasPrefix("READERPOD_TEST_") || $0.hasPrefix("READERPOD_UI_")
+            })
+        {
+            return true
+        }
+        return false
+    }
+
     /// Thread-safe gate + serial `.default`-QoS queue so `PostHogSDK.shared.capture` NEVER runs
     /// synchronously on `@MainActor` (User-interactive QoS) and cannot trigger QoS priority inversions
     /// against PostHog's internal `.default`-QoS storage/flush queues.
     private nonisolated static let postHogCaptureGate = OSAllocatedUnfairLock<(configured: Bool, enabled: Bool)>(
-        initialState: (false, true)
+        initialState: (false, !LiveServicesManager.shouldSuppressTelemetryInProcess())
     )
     private nonisolated static let postHogDispatchQueue = DispatchQueue(
         label: "app.readerpod.telemetry.posthog",
         qos: .default
     )
+
+    nonisolated static func makeReliabilityTelemetryConfiguration(
+        suppressed: Bool = shouldSuppressTelemetryInProcess(),
+        deliverSynchronously: Bool = false
+    ) -> ReliabilityTelemetryConfiguration {
+        ReliabilityTelemetryConfiguration(
+            isEnabled: !suppressed,
+            defaultSampleRate: 1.0,
+            imageSampleRate: 0.25,
+            maxQueuedEvents: 128,
+            maxEventsPerMinute: 120,
+            maxImageEventsPerMinute: 40,
+            deliverSynchronously: deliverSynchronously
+        )
+    }
 
     /// Privacy-safe, bounded, monotonic-clock reliability telemetry emitter reusing the existing PostHog SDK.
     /// High-frequency image events use a lower 25% deterministic sample rate and isolated 40/min bucket
@@ -77,23 +122,25 @@ public enum LiveServicesManager {
     public nonisolated static let reliabilityTelemetry = ReliabilityTelemetryEmitter(
         sink: PostHogReliabilityTelemetrySink(),
         context: .fallback,
-        configuration: ReliabilityTelemetryConfiguration(
-            isEnabled: true,
-            defaultSampleRate: 1.0,
-            imageSampleRate: 0.25,
-            maxQueuedEvents: 128,
-            maxEventsPerMinute: 120,
-            maxImageEventsPerMinute: 40,
-            deliverSynchronously: false
-        )
+        configuration: LiveServicesManager.makeReliabilityTelemetryConfiguration()
     )
+
+    nonisolated static func postHogCaptureGateSnapshot() async -> (configured: Bool, enabled: Bool) {
+        await withCheckedContinuation { continuation in
+            postHogDispatchQueue.async {
+                let state = postHogCaptureGate.withLock { $0 }
+                continuation.resume(returning: state)
+            }
+        }
+    }
 
     nonisolated static func enqueuePostHogCapture(
         event: String,
         properties: [String: ReliabilityPropertyValue]
     ) {
         postHogDispatchQueue.async {
-            let allowed = postHogCaptureGate.withLock { $0.configured && $0.enabled }
+            let allowed = !shouldSuppressTelemetryInProcess()
+                && postHogCaptureGate.withLock { $0.configured && $0.enabled }
             guard allowed else { return }
             var bridged: [String: Any] = [:]
             bridged.reserveCapacity(properties.count)
@@ -420,11 +467,13 @@ public enum LiveServicesManager {
 
     public static func setTelemetryEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(!enabled, forKey: telemetryOptOutDefaultsKey)
-        reliabilityTelemetry.setEnabled(enabled)
+        let telemetrySuppressed = shouldSuppressTelemetryInProcess()
+        let effectiveEnabled = enabled && !telemetrySuppressed
+        reliabilityTelemetry.setEnabled(effectiveEnabled)
         postHogDispatchQueue.async {
-            postHogCaptureGate.withLock { $0.enabled = enabled }
+            postHogCaptureGate.withLock { $0.enabled = effectiveEnabled }
         }
-        guard isPostHogConfigured else { return }
+        guard isPostHogConfigured, !telemetrySuppressed else { return }
         postHogDispatchQueue.async {
             if enabled {
                 PostHogSDK.shared.optIn()
@@ -504,11 +553,17 @@ public enum LiveServicesManager {
             }
         }
 
-        let telemetryEnabled = isTelemetryEnabled
+        let telemetrySuppressed = shouldSuppressTelemetryInProcess()
+        let telemetryEnabled = !telemetrySuppressed && isTelemetryEnabled
         reliabilityTelemetry.updateContext(buildTelemetryContext())
         reliabilityTelemetry.setEnabled(telemetryEnabled)
         postHogDispatchQueue.async {
-            postHogCaptureGate.withLock { $0.enabled = telemetryEnabled }
+            postHogCaptureGate.withLock {
+                if telemetrySuppressed {
+                    $0.configured = false
+                }
+                $0.enabled = telemetryEnabled
+            }
         }
 
         if let clerkKey = Bundle.main.object(forInfoDictionaryKey: "CLERK_PUBLISHABLE_KEY") as? String,
@@ -542,7 +597,8 @@ public enum LiveServicesManager {
             }
         }
 
-        if let phToken = Bundle.main.object(forInfoDictionaryKey: "POSTHOG_PROJECT_TOKEN") as? String,
+        if !telemetrySuppressed,
+           let phToken = Bundle.main.object(forInfoDictionaryKey: "POSTHOG_PROJECT_TOKEN") as? String,
            !phToken.isEmpty
         {
             let phHost = (Bundle.main.object(forInfoDictionaryKey: "POSTHOG_HOST") as? String)
@@ -762,7 +818,7 @@ public enum LiveServicesManager {
     /// Captures structured privacy-sanitized telemetry into PostHog off MainActor.
     /// Rejects forbidden keys and raw URLs/emails/tokens/stack traces even on legacy call sites.
     public static func track(_ event: String, properties: [String: Any] = [:]) {
-        guard isPostHogConfigured, isTelemetryEnabled else { return }
+        guard isPostHogConfigured, isTelemetryEnabled, !shouldSuppressTelemetryInProcess() else { return }
         var sanitized: [String: ReliabilityPropertyValue] = [:]
         sanitized.reserveCapacity(properties.count)
         for (key, value) in properties {
@@ -845,7 +901,7 @@ public enum LiveServicesManager {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
         }
         guard let userID = currentUserID, !userID.isEmpty else { return }
-        if isPostHogConfigured, isTelemetryEnabled {
+        if isPostHogConfigured, isTelemetryEnabled, !shouldSuppressTelemetryInProcess() {
             PostHogBackgroundCallbackBridge.identifyAndReloadFeatureFlags(
                 userID: userID,
                 on: postHogDispatchQueue
@@ -1370,8 +1426,10 @@ public enum LiveServicesManager {
         if Purchases.isConfigured {
             _ = try? await Purchases.shared.logOut()
         }
-        postHogDispatchQueue.async {
-            PostHogSDK.shared.reset()
+        if isPostHogConfigured {
+            postHogDispatchQueue.async {
+                PostHogSDK.shared.reset()
+            }
         }
         reliabilityTelemetry.reset()
         UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
