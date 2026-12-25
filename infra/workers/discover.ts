@@ -3227,7 +3227,12 @@ function createMergedSectionCardTaker(
       content_kind: typeof card.content_kind === "string" ? card.content_kind : "article",
     } as DiscoverCatalogArticle);
   };
-  return (raw: unknown[], cap = Number.MAX_SAFE_INTEGER, perDomain = Number.MAX_SAFE_INTEGER) => {
+  return (
+    raw: unknown[],
+    cap = Number.MAX_SAFE_INTEGER,
+    perDomain = Number.MAX_SAFE_INTEGER,
+    takeOptions?: { skipPass2?: boolean },
+  ) => {
     const validCandidates: Array<{ card: DiscoverApiCardPayload; key: string; domain: string; pubKey: string; pageMax: number }> = [];
     const seenInBatch = new Set<string>();
     for (const value of raw) {
@@ -3266,9 +3271,11 @@ function createMergedSectionCardTaker(
         tryAdd(entry, true);
       }
     }
-    for (const entry of validCandidates) {
-      if (result.length >= cap) break;
-      tryAdd(entry, false);
+    if (!takeOptions?.skipPass2) {
+      for (const entry of validCandidates) {
+        if (result.length >= cap) break;
+        tryAdd(entry, false);
+      }
     }
     return result;
   };
@@ -3282,7 +3289,6 @@ export function backendFillsForYouSection(
   options?: {
     operatingPolicy?: DiscoverOperatingPolicy;
     recommendationKeys?: ReadonlySet<string>;
-    edgeSectionCount?: number;
   }
 ): boolean {
   const backendSections = Array.isArray(backendPayload.sections)
@@ -3300,7 +3306,7 @@ export function backendFillsForYouSection(
   const used = new Set<string>();
   const pagePublisherCounts = new Map<string, number>();
   const enforcePagePublisherCap = Boolean(options?.recommendationKeys);
-  const estimatedPageSize = Math.max(20, Math.min(48, Math.max(options?.edgeSectionCount ?? VALID_DISCOVER_SECTIONS.length, 4) * limitPerSection));
+  const estimatedPageSize = Math.max(20, Math.min(48, VALID_DISCOVER_SECTIONS.length * limitPerSection));
   const pageCapResolver = enforcePagePublisherCap
     ? recommendationWindowCap(estimatedPageSize, options?.operatingPolicy)
     : null;
@@ -3319,7 +3325,12 @@ export function backendFillsForYouSection(
       authors: item.author_name ? [{ name: item.author_name }] : [],
     })),
   );
-  const takenForYou = take(personal, limitPerSection, PUBLISHER_DIVERSITY_CAP);
+  // When `enforcePagePublisherCap` is active, `mergeBackendPersonalizedDiscoverFeed` runs Pass 1
+  // (fresh page publishers only) across `[...personal, ...local]` before any Pass 2 fallback.
+  // Require `personal` alone to fill `limitPerSection` in Pass 1 so `local` is guaranteed 0 slots.
+  const takenForYou = take(personal, limitPerSection, PUBLISHER_DIVERSITY_CAP, {
+    skipPass2: enforcePagePublisherCap,
+  });
   return takenForYou.length >= limitPerSection;
 }
 
@@ -8912,7 +8923,6 @@ export async function handleDiscoverFeed(
     skipEdgeJevForBackend = backendFillsForYouSection(backend, earlyTopPicks, earlyAllowed, limitPerSection, {
       operatingPolicy,
       recommendationKeys,
-      edgeSectionCount: VALID_DISCOVER_SECTIONS.length,
     });
   }
   let jevScoreMap: Map<string, number> | null = null;

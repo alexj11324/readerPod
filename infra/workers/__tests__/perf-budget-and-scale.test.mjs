@@ -23,6 +23,7 @@ import {
   handleDiscoverFeed,
   hydrateDiscoverCardsWithAuthorRegistry,
   hydrateDiscoverCardsWithPublisherBrandRegistry,
+  mergeBackendPersonalizedDiscoverFeed,
   resetDiscoverCacheForTests,
 } from "../discover.ts";
 import {
@@ -1111,6 +1112,58 @@ describe("Pillar 1 + Pillar 2: Worker Counting-Mock Budgets & 10x Scale-Shape Te
         items.slice(0, 4),
         () => true,
         6,
+      ),
+      true,
+    );
+
+    // When recommendationKeys enforces page publisher cap, Pass 1 requires fresh publishers not already
+    // consumed in `top_picks`; a `personal` card repeating a `top_picks` publisher must NOT skip Jev rerank
+    // because `mergeBackendPersonalizedDiscoverFeed` would otherwise pull fresh-publisher `local` cards.
+    const recKeys = new Set(items.map((it) => it.source_domain));
+    const sharedPubCard = {
+      ...fullForYouCards[0],
+      catalog_item_id: "cat-shared-pub",
+      article_id: "cat-shared-pub",
+      canonical_url: "https://pub-0.example.org/articles/follow-up-for-you",
+      source_domain: "pub-0.example.org",
+      source_name: "Pub 0",
+    };
+    const fiveFreshPlusOneShared = [...fullForYouCards.slice(0, 5), sharedPubCard];
+    assert.equal(
+      backendFillsForYouSection(
+        { sections: [{ section_key: "for_you", cards: fiveFreshPlusOneShared }] },
+        items.slice(0, 4),
+        () => true,
+        6,
+        { recommendationKeys: recKeys },
+      ),
+      false,
+    );
+    const mergedWithShared = mergeBackendPersonalizedDiscoverFeed(
+      {
+        sections: [
+          { section_key: "top_picks", cards: items.slice(0, 4) },
+          { section_key: "for_you", cards: [fullForYouCards[6]] },
+        ],
+      },
+      { sections: [{ section_key: "for_you", cards: fiveFreshPlusOneShared }] },
+      () => true,
+      6,
+      { recommendationKeys: recKeys },
+    );
+    const mergedForYouUrls = mergedWithShared.sections.find((s) => s.section_key === "for_you")?.cards.map((c) => c.canonical_url) ?? [];
+    assert.equal(
+      mergedForYouUrls.includes(fullForYouCards[6].canonical_url),
+      true,
+      "Expected merge to pull fresh-publisher local card ahead of repeat-publisher backend card in Pass 1",
+    );
+    assert.equal(
+      backendFillsForYouSection(
+        { sections: [{ section_key: "for_you", cards: fullForYouCards }] },
+        items.slice(0, 4),
+        () => true,
+        6,
+        { recommendationKeys: recKeys },
       ),
       true,
     );
