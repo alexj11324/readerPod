@@ -455,6 +455,30 @@ def test_vertex_gemini_38_flash_standard_and_batch_policies() -> None:
     )
 
 
+@pytest.mark.parametrize("project", [None, " "])
+def test_ai_gateway_native_vertex_never_requests_an_implicit_project(
+    monkeypatch: pytest.MonkeyPatch, project: str | None, settings,
+) -> None:
+    from unittest.mock import patch
+
+    from apps.core.ai_gateway import CloudflareAIGatewayClient
+
+    settings.VERTEX_PROJECT_ID = ""
+    if project is None:
+        monkeypatch.delenv("VERTEX_PROJECT_ID", raising=False)
+    else:
+        monkeypatch.setenv("VERTEX_PROJECT_ID", project)
+
+    client = CloudflareAIGatewayClient(
+        account_id="fixture-account", gateway_id="fixture-gateway", cf_aig_token="fixture-auth", allow_in_tests=True,
+    )
+    with patch("urllib.request.urlopen") as request:
+        assert client.vertex_endpoint_url() == ""
+        assert not client.is_vertex_configured()
+        assert client.vertex_generate_json(prompt="Fixture prompt") is None
+        request.assert_not_called()
+
+
 def test_ai_gateway_vertex_generate_json_request_and_response_parsing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -468,7 +492,7 @@ def test_ai_gateway_vertex_generate_json_request_and_response_parsing(
     monkeypatch.setenv("CF_AI_GATEWAY_ID", "readerpod-gw")
     monkeypatch.setenv("CF_AIG_TOKEN", "cf-vertex-token")
     monkeypatch.delenv("CF_AIG_BYOK_ALIAS", raising=False)
-    monkeypatch.delenv("VERTEX_PROJECT_ID", raising=False)
+    monkeypatch.setenv("VERTEX_PROJECT_ID", "fixture-vertex-project")
     monkeypatch.delenv("VERTEX_LOCATION", raising=False)
     monkeypatch.delenv("VERTEX_GEMINI_MODEL", raising=False)
     monkeypatch.delenv("AI_GATEWAY_COMPAT_URL", raising=False)
@@ -537,7 +561,7 @@ def test_ai_gateway_vertex_generate_json_request_and_response_parsing(
     parsed, meta = parsed_pair
     assert captured["url"] == (
         "https://gateway.ai.cloudflare.com/v1/acct_vertex/readerpod-gw/google-vertex-ai/v1/"
-        "projects/crucial-robot-487704-q4/locations/global/"
+        "projects/fixture-vertex-project/locations/global/"
         "publishers/google/models/gemini-3.8-flash:generateContent"
     )
     assert captured["headers"]["cf-aig-authorization"] == "Bearer cf-vertex-token"

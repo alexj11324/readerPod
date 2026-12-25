@@ -376,6 +376,7 @@ export interface Env
   AUTHOR_QUEUE_FIRECRAWL_ENABLED?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
   AI_GATEWAY_MODEL?: string;
+  VERTEX_PROJECT_ID?: string;
   FISH_TTS_MODEL?: string;
   FISH_TTS_HEDGE_DELAY_MS?: string;
   MIMO_TTS_MODEL?: string;
@@ -7554,6 +7555,7 @@ export class DjangoBackendContainer extends Container<Env> {
         ? { CF_AIG_FIRECRAWL_PROVIDER: env.CF_AIG_FIRECRAWL_PROVIDER }
         : {}),
       ...(env.AI_GATEWAY_MODEL ? { CLOUDFLARE_AI_GATEWAY_MODEL: env.AI_GATEWAY_MODEL } : {}),
+      ...(env.VERTEX_PROJECT_ID ? { VERTEX_PROJECT_ID: env.VERTEX_PROJECT_ID } : {}),
       ...(env.EXTRACTION_DOMAIN_BLOCKLIST
         ? { EXTRACTION_DOMAIN_BLOCKLIST: env.EXTRACTION_DOMAIN_BLOCKLIST }
         : {}),
