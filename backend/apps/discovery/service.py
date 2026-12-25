@@ -1448,7 +1448,14 @@ def _bm25_candidate_recall(
                 AND e.event_type = 'completion' AND NOT e.is_anomaly_flagged
                 AND c.content_kind IN ('article', 'x_article', 'x_post')
                 AND c.rights_state IN ('metadata_only', 'public_or_licensed_full')
-                AND a.access_state = 'public_full'
+                AND (
+                    a.access_state = 'public_full'
+                    OR (
+                        a.access_state = 'metadata_only'
+                        AND e.published_body_verified = TRUE
+                        AND e.dwell_seconds >= %s
+                    )
+                )
                 AND NOT EXISTS (
                     SELECT 1 FROM library_item reset_item
                     WHERE reset_item.user_id = e.user_id AND reset_item.article_id = c.article_id
@@ -1457,7 +1464,7 @@ def _bm25_candidate_recall(
           )
             """
         )
-        params.extend([reader.id, reader.id])
+        params.extend([reader.id, reader.id, MIN_VALID_DWELL_SECONDS])
     sql_parts.append("ORDER BY bm25_score DESC, c.id LIMIT %s")
     params.append(raw_limit)
     try:

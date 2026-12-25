@@ -818,6 +818,7 @@ def test_bm25_recall_skips_completed_subqueries_when_reader_is_none_and_uses_hyd
         title="Postgres Index Tuning",
         topics=["databases"],
     )
+    reader = UserProfile.objects.create(clerk_user_id="bm25_reader_guard", email="bm25guard@example.com")
     executed_sql: list[tuple[str, list]] = []
 
     class FakeCursor:
@@ -857,3 +858,21 @@ def test_bm25_recall_skips_completed_subqueries_when_reader_is_none_and_uses_hyd
     assert "FROM library_item li" not in executed_sql[0][0]
     assert "FROM discovery_engagement_dedup e" not in executed_sql[0][0]
     assert hydrate_calls == ["hydrate_qs"]
+
+    # When reader is provided, BM25 completion exclusion must match `_qualified_signals()`
+    # for verified `metadata_only` reads with >= MIN_VALID_DWELL_SECONDS (no read leakage via `hydrate_qs`).
+    executed_sql.clear()
+    hits_auth = discovery_service._bm25_candidate_recall(
+        base_qs=CatalogItem.objects.none(),
+        hydrate_qs=TrackingQS(),  # type: ignore[arg-type]
+        query_texts=["postgres", "tuning"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), set(), set()),
+        reader=reader,
+    )
+    assert len(hits_auth) == 1
+    auth_sql, auth_params = executed_sql[0]
+    assert "a.access_state = 'metadata_only'" in auth_sql
+    assert "e.published_body_verified = TRUE" in auth_sql
+    assert "e.dwell_seconds >= %s" in auth_sql
+    assert discovery_service.MIN_VALID_DWELL_SECONDS in auth_params

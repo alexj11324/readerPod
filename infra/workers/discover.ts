@@ -8844,16 +8844,71 @@ export async function handleDiscoverFeed(
       excluded,
       baseDenials,
     );
-    const earlyTopPicks = applyPublisherDiversityCap(
-      top
-        .filter((row) => {
-          const k = editionIndex.itemMeta.get(row.item)?.canonicalKey ?? canonicalizeUrl(row.item.canonical_url);
-          return !!k && !excluded.has(k) && earlyProofEligible(row.item) && authority!(row.item) && recommendable(row.item);
-        })
-        .map((row) => ({ ...row, source_domain: row.item.source_domain })),
-      limitPerSection,
-      1,
-    ).map((row) => row.item);
+    const earlyTopPool = top
+      .filter((row) => {
+        const k = editionIndex.itemMeta.get(row.item)?.canonicalKey ?? canonicalizeUrl(row.item.canonical_url);
+        return !!k && !excluded.has(k) && earlyProofEligible(row.item) && authority!(row.item) && recommendable(row.item);
+      });
+    const earlyTopExplored =
+      refreshSeed !== null
+        ? earlyTopPool
+            .map((entry, idx) => {
+              const boost =
+                idx < MAX_REFRESH_WINDOW
+                  ? refreshExplorationBoost(
+                      entry.item.canonical_url,
+                      refreshSeed + "top_picks".length * 31,
+                      entry.downrankFactor,
+                    )
+                  : 0;
+              return { ...entry, score: Number((entry.score + boost).toFixed(4)) };
+            })
+            .sort((a, b) =>
+              (b.score - a.score) ||
+              (b.rawScore - a.rawScore) ||
+              (b.publishedMs - a.publishedMs) ||
+              a.item.canonical_url.localeCompare(b.item.canonical_url)
+            )
+        : earlyTopPool;
+    const earlyRankedTop = earlyTopExplored.map((row) => ({ ...row, source_domain: row.item.source_domain }));
+    let earlyTopDiversified: typeof earlyRankedTop;
+    if (recommendationKeys) {
+      const earlyActiveCount = VALID_DISCOVER_SECTIONS.filter((slug) => slug !== "for_you" || personal).length;
+      const earlyTargetCards = Math.max(20, Math.min(48, earlyActiveCount * limitPerSection));
+      const earlyPageCap = recommendationWindowCap(earlyTargetCards, operatingPolicy, editionIndex);
+      const selected: typeof earlyRankedTop = [];
+      const domainCounts = new Map<string, number>();
+      const pageCounts = new Map<string, number>();
+      const picked = new Set<string>();
+      const tryPick = (row: (typeof earlyRankedTop)[number], requireFreshPagePub: boolean) => {
+        if (selected.length >= limitPerSection) return;
+        const itemMeta = editionIndex.itemMeta.get(row.item);
+        const urlKey = itemMeta ? itemMeta.canonicalKey : canonicalizeUrl(row.item.canonical_url);
+        if (!urlKey || picked.has(urlKey)) return;
+        const dom = row.source_domain.toLowerCase();
+        if ((domainCounts.get(dom) ?? 0) >= 1) return;
+        const pubKey = itemMeta ? itemMeta.exposurePublisher : canonicalExposurePublisher(row.item.canonical_url, row.item.source_domain, operatingPolicy, editionIndex);
+        const pageCount = pageCounts.get(pubKey) ?? 0;
+        if (requireFreshPagePub && pageCount > 0) return;
+        if (pageCount >= earlyPageCap(row.item)) return;
+        domainCounts.set(dom, (domainCounts.get(dom) ?? 0) + 1);
+        pageCounts.set(pubKey, pageCount + 1);
+        picked.add(urlKey);
+        selected.push(row);
+      };
+      for (const row of earlyRankedTop) {
+        if (selected.length >= limitPerSection) break;
+        tryPick(row, true);
+      }
+      for (const row of earlyRankedTop) {
+        if (selected.length >= limitPerSection) break;
+        tryPick(row, false);
+      }
+      earlyTopDiversified = selected;
+    } else {
+      earlyTopDiversified = applyPublisherDiversityCap(earlyRankedTop, limitPerSection, 1);
+    }
+    const earlyTopPicks = earlyTopDiversified.map((row) => row.item);
     skipEdgeJevForBackend = backendFillsForYouSection(backend, earlyTopPicks, earlyAllowed, limitPerSection, {
       operatingPolicy,
       recommendationKeys,
