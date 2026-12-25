@@ -744,6 +744,7 @@ def test_bounded_dated_undated_pg_sql_uses_materialized_cutoff_and_single_triage
     assert "MIN(published_at)" in sql
     assert "'-infinity'::timestamptz" in sql
     assert sql.count("%s") == len(params)
+    assert "coalesce" not in sql.lower()
     # `_active_discover_base_qs()` must emit `triage_action = %s` directly without redundant `IN (...)`.
     assert "triage_action IN" not in sql
 
@@ -782,6 +783,7 @@ def test_json_metadata_recall_uses_21_day_fast_window_and_falls_back_on_sparse_r
     assert "recent_undated AS MATERIALIZED (" in prog_sql
     assert "older_dated AS MATERIALIZED (" in prog_sql
     assert "UNION ALL" in prog_sql
+    assert "coalesce" not in prog_sql.lower()
     assert prog_sql.count("%s") == len(prog_params)
 
     broad_items = [

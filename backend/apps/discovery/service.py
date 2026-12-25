@@ -1662,7 +1662,7 @@ def _build_bounded_dated_undated_pg_sql(
         raw_qs.filter(published_at__isnull=True)
         .filter(
             discovered_at__gte=RawSQL(
-                "COALESCE((SELECT CASE WHEN COUNT(*) < %s THEN NULL ELSE MIN(published_at) END FROM dated), '-infinity'::timestamptz)",
+                "(SELECT CASE WHEN COUNT(*) < %s OR MIN(published_at) IS NULL THEN '-infinity'::timestamptz ELSE MIN(published_at) END FROM dated)",
                 [bounded_limit],
             )
         )
@@ -1698,7 +1698,7 @@ def _build_progressive_cutoff_pg_sql(
         raw_qs.filter(published_at__isnull=True, discovered_at__gte=cutoff)
         .filter(
             discovered_at__gte=RawSQL(
-                "COALESCE((SELECT CASE WHEN COUNT(*) < %s THEN NULL ELSE MIN(published_at) END FROM recent_dated), '-infinity'::timestamptz)",
+                "(SELECT CASE WHEN COUNT(*) < %s OR MIN(published_at) IS NULL THEN '-infinity'::timestamptz ELSE MIN(published_at) END FROM recent_dated)",
                 [window_raw_limit],
             )
         )
@@ -1717,7 +1717,7 @@ def _build_progressive_cutoff_pg_sql(
         .filter(_pg_recent_sparse=True)
         .filter(
             discovered_at__gte=RawSQL(
-                "COALESCE((SELECT CASE WHEN ((SELECT COUNT(*) FROM recent_dated) + (SELECT COUNT(*) FROM recent_undated) + COUNT(*)) < %s THEN NULL ELSE MIN(published_at) END FROM older_dated), '-infinity'::timestamptz)",
+                "(SELECT CASE WHEN ((SELECT COUNT(*) FROM recent_dated) + (SELECT COUNT(*) FROM recent_undated) + COUNT(*)) < %s OR MIN(published_at) IS NULL THEN '-infinity'::timestamptz ELSE MIN(published_at) END FROM older_dated)",
                 [bounded_limit],
             )
         )
