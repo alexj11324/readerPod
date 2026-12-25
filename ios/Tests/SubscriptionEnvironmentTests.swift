@@ -215,6 +215,134 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         XCTAssertTrue(LiveServicesManager.matchesStoreEnvironment(.sandbox, isSandbox: true))
         XCTAssertTrue(LiveServicesManager.matchesStoreEnvironment(.xcode, isSandbox: true))
     }
+
+    func testAutomatedTestsAndPreviewsSuppressLivePostHogTelemetry() async {
+        // Production/ordinary app launch without test/preview markers allows telemetry setup.
+        XCTAssertFalse(
+            LiveServicesManager.shouldSuppressTelemetryInProcess(
+                environment: [:],
+                arguments: ["/Applications/ReaderPod.app/ReaderPod"],
+                hasXCTestClass: false
+            )
+        )
+
+        // Any XCTest, UI test / acceptance screen, or Xcode Preview marker must suppress live telemetry.
+        XCTAssertTrue(
+            LiveServicesManager.shouldSuppressTelemetryInProcess(
+                environment: [:],
+                arguments: ["/Applications/ReaderPod.app/ReaderPod"],
+                hasXCTestClass: true
+            )
+        )
+        for envKey in [
+            "XCTestConfigurationFilePath",
+            "XCTestBundlePath",
+            "XCTestSessionIdentifier",
+            "XCInjectBundleInto",
+            "READERPOD_TEST_DIRECTORY_PORT",
+            "READERPOD_UI_DISCOVER_FEED"
+        ] {
+            XCTAssertTrue(
+                LiveServicesManager.shouldSuppressTelemetryInProcess(
+                    environment: [envKey: "1"],
+                    arguments: ["ReaderPod"],
+                    hasXCTestClass: false
+                ),
+                "Expected suppression for environment key \(envKey)"
+            )
+        }
+        XCTAssertTrue(
+            LiveServicesManager.shouldSuppressTelemetryInProcess(
+                environment: ["XCODE_RUNNING_FOR_PREVIEWS": "1"],
+                arguments: ["ReaderPod"],
+                hasXCTestClass: false
+            )
+        )
+        for arg in ["--acceptance-screen", "--marketing-mode", "--uitesting", "-uitesting"] {
+            XCTAssertTrue(
+                LiveServicesManager.shouldSuppressTelemetryInProcess(
+                    environment: [:],
+                    arguments: ["ReaderPod", arg],
+                    hasXCTestClass: false
+                ),
+                "Expected suppression for launch argument \(arg)"
+            )
+        }
+
+        // Suppressed emitter configuration drops events without hitting any sink; unsuppressed allows them.
+        final class SpySink: ReliabilityTelemetrySink, @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var events: [String] = []
+            func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
+                lock.withLock { events.append(event) }
+            }
+        }
+        let suppressedSink = SpySink()
+        let suppressedEmitter = ReliabilityTelemetryEmitter(
+            sink: suppressedSink,
+            configuration: LiveServicesManager.makeReliabilityTelemetryConfiguration(
+                suppressed: true,
+                deliverSynchronously: true
+            )
+        )
+        XCTAssertFalse(
+            suppressedEmitter.recordDiscoverRefreshCompleted(
+                outcome: .failed,
+                durationMS: 1,
+                trigger: "unit_test",
+                isForced: false,
+                itemCount: 0,
+                errorCategory: .http401,
+                networkState: .online
+            )
+        )
+        XCTAssertTrue(suppressedSink.events.isEmpty)
+        XCTAssertEqual(suppressedEmitter.diagnosticsSnapshot().droppedForOptOutCount, 1)
+
+        let liveSink = SpySink()
+        let liveEmitter = ReliabilityTelemetryEmitter(
+            sink: liveSink,
+            configuration: LiveServicesManager.makeReliabilityTelemetryConfiguration(
+                suppressed: false,
+                deliverSynchronously: true
+            )
+        )
+        XCTAssertTrue(
+            liveEmitter.recordDiscoverRefreshCompleted(
+                outcome: .success,
+                durationMS: 12,
+                trigger: "manual",
+                isForced: true,
+                itemCount: 1,
+                errorCategory: .none,
+                networkState: .online
+            )
+        )
+        XCTAssertEqual(liveSink.events, ["discover_refresh_completed"])
+
+        // In the live XCTest host process, configureIfNeeded() must leave PostHog unconfigured
+        // and keep both the capture gate closed and live reliability emission at zero.
+        let optOutKey = "readerpod.telemetry.opted_out"
+        let hadOptOut = UserDefaults.standard.object(forKey: optOutKey) != nil
+        let previousOptOut = UserDefaults.standard.bool(forKey: optOutKey)
+        defer {
+            if hadOptOut {
+                UserDefaults.standard.set(previousOptOut, forKey: optOutKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: optOutKey)
+            }
+        }
+
+        LiveServicesManager.configureIfNeeded()
+        XCTAssertFalse(LiveServicesManager.isPostHogConfigured)
+        LiveServicesManager.setTelemetryEnabled(true)
+        XCTAssertFalse(LiveServicesManager.isPostHogConfigured)
+        LiveServicesManager.track("discover_refresh_completed", properties: ["outcome": "failed"])
+        let gateState = await LiveServicesManager.postHogCaptureGateSnapshot()
+        XCTAssertFalse(gateState.configured)
+        XCTAssertFalse(gateState.enabled)
+        XCTAssertEqual(LiveServicesManager.reliabilityTelemetry.diagnosticsSnapshot().emittedCount, 0)
+    }
 }
 
 extension SubscriptionEnvironmentTests {
