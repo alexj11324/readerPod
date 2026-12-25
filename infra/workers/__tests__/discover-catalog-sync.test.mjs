@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   DJANGO_CATALOG_SYNC_TIMEOUT_MS,
+  MAX_CATALOG_SYNC_QUEUE_MESSAGE_BYTES,
   catalogItemIdentityFingerprint,
   catalogItemsFingerprint,
   catalogRunFingerprint,
+  compactCatalogSyncQueueMessage,
   discoverCatalogRunPayload,
   drainDiscoverCatalogPgSyncOutbox,
   enqueueDiscoverCatalogPgSync,
@@ -1915,5 +1917,140 @@ describe("Streaming / OOM-safe outbox & isolate batch bounds", () => {
     assert.equal(bucket.store.has(metaKey), false, "writeCatalogSyncOutbox must delete stale outbox_meta");
     const outbox = JSON.parse(bucket.store.get("discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json"));
     assert.deepEqual(outbox.captured_items.map((x) => x.canonical_url), ["https://wanted.example/1"]);
+  });
+
+  it("compacts oversized >210KB source_capture queue messages beneath 128KB across enqueue, drain, yield, and consumer recovery", async t => {
+    const bucket = makeMemoryR2Bucket();
+    const sentMessages = [];
+    const queue = {
+      async send(msg) {
+        const bytes = Buffer.byteLength(JSON.stringify(msg), "utf8");
+        if (bytes > 128 * 1024) throw new Error(`Queue message too large: ${bytes} bytes`);
+        sentMessages.push(msg);
+      },
+    };
+    const bigPublishers = Array.from({ length: 1200 }, (_, i) => ({
+      domain: `pub-${i}.example.com`,
+      feed_url: `https://pub-${i}.example.com/rss.xml?token=long-query-string-${i}`,
+      slug: `pub-${i}`,
+      status: "ok",
+    }));
+    const syncKey = "full:2026-12-25";
+    const itemsFp = await catalogItemsFingerprint([catalogItem]);
+    const idFp = await catalogItemIdentityFingerprint([catalogItem]);
+    const sourceCapture = {
+      completion: "ok",
+      outbox_fingerprint: itemsFp,
+      publishers: bigPublishers,
+    };
+    const digestBytes = await crypto.subtle.digest(
+      "SHA-256",
+      new TextEncoder().encode(JSON.stringify(["2026-12-25", sourceCapture])),
+    );
+    const sourceCaptureDigest = Array.from(new Uint8Array(digestBytes))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const oversizedRun = {
+      generated_at: "2026-12-25T05:01:52.094Z",
+      completion_time_source: "run_completed_at",
+      skipped_inactive_source_slugs: Array.from({ length: 500 }, (_, i) => `inactive-source-slug-${i}`),
+      failed_source_slugs: ["failed-1"],
+      source_capture: sourceCapture,
+      item_identity_fingerprint: idFp,
+      source_capture_digest: sourceCaptureDigest,
+    };
+
+    const rawOutbox = {
+      kind: "discover_catalog_pg_sync",
+      queued_at: "2026-12-25T05:01:52.094Z",
+      sync_key: syncKey,
+      run_date: "2026-12-25",
+      items_fingerprint: itemsFp,
+      run: oversizedRun,
+      captured_items: [catalogItem],
+    };
+    assert.ok(
+      Buffer.byteLength(JSON.stringify({ ...rawOutbox, captured_items: undefined }), "utf8") > 128 * 1024,
+      "Test fixture without compaction must exceed Cloudflare Queues 128 KB limit",
+    );
+
+    const compacted = compactCatalogSyncQueueMessage(rawOutbox);
+    assert.ok(Buffer.byteLength(JSON.stringify(compacted), "utf8") <= MAX_CATALOG_SYNC_QUEUE_MESSAGE_BYTES);
+    assert.equal(compacted.run.source_capture.outbox_fingerprint, itemsFp);
+    assert.equal(compacted.run.source_capture_digest, sourceCaptureDigest);
+
+    const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json";
+    await bucket.put(outboxKey, JSON.stringify(rawOutbox));
+    await bucket.put("discover/daily-run/v1/2026-12-25.json", JSON.stringify({
+      run_date: "2026-12-25",
+      completed_at: "2026-12-25T05:01:52.094Z",
+      captureIntake: {
+        runDate: "2026-12-25",
+        syncKey,
+        outboxFingerprint: itemsFp,
+        settlementDigest: sourceCaptureDigest,
+      },
+    }));
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: queue,
+      BACKEND_ORIGIN: "https://django.example.internal",
+      WORKER_SHARED_SECRET: "test-secret",
+    };
+
+    // Drain succeeds without throwing 128 KB limit and writes outbox_meta.
+    assert.equal(await drainDiscoverCatalogPgSyncOutbox(env), 1);
+    assert.equal(sentMessages.length, 1);
+    const drainedMsg = sentMessages[0];
+    assert.ok(Buffer.byteLength(JSON.stringify(drainedMsg), "utf8") <= MAX_CATALOG_SYNC_QUEUE_MESSAGE_BYTES);
+    assert.ok(bucket.store.has("discover/pg_sync_outbox_meta/" + encodeURIComponent(syncKey) + ".json"));
+
+    // Enqueue also compacts without mutating the durable outbox payload (separate sync key).
+    assert.equal(
+      await enqueueDiscoverCatalogPgSync(env, { sync_key: "full:2026-12-24", run_date: "2026-12-24", run: oversizedRun }, { capturedItems: [catalogItem] }),
+      true,
+    );
+    assert.equal(sentMessages.length, 2);
+
+    // Consumer reconstructs authoritative outboxRecord.run, completes settlement, and compacted yield/redelivery still works!
+    const posted = [];
+    const mock = t.mock.method(globalThis, "fetch", async (_url, init) => {
+      const p = JSON.parse(init.body);
+      posted.push(p);
+      const headers = p.run?.source_capture
+        ? {
+            "Cache-Control": "private, no-store",
+            "X-ReaderPod-Source-Capture-Final": `${itemsFp}:${sourceCaptureDigest}`,
+          }
+        : undefined;
+      return Response.json(catalogReceipt(p), headers ? { headers } : undefined);
+    });
+    try {
+      const events1 = [];
+      await handleDiscoverCatalogPgSyncQueue(
+        [{ body: drainedMsg, ack() { events1.push("ack"); }, retry() { events1.push("retry"); } }],
+        env,
+        [source],
+        { maxChunksPerInvocation: 1 },
+      );
+      assert.deepEqual(events1, ["ack"]);
+      assert.equal(sentMessages.length, 3, "yielded continuation must stay under 128 KB and enqueue cleanly");
+
+      // Replay compacted continuation to finish run settlement against authoritative outboxRecord.run.
+      const events2 = [];
+      await handleDiscoverCatalogPgSyncQueue(
+        [{ body: sentMessages[2], ack() { events2.push("ack"); }, retry() { events2.push("retry"); } }],
+        env,
+        [source],
+      );
+      assert.deepEqual(events2, ["ack"]);
+      assert.equal(bucket.store.has(outboxKey), false);
+      const runPost = posted.find((p) => p.run?.source_capture_digest === sourceCaptureDigest);
+      assert.ok(runPost, "Django must receive full authoritative run metadata reconstructed from R2 outbox");
+      assert.equal(runPost.run.source_capture.publishers.length, 1200);
+    } finally {
+      mock.mock.restore();
+    }
   });
 });
