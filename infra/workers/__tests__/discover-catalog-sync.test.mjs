@@ -1858,4 +1858,62 @@ describe("Streaming / OOM-safe outbox & isolate batch bounds", () => {
       mock.mock.restore();
     }
   });
+
+  it("clears stale outbox_meta on overwrite and streams selective canonical_urls outbox capture", async () => {
+    const bucket = makeMemoryR2Bucket();
+    const syncKey = "metadata:overwrite-test";
+    const metaKey = "discover/pg_sync_outbox_meta/" + encodeURIComponent(syncKey) + ".json";
+    const staleIso = new Date().toISOString();
+    await bucket.put(metaKey, JSON.stringify({
+      kind: "discover_catalog_pg_sync_outbox_meta",
+      sync_key: syncKey,
+      queue_publish_state: "sent",
+      last_enqueued_at: staleIso,
+    }));
+
+    const targetItem = { ...catalogItem, canonical_url: "https://wanted.example/1" };
+    const ignoredItem = { ...catalogItem, canonical_url: "https://ignored.example/2" };
+    const catalogBytes = new TextEncoder().encode(JSON.stringify({
+      version: 1,
+      daily_run_date: "2026-12-25",
+      items: [ignoredItem, targetItem],
+    }));
+    const origGet = bucket.get.bind(bucket);
+    bucket.get = async (key, opts) => {
+      if (key === "discover/catalog_v1.json") {
+        return {
+          key,
+          size: catalogBytes.byteLength,
+          body: new ReadableStream({
+            start(c) {
+              c.enqueue(catalogBytes);
+              c.close();
+            },
+          }),
+          async json() {
+            throw new Error("selective outbox capture should stream when body.getReader is present");
+          },
+        };
+      }
+      return origGet(key, opts);
+    };
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: {
+        async send() { throw new Error("queue send simulated failure"); },
+      },
+      BACKEND_ORIGIN: "https://django.example.internal",
+    };
+
+    const sent = await enqueueDiscoverCatalogPgSync(env, {
+      sync_key: syncKey,
+      run_date: "2026-12-25",
+      canonical_urls: ["https://wanted.example/1"],
+    });
+    assert.equal(sent, false);
+    assert.equal(bucket.store.has(metaKey), false, "writeCatalogSyncOutbox must delete stale outbox_meta");
+    const outbox = JSON.parse(bucket.store.get("discover/pg_sync_outbox/" + encodeURIComponent(syncKey) + ".json"));
+    assert.deepEqual(outbox.captured_items.map((x) => x.canonical_url), ["https://wanted.example/1"]);
+  });
 });

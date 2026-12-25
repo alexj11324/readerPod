@@ -325,8 +325,20 @@ export async function scanCatalog(
 // Per acquire() only. Never cache an authorization decision: an unchanged
 // raw catalog says nothing about current enrollment, denials or eligibility.
 type CatalogPin = { prior?: {
-  version: string; etag: string; size: number; snapshot: DiscoverCatalogSnapshot;
+  version: string; etag: string; size: number; snapshot: DiscoverCatalogSnapshot; wantedUrls?: ReadonlySet<string>;
 } };
+
+function catalogPinCoversWanted(
+  pinnedUrls: ReadonlySet<string> | undefined,
+  wantedUrls: ReadonlySet<string> | undefined,
+): boolean {
+  if (!pinnedUrls) return true;
+  if (!wantedUrls) return false;
+  for (const url of wantedUrls) {
+    if (!pinnedUrls.has(url)) return false;
+  }
+  return true;
+}
 
 // R2's range metadata can describe a full read even when no range was requested.
 // Only accept an explicit range if it covers precisely the entire object.
@@ -372,7 +384,7 @@ async function parseCatalogObject(
       throw new Error("invalid_catalog_object", { cause: "key" });
     }
     if (!coversCatalog(object, expectedKey)) throw new Error("invalid_catalog_object", { cause: "range" });
-    if (wantedUrls && (object as { body?: ReadableStream<Uint8Array> | null }).body) {
+    if (wantedUrls && typeof (object as { body?: { getReader?: unknown } }).body?.getReader === "function") {
       const matchedItems: DiscoverCatalogArticle[] = [];
       const streamed = await streamCatalogSnapshot<DiscoverCatalogArticle, DiscoverCatalogSnapshot>(object, {
         expectedKey,
@@ -411,7 +423,9 @@ async function readCatalogEvidence(
   pin?: CatalogPin,
   options?: { preferWitness?: boolean; wantedUrls?: ReadonlySet<string> },
 ) {
-  const prior = pin?.prior;
+  const prior = pin?.prior && catalogPinCoversWanted(pin.prior.wantedUrls, options?.wantedUrls)
+    ? pin.prior
+    : undefined;
   if (pin) pin.prior = undefined;
   const bucket = env.CONTENT_BUCKET;
 
@@ -436,7 +450,13 @@ async function readCatalogEvidence(
   assertCurrentCatalog(parsed?.snapshot, day, parsed?.hasAnyItems);
   const snapshot = parsed.snapshot;
   if (pin && object && strongCatalogObject(object, DISCOVER_CATALOG_R2_KEY)) {
-    pin.prior = { version: object.version, etag: object.etag, size: object.size, snapshot };
+    pin.prior = {
+      version: object.version,
+      etag: object.etag,
+      size: object.size,
+      snapshot,
+      ...(options?.wantedUrls ? { wantedUrls: new Set(options.wantedUrls) } : {}),
+    };
   }
   return snapshot;
 }

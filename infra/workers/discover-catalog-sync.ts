@@ -14,6 +14,7 @@ import {
   type OperatingPolicyEnv,
 } from "./discover-operating-policy";
 import { sha256Hex } from "./r2-cache";
+import { streamCatalogSnapshot } from "./r2-catalog-stream";
 
 export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 300_000;
 const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
@@ -132,6 +133,18 @@ async function captureCatalogItemsForOutbox(
   if (!env.CONTENT_BUCKET) return [];
   const object = await env.CONTENT_BUCKET.get("discover/catalog_v1.json");
   if (!object) return [];
+  if (canonicalUrls && canonicalUrls.length > 0 && typeof (object as { body?: { getReader?: unknown } }).body?.getReader === "function") {
+    const wanted = new Set(canonicalUrls);
+    const matched: DiscoverCatalogArticle[] = [];
+    await streamCatalogSnapshot<DiscoverCatalogArticle>(object, {
+      onItem: (item) => {
+        if (item && typeof item.canonical_url === "string" && wanted.has(item.canonical_url)) {
+          matched.push(item);
+        }
+      },
+    });
+    return matched;
+  }
   const snapshot = (await object.json()) as DiscoverCatalogSnapshot;
   const items = Array.isArray(snapshot.items) ? snapshot.items : [];
   if (!canonicalUrls || canonicalUrls.length === 0) return items;
@@ -502,6 +515,9 @@ async function writeCatalogSyncOutbox(
       captured_items: pointInTimeItems,
     };
     await env.CONTENT_BUCKET.put(outboxKey, JSON.stringify(outboxRecord));
+    if (typeof env.CONTENT_BUCKET.delete === "function") {
+      await env.CONTENT_BUCKET.delete(catalogSyncOutboxMetaKey(payload.sync_key)).catch(() => undefined);
+    }
     return true;
   } catch {
     return false;

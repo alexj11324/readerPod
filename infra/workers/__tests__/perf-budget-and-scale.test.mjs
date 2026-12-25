@@ -1359,6 +1359,76 @@ describe("Streaming R2 catalog reader & queue OOM bounds", () => {
         ),
       /invalid_catalog_object/,
     );
+
+    // Non-object primitives & malformed JSON inside "items" MUST reject with SyntaxError.
+    const invalidElementStreams = [
+      '{"version":1,"items":["foo"]}',
+      '{"version":1,"items":["foo" {"a":1}]}',
+      '{"version":1,"items":[123]}',
+      '{"version":1,"items":[null]}',
+      '{"version":1,"items":[true]}',
+      '{"version":1,"items":[[{"nested":1}]]}',
+    ];
+    for (const badElem of invalidElementStreams) {
+      const s = makeChunkedR2Body(badElem, 4);
+      await assert.rejects(
+        () => streamCatalogSnapshot({ key: "bad-elem.json", size: s.size, body: s.body, async json() { return {}; } }, { onItem() {} }),
+        SyntaxError,
+        `Expected SyntaxError for ${badElem}`,
+      );
+    }
+
+    // Empty "items": [], "items": null, and missing "items" parity between streaming and .json() fallback.
+    for (const shape of [
+      { version: 1, items: [] },
+      { version: 1, items: null },
+      { version: 1, note: "missing items key" },
+    ]) {
+      const s = makeChunkedR2Body(JSON.stringify(shape), 5);
+      const streamedItems = [];
+      const resStream = await streamCatalogSnapshot(
+        { key: "shape.json", size: s.size, body: s.body, async json() { throw new Error("should stream"); } },
+        { onItem(it) { streamedItems.push(it); } },
+      );
+      const resFallback = await streamCatalogSnapshot(
+        { key: "shape.json", size: s.size, async json() { return structuredClone(shape); } },
+        { onItem() {} },
+      );
+      assert.equal(streamedItems.length, 0);
+      assert.equal(resStream.totalItems, 0);
+      assert.equal(resFallback.totalItems, 0);
+      assert.deepEqual(resStream.header, shape);
+      assert.deepEqual(resFallback.header, shape);
+    }
+
+    // verifyByteLength + allowEarlyStop succeeds on early exit without false length mismatch,
+    // and truncates fail when allowEarlyStop is false.
+    const earlyWithLen = makeChunkedR2Body(
+      JSON.stringify({ version: 1, items: [{ a: 1 }, { a: 2 }, { a: 3 }] }),
+      16,
+    );
+    const earlyRes = await streamCatalogSnapshot(
+      { key: "early-len.json", size: earlyWithLen.size, body: earlyWithLen.body, async json() { return {}; } },
+      {
+        allowEarlyStop: true,
+        verifyByteLength: earlyWithLen.size,
+        onItem() {
+          return false;
+        },
+      },
+    );
+    assert.equal(earlyRes.stoppedEarly, true);
+    assert.equal(earlyRes.totalItems, 1);
+
+    const truncatedStream = makeChunkedR2Body('{"version":1,"items":[{"a":1}]', 8);
+    await assert.rejects(
+      () =>
+        streamCatalogSnapshot(
+          { key: "trunc.json", size: truncatedStream.size + 1, body: truncatedStream.body, async json() { return {}; } },
+          { onItem() {} },
+        ),
+      SyntaxError,
+    );
   });
 
   it("streams author catalog lookups and stops early once author/domain caps fill", async () => {

@@ -52,7 +52,10 @@ export async function streamCatalogSnapshot<
         break;
       }
     }
-    const header: THeader = full ? Object.assign({}, full, { items: [] }) : full;
+    const header: THeader =
+      full && typeof full === "object" && Array.isArray(full.items)
+        ? Object.assign({}, full, { items: [] })
+        : full;
     return {
       header,
       totalItems,
@@ -114,19 +117,6 @@ export async function streamCatalogSnapshot<
         continue;
       }
 
-      if (ch === '"') {
-        inString = true;
-        if (stack.length === 1 && stack[0] === "{" && pendingRootKey === null) {
-          capturingRootKey = true;
-          keyChunks.length = 0;
-          keyChunks.push(text.slice(i, i));
-          // Mark start right at quote for key capture after we also keep shell slice
-          pushShellSlice(text, shellSliceStart, i);
-          shellSliceStart = i;
-        }
-        continue;
-      }
-
       if (inItemsArray && stack.length === 2) {
         // Inside top-level "items": [ ... ] between items
         if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
@@ -157,6 +147,18 @@ export async function streamCatalogSnapshot<
           continue;
         }
         throw new SyntaxError(`Unexpected token '${ch}' in catalog items array`);
+      }
+
+      if (ch === '"') {
+        inString = true;
+        if (stack.length === 1 && stack[0] === "{" && pendingRootKey === null) {
+          capturingRootKey = true;
+          keyChunks.length = 0;
+          // Mark start right at quote for key capture after we also keep shell slice
+          pushShellSlice(text, shellSliceStart, i);
+          shellSliceStart = i;
+        }
+        continue;
       }
 
       if (ch === "{") {
@@ -262,6 +264,9 @@ export async function streamCatalogSnapshot<
         };
       }
     }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
   } finally {
     reader.releaseLock();
   }
