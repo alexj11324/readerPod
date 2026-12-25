@@ -4,6 +4,19 @@ import ReaderPodCore
 @testable import ReaderPod
 import XCTest
 
+private struct PodcastLookupTransport: HTTPTransport {
+    let responses: [Int: Data]
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = try XCTUnwrap(request.url)
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        let id = try XCTUnwrap(query?.first { $0.name == "id" }?.value.flatMap(Int.init))
+        let body = try XCTUnwrap(responses[id], "Unexpected podcast lookup for \(id)")
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+        return (body, response)
+    }
+}
+
 @MainActor
 final class FeedReaderReliabilityTests: XCTestCase {
     func testTruncatedSspaiRSSNeverMarkedFullOrReady() throws {
@@ -127,6 +140,95 @@ final class FeedReaderReliabilityTests: XCTestCase {
             let allIDs = cards.map(\.id)
             XCTAssertEqual(general.items.map(\.id), allIDs)
             XCTAssertEqual(quick.items.map(\.id), allIDs.filter(examples.quick.contains))
+        }
+    }
+
+    private func applePodcast(
+        episodeID: Int?, listing: [[String: Any]], direct: [[String: Any]]? = nil
+    ) async throws -> ExtractedWebArticle {
+        // Lookup fixtures omit feedUrl so the separate RSS transcript fetch cannot run.
+        let showID = 123_456_789
+        var results = [showID: listing]
+        if let episodeID, let direct { results[episodeID] = direct }
+        let responses = try results.mapValues { try JSONSerialization.data(withJSONObject: ["results": $0]) }
+        let client = ResilientHTTPClient(transport: PodcastLookupTransport(responses: responses))
+        let query = episodeID.map { "?source=share&i=\($0)" } ?? ""
+        let url = try XCTUnwrap(URL(string: "https://podcasts.apple.com/us/podcast/night-sky/id\(showID)\(query)"))
+        let article = await LiveWebArticleExtractor.extractApplePodcast(url: url, lookupClient: client)
+        return try XCTUnwrap(article)
+    }
+
+    func testApplePodcastLookupKeepsRequestedEpisodeAcrossListingOrdersAndDirectLookup() async throws {
+        let show: [String: Any] = [
+            "wrapperType": "track", "kind": "podcast", "collectionName": "The Observatory",
+            "artistName": "Jo Lee", "artworkUrl600": "https://art.invalid/show.jpg"
+        ]
+        let other: [String: Any] = [
+            "wrapperType": "podcastEpisode", "trackId": 10_000_060_002, "trackName": "Another episode",
+            "episodeUrl": "https://audio.invalid/other.mp3", "trackTimeMillis": 900_000
+        ]
+        for (milliseconds, minutes) in [(1, 1), (60_000, 1), (60_001, 2), (3_600_001, 61)] {
+            let id = 10_000_000_000 + milliseconds
+            let episode: [String: Any] = [
+                "wrapperType": "podcastEpisode", "trackId": id, "trackName": "Moon 月亮 \(id)",
+                "description": "  Opening \(id)  \n\n  Closing  ", "trackTimeMillis": milliseconds,
+                "episodeUrl": "https://audio.invalid/\(id).m4a", "artworkUrl600": "https://art.invalid/\(id).jpg"
+            ]
+            let cases: [(listing: [[String: Any]], direct: [[String: Any]]?)] = [
+                ([show, other, episode], nil), ([episode, show, other], nil), ([other, episode, show], nil),
+                ([show, other], [episode])
+            ]
+            for (offset, input) in cases.enumerated() {
+                let article = try await applePodcast(episodeID: id, listing: input.listing, direct: input.direct)
+                let context = "episode \(id), case \(offset)"
+                XCTAssertTrue(article.isPodcast, context)
+                XCTAssertEqual(article.title, "Moon 月亮 \(id)", context)
+                XCTAssertEqual(article.authors, ["Jo Lee"], context)
+                XCTAssertEqual(article.summary, "Opening \(id)", context)
+                XCTAssertEqual(article.blocks.map(\.plainText), ["Opening \(id)", "Closing"], context)
+                XCTAssertEqual(article.estimatedReadingMinutes, minutes, context)
+                XCTAssertEqual(article.audioStreamURL?.absoluteString, "https://audio.invalid/\(id).m4a", context)
+                XCTAssertEqual(article.heroImageURL?.absoluteString, "https://art.invalid/\(id).jpg", context)
+            }
+        }
+    }
+
+    func testApplePodcastLookupNeverBorrowsMissingMediaFromAnotherEpisode() async throws {
+        let show: [String: Any] = [
+            "kind": "podcast", "collectionName": "The Observatory", "artworkUrl600": "https://art.invalid/show.jpg"
+        ]
+        let other: [String: Any] = [
+            "wrapperType": "podcastEpisode", "trackId": 71, "trackName": "Wrong episode",
+            "trackTimeMillis": 300_000, "episodeUrl": "https://audio.invalid/other.mp3",
+            "artworkUrl600": "https://art.invalid/other.jpg", "description": "Wrong notes"
+        ]
+        let partial: [String: Any] = ["wrapperType": "podcastEpisode", "trackId": 72, "trackTimeMillis": 0]
+        for listing in [[show, other], [other, show], [show, other, partial], [show], []] {
+            let article = try await applePodcast(episodeID: 72, listing: listing, direct: [])
+            XCTAssertEqual(article.title, listing.isEmpty ? "Night Sky" : "The Observatory")
+            XCTAssertEqual(article.heroImageURL?.absoluteString, listing.isEmpty ? nil : "https://art.invalid/show.jpg")
+            XCTAssertNil(article.audioStreamURL)
+            XCTAssertEqual(article.estimatedReadingMinutes, 0)
+            XCTAssertFalse(article.summary.contains("Wrong notes"))
+            XCTAssertFalse(article.blocks.contains { $0.plainText.contains("Wrong notes") })
+        }
+    }
+
+    func testApplePodcastShowLinkKeepsFirstEpisodeAndFallsBackToShowArtwork() async throws {
+        let show: [String: Any] = ["wrapperType": "track", "artworkUrl600": "https://art.invalid/show.jpg"]
+        let first: [String: Any] = [
+            "wrapperType": "podcastEpisode", "trackId": 73, "trackName": "Mars", "shortDescription": "火星"
+        ]
+        let second: [String: Any] = [
+            "wrapperType": "podcastEpisode", "trackId": 74, "trackName": "Venus", "shortDescription": "金星"
+        ]
+        for (listing, title, notes) in [([show, first, second], "Mars", "火星"), ([second, first, show], "Venus", "金星")] {
+            let article = try await applePodcast(episodeID: nil, listing: listing)
+            XCTAssertEqual(article.title, title)
+            XCTAssertEqual(article.blocks.map(\.plainText), [notes])
+            XCTAssertEqual(article.heroImageURL?.absoluteString, "https://art.invalid/show.jpg")
+            XCTAssertNil(article.audioStreamURL)
+            XCTAssertEqual(article.estimatedReadingMinutes, 0)
         }
     }
 
