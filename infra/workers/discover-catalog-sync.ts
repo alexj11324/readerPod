@@ -249,6 +249,70 @@ async function readCatalogSyncOutboxMeta(
 }
 
 const MAX_INLINE_OUTBOX_REWRITE_BYTES = 512 * 1024;
+export const MAX_CATALOG_SYNC_QUEUE_MESSAGE_BYTES = 96 * 1024;
+
+function utf8JsonByteLength(value: unknown): number {
+  return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+}
+
+/**
+ * Keeps queue payloads well beneath Cloudflare Queues' 128 KB limit.
+ * Authoritative `run` metadata (including >200 KB `source_capture.publishers`) is persisted in
+ * `discover/pg_sync_outbox/<syncKey>.json`, so queue pointers only need compact identity/digest
+ * fields when oversized.
+ */
+export function compactCatalogSyncQueueMessage(
+  rawMessage: DiscoverCatalogPgSyncQueueMessage | DiscoverCatalogSyncOutboxRecord
+): DiscoverCatalogPgSyncQueueMessage {
+  const {
+    captured_items: _capturedItems,
+    queue_publish_state: _queuePublishState,
+    last_enqueued_at: _lastEnqueuedAt,
+    ...base
+  } = rawMessage as DiscoverCatalogSyncOutboxRecord;
+  const candidate: DiscoverCatalogPgSyncQueueMessage = base;
+
+  if (utf8JsonByteLength(candidate) <= MAX_CATALOG_SYNC_QUEUE_MESSAGE_BYTES) {
+    return candidate;
+  }
+
+  const run = candidate.run;
+  if (run && typeof run === "object") {
+    const compactRun: Record<string, unknown> = { ...run };
+    if (compactRun.source_capture && typeof compactRun.source_capture === "object") {
+      const sc = compactRun.source_capture as Record<string, unknown>;
+      compactRun.source_capture = {
+        ...(typeof sc.completion === "string" ? { completion: sc.completion } : {}),
+        ...(typeof sc.outbox_fingerprint === "string" ? { outbox_fingerprint: sc.outbox_fingerprint } : {}),
+      };
+    }
+    const stepA: DiscoverCatalogPgSyncQueueMessage = { ...candidate, run: compactRun };
+    if (utf8JsonByteLength(stepA) <= MAX_CATALOG_SYNC_QUEUE_MESSAGE_BYTES) {
+      return stepA;
+    }
+
+    delete compactRun.skipped_inactive_source_slugs;
+    delete compactRun.failed_source_slugs;
+    const stepB: DiscoverCatalogPgSyncQueueMessage = { ...candidate, run: compactRun };
+    if (utf8JsonByteLength(stepB) <= MAX_CATALOG_SYNC_QUEUE_MESSAGE_BYTES) {
+      return stepB;
+    }
+
+    const minimalRun: Record<string, unknown> = {};
+    for (const key of [
+      "generated_at",
+      "completion_time_source",
+      "item_identity_fingerprint",
+      "source_capture_digest",
+      "source_capture",
+    ]) {
+      if (compactRun[key] !== undefined) minimalRun[key] = compactRun[key];
+    }
+    return { ...candidate, run: minimalRun };
+  }
+
+  return candidate;
+}
 
 async function markCatalogSyncOutboxSent(
   env: DiscoverCatalogPgSyncEnv,
@@ -546,10 +610,11 @@ export async function enqueueDiscoverCatalogPgSync(
     return false;
   }
   try {
-    await queue.send(payload);
+    await queue.send(compactCatalogSyncQueueMessage(payload));
     await markCatalogSyncOutboxSent(env, payload.sync_key, { updateInlineIfSmall: true }).catch(() => undefined);
     return true;
-  } catch {
+  } catch (error) {
+    console.error("discover_catalog_pg_sync_enqueue_failed", payload.sync_key, error instanceof Error ? error.message : String(error));
     return false;
   }
 }
@@ -592,15 +657,13 @@ export async function drainDiscoverCatalogPgSyncOutbox(env: DiscoverCatalogPgSyn
         }
         if (payload.run?.source_capture &&
             exactSupersededSourceCapture(payload, await readCatalogSyncProgressRecord(env, payload.sync_key))) continue;
-        const queueMessage = { ...payload } as Record<string, unknown>;
-        delete queueMessage.captured_items;
-        delete queueMessage.queue_publish_state;
-        delete queueMessage.last_enqueued_at;
+        const queueMessage = compactCatalogSyncQueueMessage(payload);
         await env.IMPORT_QUEUE.send(queueMessage);
         drained += 1;
         await markCatalogSyncOutboxSent(env, payload.sync_key).catch(() => undefined);
-      } catch {
+      } catch (error) {
         // Leave the object in place for the next drain; poison/transport failures must not be acked away.
+        console.error("discover_catalog_pg_sync_drain_failed", object.key, error instanceof Error ? error.message : String(error));
       }
     }
     cursor = page.truncated ? page.cursor : undefined;
@@ -1591,7 +1654,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
           leaseOwner = null;
         }
         if (env.IMPORT_QUEUE) {
-          const continuation: DiscoverCatalogPgSyncQueueMessage = {
+          const continuation: DiscoverCatalogPgSyncQueueMessage = compactCatalogSyncQueueMessage({
             kind: "discover_catalog_pg_sync",
             sync_key: body.sync_key,
             run_date: body.run_date,
@@ -1599,7 +1662,7 @@ export async function handleDiscoverCatalogPgSyncQueue(
             ...(body.canonical_urls ? { canonical_urls: body.canonical_urls } : {}),
             ...(effectiveMessage.items_fingerprint ? { items_fingerprint: effectiveMessage.items_fingerprint } : {}),
             ...(effectiveMessage.run ? { run: effectiveMessage.run } : {}),
-          };
+          });
           await env.IMPORT_QUEUE.send(continuation);
           await markCatalogSyncOutboxSent(env, body.sync_key).catch(() => undefined);
           message.ack();
