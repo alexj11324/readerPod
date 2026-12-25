@@ -17,6 +17,7 @@ from uuid import UUID
 import httpx
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Count, Exists, OuterRef, Q, QuerySet
+from django.db.models.expressions import RawSQL
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -1397,6 +1398,7 @@ def _bm25_candidate_recall(
     limit: int = SQL_BOUNDED_RECALL_LIMIT,
     reader: UserProfile | None = None,
     known_items: dict[UUID, CatalogItem] | None = None,
+    hydrate_qs: QuerySet[CatalogItem] | None = None,
 ) -> list[BM25RecallHit]:
     """Recall qualified historical catalog rows through PlanetScale TIN BM25 (managed inverted index).
 
@@ -1409,52 +1411,58 @@ def _bm25_candidate_recall(
         return []
     tinql = _build_tinql_query(terms)
     raw_limit = max(1, min(250, limit * 2))
+    sql_parts = [
+        """
+        SELECT c.id,
+               tin.score(c.ctid) AS bm25_score,
+               tin.score(c.ctid) / NULLIF(tin.max_score(c.ctid), 0) AS bm25_relative
+        FROM discovery_catalog_item c
+        JOIN library_canonical_article a ON a.id = c.article_id
+        WHERE ((c.title ==> %s) OR (c.summary ==> %s))
+          AND c.is_dead_link = FALSE
+          AND c.is_suppressed = FALSE
+          AND c.canonical_duplicate_of_id IS NULL
+          AND c.triage_action = 'pass'
+          AND c.rights_state IN ('metadata_only', 'public_or_licensed_full', 'partial_preview')
+          AND (c.source_id IS NULL OR EXISTS (
+              SELECT 1 FROM discovery_source src
+              WHERE src.id = c.source_id AND src.is_active AND NOT src.is_withdrawn
+          ))
+          AND a.owner_user_id IS NULL
+          AND a.visibility_zone = 'public'
+          AND a.access_state IN ('public_full', 'paywall_preview', 'metadata_only')
+        """
+    ]
+    params: list[Any] = [tinql, tinql]
+    if reader is not None:
+        sql_parts.append(
+            """
+          AND NOT EXISTS (
+              SELECT 1 FROM library_item li
+              WHERE li.user_id = %s AND li.article_id = c.article_id
+                AND COALESCE(li.read_completed, li.progress_ratio = 1.0)
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM discovery_engagement_dedup e
+              WHERE e.user_id = %s AND e.catalog_item_id = c.id
+                AND e.event_type = 'completion' AND NOT e.is_anomaly_flagged
+                AND c.content_kind IN ('article', 'x_article', 'x_post')
+                AND c.rights_state IN ('metadata_only', 'public_or_licensed_full')
+                AND a.access_state = 'public_full'
+                AND NOT EXISTS (
+                    SELECT 1 FROM library_item reset_item
+                    WHERE reset_item.user_id = e.user_id AND reset_item.article_id = c.article_id
+                      AND reset_item.read_revision > 0 AND reset_item.read_completed = FALSE
+                )
+          )
+            """
+        )
+        params.extend([reader.id, reader.id])
+    sql_parts.append("ORDER BY bm25_score DESC, c.id LIMIT %s")
+    params.append(raw_limit)
     try:
         with connection.cursor() as cursor:
-            cursor.execute(
-                """
-                SELECT c.id,
-                       tin.score(c.ctid) AS bm25_score,
-                       tin.score(c.ctid) / NULLIF(tin.max_score(c.ctid), 0) AS bm25_relative
-                FROM discovery_catalog_item c
-                JOIN library_canonical_article a ON a.id = c.article_id
-                WHERE ((c.title ==> %s) OR (c.summary ==> %s))
-                  AND c.is_dead_link = FALSE
-                  AND c.is_suppressed = FALSE
-                  AND c.canonical_duplicate_of_id IS NULL
-                  AND c.triage_action = 'pass'
-                  AND c.rights_state IN ('metadata_only', 'public_or_licensed_full', 'partial_preview')
-                  AND (c.source_id IS NULL OR EXISTS (
-                      SELECT 1 FROM discovery_source src
-                      WHERE src.id = c.source_id AND src.is_active AND NOT src.is_withdrawn
-                  ))
-                  AND a.owner_user_id IS NULL
-                  AND a.visibility_zone = 'public'
-                  AND a.access_state IN ('public_full', 'paywall_preview', 'metadata_only')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM library_item li
-                      WHERE li.user_id = %s AND li.article_id = c.article_id
-                        AND COALESCE(li.read_completed, li.progress_ratio = 1.0)
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM discovery_engagement_dedup e
-                      WHERE e.user_id = %s AND e.catalog_item_id = c.id
-                        AND e.event_type = 'completion' AND NOT e.is_anomaly_flagged
-                        AND c.content_kind IN ('article', 'x_article', 'x_post')
-                        AND c.rights_state IN ('metadata_only', 'public_or_licensed_full')
-                        AND a.access_state = 'public_full'
-                        AND NOT EXISTS (
-                            SELECT 1 FROM library_item reset_item
-                            WHERE reset_item.user_id = e.user_id AND reset_item.article_id = c.article_id
-                              AND reset_item.read_revision > 0 AND reset_item.read_completed = FALSE
-                        )
-                  )
-                ORDER BY bm25_score DESC, c.id
-                LIMIT %s
-                """,
-                [tinql, tinql, reader.id if reader is not None else None,
-                 reader.id if reader is not None else None, raw_limit],
-            )
+            cursor.execute("\n".join(sql_parts), params)
             rows = cursor.fetchall()
     except DatabaseError as exc:
         logger.warning(
@@ -1474,7 +1482,8 @@ def _bm25_candidate_recall(
         else:
             missing_ids.append(item_id)
     if missing_ids:
-        for item in base_qs.filter(id__in=missing_ids)[:250]:
+        hydration_source = hydrate_qs if hydrate_qs is not None else base_qs
+        for item in hydration_source.filter(id__in=missing_ids)[:250]:
             items_by_id[item.id] = item
             if known_items is not None:
                 known_items[item.id] = item
@@ -1554,8 +1563,8 @@ def completed_window_positions(user: UserProfile, window: str) -> str | None:
     return ",".join(str(index) for index, key in enumerate(keys) if key in matches)
 
 
-def _public_discover_inventory_qs() -> QuerySet[CatalogItem]:
-    """Public metadata for review. Pending review is NOT permission to display a card."""
+def _public_discover_base_without_triage() -> QuerySet[CatalogItem]:
+    """Shared Zone A public catalog base prior to triage action narrowing."""
     rows = CatalogItem.objects.select_related("article").filter(
         Q(source__isnull=True) | Q(source__is_active=True, source__is_withdrawn=False),
         article__owner_user__isnull=True,
@@ -1567,11 +1576,6 @@ def _public_discover_inventory_qs() -> QuerySet[CatalogItem]:
         is_dead_link=False,
         is_suppressed=False,
         canonical_duplicate_of__isnull=True,
-        triage_action__in=[
-            CatalogItem.TriageAction.PASS,
-            CatalogItem.TriageAction.DOWNRANK,
-            CatalogItem.TriageAction.UNCERTAIN,
-        ],
         article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
         article__access_state__in=[
             CanonicalArticle.AccessState.PUBLIC_FULL,
@@ -1582,13 +1586,24 @@ def _public_discover_inventory_qs() -> QuerySet[CatalogItem]:
     return exclude_owner_paywall_domains(rows)
 
 
+def _public_discover_inventory_qs() -> QuerySet[CatalogItem]:
+    """Public metadata for review. Pending review is NOT permission to display a card."""
+    return _public_discover_base_without_triage().filter(
+        triage_action__in=[
+            CatalogItem.TriageAction.PASS,
+            CatalogItem.TriageAction.DOWNRANK,
+            CatalogItem.TriageAction.UNCERTAIN,
+        ],
+    )
+
+
 def _active_discover_base_qs() -> QuerySet[CatalogItem]:
     """Only affirmative triage participates in serving, including thin and historical rails.
 
     This is the public metadata boundary. The reading publication still requires
     current editorial evidence, body authorization and expiry checks.
     """
-    return _public_discover_inventory_qs().filter(triage_action=CatalogItem.TriageAction.PASS)
+    return _public_discover_base_without_triage().filter(triage_action=CatalogItem.TriageAction.PASS)
 
 
 def _exclude_completed_for_user(
@@ -1615,6 +1630,90 @@ def _exclude_completed_for_user(
     return qs.filter(~Exists(saved_completed), ~Exists(finished_signal))
 
 
+_JSON_METADATA_RECENT_WINDOW_DAYS = 21
+
+
+def _build_bounded_dated_undated_pg_sql(
+    qs: QuerySet[CatalogItem],
+    *,
+    bounded_limit: int,
+    compiler_conn: Any = None,
+) -> tuple[str, list[Any]]:
+    """Compile a single PostgreSQL CTE + UNION ALL query for top-N dated + undated rows.
+
+    When `dated` already reaches `bounded_limit` rows, any undated row with `discovered_at`
+    older than `MIN(published_at)` from `dated` cannot survive the top-N merge, so the
+    `undated` branch stops its `discovered_at` backward index scan at that cutoff instead
+    of walking the entire catalog table.
+    """
+    conn = compiler_conn or connection
+    raw_qs = qs.select_related(None)
+    dated_qs = raw_qs.filter(published_at__isnull=False).order_by("-published_at", "-discovered_at")[
+        :bounded_limit
+    ]
+    undated_qs = (
+        raw_qs.filter(published_at__isnull=True)
+        .filter(
+            discovered_at__gte=RawSQL(
+                "COALESCE((SELECT CASE WHEN COUNT(*) < %s THEN NULL ELSE MIN(published_at) END FROM dated), '-infinity'::timestamptz)",
+                [bounded_limit],
+            )
+        )
+        .order_by("-discovered_at")[:bounded_limit]
+    )
+    dated_sql, dated_params = conn.ops.compiler("SQLCompiler")(dated_qs.query, conn, None).as_sql()
+    undated_sql, undated_params = conn.ops.compiler("SQLCompiler")(undated_qs.query, conn, None).as_sql()
+    sql = f"WITH dated AS MATERIALIZED ({dated_sql}) (SELECT * FROM dated) UNION ALL ({undated_sql})"
+    return sql, [*dated_params, *undated_params]
+
+
+def _is_postgresql() -> bool:
+    return connection.vendor == "postgresql"
+
+
+def _fetch_bounded_dated_undated_rows(
+    qs: QuerySet[CatalogItem],
+    *,
+    bounded_limit: int,
+    cutoff: datetime | None = None,
+) -> list[CatalogItem]:
+    """Fetch sorted top-`bounded_limit` dated + undated rows cleanly across PostgreSQL and SQLite."""
+    if cutoff is not None and connection.features.supports_slicing_ordering_in_compound:
+        dated_qs = qs.filter(published_at__isnull=False, published_at__gte=cutoff).order_by(
+            "-published_at", "-discovered_at"
+        )[:bounded_limit]
+        undated_qs = qs.filter(published_at__isnull=True, discovered_at__gte=cutoff).order_by(
+            "-discovered_at"
+        )[:bounded_limit]
+        merged_rows = list(dated_qs.union(undated_qs, all=True))
+    elif _is_postgresql() and connection.features.supports_slicing_ordering_in_compound:
+        sql, params = _build_bounded_dated_undated_pg_sql(qs, bounded_limit=bounded_limit)
+        merged_rows = list(CatalogItem.objects.raw(sql, params))
+    elif connection.features.supports_slicing_ordering_in_compound:
+        dated_qs = qs.filter(published_at__isnull=False).order_by("-published_at", "-discovered_at")[
+            :bounded_limit
+        ]
+        undated_qs = qs.filter(published_at__isnull=True).order_by("-discovered_at")[:bounded_limit]
+        merged_rows = list(dated_qs.union(undated_qs, all=True))
+    else:
+        filtered = (
+            qs.filter(Q(published_at__gte=cutoff) | Q(published_at__isnull=True, discovered_at__gte=cutoff))
+            if cutoff is not None
+            else qs
+        )
+        return list(
+            filtered.annotate(_catalog_recency_at=Coalesce("published_at", "discovered_at")).order_by(
+                "-_catalog_recency_at", "-discovered_at"
+            )[:bounded_limit]
+        )
+
+    merged_rows.sort(
+        key=lambda item: (item.published_at or item.discovered_at, item.discovered_at),
+        reverse=True,
+    )
+    return merged_rows[:bounded_limit]
+
+
 def _sql_bounded_candidate_recall(
     *,
     base_qs: QuerySet[CatalogItem],
@@ -1631,34 +1730,11 @@ def _sql_bounded_candidate_recall(
         qs = qs.exclude(id__in=list(exclude_ids))
     bounded_limit = max(1, min(limit, 250))
     cutoff = (now or timezone.now()) - timedelta(days=max_age_days) if max_age_days is not None else None
-    if connection.features.supports_slicing_ordering_in_compound:
-        # On PostgreSQL, `ORDER BY COALESCE(published_at, discovered_at) DESC` cannot use
-        # `idx_catalog_active_pub (is_dead_link, is_suppressed, triage_action, -published_at)`.
-        # Taking top-N from dated rows and top-N from undated rows in one UNION ALL query and
-        # merging in Python is mathematically identical while using index scans directly.
-        dated_qs = qs.filter(published_at__isnull=False)
-        undated_qs = qs.filter(published_at__isnull=True)
-        if cutoff is not None:
-            dated_qs = dated_qs.filter(published_at__gte=cutoff)
-            undated_qs = undated_qs.filter(discovered_at__gte=cutoff)
-        merged_rows = list(
-            dated_qs.order_by("-published_at", "-discovered_at")[:bounded_limit].union(
-                undated_qs.order_by("-discovered_at")[:bounded_limit],
-                all=True,
-            )
-        )
-        merged_rows.sort(
-            key=lambda item: (item.published_at or item.discovered_at, item.discovered_at),
-            reverse=True,
-        )
-        bounded_rows = merged_rows[:bounded_limit]
-    else:
-        if cutoff is not None:
-            qs = qs.filter(Q(published_at__gte=cutoff) | Q(published_at__isnull=True, discovered_at__gte=cutoff))
-        bounded_rows = list(
-            qs.annotate(_catalog_recency_at=Coalesce("published_at", "discovered_at"))
-            .order_by("-_catalog_recency_at", "-discovered_at")[:bounded_limit]
-        )
+    bounded_rows = _fetch_bounded_dated_undated_rows(
+        qs,
+        bounded_limit=bounded_limit,
+        cutoff=cutoff,
+    )
     if out_raw is not None:
         out_raw.extend(bounded_rows)
     return [item for item in bounded_rows if not suppression.is_suppressed(item)]
@@ -1673,6 +1749,7 @@ def _json_metadata_candidate_recall(
     exclude_ids: set[UUID],
     suppression: _SuppressionFilter,
     limit: int = SQL_BOUNDED_RECALL_LIMIT,
+    now: datetime | None = None,
 ) -> list[CatalogItem]:
     """Bounded PostgreSQL JSONB recall for exact long-term topic/author affinity evidence.
 
@@ -1680,7 +1757,7 @@ def _json_metadata_candidate_recall(
     JSON `contains` lookup is PostgreSQL-specific there; production uses the GIN indexes added in
     migration 0010 rather than scanning the catalog in Python.
     """
-    if connection.vendor != "postgresql":
+    if not _is_postgresql():
         return []
     condition = Q()
     has_condition = False
@@ -1695,11 +1772,28 @@ def _json_metadata_candidate_recall(
     qs = base_qs.filter(condition)
     if exclude_ids:
         qs = qs.exclude(id__in=list(exclude_ids))
-    rows = list(
-        qs.annotate(_catalog_recency_at=Coalesce("published_at", "discovered_at"))
-        .order_by("-_catalog_recency_at", "-discovered_at")[: max(1, min(limit, 250))]
+    bounded_limit = max(1, min(limit, 250))
+
+    # Progressive recent-window recall: for broad topics, intersecting GIN with a 21-day
+    # timestamp window yields the exact same top-N rows without sorting 20k+ historical tuples.
+    # Fall back to unbounded history whenever fewer than `bounded_limit` non-suppressed rows match.
+    recent_cutoff = (now or timezone.now()) - timedelta(days=_JSON_METADATA_RECENT_WINDOW_DAYS)
+    window_raw_limit = min(250, bounded_limit + 25)
+    recent_raw = _fetch_bounded_dated_undated_rows(
+        qs,
+        bounded_limit=window_raw_limit,
+        cutoff=recent_cutoff,
     )
-    return [item for item in rows if not suppression.is_suppressed(item)]
+    recent_filtered = [item for item in recent_raw if not suppression.is_suppressed(item)]
+    if len(recent_filtered) >= bounded_limit:
+        return recent_filtered[:bounded_limit]
+
+    unbounded_raw = _fetch_bounded_dated_undated_rows(
+        qs,
+        bounded_limit=bounded_limit,
+        cutoff=None,
+    )
+    return [item for item in unbounded_raw if not suppression.is_suppressed(item)][:bounded_limit]
 
 
 def _merge_plain_recall_items(existing: list[CatalogItem], additional: list[CatalogItem]) -> list[CatalogItem]:
@@ -1731,13 +1825,12 @@ def _assemble_section_candidates(
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
     # Keep the canonical visibility/access predicates, but do not fetch article
     # bodies or unused catalog metadata columns for every ranking candidate.
-    base_qs = (
+    uncompleted_base_qs = (
         _active_discover_base_qs()
         .select_related(None)
         .defer(*_DEFERRED_CATALOG_CARD_FIELDS)
     )
-    if user is not None:
-        base_qs = _exclude_completed_for_user(base_qs, user)
+    base_qs = _exclude_completed_for_user(uncompleted_base_qs, user) if user is not None else uncompleted_base_qs
 
     raw_meta_cache: dict[frozenset[UUID], tuple[int, frozenset[UUID]]] = (
         recency_raw_cache if recency_raw_cache is not None else {}
@@ -1909,6 +2002,7 @@ def _assemble_section_candidates(
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,
             known_items=known_items_cache,
+            hydrate_qs=uncompleted_base_qs,
         )
         bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
@@ -1920,6 +2014,7 @@ def _assemble_section_candidates(
                 exclude_ids=read_item_ids,
                 suppression=suppression,
                 limit=SQL_BOUNDED_RECALL_LIMIT,
+                now=now,
             )
             if (topic_affinity or author_affinity)
             else []
@@ -2071,6 +2166,7 @@ def _assemble_section_candidates(
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,
             known_items=known_items_cache,
+            hydrate_qs=uncompleted_base_qs,
         )
         bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
@@ -2143,6 +2239,7 @@ def _assemble_section_candidates(
             exclude_ids=read_item_ids,
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,
+            now=now,
         )
         recall_pool = _merge_plain_recall_items(bounded_pool, author_hits)
         candidates = []

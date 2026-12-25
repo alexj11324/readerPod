@@ -726,3 +726,134 @@ def test_directory_authority_uses_source_join_instead_of_giant_source_id_in_list
     assert 'INNER JOIN "discovery_source"' in agg_sql
     assert eligible_a.id.hex not in agg_sql and str(eligible_a.id) not in agg_sql
     assert eligible_b.id.hex not in agg_sql and str(eligible_b.id) not in agg_sql
+
+
+@pytest.mark.django_db
+def test_bounded_dated_undated_pg_sql_uses_materialized_cutoff_and_single_triage_predicate():
+    """PostgreSQL bounded recency query keeps 1 round trip with MIN(published_at) cutoff and clean triage predicate."""
+    pg = _pg_wrapper()
+    qs = discovery_service._active_discover_base_qs().select_related(None).defer(
+        *discovery_service._DEFERRED_CATALOG_CARD_FIELDS
+    )
+    sql, params = discovery_service._build_bounded_dated_undated_pg_sql(
+        qs,
+        bounded_limit=150,
+        compiler_conn=pg,
+    )
+    assert sql.startswith("WITH dated AS MATERIALIZED (")
+    assert "MIN(published_at)" in sql
+    assert "'-infinity'::timestamptz" in sql
+    assert sql.count("%s") == len(params)
+    # `_active_discover_base_qs()` must emit `triage_action = %s` directly without redundant `IN (...)`.
+    assert "triage_action IN" not in sql
+
+
+@pytest.mark.django_db
+def test_json_metadata_recall_uses_21_day_fast_window_and_falls_back_on_sparse_results(monkeypatch):
+    """On PostgreSQL, JSONB recall queries the 21-day window first and only falls back when < limit."""
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    broad_items = [
+        _create_public_item(
+            url=f"https://broad.example.org/{i}",
+            title=f"Broad AI Essay {i}",
+            source_domain=f"broad{i % 3}.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=2),
+        )
+        for i in range(4)
+    ]
+    sparse_old = _create_public_item(
+        url="https://niche.example.org/old",
+        title="Historical Niche Essay",
+        source_domain="niche.example.org",
+        topics=["niche-topic"],
+        published_at=now - timedelta(days=90),
+    )
+
+    recorded_cutoffs: list[datetime | None] = []
+    active_pool: list[CatalogItem] = broad_items
+
+    def fake_fetch(qs, *, bounded_limit, cutoff=None):
+        recorded_cutoffs.append(cutoff)
+        if cutoff is not None:
+            return [it for it in active_pool if it.published_at and it.published_at >= cutoff][:bounded_limit]
+        return list(active_pool)[:bounded_limit]
+
+    monkeypatch.setattr(discovery_service, "_fetch_bounded_dated_undated_rows", fake_fetch)
+    monkeypatch.setattr(discovery_service, "_is_postgresql", lambda: True)
+    hits_broad = discovery_service._json_metadata_candidate_recall(
+        base_qs=CatalogItem.objects.all(),
+        topic_slugs=["ai"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), set(), set()),
+        limit=3,
+        now=now,
+    )
+    assert len(hits_broad) == 3
+    assert len(recorded_cutoffs) == 1 and recorded_cutoffs[0] is not None, (
+        "Broad topic hitting >= limit in 21-day window must stop after 1 bounded query"
+    )
+
+    recorded_cutoffs.clear()
+    active_pool = [sparse_old]
+    hits_sparse = discovery_service._json_metadata_candidate_recall(
+        base_qs=CatalogItem.objects.all(),
+        topic_slugs=["niche-topic"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), set(), set()),
+        limit=10,
+        now=now,
+    )
+    assert len(recorded_cutoffs) == 2 and recorded_cutoffs[0] is not None and recorded_cutoffs[1] is None, (
+        "Sparse topic < limit must cleanly fall back to unbounded recall (ADR-0291)"
+    )
+    assert sparse_old in hits_sparse
+
+
+@pytest.mark.django_db
+def test_bm25_recall_skips_completed_subqueries_when_reader_is_none_and_uses_hydrate_qs(monkeypatch):
+    """Anonymous BM25 omits library/dedup NOT EXISTS subqueries and hydrates missing IDs via `hydrate_qs`."""
+    item = _create_public_item(
+        url="https://bm25-opt.example.org/essay",
+        title="Postgres Index Tuning",
+        topics=["databases"],
+    )
+    executed_sql: list[tuple[str, list]] = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params):
+            executed_sql.append((sql, list(params)))
+
+        def fetchall(self):
+            return [(item.id, 2.5, 0.95)]
+
+    monkeypatch.setattr(discovery_service, "_tin_indexes_available", lambda: True)
+    monkeypatch.setattr(connection, "cursor", lambda: FakeCursor())
+
+    hydrate_calls: list[str] = []
+
+    class TrackingQS:
+        def filter(self, **kwargs):
+            hydrate_calls.append("hydrate_qs")
+            assert kwargs.get("id__in") == [item.id]
+            return [item]
+
+    hits = discovery_service._bm25_candidate_recall(
+        base_qs=CatalogItem.objects.none(),
+        hydrate_qs=TrackingQS(),  # type: ignore[arg-type]
+        query_texts=["postgres", "tuning"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), set(), set()),
+        reader=None,
+    )
+    assert len(hits) == 1 and hits[0].item.id == item.id
+    assert len(executed_sql) == 1
+    assert "FROM library_item li" not in executed_sql[0][0]
+    assert "FROM discovery_engagement_dedup e" not in executed_sql[0][0]
+    assert hydrate_calls == ["hydrate_qs"]
