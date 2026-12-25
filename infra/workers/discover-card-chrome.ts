@@ -21,7 +21,10 @@ import {
 
 export const DISCOVER_CARD_CHROME_KEY = "discover/publication/v1/card-chrome.json";
 export const DISCOVER_CARD_CHROME_ABSENT_TTL_MS = 60_000;
-export const DISCOVER_CARD_CHROME_MISS_TTL_MS = 5 * 60_000;
+export const DISCOVER_CARD_CHROME_MISS_TTL_MS = 30 * 60_000;
+export const MAX_CHROME_AUTHORS = 2_500;
+export const MAX_CHROME_BRANDS = 1_000;
+export const MAX_CHROME_MISSES = 2_000;
 
 export interface PublisherBrandChromeSummary {
   schema_version: 1;
@@ -183,6 +186,11 @@ export function isFreshChromeMiss(iso: string | undefined, nowMs: number): boole
   return Number.isFinite(ts) && ts <= nowMs && nowMs - ts < DISCOVER_CARD_CHROME_MISS_TTL_MS;
 }
 
+export function hasLoadedDiscoverCardChrome(bucket: R2Bucket | undefined): boolean {
+  if (!bucket) return false;
+  return Boolean(chromeCacheByBucket.get(bucket)?.snapshot);
+}
+
 /**
  * Loads `discover/publication/v1/card-chrome.json` using ETag conditional reads and
  * per-request deduplication so author + brand hydration share a single R2 operation.
@@ -294,7 +302,7 @@ export async function buildAndWriteDiscoverCardChrome(
   }
 
   const domains = Array.from(domainSet);
-  const [authorResults, brandResults] = await Promise.all([
+  const [authorResults, brandResults, existingChrome] = await Promise.all([
     authorPairs.length > 0
       ? lookupAuthorCardSummariesBatch(env, authorPairs, {
           nowMs,
@@ -304,33 +312,76 @@ export async function buildAndWriteDiscoverCardChrome(
     domains.length > 0
       ? lookupPublisherBrandBatch(env, domains, undefined, { nowMs, maxSvgHeals: 0 })
       : Promise.resolve(new Map<string, PublisherBrandRecord>()),
+    typeof bucket.get === "function"
+      ? loadDiscoverCardChrome(bucket).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   const postBrandCache = domains.length > 0 ? readCachedPublisherBrands(bucket, domains, nowMs) : new Map();
 
   const authors: Record<string, AuthorCardSummary> = Object.create(null);
   const authorMisses: Record<string, string> = Object.create(null);
+  let authorCount = 0;
   let authorMissCount = 0;
   for (const key of authorKeys) {
     const res = authorResults.get(key);
     if (res?.hit && res.summary) {
       authors[key] = res.summary;
+      authorCount += 1;
     } else if (res?.missConfirmed) {
       authorMisses[key] = nowIso;
       authorMissCount += 1;
     }
   }
+  if (existingChrome?.authors) {
+    for (const [k, v] of Object.entries(existingChrome.authors)) {
+      if (authorCount >= MAX_CHROME_AUTHORS) break;
+      if (!(k in authors) && !(k in authorMisses)) {
+        authors[k] = v;
+        authorCount += 1;
+      }
+    }
+  }
+  if (existingChrome?.author_misses) {
+    for (const [k, iso] of Object.entries(existingChrome.author_misses)) {
+      if (authorMissCount >= MAX_CHROME_MISSES) break;
+      if (!(k in authors) && !(k in authorMisses) && isFreshChromeMiss(iso, nowMs)) {
+        authorMisses[k] = iso;
+        authorMissCount += 1;
+      }
+    }
+  }
 
   const brands: Record<string, PublisherBrandChromeSummary> = Object.create(null);
   const brandMisses: Record<string, string> = Object.create(null);
+  let brandCount = 0;
   let brandMissCount = 0;
   for (const dom of domains) {
     const rec = brandResults.get(dom);
     if (rec) {
       brands[dom] = projectPublisherBrandChromeSummary(rec);
+      brandCount += 1;
     } else if (postBrandCache.get(dom) === null) {
       brandMisses[dom] = nowIso;
       brandMissCount += 1;
+    }
+  }
+  if (existingChrome?.brands) {
+    for (const [k, v] of Object.entries(existingChrome.brands)) {
+      if (brandCount >= MAX_CHROME_BRANDS) break;
+      if (!(k in brands) && !(k in brandMisses)) {
+        brands[k] = v;
+        brandCount += 1;
+      }
+    }
+  }
+  if (existingChrome?.brand_misses) {
+    for (const [k, iso] of Object.entries(existingChrome.brand_misses)) {
+      if (brandMissCount >= MAX_CHROME_MISSES) break;
+      if (!(k in brands) && !(k in brandMisses) && isFreshChromeMiss(iso, nowMs)) {
+        brandMisses[k] = iso;
+        brandMissCount += 1;
+      }
     }
   }
 

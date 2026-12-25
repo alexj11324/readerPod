@@ -18,9 +18,12 @@ import {
 } from "../discover-card-chrome.ts";
 import {
   applyPublisherDiversityCap,
+  backendFillsForYouSection,
   buildSectionItems,
+  handleDiscoverFeed,
   hydrateDiscoverCardsWithAuthorRegistry,
   hydrateDiscoverCardsWithPublisherBrandRegistry,
+  mergeBackendPersonalizedDiscoverFeed,
   resetDiscoverCacheForTests,
 } from "../discover.ts";
 import {
@@ -916,5 +919,297 @@ describe("Pillar 1 + Pillar 2: Worker Counting-Mock Budgets & 10x Scale-Shape Te
     );
     assert.deepEqual(stagingResult, { warmed: 0, failed: 0 });
     assert.equal(pinged.length, 0);
+  });
+
+  it("buildAndWriteDiscoverCardChrome preserves backfilled historical entries and fresh misses across daily rebuilds", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = createCountingR2Bucket();
+    const env = { CONTENT_BUCKET: bucket };
+    const nowMs = Date.parse("2026-12-25T02:00:00.000Z");
+
+    await mergeDiscoverCardChromeEntries(
+      bucket,
+      {
+        authors: new Map([
+          [
+            "django-history.example::ada-lovelace",
+            {
+              hit: true,
+              summary: {
+                author_id: "00000000-0000-5000-8000-000000000801",
+                avatar_r2_key: `authors/avatars/${"b".repeat(64)}.jpg`,
+                avatar_source_url: null,
+                needs_revalidation: false,
+              },
+            },
+          ],
+          ["fresh-miss.example::unknown-writer", { hit: false, summary: null, missConfirmed: true }],
+        ]),
+        brands: new Map([
+          [
+            "django-history.example",
+            {
+              schema_version: 1,
+              domain: "django-history.example",
+              site_name: "Django History",
+              brand_color_hex: "#112233",
+              brand_color_source: "brandfetch",
+              brand_colors: [],
+              logo_light_r2_key: null,
+              logo_dark_r2_key: null,
+              logo_light_svg_r2_key: null,
+              logo_dark_svg_r2_key: null,
+              symbol_svg_r2_key: null,
+              icon_r2_key: `publishers/assets/${"c".repeat(64)}.png`,
+              logo_source: "brandfetch",
+              status: "completed",
+              firecrawl_used: false,
+              firecrawl_attempted_at: null,
+              svg_style_verified: true,
+              updated_at: "2026-12-25T01:50:00.000Z",
+            },
+          ],
+        ]),
+        checkedBrandDomains: ["fresh-miss.example"],
+      },
+      { nowMs: nowMs - 60_000 },
+    );
+
+    // Inject an expired miss (> 30m old) that must be pruned cleanly during rebuild.
+    const seededRaw = await (await bucket.get(DISCOVER_CARD_CHROME_KEY)).json();
+    seededRaw.author_misses["expired-miss.example::old-writer"] = new Date(nowMs - 31 * 60_000).toISOString();
+    await bucket.put(DISCOVER_CARD_CHROME_KEY, JSON.stringify(seededRaw));
+    resetDiscoverCardChromeCacheForTests();
+
+    const edgeItems = [
+      {
+        canonical_url: "https://edge-today.example/post-1",
+        source_domain: "edge-today.example",
+        author_name: "Alan Turing",
+      },
+    ];
+    const rebuilt = await buildAndWriteDiscoverCardChrome(env, edgeItems, { nowMs });
+    assert.ok(rebuilt, "Expected rebuilt chrome snapshot");
+    assert.equal(
+      rebuilt.authors["django-history.example::ada-lovelace"]?.author_id,
+      "00000000-0000-5000-8000-000000000801",
+      "Edge catalog chrome rebuild must preserve backfilled historical Django authors",
+    );
+    assert.equal(
+      rebuilt.brands["django-history.example"]?.site_name,
+      "Django History",
+      "Edge catalog chrome rebuild must preserve backfilled historical publisher brands",
+    );
+    assert.ok(
+      rebuilt.author_misses?.["fresh-miss.example::unknown-writer"],
+      "Edge rebuild must preserve non-expired negative author misses",
+    );
+    assert.equal(
+      rebuilt.author_misses?.["expired-miss.example::old-writer"],
+      undefined,
+      "Edge rebuild must prune expired negative misses",
+    );
+  });
+
+  it("skips dead-work Edge Jev rerank when Django backend already fills for_you, and retains it when backend for_you is sparse", async () => {
+    resetDiscoverCacheForTests();
+    const items = [];
+    for (let i = 0; i < 12; i += 1) {
+      items.push({
+        id: `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`,
+        canonical_url: `https://pub-${i}.example.org/essay-${i}`,
+        title: `Systems Essay ${i}`,
+        summary: `Deep dive into systems reliability ${i}.`,
+        author_name: `Author ${i}`,
+        source_slug: `pub-${i}`,
+        source_name: `Pub ${i}`,
+        source_domain: `pub-${i}.example.org`,
+        detected_language: "en",
+        topics: ["ai", "tech"],
+        reading_time_minutes: 8,
+        word_count: 1600,
+        published_at: new Date(Date.now() - i * 3600_000).toISOString(),
+        discovered_at: new Date(Date.now() - i * 3600_000).toISOString(),
+        content_kind: "article",
+        jev_assessed: true,
+        jev_assessed_at: new Date().toISOString(),
+        jev_content_format: "standalone_essay_or_report",
+        jev_triage_action: "pass",
+        jev_composite_score: 0.9,
+        jev_standalone_prob: 0.92,
+        jev_timeliness_type: "timely_discussion",
+        quality_weight: 0.85,
+      });
+    }
+    const bucket = createCountingR2Bucket([
+      [
+        "discover/catalog_v1.json",
+        JSON.stringify({
+          schema_version: 1,
+          generated_at: new Date().toISOString(),
+          synced_sources: 12,
+          items,
+        }),
+      ],
+      [
+        DISCOVER_CARD_CHROME_KEY,
+        JSON.stringify({
+          schema_version: 1,
+          generated_at: new Date().toISOString(),
+          authors: {},
+          brands: {},
+        }),
+      ],
+    ]);
+
+    let aiCalls = 0;
+    const env = {
+      CONTENT_BUCKET: bucket,
+      DISCOVER_PUBLIC_READING: "false",
+      DISCOVER_AUTOMATIC_READING: "false",
+      DISCOVER_JEV_PERSONALIZED_RERANK: "true",
+      JEV_MONTHLY_BUDGET_USD: "5.0",
+      CF_AIG_GATEWAY_ID: "readerpod-ai-gateway",
+      AI: {
+        async run(_model, inputs) {
+          aiCalls += 1;
+          const candidates = inputs?.state?.candidates || {};
+          const answers = {};
+          for (const key of Object.keys(candidates)) {
+            answers[`rel_${key}`] = { type: "noul", noul: 0.9 };
+          }
+          return {
+            model: "jev-1.14.0",
+            answers,
+            usage: { input_tokens: 100, output_tokens: 10 },
+          };
+        },
+      },
+    };
+
+    const fullForYouCards = items.slice(4, 12).map((it) => ({
+      catalog_item_id: it.id,
+      article_id: it.id,
+      canonical_url: it.canonical_url,
+      title: it.title,
+      summary: it.summary,
+      authors: [{ name: it.author_name, slug: normalizeAuthorKeySlug(it.author_name) }],
+      source_name: it.source_name,
+      source_domain: it.source_domain,
+      detected_language: "en",
+      topics: it.topics,
+      reading_time_minutes: 8,
+      published_at: it.published_at,
+      content_kind: "article",
+      reason: { reason_type: "topic_match", label: "Matches your interest in ai", is_external_signal: false, anchor_article_id: null },
+      is_saved: false,
+    }));
+
+    // Check pure helper + full handleDiscoverFeed when backend supplies full 6-card `for_you`
+    assert.equal(
+      backendFillsForYouSection(
+        { sections: [{ section_key: "for_you", cards: fullForYouCards }] },
+        items.slice(0, 4),
+        () => true,
+        6,
+      ),
+      true,
+    );
+
+    // When recommendationKeys enforces page publisher cap, Pass 1 requires fresh publishers not already
+    // consumed in `top_picks`; a `personal` card repeating a `top_picks` publisher must NOT skip Jev rerank
+    // because `mergeBackendPersonalizedDiscoverFeed` would otherwise pull fresh-publisher `local` cards.
+    const recKeys = new Set(items.map((it) => it.source_domain));
+    const sharedPubCard = {
+      ...fullForYouCards[0],
+      catalog_item_id: "cat-shared-pub",
+      article_id: "cat-shared-pub",
+      canonical_url: "https://pub-0.example.org/articles/follow-up-for-you",
+      source_domain: "pub-0.example.org",
+      source_name: "Pub 0",
+    };
+    const fiveFreshPlusOneShared = [...fullForYouCards.slice(0, 5), sharedPubCard];
+    assert.equal(
+      backendFillsForYouSection(
+        { sections: [{ section_key: "for_you", cards: fiveFreshPlusOneShared }] },
+        items.slice(0, 4),
+        () => true,
+        6,
+        { recommendationKeys: recKeys },
+      ),
+      false,
+    );
+    const mergedWithShared = mergeBackendPersonalizedDiscoverFeed(
+      {
+        sections: [
+          { section_key: "top_picks", cards: items.slice(0, 4) },
+          { section_key: "for_you", cards: [fullForYouCards[6]] },
+        ],
+      },
+      { sections: [{ section_key: "for_you", cards: fiveFreshPlusOneShared }] },
+      () => true,
+      6,
+      { recommendationKeys: recKeys },
+    );
+    const mergedForYouUrls = mergedWithShared.sections.find((s) => s.section_key === "for_you")?.cards.map((c) => c.canonical_url) ?? [];
+    assert.equal(
+      mergedForYouUrls.includes(fullForYouCards[6].canonical_url),
+      true,
+      "Expected merge to pull fresh-publisher local card ahead of repeat-publisher backend card in Pass 1",
+    );
+    assert.equal(
+      backendFillsForYouSection(
+        { sections: [{ section_key: "for_you", cards: fullForYouCards }] },
+        items.slice(0, 4),
+        () => true,
+        6,
+        { recommendationKeys: recKeys },
+      ),
+      true,
+    );
+
+    const makeBackendResp = (cards) =>
+      new Response(
+        JSON.stringify({
+          personalization_state: "personalized",
+          sections: [
+            {
+              section_key: "for_you",
+              title: "For You",
+              subtitle: "Picked for you",
+              layout: "vertical",
+              has_more: false,
+              cards,
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-ReaderPod-Discover-Policy": "completed-v3",
+            "X-ReaderPod-Discover-Completed-V3": "-",
+          },
+        },
+      );
+
+    const fullResp = await handleDiscoverFeed(
+      new Request("https://api.example.com/v1/discover/feed?user_id=u1&topics=ai&limit_per_section=6"),
+      env,
+      { waitUntil() {} },
+      async () => makeBackendResp(fullForYouCards),
+    );
+    assert.equal(fullResp.status, 200);
+    assert.equal(aiCalls, 0, "Expected 0 AI Gateway calls when backend for_you fills limit_per_section slots");
+
+    // When backend returns sparse `for_you` (1 card < 6), Edge Jev rerank still runs for remaining local fallback slots.
+    const sparseResp = await handleDiscoverFeed(
+      new Request("https://api.example.com/v1/discover/feed?user_id=u1&topics=ai&limit_per_section=6"),
+      env,
+      { waitUntil() {} },
+      async () => makeBackendResp(fullForYouCards.slice(0, 1)),
+    );
+    assert.equal(sparseResp.status, 200);
+    assert.equal(aiCalls, 1, "Expected Edge Jev rerank to run when backend for_you is sparse");
   });
 });
