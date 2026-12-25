@@ -19,6 +19,7 @@ import {
   type AuthorCardSummaryLookupResult,
 } from "./author-registry";
 import {
+  hasLoadedDiscoverCardChrome,
   inflatePublisherBrandRecordFromChrome,
   isFreshChromeMiss,
   loadDiscoverCardChrome,
@@ -3202,6 +3203,137 @@ function matchesBackendEntityDismissal(
   return false;
 }
 
+function createMergedSectionCardTaker(
+  dismissals: BackendEntityDismissals,
+  used: Set<string>,
+  pagePublisherCounts: Map<string, number>,
+  options: {
+    operatingPolicy?: DiscoverOperatingPolicy;
+    enforcePagePublisherCap: boolean;
+    pageCapResolver: ((item: DiscoverCatalogArticle) => number) | null;
+  }
+) {
+  const cardPublisherKey = (card: DiscoverApiCardPayload, canonicalKey: string): string =>
+    canonicalExposurePublisher(
+      canonicalKey,
+      String(card.source_domain || new URL(canonicalKey).hostname),
+      options.operatingPolicy,
+    );
+  const cardPageMax = (card: DiscoverApiCardPayload, canonicalKey: string): number => {
+    if (!options.pageCapResolver) return Number.MAX_SAFE_INTEGER;
+    return options.pageCapResolver({
+      canonical_url: canonicalKey,
+      source_domain: String(card.source_domain || new URL(canonicalKey).hostname),
+      content_kind: typeof card.content_kind === "string" ? card.content_kind : "article",
+    } as DiscoverCatalogArticle);
+  };
+  return (
+    raw: unknown[],
+    cap = Number.MAX_SAFE_INTEGER,
+    perDomain = Number.MAX_SAFE_INTEGER,
+    takeOptions?: { skipPass2?: boolean },
+  ) => {
+    const validCandidates: Array<{ card: DiscoverApiCardPayload; key: string; domain: string; pubKey: string; pageMax: number }> = [];
+    const seenInBatch = new Set<string>();
+    for (const value of raw) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const card = value as DiscoverApiCardPayload;
+      const key = canonicalizeUrl(canonicalUrlFromApiCard(card));
+      if (!key || used.has(key) || seenInBatch.has(key) || dismissals.urls.has(key)) continue;
+      if (matchesBackendEntityDismissal(card, dismissals)) continue;
+      seenInBatch.add(key);
+      const domain = String(card.source_domain || new URL(key).hostname).trim().toLowerCase();
+      const pubKey = options.enforcePagePublisherCap ? cardPublisherKey(card, key) : domain;
+      const pageMax = cardPageMax(card, key);
+      validCandidates.push({ card, key, domain, pubKey, pageMax });
+    }
+    const result: DiscoverApiCardPayload[] = [];
+    const counts = new Map<string, number>();
+    const tryAdd = (entry: (typeof validCandidates)[number], requireFreshPagePublisher: boolean): boolean => {
+      if (result.length >= cap) return false;
+      if (used.has(entry.key)) return false;
+      const domainCount = counts.get(entry.domain) ?? 0;
+      if (domainCount >= perDomain) return false;
+      const pageCount = pagePublisherCounts.get(entry.pubKey) ?? 0;
+      if (requireFreshPagePublisher && pageCount > 0) return false;
+      if (options.enforcePagePublisherCap && pageCount >= entry.pageMax) return false;
+      counts.set(entry.domain, domainCount + 1);
+      if (options.enforcePagePublisherCap) {
+        pagePublisherCounts.set(entry.pubKey, pageCount + 1);
+      }
+      used.add(entry.key);
+      result.push(entry.card);
+      return true;
+    };
+    if (options.enforcePagePublisherCap) {
+      for (const entry of validCandidates) {
+        if (result.length >= cap) break;
+        tryAdd(entry, true);
+      }
+    }
+    if (!takeOptions?.skipPass2) {
+      for (const entry of validCandidates) {
+        if (result.length >= cap) break;
+        tryAdd(entry, false);
+      }
+    }
+    return result;
+  };
+}
+
+export function backendFillsForYouSection(
+  backendPayload: Record<string, unknown>,
+  topPicksCards: ReadonlyArray<DiscoverCatalogArticle>,
+  eligible: ReadingFilter,
+  limitPerSection: number,
+  options?: {
+    operatingPolicy?: DiscoverOperatingPolicy;
+    recommendationKeys?: ReadonlySet<string>;
+  }
+): boolean {
+  const backendSections = Array.isArray(backendPayload.sections)
+    ? (backendPayload.sections as DiscoverApiSectionPayload[])
+    : [];
+  const rawForYou = backendSections.find(
+    (s) => s && typeof s === "object" && (s.section_key === "for_you" || s.slug === "for_you")
+  );
+  if (!rawForYou) return false;
+  const normalized = normalizeBackendDiscoverSection(normalizeBackendDiscoverSectionPayload(rawForYou, eligible));
+  const personal = Array.isArray(normalized.cards) ? normalized.cards : [];
+  if (personal.length < limitPerSection) return false;
+
+  const dismissals = extractBackendDismissals(backendPayload);
+  const used = new Set<string>();
+  const pagePublisherCounts = new Map<string, number>();
+  const enforcePagePublisherCap = Boolean(options?.recommendationKeys);
+  const estimatedPageSize = Math.max(20, Math.min(48, VALID_DISCOVER_SECTIONS.length * limitPerSection));
+  const pageCapResolver = enforcePagePublisherCap
+    ? recommendationWindowCap(estimatedPageSize, options?.operatingPolicy)
+    : null;
+  const take = createMergedSectionCardTaker(dismissals, used, pagePublisherCounts, {
+    operatingPolicy: options?.operatingPolicy,
+    enforcePagePublisherCap,
+    pageCapResolver,
+  });
+  // Reserve the preceding `top_picks` slice first, matching `mergeBackendPersonalizedDiscoverFeed`.
+  take(
+    topPicksCards.map((item) => ({
+      canonical_url: item.canonical_url,
+      source_domain: item.source_domain,
+      content_kind: item.content_kind,
+      topics: item.topics,
+      authors: item.author_name ? [{ name: item.author_name }] : [],
+    })),
+  );
+  // When `enforcePagePublisherCap` is active, `mergeBackendPersonalizedDiscoverFeed` runs Pass 1
+  // (fresh page publishers only) across `[...personal, ...local]` before any Pass 2 fallback.
+  // Require `personal` alone to fill `limitPerSection` in Pass 1 so `local` is guaranteed 0 slots.
+  const takenForYou = take(personal, limitPerSection, PUBLISHER_DIVERSITY_CAP, {
+    skipPass2: enforcePagePublisherCap,
+  });
+  return takenForYou.length >= limitPerSection;
+}
+
 export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, unknown>>(
   edgePayload: T,
   backendPayload: Record<string, unknown>,
@@ -3236,68 +3368,14 @@ export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, un
   const pageCapResolver = enforcePagePublisherCap
     ? recommendationWindowCap(estimatedPageSize, options?.operatingPolicy)
     : null;
-  const cardPublisherKey = (card: DiscoverApiCardPayload, canonicalKey: string): string =>
-    canonicalExposurePublisher(
-      canonicalKey,
-      String(card.source_domain || new URL(canonicalKey).hostname),
-      options?.operatingPolicy,
-    );
-  const cardPageMax = (card: DiscoverApiCardPayload, canonicalKey: string): number => {
-    if (!pageCapResolver) return Number.MAX_SAFE_INTEGER;
-    return pageCapResolver({
-      canonical_url: canonicalKey,
-      source_domain: String(card.source_domain || new URL(canonicalKey).hostname),
-      content_kind: typeof card.content_kind === "string" ? card.content_kind : "article",
-    } as DiscoverCatalogArticle);
-  };
   const mergedSections: DiscoverApiSectionPayload[] = [];
   // Consume every shelf through ONE canonical, suppression-aware path. Candidate order
   // is authoritative, but an exhausted personalized list never authorizes repetition.
-  const take = (raw: unknown[], cap = Number.MAX_SAFE_INTEGER, perDomain = Number.MAX_SAFE_INTEGER) => {
-    const validCandidates: Array<{ card: DiscoverApiCardPayload; key: string; domain: string; pubKey: string; pageMax: number }> = [];
-    const seenInBatch = new Set<string>();
-    for (const value of raw) {
-      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-      const card = value as DiscoverApiCardPayload;
-      const key = canonicalizeUrl(canonicalUrlFromApiCard(card));
-      if (!key || used.has(key) || seenInBatch.has(key) || dismissals.urls.has(key)) continue;
-      if (matchesBackendEntityDismissal(card, dismissals)) continue;
-      seenInBatch.add(key);
-      const domain = String(card.source_domain || new URL(key).hostname).trim().toLowerCase();
-      const pubKey = enforcePagePublisherCap ? cardPublisherKey(card, key) : domain;
-      const pageMax = cardPageMax(card, key);
-      validCandidates.push({ card, key, domain, pubKey, pageMax });
-    }
-    const result: DiscoverApiCardPayload[] = [];
-    const counts = new Map<string, number>();
-    const tryAdd = (entry: (typeof validCandidates)[number], requireFreshPagePublisher: boolean): boolean => {
-      if (result.length >= cap) return false;
-      if (used.has(entry.key)) return false;
-      const domainCount = counts.get(entry.domain) ?? 0;
-      if (domainCount >= perDomain) return false;
-      const pageCount = pagePublisherCounts.get(entry.pubKey) ?? 0;
-      if (requireFreshPagePublisher && pageCount > 0) return false;
-      if (enforcePagePublisherCap && pageCount >= entry.pageMax) return false;
-      counts.set(entry.domain, domainCount + 1);
-      if (enforcePagePublisherCap) {
-        pagePublisherCounts.set(entry.pubKey, pageCount + 1);
-      }
-      used.add(entry.key);
-      result.push(entry.card);
-      return true;
-    };
-    if (enforcePagePublisherCap) {
-      for (const entry of validCandidates) {
-        if (result.length >= cap) break;
-        tryAdd(entry, true);
-      }
-    }
-    for (const entry of validCandidates) {
-      if (result.length >= cap) break;
-      tryAdd(entry, false);
-    }
-    return result;
-  };
+  const take = createMergedSectionCardTaker(dismissals, used, pagePublisherCounts, {
+    operatingPolicy: options?.operatingPolicy,
+    enforcePagePublisherCap,
+    pageCapResolver,
+  });
 
   for (const edgeSection of edgeSections) {
     const key = String(edgeSection.section_key || edgeSection.slug || "");
@@ -8421,6 +8499,11 @@ export async function handleDiscoverFeed(
     : [];
   const unresolved = new Set<string>();
   const initialAuthorityInput = windowProof ? authorityItems.filter(windowProof.eligible) : authorityItems;
+  // On a cold isolate, overlap card-chrome.json R2 load with Django projection so
+  // post-Django card hydration does not pay a serial ~500ms R2 fetch penalty.
+  if (env.CONTENT_BUCKET && !hasLoadedDiscoverCardChrome(env.CONTENT_BUCKET)) {
+    void loadDiscoverCardChrome(env.CONTENT_BUCKET, requestCache);
+  }
   // Run Django projection and servingAuthority in parallel to cut hot-path latency waterfall.
   const [initialProjection, initialAuthority] = await Promise.all([
     loadProjection
@@ -8736,9 +8819,115 @@ export async function handleDiscoverFeed(
   // Discover V2 (2026-12-09): Google Ranking API is permanently REMOVED from Discover.
   // Optional selective personalized rerank via TypeSafe Jev runs ONLY when opted in,
   // budgeted, and user has explicit topics — using a SINGLE batched System One request for the shortlist.
+  // Skip when Django `backend` already fills the `for_you` shelf, because
+  // `mergeBackendPersonalizedDiscoverFeed` takes `backend` cards first (`local` receives 0 slots).
+  let skipEdgeJevForBackend = false;
+  if (
+    personal &&
+    homeItems.length > 0 &&
+    preferredTopics.size > 0 &&
+    backend &&
+    authority &&
+    scanToken === null &&
+    (!useBoundedHead || proofChecks.length > 0 || !windowProof)
+  ) {
+    const preCheckAt = Date.now();
+    const earlyCohort = new Set(homeItems.map((item) => canonicalizeUrl(item.canonical_url)));
+    const earlyProofEligible: ReadingFilter = (card) =>
+      legacyEligible
+        ? legacyEligible(card)
+        : proofChecks.length > 0
+          ? proofChecks.some((check) => check.eligible(card) && check.freshAt(card, preCheckAt))
+          : true;
+    const earlyAllowed = projectionFilter(
+      snapshot,
+      (card) => {
+        if (!earlyProofEligible(card) || !authority!(card) || !recommendable(card)) return false;
+        if (
+          backendDismissals &&
+          matchesBackendEntityDismissal(card as Parameters<typeof matchesBackendEntityDismissal>[0], backendDismissals)
+        ) {
+          return false;
+        }
+        const cardUrl = card.canonical_url || card.url;
+        return typeof cardUrl === "string" && earlyCohort.has(canonicalizeUrl(cardUrl));
+      },
+      excluded,
+      baseDenials,
+    );
+    const earlyTopPool = top
+      .filter((row) => {
+        const k = editionIndex.itemMeta.get(row.item)?.canonicalKey ?? canonicalizeUrl(row.item.canonical_url);
+        return !!k && !excluded.has(k) && earlyProofEligible(row.item) && authority!(row.item) && recommendable(row.item);
+      });
+    const earlyTopExplored =
+      refreshSeed !== null
+        ? earlyTopPool
+            .map((entry, idx) => {
+              const boost =
+                idx < MAX_REFRESH_WINDOW
+                  ? refreshExplorationBoost(
+                      entry.item.canonical_url,
+                      refreshSeed + "top_picks".length * 31,
+                      entry.downrankFactor,
+                    )
+                  : 0;
+              return { ...entry, score: Number((entry.score + boost).toFixed(4)) };
+            })
+            .sort((a, b) =>
+              (b.score - a.score) ||
+              (b.rawScore - a.rawScore) ||
+              (b.publishedMs - a.publishedMs) ||
+              a.item.canonical_url.localeCompare(b.item.canonical_url)
+            )
+        : earlyTopPool;
+    const earlyRankedTop = earlyTopExplored.map((row) => ({ ...row, source_domain: row.item.source_domain }));
+    let earlyTopDiversified: typeof earlyRankedTop;
+    if (recommendationKeys) {
+      const earlyActiveCount = VALID_DISCOVER_SECTIONS.filter((slug) => slug !== "for_you" || personal).length;
+      const earlyTargetCards = Math.max(20, Math.min(48, earlyActiveCount * limitPerSection));
+      const earlyPageCap = recommendationWindowCap(earlyTargetCards, operatingPolicy, editionIndex);
+      const selected: typeof earlyRankedTop = [];
+      const domainCounts = new Map<string, number>();
+      const pageCounts = new Map<string, number>();
+      const picked = new Set<string>();
+      const tryPick = (row: (typeof earlyRankedTop)[number], requireFreshPagePub: boolean) => {
+        if (selected.length >= limitPerSection) return;
+        const itemMeta = editionIndex.itemMeta.get(row.item);
+        const urlKey = itemMeta ? itemMeta.canonicalKey : canonicalizeUrl(row.item.canonical_url);
+        if (!urlKey || picked.has(urlKey)) return;
+        const dom = row.source_domain.toLowerCase();
+        if ((domainCounts.get(dom) ?? 0) >= 1) return;
+        const pubKey = itemMeta ? itemMeta.exposurePublisher : canonicalExposurePublisher(row.item.canonical_url, row.item.source_domain, operatingPolicy, editionIndex);
+        const pageCount = pageCounts.get(pubKey) ?? 0;
+        if (requireFreshPagePub && pageCount > 0) return;
+        if (pageCount >= earlyPageCap(row.item)) return;
+        domainCounts.set(dom, (domainCounts.get(dom) ?? 0) + 1);
+        pageCounts.set(pubKey, pageCount + 1);
+        picked.add(urlKey);
+        selected.push(row);
+      };
+      for (const row of earlyRankedTop) {
+        if (selected.length >= limitPerSection) break;
+        tryPick(row, true);
+      }
+      for (const row of earlyRankedTop) {
+        if (selected.length >= limitPerSection) break;
+        tryPick(row, false);
+      }
+      earlyTopDiversified = selected;
+    } else {
+      earlyTopDiversified = applyPublisherDiversityCap(earlyRankedTop, limitPerSection, 1);
+    }
+    const earlyTopPicks = earlyTopDiversified.map((row) => row.item);
+    skipEdgeJevForBackend = backendFillsForYouSection(backend, earlyTopPicks, earlyAllowed, limitPerSection, {
+      operatingPolicy,
+      recommendationKeys,
+    });
+  }
   let jevScoreMap: Map<string, number> | null = null;
   let jevRejectedUrls: Set<string> | null = null;
-  if (personal && homeItems.length > 0 && preferredTopics.size > 0) {
+  if (!skipEdgeJevForBackend && personal && homeItems.length > 0 && preferredTopics.size > 0) {
     const rawForYouPool = buildSectionItems("for_you", homeItems, {
       nowMs,
       preferredTopics,
@@ -9494,6 +9683,9 @@ export async function handleDiscoverSectionPage(
   const cursorRaw = url.searchParams.get("cursor") || "0";
 
   const requestCache = createDiscoverRequestProofCache();
+  if (env.CONTENT_BUCKET && !hasLoadedDiscoverCardChrome(env.CONTENT_BUCKET)) {
+    void loadDiscoverCardChrome(env.CONTENT_BUCKET, requestCache);
+  }
   let operatingPolicy: DiscoverOperatingPolicy;
   let catalog: { snapshot: DiscoverCatalogSnapshot; cacheStatus: "HIT" | "STALE" | "MISS" } | null;
   let profile: UserSignalProfile | null;
@@ -9915,6 +10107,9 @@ export async function handleDiscoverRelated(
   }
 
   const requestCache = createDiscoverRequestProofCache();
+  if (env.CONTENT_BUCKET && !hasLoadedDiscoverCardChrome(env.CONTENT_BUCKET)) {
+    void loadDiscoverCardChrome(env.CONTENT_BUCKET, requestCache);
+  }
   const [catalog, profile] = await Promise.all([
     loadCatalogSnapshot(env, ctx, "default", requestCache),
     loadUserSignalProfile(env, sanitizeUserId(options.verifiedId)),

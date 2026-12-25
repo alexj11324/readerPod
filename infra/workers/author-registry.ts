@@ -2785,66 +2785,68 @@ async function readAuthorCardSummaryFromR2(
 
   let sawReadError = false;
   // 1. Fast path: tiny ~200B `authors/by-summary/*` object (zero `articles[]` parsing).
-  for (const summaryKey of summaryCandidates) {
-    try {
-      const obj = await bucket.get(summaryKey);
-      if (!obj) continue;
-      const parsed = (await obj.json()) as Partial<AuthorCardSummaryObject>;
-      if (!parsed || typeof parsed.author_id !== "string" || !parsed.author_id) continue;
-      const parsedCleanName = parsed.display_name
-        ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
-        : "";
-      if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
-        continue;
+  const summaryResults = await Promise.all(
+    summaryCandidates.map(async (summaryKey): Promise<AuthorCardSummary | null> => {
+      try {
+        const obj = await bucket.get(summaryKey);
+        if (!obj) return null;
+        const parsed = (await obj.json()) as Partial<AuthorCardSummaryObject>;
+        if (!parsed || typeof parsed.author_id !== "string" || !parsed.author_id) return null;
+        const parsedCleanName = parsed.display_name
+          ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
+          : "";
+        if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
+          return null;
+        }
+        return {
+          author_id: parsed.author_id,
+          avatar_r2_key: parsed.avatar_r2_key ?? null,
+          avatar_source_url: parsed.avatar_source_url ?? null,
+          needs_revalidation: Boolean(parsed.needs_revalidation),
+        };
+      } catch {
+        sawReadError = true;
+        return null;
       }
-      return {
-        status: "ok",
-        result: {
-          hit: true,
-          summary: {
-            author_id: parsed.author_id,
-            avatar_r2_key: parsed.avatar_r2_key ?? null,
-            avatar_source_url: parsed.avatar_source_url ?? null,
-            needs_revalidation: Boolean(parsed.needs_revalidation),
-          },
-        },
-      };
-    } catch {
-      sawReadError = true;
-    }
+    })
+  );
+  const firstSummaryHit = summaryResults.find((summary): summary is AuthorCardSummary => summary !== null);
+  if (firstSummaryHit) {
+    return { status: "ok", result: { hit: true, summary: firstSummaryHit } };
   }
 
   // 2. Legacy fallback: read `authors/by-key/*` directly without rebuilding all `articles[]`.
-  for (const key of compositeCandidates) {
-    try {
-      const obj = await bucket.get(key);
-      if (!obj) continue;
-      const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
-      if (!parsed || typeof parsed.author_id !== "string") continue;
-      const parsedCleanName = parsed.display_name
-        ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
-        : "";
-      if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
-        continue;
+  const compositeResults = await Promise.all(
+    compositeCandidates.map(async (key): Promise<AuthorCardSummary | null> => {
+      try {
+        const obj = await bucket.get(key);
+        if (!obj) return null;
+        const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
+        if (!parsed || typeof parsed.author_id !== "string") return null;
+        const parsedCleanName = parsed.display_name
+          ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
+          : "";
+        if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
+          return null;
+        }
+        const needsRevalidation = computeNeedsRevalidation
+          ? computeNeedsRevalidation(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord))
+          : shouldRevalidateIncompleteAuthorRecord(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord));
+        return {
+          author_id: parsed.author_id,
+          avatar_r2_key: parsed.avatar_r2_key ?? null,
+          avatar_source_url: parsed.avatar_source_url ?? null,
+          needs_revalidation: needsRevalidation,
+        };
+      } catch {
+        sawReadError = true;
+        return null;
       }
-      const needsRevalidation = computeNeedsRevalidation
-        ? computeNeedsRevalidation(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord))
-        : shouldRevalidateIncompleteAuthorRecord(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord));
-      return {
-        status: "ok",
-        result: {
-          hit: true,
-          summary: {
-            author_id: parsed.author_id,
-            avatar_r2_key: parsed.avatar_r2_key ?? null,
-            avatar_source_url: parsed.avatar_source_url ?? null,
-            needs_revalidation: needsRevalidation,
-          },
-        },
-      };
-    } catch {
-      sawReadError = true;
-    }
+    })
+  );
+  const firstCompositeHit = compositeResults.find((summary): summary is AuthorCardSummary => summary !== null);
+  if (firstCompositeHit) {
+    return { status: "ok", result: { hit: true, summary: firstCompositeHit } };
   }
   if (sawReadError) {
     return { status: "error" };

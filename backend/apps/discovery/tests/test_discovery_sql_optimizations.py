@@ -726,3 +726,219 @@ def test_directory_authority_uses_source_join_instead_of_giant_source_id_in_list
     assert 'INNER JOIN "discovery_source"' in agg_sql
     assert eligible_a.id.hex not in agg_sql and str(eligible_a.id) not in agg_sql
     assert eligible_b.id.hex not in agg_sql and str(eligible_b.id) not in agg_sql
+
+
+@pytest.mark.django_db
+def test_bounded_dated_undated_pg_sql_uses_materialized_cutoff_and_single_triage_predicate():
+    """PostgreSQL bounded recency query keeps 1 round trip with MIN(published_at) cutoff and clean triage predicate."""
+    pg = _pg_wrapper()
+    qs = discovery_service._active_discover_base_qs().select_related(None).defer(
+        *discovery_service._DEFERRED_CATALOG_CARD_FIELDS
+    )
+    sql, params = discovery_service._build_bounded_dated_undated_pg_sql(
+        qs,
+        bounded_limit=150,
+        compiler_conn=pg,
+    )
+    assert sql.startswith("WITH dated AS MATERIALIZED (")
+    assert "MIN(published_at)" in sql
+    assert "'-infinity'::timestamptz" in sql
+    assert sql.count("%s") == len(params)
+    assert "coalesce" not in sql.lower()
+    # `_active_discover_base_qs()` must emit `triage_action = %s` directly without redundant `IN (...)`.
+    assert "triage_action IN" not in sql
+
+
+@pytest.mark.django_db
+def test_json_metadata_recall_uses_21_day_fast_window_and_falls_back_on_sparse_results(monkeypatch):
+    """On PostgreSQL, JSONB recall compiles one InitPlan-gated progressive query and falls back only on heavy suppression."""
+    from django.db.backends.postgresql.base import DatabaseWrapper
+
+    pg = DatabaseWrapper(
+        {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": "test",
+            "USER": "",
+            "PASSWORD": "",
+            "HOST": "",
+            "PORT": "",
+            "OPTIONS": {},
+            "ATOMIC_REQUESTS": False,
+            "AUTOCOMMIT": True,
+            "CONN_MAX_AGE": 0,
+            "CONN_HEALTH_CHECKS": False,
+            "DISABLE_SERVER_SIDE_CURSORS": False,
+            "TIME_ZONE": "UTC",
+        }
+    )
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    prog_sql, prog_params = discovery_service._build_progressive_cutoff_pg_sql(
+        discovery_service._active_discover_base_qs().filter(topics__contains=["ai"]),
+        bounded_limit=150,
+        window_raw_limit=175,
+        cutoff=now - timedelta(days=21),
+        compiler_conn=pg,
+    )
+    assert prog_sql.startswith("WITH recent_dated AS MATERIALIZED (")
+    assert "recent_undated AS MATERIALIZED (" in prog_sql
+    assert "older_dated AS MATERIALIZED (" in prog_sql
+    assert "UNION ALL" in prog_sql
+    assert "coalesce" not in prog_sql.lower()
+    assert prog_sql.count("%s") == len(prog_params)
+
+    broad_items = [
+        _create_public_item(
+            url=f"https://broad.example.org/{i}",
+            title=f"Broad AI Essay {i}",
+            source_domain=f"broad{i % 3}.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=2),
+        )
+        for i in range(4)
+    ]
+    sparse_old = _create_public_item(
+        url="https://niche.example.org/old",
+        title="Historical Niche Essay",
+        source_domain="niche.example.org",
+        topics=["niche-topic"],
+        published_at=now - timedelta(days=90),
+    )
+
+    recorded_queries: list[str] = []
+    unbounded_fallbacks: list[datetime | None] = []
+    active_raw_rows: list[CatalogItem] = broad_items
+
+    monkeypatch.setattr(discovery_service, "_build_progressive_cutoff_pg_sql", lambda *a, **kw: ("SELECT 1", []))
+    monkeypatch.setattr(
+        CatalogItem.objects,
+        "raw",
+        lambda sql, params=(): (recorded_queries.append(sql), list(active_raw_rows))[1],
+    )
+    monkeypatch.setattr(
+        discovery_service,
+        "_fetch_bounded_dated_undated_rows",
+        lambda qs, *, bounded_limit, cutoff=None: (unbounded_fallbacks.append(cutoff), [sparse_old])[1],
+    )
+    monkeypatch.setattr(discovery_service, "_is_postgresql", lambda: True)
+    monkeypatch.setattr(connection.features, "supports_slicing_ordering_in_compound", True)
+
+    hits_broad = discovery_service._json_metadata_candidate_recall(
+        base_qs=CatalogItem.objects.all(),
+        topic_slugs=["ai"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), set(), set()),
+        limit=3,
+        now=now,
+    )
+    assert len(hits_broad) == 3
+    assert len(recorded_queries) == 1 and len(unbounded_fallbacks) == 0
+
+    # Sparse topic (< window_raw_limit) already scanned older_* inside the single query: ZERO second query!
+    recorded_queries.clear()
+    unbounded_fallbacks.clear()
+    active_raw_rows = [sparse_old]
+    hits_sparse = discovery_service._json_metadata_candidate_recall(
+        base_qs=CatalogItem.objects.all(),
+        topic_slugs=["niche-topic"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), set(), set()),
+        limit=10,
+        now=now,
+    )
+    assert len(recorded_queries) == 1 and len(unbounded_fallbacks) == 0
+    assert sparse_old in hits_sparse
+
+    # Only if recent saturated `window_raw_limit` (short-circuiting `older_*` in SQL) AND suppression
+    # filtered down below `limit`, fall back cleanly to unbounded recall.
+    muted_recent = [
+        _create_public_item(
+            url=f"https://muted-recent.example.org/{i}",
+            title=f"Muted AI Essay {i}",
+            source_domain="muted-recent.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=1),
+        )
+        for i in range(28)
+    ]
+    recorded_queries.clear()
+    unbounded_fallbacks.clear()
+    active_raw_rows = muted_recent
+    hits_suppressed = discovery_service._json_metadata_candidate_recall(
+        base_qs=CatalogItem.objects.all(),
+        topic_slugs=["ai"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), {"muted-recent.example.org"}, set()),
+        limit=3,
+        now=now,
+    )
+    assert len(recorded_queries) == 1
+    assert unbounded_fallbacks == [None]
+    assert sparse_old in hits_suppressed
+
+
+@pytest.mark.django_db
+def test_bm25_recall_skips_completed_subqueries_when_reader_is_none_and_uses_hydrate_qs(monkeypatch):
+    """Anonymous BM25 omits library/dedup NOT EXISTS subqueries and hydrates missing IDs via `hydrate_qs`."""
+    item = _create_public_item(
+        url="https://bm25-opt.example.org/essay",
+        title="Postgres Index Tuning",
+        topics=["databases"],
+    )
+    reader = UserProfile.objects.create(clerk_user_id="bm25_reader_guard", email="bm25guard@example.com")
+    executed_sql: list[tuple[str, list]] = []
+
+    class FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def execute(self, sql, params):
+            executed_sql.append((sql, list(params)))
+
+        def fetchall(self):
+            return [(item.id, 2.5, 0.95)]
+
+    monkeypatch.setattr(discovery_service, "_tin_indexes_available", lambda: True)
+    monkeypatch.setattr(connection, "cursor", lambda: FakeCursor())
+
+    hydrate_calls: list[str] = []
+
+    class TrackingQS:
+        def filter(self, **kwargs):
+            hydrate_calls.append("hydrate_qs")
+            assert kwargs.get("id__in") == [item.id]
+            return [item]
+
+    hits = discovery_service._bm25_candidate_recall(
+        base_qs=CatalogItem.objects.none(),
+        hydrate_qs=TrackingQS(),  # type: ignore[arg-type]
+        query_texts=["postgres", "tuning"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), set(), set()),
+        reader=None,
+    )
+    assert len(hits) == 1 and hits[0].item.id == item.id
+    assert len(executed_sql) == 1
+    assert "FROM library_item li" not in executed_sql[0][0]
+    assert "FROM discovery_engagement_dedup e" not in executed_sql[0][0]
+    assert hydrate_calls == ["hydrate_qs"]
+
+    # When reader is provided, BM25 completion exclusion must match `_qualified_signals()`
+    # for verified `metadata_only` reads with >= MIN_VALID_DWELL_SECONDS (no read leakage via `hydrate_qs`).
+    executed_sql.clear()
+    hits_auth = discovery_service._bm25_candidate_recall(
+        base_qs=CatalogItem.objects.none(),
+        hydrate_qs=TrackingQS(),  # type: ignore[arg-type]
+        query_texts=["postgres", "tuning"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), set(), set()),
+        reader=reader,
+    )
+    assert len(hits_auth) == 1
+    auth_sql, auth_params = executed_sql[0]
+    assert "a.access_state = 'metadata_only'" in auth_sql
+    assert "e.published_body_verified = TRUE" in auth_sql
+    assert "e.dwell_seconds >= %s" in auth_sql
+    assert discovery_service.MIN_VALID_DWELL_SECONDS in auth_params
