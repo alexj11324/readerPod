@@ -16,7 +16,7 @@ from uuid import UUID
 
 import httpx
 from django.db import DatabaseError, connection, transaction
-from django.db.models import Count, Exists, OuterRef, Q, QuerySet
+from django.db.models import BooleanField, Count, Exists, OuterRef, Q, QuerySet
 from django.db.models.expressions import RawSQL
 from django.db.models.functions import Coalesce
 from django.utils import timezone
@@ -1674,6 +1674,70 @@ def _build_bounded_dated_undated_pg_sql(
     return sql, [*dated_params, *undated_params]
 
 
+def _build_progressive_cutoff_pg_sql(
+    qs: QuerySet[CatalogItem],
+    *,
+    bounded_limit: int,
+    window_raw_limit: int,
+    cutoff: datetime,
+    compiler_conn: Any = None,
+) -> tuple[str, list[Any]]:
+    """Compile a single-round-trip PostgreSQL 21-day fast-window + InitPlan historical fallback query.
+
+    When `recent_dated` + `recent_undated` reaches `window_raw_limit` items within the recent
+    window, PostgreSQL short-circuits `older_dated` and `older_undated` via InitPlan
+    (`COUNT < window_raw_limit` = false) with zero historical scans. Otherwise both recent and
+    historical partitions return in the same single SQL query (preserving query budget & ADR-0291).
+    """
+    conn = compiler_conn or connection
+    raw_qs = qs.select_related(None)
+    recent_dated_qs = raw_qs.filter(published_at__isnull=False, published_at__gte=cutoff).order_by(
+        "-published_at", "-discovered_at"
+    )[:window_raw_limit]
+    recent_undated_qs = (
+        raw_qs.filter(published_at__isnull=True, discovered_at__gte=cutoff)
+        .filter(
+            discovered_at__gte=RawSQL(
+                "COALESCE((SELECT CASE WHEN COUNT(*) < %s THEN NULL ELSE MIN(published_at) END FROM recent_dated), '-infinity'::timestamptz)",
+                [window_raw_limit],
+            )
+        )
+        .order_by("-discovered_at")[:window_raw_limit]
+    )
+    recent_sparse_sql = "((SELECT COUNT(*) FROM recent_dated) + (SELECT COUNT(*) FROM recent_undated)) < %s"
+    older_dated_qs = (
+        raw_qs.filter(published_at__isnull=False, published_at__lt=cutoff)
+        .alias(_pg_recent_sparse=RawSQL(recent_sparse_sql, [window_raw_limit], output_field=BooleanField()))
+        .filter(_pg_recent_sparse=True)
+        .order_by("-published_at", "-discovered_at")[:bounded_limit]
+    )
+    older_undated_qs = (
+        raw_qs.filter(published_at__isnull=True, discovered_at__lt=cutoff)
+        .alias(_pg_recent_sparse=RawSQL(recent_sparse_sql, [window_raw_limit], output_field=BooleanField()))
+        .filter(_pg_recent_sparse=True)
+        .filter(
+            discovered_at__gte=RawSQL(
+                "COALESCE((SELECT CASE WHEN ((SELECT COUNT(*) FROM recent_dated) + (SELECT COUNT(*) FROM recent_undated) + COUNT(*)) < %s THEN NULL ELSE MIN(published_at) END FROM older_dated), '-infinity'::timestamptz)",
+                [bounded_limit],
+            )
+        )
+        .order_by("-discovered_at")[:bounded_limit]
+    )
+    compiler = lambda q: conn.ops.compiler("SQLCompiler")(q.query, conn, None).as_sql()  # noqa: E731
+    rd_sql, rd_params = compiler(recent_dated_qs)
+    ru_sql, ru_params = compiler(recent_undated_qs)
+    od_sql, od_params = compiler(older_dated_qs)
+    ou_sql, ou_params = compiler(older_undated_qs)
+    sql = (
+        f"WITH recent_dated AS MATERIALIZED ({rd_sql}), "
+        f"recent_undated AS MATERIALIZED ({ru_sql}), "
+        f"older_dated AS MATERIALIZED ({od_sql}) "
+        f"(SELECT * FROM recent_dated) UNION ALL (SELECT * FROM recent_undated) "
+        f"UNION ALL (SELECT * FROM older_dated) UNION ALL ({ou_sql})"
+    )
+    return sql, [*rd_params, *ru_params, *od_params, *ou_params]
+
+
 def _is_postgresql() -> bool:
     return connection.vendor == "postgresql"
 
@@ -1781,19 +1845,36 @@ def _json_metadata_candidate_recall(
         qs = qs.exclude(id__in=list(exclude_ids))
     bounded_limit = max(1, min(limit, 250))
 
-    # Progressive recent-window recall: for broad topics, intersecting GIN with a 21-day
-    # timestamp window yields the exact same top-N rows without sorting 20k+ historical tuples.
-    # Fall back to unbounded history whenever fewer than `bounded_limit` non-suppressed rows match.
+    # Progressive single-query recent-window recall: for broad topics, intersecting GIN with a
+    # 21-day window yields top-N rows in `recent_*` and InitPlan short-circuits `older_*` in
+    # Postgres without sorting 20k+ historical rows. Sparse topics/tests execute both partitions
+    # in the same single SQL round-trip; only heavy client suppression falls back to a second query.
     recent_cutoff = (now or timezone.now()) - timedelta(days=_JSON_METADATA_RECENT_WINDOW_DAYS)
     window_raw_limit = min(250, bounded_limit + 25)
-    recent_raw = _fetch_bounded_dated_undated_rows(
-        qs,
-        bounded_limit=window_raw_limit,
-        cutoff=recent_cutoff,
-    )
-    recent_filtered = [item for item in recent_raw if not suppression.is_suppressed(item)]
-    if len(recent_filtered) >= bounded_limit:
-        return recent_filtered[:bounded_limit]
+    if connection.features.supports_slicing_ordering_in_compound:
+        sql, params = _build_progressive_cutoff_pg_sql(
+            qs,
+            bounded_limit=bounded_limit,
+            window_raw_limit=window_raw_limit,
+            cutoff=recent_cutoff,
+        )
+        raw_rows = list(CatalogItem.objects.raw(sql, params))
+        raw_rows.sort(
+            key=lambda item: (item.published_at or item.discovered_at, item.discovered_at),
+            reverse=True,
+        )
+        filtered = [item for item in raw_rows if not suppression.is_suppressed(item)]
+        if len(filtered) >= bounded_limit or len(raw_rows) < window_raw_limit:
+            return filtered[:bounded_limit]
+    else:
+        recent_raw = _fetch_bounded_dated_undated_rows(
+            qs,
+            bounded_limit=window_raw_limit,
+            cutoff=recent_cutoff,
+        )
+        recent_filtered = [item for item in recent_raw if not suppression.is_suppressed(item)]
+        if len(recent_filtered) >= bounded_limit:
+            return recent_filtered[:bounded_limit]
 
     unbounded_raw = _fetch_bounded_dated_undated_rows(
         qs,

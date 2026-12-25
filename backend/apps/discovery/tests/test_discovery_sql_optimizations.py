@@ -750,8 +750,40 @@ def test_bounded_dated_undated_pg_sql_uses_materialized_cutoff_and_single_triage
 
 @pytest.mark.django_db
 def test_json_metadata_recall_uses_21_day_fast_window_and_falls_back_on_sparse_results(monkeypatch):
-    """On PostgreSQL, JSONB recall queries the 21-day window first and only falls back when < limit."""
+    """On PostgreSQL, JSONB recall compiles one InitPlan-gated progressive query and falls back only on heavy suppression."""
+    from django.db.backends.postgresql.base import DatabaseWrapper
+
+    pg = DatabaseWrapper(
+        {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": "test",
+            "USER": "",
+            "PASSWORD": "",
+            "HOST": "",
+            "PORT": "",
+            "OPTIONS": {},
+            "ATOMIC_REQUESTS": False,
+            "AUTOCOMMIT": True,
+            "CONN_MAX_AGE": 0,
+            "CONN_HEALTH_CHECKS": False,
+            "DISABLE_SERVER_SIDE_CURSORS": False,
+            "TIME_ZONE": "UTC",
+        }
+    )
     now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    prog_sql, prog_params = discovery_service._build_progressive_cutoff_pg_sql(
+        discovery_service._active_discover_base_qs().filter(topics__contains=["ai"]),
+        bounded_limit=150,
+        window_raw_limit=175,
+        cutoff=now - timedelta(days=21),
+        compiler_conn=pg,
+    )
+    assert prog_sql.startswith("WITH recent_dated AS MATERIALIZED (")
+    assert "recent_undated AS MATERIALIZED (" in prog_sql
+    assert "older_dated AS MATERIALIZED (" in prog_sql
+    assert "UNION ALL" in prog_sql
+    assert prog_sql.count("%s") == len(prog_params)
+
     broad_items = [
         _create_public_item(
             url=f"https://broad.example.org/{i}",
@@ -770,17 +802,24 @@ def test_json_metadata_recall_uses_21_day_fast_window_and_falls_back_on_sparse_r
         published_at=now - timedelta(days=90),
     )
 
-    recorded_cutoffs: list[datetime | None] = []
-    active_pool: list[CatalogItem] = broad_items
+    recorded_queries: list[str] = []
+    unbounded_fallbacks: list[datetime | None] = []
+    active_raw_rows: list[CatalogItem] = broad_items
 
-    def fake_fetch(qs, *, bounded_limit, cutoff=None):
-        recorded_cutoffs.append(cutoff)
-        if cutoff is not None:
-            return [it for it in active_pool if it.published_at and it.published_at >= cutoff][:bounded_limit]
-        return list(active_pool)[:bounded_limit]
-
-    monkeypatch.setattr(discovery_service, "_fetch_bounded_dated_undated_rows", fake_fetch)
+    monkeypatch.setattr(discovery_service, "_build_progressive_cutoff_pg_sql", lambda *a, **kw: ("SELECT 1", []))
+    monkeypatch.setattr(
+        CatalogItem.objects,
+        "raw",
+        lambda sql, params=(): (recorded_queries.append(sql), list(active_raw_rows))[1],
+    )
+    monkeypatch.setattr(
+        discovery_service,
+        "_fetch_bounded_dated_undated_rows",
+        lambda qs, *, bounded_limit, cutoff=None: (unbounded_fallbacks.append(cutoff), [sparse_old])[1],
+    )
     monkeypatch.setattr(discovery_service, "_is_postgresql", lambda: True)
+    monkeypatch.setattr(connection.features, "supports_slicing_ordering_in_compound", True)
+
     hits_broad = discovery_service._json_metadata_candidate_recall(
         base_qs=CatalogItem.objects.all(),
         topic_slugs=["ai"],
@@ -790,12 +829,12 @@ def test_json_metadata_recall_uses_21_day_fast_window_and_falls_back_on_sparse_r
         now=now,
     )
     assert len(hits_broad) == 3
-    assert len(recorded_cutoffs) == 1 and recorded_cutoffs[0] is not None, (
-        "Broad topic hitting >= limit in 21-day window must stop after 1 bounded query"
-    )
+    assert len(recorded_queries) == 1 and len(unbounded_fallbacks) == 0
 
-    recorded_cutoffs.clear()
-    active_pool = [sparse_old]
+    # Sparse topic (< window_raw_limit) already scanned older_* inside the single query: ZERO second query!
+    recorded_queries.clear()
+    unbounded_fallbacks.clear()
+    active_raw_rows = [sparse_old]
     hits_sparse = discovery_service._json_metadata_candidate_recall(
         base_qs=CatalogItem.objects.all(),
         topic_slugs=["niche-topic"],
@@ -804,10 +843,35 @@ def test_json_metadata_recall_uses_21_day_fast_window_and_falls_back_on_sparse_r
         limit=10,
         now=now,
     )
-    assert len(recorded_cutoffs) == 2 and recorded_cutoffs[0] is not None and recorded_cutoffs[1] is None, (
-        "Sparse topic < limit must cleanly fall back to unbounded recall (ADR-0291)"
-    )
+    assert len(recorded_queries) == 1 and len(unbounded_fallbacks) == 0
     assert sparse_old in hits_sparse
+
+    # Only if recent saturated `window_raw_limit` (short-circuiting `older_*` in SQL) AND suppression
+    # filtered down below `limit`, fall back cleanly to unbounded recall.
+    muted_recent = [
+        _create_public_item(
+            url=f"https://muted-recent.example.org/{i}",
+            title=f"Muted AI Essay {i}",
+            source_domain="muted-recent.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(days=1),
+        )
+        for i in range(28)
+    ]
+    recorded_queries.clear()
+    unbounded_fallbacks.clear()
+    active_raw_rows = muted_recent
+    hits_suppressed = discovery_service._json_metadata_candidate_recall(
+        base_qs=CatalogItem.objects.all(),
+        topic_slugs=["ai"],
+        exclude_ids=set(),
+        suppression=discovery_service._SuppressionFilter(set(), set(), {"muted-recent.example.org"}, set()),
+        limit=3,
+        now=now,
+    )
+    assert len(recorded_queries) == 1
+    assert unbounded_fallbacks == [None]
+    assert sparse_old in hits_suppressed
 
 
 @pytest.mark.django_db
