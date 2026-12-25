@@ -29,6 +29,7 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         let url: URL
         let method: String
         let cachePolicy: URLRequest.CachePolicy
+        let timeout: TimeInterval
         let bodyData: Data?
     }
 
@@ -42,7 +43,10 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         private let state = OSAllocatedUnfairLock(initialState: State())
 
         func enqueueFeedResponse(_ response: LiveDiscoverFeedResponse, statusCode: Int = 200) throws {
-            let data = try JSONEncoder().encode(response)
+            try enqueueFeedData(JSONEncoder().encode(response), statusCode: statusCode)
+        }
+
+        func enqueueFeedData(_ data: Data, statusCode: Int = 200) {
             state.withLock { $0.feedResponses.append(.success((data, statusCode))) }
         }
 
@@ -70,6 +74,7 @@ struct DiscoverFreshnessAndSignalHygieneTests {
                 url: url,
                 method: request.httpMethod ?? "GET",
                 cachePolicy: request.cachePolicy,
+                timeout: request.timeoutInterval,
                 bodyData: request.httpBody
             )
             if url.path.hasSuffix("/discover/signals") {
@@ -104,6 +109,7 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         url: String,
         title: String,
         domain: String = "essays.example.com",
+        authors: [String]? = nil,
         topics: [String] = ["history", "medicine"]
     ) -> LiveDiscoverCard {
         LiveDiscoverCard(
@@ -112,7 +118,7 @@ struct DiscoverFreshnessAndSignalHygieneTests {
             canonicalURL: url,
             title: title,
             summary: "Summary for \(title)",
-            authors: ["Author \(id)"],
+            authors: authors ?? ["Author \(id)"],
             sourceName: domain,
             sourceDomain: domain,
             coverImageURL: "https://cdn.example.com/covers/\(id).jpg",
@@ -142,7 +148,8 @@ struct DiscoverFreshnessAndSignalHygieneTests {
     private func makeService(
         transport: StubHTTPTransport,
         cacheFileURL: URL,
-        clock: MockClock
+        clock: MockClock,
+        interactiveClient: ResilientHTTPClient? = nil
     ) -> LiveDiscoverService {
         let client = ResilientHTTPClient(
             configuration: ResilientHTTPClientConfiguration(defaultTimeout: 5, maxRetries: 0),
@@ -152,7 +159,7 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         )
         return LiveDiscoverService(
             httpClient: client,
-            interactiveHTTPClient: client,
+            interactiveHTTPClient: interactiveClient ?? client,
             cacheFileURL: cacheFileURL,
             apiBaseURLProvider: { URL(string: "https://api.example.com/v1")! },
             userIDProvider: { "user-discover-test" },
@@ -634,6 +641,54 @@ struct DiscoverFreshnessAndSignalHygieneTests {
 
     // MARK: - 7. Pull-to-refresh resilience, empty-cards cache guard & lossy card decoding
 
+    @Test("Only explicit refreshes use the interactive retry budget and replace the cache on success", arguments: [
+        ([502, 200], nil as AppNetworkErrorCategory?), ([503, 200], nil), ([504, 200], nil), ([429, 200], nil),
+        ([503, 503], .serverUnavailable(statusCode: 503)), ([502, 504], .timedOut),
+        ([401], .unauthorized), ([403], .unauthorized)
+    ])
+    func refreshUsesSeparateTransportAndPreservesLastSuccess(statuses: [Int], error: AppNetworkErrorCategory?) async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let clock = MockClock()
+        let passive = StubHTTPTransport()
+        let interactive = StubHTTPTransport()
+        let client = ResilientHTTPClient(
+            configuration: LiveDiscoverService.defaultInteractiveHTTPClient.configuration,
+            transport: interactive, sleeper: { _ in }, nowProvider: { clock.now() }
+        )
+        let service = makeService(transport: passive, cacheFileURL: cacheURL, clock: clock, interactiveClient: client)
+        let old = makeCard(id: "old", url: "https://example.com/old", title: "Previous essay")
+        let new = makeCard(id: "new", url: "https://example.com/new", title: "New essay")
+        let initial = LiveDiscoverFeedResponse(sections: [.init(sectionKey: "top_picks", title: "Picks", cards: [old])])
+        let refreshed = LiveDiscoverFeedResponse(sections: [.init(sectionKey: "top_picks", title: "Picks", cards: [new])])
+        try passive.enqueueFeedResponse(initial)
+        for status in statuses {
+            try interactive.enqueueFeedResponse(refreshed, statusCode: status)
+        }
+
+        let cold = try await service.fetchFeedResult(forceRefresh: false).get()
+        #expect(cold == initial)
+        let result = await service.fetchFeedResult(forceRefresh: true)
+        if let error {
+            #expect(result == .failure(error))
+        } else {
+            #expect(result == .success(refreshed))
+        }
+        #expect(passive.feedRequests().count == 1)
+        let first = try #require(passive.feedRequests().first)
+        let query = URLComponents(url: first.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(query.filter { $0.name == "refresh" }.isEmpty)
+        #expect(interactive.feedRequests().count == statuses.count)
+        for request in interactive.feedRequests() {
+            let items = URLComponents(url: request.url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            #expect(items.filter { $0.name == "refresh" } == [URLQueryItem(name: "refresh", value: "1")])
+            #expect(request.timeout == 15)
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+        }
+        let reopened = makeService(transport: passive, cacheFileURL: cacheURL, clock: clock)
+        #expect(reopened.loadCachedFeedSnapshot(allowExpired: true) == (error == nil ? refreshed : initial))
+    }
+
     @Test("Interactive pull-to-refresh config allows 1 retry on transient 502/503 within 15s timeout")
     func interactivePullToRefreshConfigAllowsSingleRetryAnd15sTimeout() async throws {
         let config = LiveDiscoverService.defaultInteractiveHTTPClient.configuration
@@ -762,6 +817,36 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         )
         #expect(mapped.liveSections.first?.hasMore == true)
         #expect(mapped.liveSections.first?.items.map(\.id) == ["valid-1", "valid-2"])
+    }
+
+    @Test("Malformed runs preserve neighboring stories and pagination, even after reopening", arguments: ["cards", "items"], [false, true])
+    func malformedCardRunsPreserveOrderAndOfflineCopy(field: String, hasMore: Bool) async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let damaged: [Any] = ["broken", 42, false, ["nested"]]
+        let stories = ["first", "second", "third"]
+        for position in 0...stories.count {
+            let ids = stories.map { "\($0)-\(position)" }
+            var rows: [Any] = ids.map { ["catalog_item_id": $0, "canonical_url": "https://example.com/\($0)", "title": $0] }
+            rows.insert(contentsOf: damaged, at: position)
+            for (input, expected) in [(rows, ids), (damaged, [])] {
+                let section: [String: Any] = ["section_key": "top_picks", "has_more": hasMore, field: input]
+                transport.enqueueFeedData(try JSONSerialization.data(withJSONObject: ["sections": [section]]))
+                let feed = try await service.fetchFeedResult(forceRefresh: true).get()
+                let mapped = LiveDiscoverService.mapSections(from: feed).liveSections
+                #expect(mapped.flatMap(\.items).map(\.id) == expected, "Insertion at \(position)")
+                if expected.isEmpty == false {
+                    #expect(mapped.first?.hasMore == hasMore)
+                }
+                let reopened = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+                let cached = try #require(reopened.loadCachedFeedSnapshot(allowExpired: true)?.sections.first)
+                #expect(cached.cards.map(\.id) == ids)
+                #expect(cached.hasMore == hasMore)
+            }
+        }
     }
 
     @Test("authTokenProvider errors propagate honestly instead of being swallowed by try?")
@@ -924,6 +1009,57 @@ struct DiscoverFreshnessAndSignalHygieneTests {
     }
 
     // MARK: - 9. Undo-vs-in-flight dismiss race, cachedNotice guard, resetPersonalization & signOut cleanup
+
+    @Test("Undo restores the exact feed and sends one correction for the original story", arguments: [
+        (NotInterestedTarget.article("lead"), ["peer", "coauthor"], "thumbs_down", "www.news.example.com"),
+        (.source("news.example.com"), ["coauthor"], "dismiss", "news.example.com"),
+        (.author("RIVER LEE"), ["peer"], "dismiss", "www.news.example.com")
+    ])
+    func undoRestoresDismissedScopeOnce(target: NotInterestedTarget, remaining: [String], signal: String, domain: String) async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+        let lead = makeCard(id: "lead", url: "https://www.news.example.com/lead", title: "Lead",
+                            domain: "www.news.example.com", authors: ["River Lee"])
+        let peer = makeCard(id: "peer", url: "https://news.example.com/peer", title: "Peer", domain: "news.example.com")
+        let coauthor = makeCard(id: "coauthor", url: "https://essays.example.com/essay", title: "Joint work",
+                                authors: ["Sam Reed", "River Lee"])
+        let original = LiveDiscoverFeedResponse(sections: [
+            .init(sectionKey: "top_picks", title: "Picks", hasMore: true, cards: [lead, peer]),
+            .init(sectionKey: "rising", title: "Rising", hasMore: false, cards: [coauthor, lead])
+        ])
+        try transport.enqueueFeedResponse(original)
+        await store.fetchDiscoverFromCloud()
+        let live = store.liveDiscoverSections
+        let catalog = store.discoverCatalog
+        let selected = try #require(live.first?.items.first)
+        store.markNotInterested(target, card: selected, section: "top_picks")
+        #expect(store.liveDiscoverSections.flatMap(\.items).map(\.id) == remaining)
+        #expect(store.discoverCatalog.flatMap(\.items).map(\.id) == remaining)
+        await store.waitForPendingDiscoverSignals()
+        let dismissed = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        #expect(dismissed.loadCachedFeedSnapshot(allowExpired: true)?.sections.flatMap(\.cards).map(\.id) == remaining)
+
+        store.undoLastNotInterested()
+        store.undoLastNotInterested()
+        await store.waitForPendingDiscoverSignals()
+        #expect(store.dismissedDiscoverTargets.isEmpty)
+        #expect(store.liveDiscoverSections == live)
+        #expect(store.discoverCatalog == catalog)
+        let restored = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        #expect(restored.loadCachedFeedSnapshot(allowExpired: true) == original)
+        #expect(restored.isFeedCacheStaleOrExpired())
+        let payloads = try transport.signalRequests().map { request in
+            let body = try #require(request.bodyData)
+            return try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        }
+        #expect(payloads.map { $0["signal"] as? String } == [signal, "undo_not_interested"])
+        #expect(payloads.map { $0["item_url"] as? String } == [lead.canonicalURL, lead.canonicalURL])
+        #expect(payloads.map { $0["source_domain"] as? String } == [lead.sourceDomain, domain])
+    }
 
     @Test("Stale in-flight dismiss actor call cannot re-prune a card restored by Undo, and Undo sends server signal for source/author")
     func undoVsInFlightDismissRaceAndSourceAuthorUndoSignal() async throws {
