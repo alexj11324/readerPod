@@ -4737,8 +4737,8 @@ export async function assessCatalogBatch(env: DiscoverEnv, boundedCandidates: Di
     return { jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd, jevLastError };
 }
 
-export function isRecentAssessment(item: DiscoverCatalogArticle) {
-  const age = Date.now() - Date.parse(item.jev_assessed_at || "");
+export function isRecentAssessment(item: DiscoverCatalogArticle, nowMs = Date.now()) {
+  const age = nowMs - Date.parse(item.jev_assessed_at || "");
   return age >= 0 && age < 7 * 86400_000;
 }
 
@@ -7280,12 +7280,12 @@ export function isVideoOnlyUrl(url: string): boolean {
 }
 
 /** Editorial review is a property of the work, never of its reader or the number left. */
-function approvedEditorialItem(item: DiscoverCatalogArticle): boolean {
+function approvedEditorialItem(item: DiscoverCatalogArticle, nowMs = Date.now()): boolean {
   if (discoverOwnerPaywallHeld(item.source_domain) || discoverOwnerPaywallUrl(item.canonical_url) ||
       isNonEssayDiscoverCandidate(item)) return false;
   // Podcast playback is separately curated. Do not turn it into a prose review.
   if (item.content_kind === "podcast_episode") return item.jev_triage_action !== "suppress_from_discover";
-  return passesArticleReview(item) && (item.approval_proof_cutoff_at !== undefined || isRecentAssessment(item));
+  return passesArticleReview(item) && (item.approval_proof_cutoff_at !== undefined || isRecentAssessment(item, nowMs));
 }
 
 function hiddenKeys(profile: UserSignalProfile | null, excludeUrls?: Set<string>) {
@@ -7297,10 +7297,10 @@ function hiddenKeys(profile: UserSignalProfile | null, excludeUrls?: Set<string>
   return hidden;
 }
 
-function editorialDenials(items: DiscoverCatalogArticle[], hidden: Set<string>) {
+function editorialDenials(items: DiscoverCatalogArticle[], hidden: Set<string>, nowMs = Date.now()) {
   const denied = new Set(hidden);
   for (const item of items) {
-    if (!approvedEditorialItem(item)) {
+    if (!approvedEditorialItem(item, nowMs)) {
       const key = canonicalizeUrl(item.canonical_url);
       if (key) denied.add(key);
     }
@@ -7338,10 +7338,14 @@ export async function publishedReadingEventKey(env: DiscoverEnv, url: string): P
   return allowed ? readingDigest(canonical) : null;
 }
 
-function selectableArticles(items: DiscoverCatalogArticle[], hidden = new Set<string>()) {
+function selectableArticles(
+  items: DiscoverCatalogArticle[],
+  hidden = new Set<string>(),
+  nowMs = Date.now()
+) {
   // A pending alias and a current approval for the same work are ambiguous;
   // the order in which they arrived must not decide what gets exposed.
-  const unavailable = editorialDenials(items, hidden);
+  const unavailable = editorialDenials(items, hidden, nowMs);
   return items.filter(item => {
     const key = canonicalizeUrl(item.canonical_url);
     if (!key || unavailable.has(key)) return false;
@@ -7389,7 +7393,7 @@ export function buildSectionItems(
         const key = editionIndex?.itemMeta.get(item)?.canonicalKey ?? canonicalizeUrl(item.canonical_url);
         return !!key && !hidden.has(key);
       }) : catalogItems)
-    : selectableArticles(catalogItems, hidden);
+    : selectableArticles(catalogItems, hidden, options.nowMs);
   const personalized = section === "for_you";
   const affinity = personalized ? options.preferredTopics : new Set<string>();
   const profile = personalized ? options.profile : null;
