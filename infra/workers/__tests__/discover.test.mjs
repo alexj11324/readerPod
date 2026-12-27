@@ -2360,7 +2360,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       published_at: oldIso,
       discovered_at: oldIso,
       quality_weight: 0.9,
-      jev_assessed: true, jev_assessed_at: new Date().toISOString(),
+      jev_assessed: true,
+      jev_assessed_at: new Date(nowMs).toISOString(),
       jev_intel_version: "article_intel_v3",
       jev_content_format: "standalone_essay_or_report",
       jev_standalone_prob: 0.94,
@@ -2415,7 +2416,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       published_at: weekOldIso,
       discovered_at: weekOldIso,
       quality_weight: 0.9,
-      jev_assessed: true, jev_assessed_at: new Date().toISOString(),
+      jev_assessed: true,
+      jev_assessed_at: new Date(nowMs).toISOString(),
       jev_intel_version: "article_intel_v3",
       jev_content_format: "standalone_essay_or_report",
       jev_standalone_prob: 0.94,
@@ -5347,9 +5349,10 @@ describe("Discover Impression Fatigue, Full-Pool Rotation & Freshness Balance", 
     assert.ok(deepReads.every((row) => row.item.jev_timeliness_type === "evergreen_deep"));
 
     // Pull-to-refresh exploration reaches items ranked in indices 32..95 (beyond the old 32-article bubble).
-    const snapshot = buildRotationCatalog(120, nowMs, { dominantFirst: false });
+    const liveNowMs = Date.now();
+    const snapshot = buildRotationCatalog(120, liveNowMs, { dominantFirst: false });
     const baseRanked = buildSectionItems("top_picks", snapshot.items, {
-      nowMs,
+      nowMs: liveNowMs,
       preferredTopics: new Set(),
       profile: null,
       preFiltered: true,

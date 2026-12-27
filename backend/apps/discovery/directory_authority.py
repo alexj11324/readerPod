@@ -20,7 +20,20 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import UUID
 
 from django.conf import settings
-from django.db.models import Avg, Count, Exists, Max, OuterRef, Q, Sum
+from django.db.models import (
+    Case,
+    Count,
+    Exists,
+    F,
+    FloatField,
+    Max,
+    OuterRef,
+    Q,
+    Subquery,
+    Sum,
+    Value,
+    When,
+)
 from django.utils import timezone
 from ninja import Schema
 from pydantic import Field
@@ -674,6 +687,36 @@ def _eligible_source_join_q(prefix: str, excluded_healthy_source_ids: set[UUID])
     return q
 
 
+def _completed_decision_exists(catalog_item_ref: str) -> Exists:
+    return Exists(
+        ArticleDecision.objects.filter(
+            catalog_item_id=OuterRef(catalog_item_ref),
+            status=ArticleDecision.DecisionStatus.COMPLETED,
+            composite_score__isnull=False,
+        )
+    )
+
+
+def _latest_clamped_decision_subquery(catalog_item_ref: str) -> Subquery:
+    return Subquery(
+        ArticleDecision.objects.filter(
+            catalog_item_id=OuterRef(catalog_item_ref),
+            status=ArticleDecision.DecisionStatus.COMPLETED,
+            composite_score__isnull=False,
+        )
+        .annotate(
+            clamped_score=Case(
+                When(composite_score__lt=0.0, then=Value(0.0)),
+                When(composite_score__gt=1.0, then=Value(1.0)),
+                default=F("composite_score"),
+                output_field=FloatField(),
+            )
+        )
+        .order_by("-updated_at", "-created_at", "-id")
+        .values("clamped_score")[:1]
+    )
+
+
 def _load_publisher_profiles(domains: set[str]) -> dict[str, _PublisherInfo]:
     if not domains:
         return {}
@@ -1262,75 +1305,82 @@ def build_directory_authority(
             | Q(canonical_article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
         )
 
-        writers_with_valid_catalog: list[UUID] = []
-        unscored_writer_ids: list[UUID] = []
+        # Single consolidated AuthorArticle scan for article counts, recency, scored quality,
+        # and linked CatalogItem language counts (eliminates a redundant multi-table scan).
+        author_scored_counts: dict[UUID, int] = defaultdict(int)
+        author_valid_counts: dict[UUID, int] = defaultdict(int)
         for agg in (
             AuthorArticle.objects.filter(public_author_article_q, author_id__in=writer_author_ids)
-            .values("author_id")
+            .values("author_id", "catalog_item__detected_language")
             .annotate(
                 linked_article_count=Count("id"),
                 recent_posts_30d=Count("id", filter=Q(published_at__gte=cutoff_30d)),
                 last_published_at=Max("published_at"),
-                avg_catalog_quality=Avg("catalog_item__quality_score", filter=scored_catalog_q),
+                sum_catalog_quality=Sum("catalog_item__quality_score", filter=scored_catalog_q),
                 scored_catalog_count=Count("id", filter=scored_catalog_q),
                 valid_catalog_count=Count("id", filter=valid_catalog_q),
             )
         ):
             author_id = agg["author_id"]
-            writer_article_stats[author_id] = agg
+            existing = writer_article_stats.get(author_id)
+            linked_cnt = int(agg["linked_article_count"] or 0)
+            recent_30d = int(agg["recent_posts_30d"] or 0)
+            pub = agg["last_published_at"]
+            if existing is None:
+                writer_article_stats[author_id] = {
+                    "linked_article_count": linked_cnt,
+                    "recent_posts_30d": recent_30d,
+                    "last_published_at": pub,
+                }
+            else:
+                existing["linked_article_count"] += linked_cnt
+                existing["recent_posts_30d"] += recent_30d
+                prev_pub = existing["last_published_at"]
+                if pub is not None and (prev_pub is None or pub > prev_pub):
+                    existing["last_published_at"] = pub
+
             scored_cnt = int(agg["scored_catalog_count"] or 0)
             valid_cnt = int(agg["valid_catalog_count"] or 0)
-            if valid_cnt > 0:
-                writers_with_valid_catalog.append(author_id)
-            if valid_cnt > scored_cnt:
-                unscored_writer_ids.append(author_id)
-            if scored_cnt > 0 and agg["avg_catalog_quality"] is not None:
-                writer_quality_sums[author_id] += float(agg["avg_catalog_quality"]) * scored_cnt
+            author_scored_counts[author_id] += scored_cnt
+            author_valid_counts[author_id] += valid_cnt
+            if scored_cnt > 0 and agg["sum_catalog_quality"] is not None:
+                writer_quality_sums[author_id] += float(agg["sum_catalog_quality"])
                 writer_quality_counts[author_id] += scored_cnt
+            if valid_cnt > 0:
+                lang = _normalize_language_code(agg["catalog_item__detected_language"])
+                if lang:
+                    writer_lang_counts[author_id][lang] += valid_cnt
 
-        # Fallback latest completed ArticleDecision score for AuthorArticles whose CatalogItem.quality_score is NULL.
+        writers_with_valid_catalog = [
+            a_id for a_id, valid_cnt in author_valid_counts.items() if valid_cnt > 0
+        ]
+        unscored_writer_ids = [
+            a_id
+            for a_id, valid_cnt in author_valid_counts.items()
+            if valid_cnt > author_scored_counts.get(a_id, 0)
+        ]
+
+        # Fallback latest completed ArticleDecision score aggregated in PostgreSQL per author_id
+        # (avoids transferring tens of thousands of raw UUID pairs + giant IN (...) lists to Python).
         if unscored_writer_ids:
-            unscored_author_catalog_pairs = list(
-                AuthorArticle.objects.filter(
-                    valid_catalog_q,
-                    author_id__in=unscored_writer_ids,
-                    catalog_item__quality_score__isnull=True,
-                ).values_list("author_id", "catalog_item_id")
-            )
-            if unscored_author_catalog_pairs:
-                catalog_to_authors: dict[UUID, set[UUID]] = defaultdict(set)
-                for a_id, c_id in unscored_author_catalog_pairs:
-                    catalog_to_authors[c_id].add(a_id)
-                seen_writer_dec_items: set[UUID] = set()
-                for item_id, comp_score in (
-                    ArticleDecision.objects.filter(
-                        status=ArticleDecision.DecisionStatus.COMPLETED,
-                        composite_score__isnull=False,
-                        catalog_item_id__in=list(catalog_to_authors.keys()),
-                    )
-                    .order_by("catalog_item_id", "-updated_at", "-created_at")
-                    .values_list("catalog_item_id", "composite_score")
-                ):
-                    if item_id in seen_writer_dec_items or comp_score is None:
-                        continue
-                    seen_writer_dec_items.add(item_id)
-                    clamped = max(0.0, min(1.0, float(comp_score)))
-                    for a_id in catalog_to_authors.get(item_id, ()):
-                        writer_quality_sums[a_id] += clamped
-                        writer_quality_counts[a_id] += 1
-
-        # Writer language from linked public CatalogItems / CanonicalArticles.
-        if writers_with_valid_catalog:
+            latest_writer_decision = _latest_clamped_decision_subquery("catalog_item_id")
             for row in (
                 AuthorArticle.objects.filter(
-                    valid_catalog_q, author_id__in=writers_with_valid_catalog
+                    valid_catalog_q,
+                    _completed_decision_exists("catalog_item_id"),
+                    author_id__in=unscored_writer_ids,
+                    catalog_item__quality_score__isnull=True,
                 )
-                .values("author_id", "catalog_item__detected_language")
-                .annotate(cnt=Count("id"))
+                .values("author_id")
+                .annotate(
+                    dec_sum=Sum(latest_writer_decision),
+                    dec_count=Count("id"),
+                )
             ):
-                lang = _normalize_language_code(row["catalog_item__detected_language"])
-                if lang:
-                    writer_lang_counts[row["author_id"]][lang] += int(row["cnt"] or 0)
+                cnt = int(row["dec_count"] or 0)
+                if cnt > 0 and row["dec_sum"] is not None:
+                    writer_quality_sums[row["author_id"]] += float(row["dec_sum"])
+                    writer_quality_counts[row["author_id"]] += cnt
 
         missing_lang_authors = [
             a_id for a_id in writer_author_ids if not writer_lang_counts.get(a_id)

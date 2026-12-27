@@ -22,6 +22,7 @@ from apps.discovery.catalog_sync_api import router as catalog_sync_router
 from apps.discovery.directory_authority import build_directory_authority
 from apps.discovery.models import (
     ArticleDecision,
+    AuthorArticle,
     AuthorIdentity,
     AuthorProfile,
     CatalogItem,
@@ -942,3 +943,179 @@ def test_bm25_recall_skips_completed_subqueries_when_reader_is_none_and_uses_hyd
     assert "e.published_body_verified = TRUE" in auth_sql
     assert "e.dwell_seconds >= %s" in auth_sql
     assert discovery_service.MIN_VALID_DWELL_SECONDS in auth_params
+
+
+@pytest.mark.django_db
+def test_directory_authority_consolidates_writer_language_and_aggregates_decisions_in_sql():
+    """Writer metrics consolidate stats + language into 1 AuthorArticle scan and aggregate ArticleDecision in SQL."""
+    now = timezone.now()
+    author_scored = AuthorProfile.objects.create(
+        display_name="Scored Writer",
+        normalized_name="scored writer",
+        primary_domain="scored.example.org",
+        feed_url="https://scored.example.org/rss.xml",
+        identity_conflict=False,
+        article_count=2,
+        verified_at=now - timedelta(days=5),
+    )
+    author_unscored_with_dec = AuthorProfile.objects.create(
+        display_name="Fallback Decision Writer",
+        normalized_name="fallback decision writer",
+        primary_domain="fallback-dec.example.org",
+        feed_url="https://fallback-dec.example.org/rss.xml",
+        identity_conflict=False,
+        article_count=3,
+        verified_at=now - timedelta(days=4),
+    )
+    author_unscored_empty = AuthorProfile.objects.create(
+        display_name="No Decision Writer",
+        normalized_name="no decision writer",
+        primary_domain="empty-dec.example.org",
+        feed_url="https://empty-dec.example.org/rss.xml",
+        identity_conflict=False,
+        article_count=4,
+    )
+
+    scored_item = _create_public_item(
+        url="https://scored.example.org/p1",
+        title="Scored Item",
+        source_domain="scored.example.org",
+        published_at=now - timedelta(days=2),
+        quality_score=0.85,
+    )
+    scored_item.detected_language = "en"
+    scored_item.save(update_fields=["detected_language"])
+    AuthorArticle.objects.create(
+        author=author_scored,
+        canonical_url=scored_item.canonical_url,
+        url_hash=scored_item.url_hash,
+        title=scored_item.title,
+        source_domain="scored.example.org",
+        published_at=scored_item.published_at,
+        catalog_item=scored_item,
+    )
+
+    # Unscored item with multiple ArticleDecisions (must pick latest updated/created and clamp to [0, 1])
+    dec_item_1 = _create_public_item(
+        url="https://fallback-dec.example.org/p1",
+        title="Fallback One",
+        source_domain="fallback-dec.example.org",
+        published_at=now - timedelta(days=1),
+        quality_score=None,
+    )
+    dec_item_1.detected_language = "ja"
+    dec_item_1.save(update_fields=["detected_language"])
+    old_dec = ArticleDecision.objects.create(
+        catalog_item=dec_item_1,
+        idempotency_key="writer-dec-old",
+        content_hash=dec_item_1.url_hash,
+        evidence_hash="1" * 64,
+        composite_score=0.2,
+        status=ArticleDecision.DecisionStatus.COMPLETED,
+    )
+    ArticleDecision.objects.filter(pk=old_dec.pk).update(updated_at=now - timedelta(days=2))
+    ArticleDecision.objects.create(
+        catalog_item=dec_item_1,
+        idempotency_key="writer-dec-new-clamped",
+        content_hash=dec_item_1.url_hash,
+        evidence_hash="2" * 64,
+        composite_score=1.4,
+        status=ArticleDecision.DecisionStatus.COMPLETED,
+    )
+    AuthorArticle.objects.create(
+        author=author_unscored_with_dec,
+        canonical_url=dec_item_1.canonical_url,
+        url_hash=dec_item_1.url_hash,
+        title=dec_item_1.title,
+        source_domain="fallback-dec.example.org",
+        published_at=dec_item_1.published_at,
+        catalog_item=dec_item_1,
+    )
+
+    # Second unscored item with failed decision (ignored) + valid 0.5 decision
+    dec_item_2 = _create_public_item(
+        url="https://fallback-dec.example.org/p2",
+        title="Fallback Two",
+        source_domain="fallback-dec.example.org",
+        published_at=now - timedelta(days=3),
+        quality_score=None,
+    )
+    dec_item_2.detected_language = "ja"
+    dec_item_2.save(update_fields=["detected_language"])
+    ArticleDecision.objects.create(
+        catalog_item=dec_item_2,
+        idempotency_key="writer-dec-2-ok",
+        content_hash=dec_item_2.url_hash,
+        evidence_hash="3" * 64,
+        composite_score=0.5,
+        status=ArticleDecision.DecisionStatus.COMPLETED,
+    )
+    ArticleDecision.objects.create(
+        catalog_item=dec_item_2,
+        idempotency_key="writer-dec-2-failed",
+        content_hash=dec_item_2.url_hash,
+        evidence_hash="4" * 64,
+        composite_score=0.99,
+        status=ArticleDecision.DecisionStatus.FAILED,
+    )
+    AuthorArticle.objects.create(
+        author=author_unscored_with_dec,
+        canonical_url=dec_item_2.canonical_url,
+        url_hash=dec_item_2.url_hash,
+        title=dec_item_2.title,
+        source_domain="fallback-dec.example.org",
+        published_at=dec_item_2.published_at,
+        catalog_item=dec_item_2,
+    )
+
+    # Unscored item without any ArticleDecision
+    no_dec_item = _create_public_item(
+        url="https://empty-dec.example.org/p1",
+        title="No Decision Item",
+        source_domain="empty-dec.example.org",
+        published_at=now - timedelta(days=1),
+        quality_score=None,
+    )
+    AuthorArticle.objects.create(
+        author=author_unscored_empty,
+        canonical_url=no_dec_item.canonical_url,
+        url_hash=no_dec_item.url_hash,
+        title=no_dec_item.title,
+        source_domain="empty-dec.example.org",
+        published_at=no_dec_item.published_at,
+        catalog_item=no_dec_item,
+    )
+
+    with CaptureQueriesContext(connection) as ctx:
+        res = build_directory_authority(now=now)
+
+    writers_by_id = {w.id: w for w in res.writers}
+    assert writers_by_id[str(author_scored.id)].language == "en"
+    assert writers_by_id[str(author_unscored_with_dec.id)].language == "ja"
+    # Quality component = ((min(1.0, 1.4) + 0.5) / 2) * 40 = 0.75 * 40 = 30.0 (+ recency/depth/verified)
+    dec_writer_score = writers_by_id[str(author_unscored_with_dec.id)].authority_score
+    empty_writer_score = writers_by_id[str(author_unscored_empty.id)].authority_score
+    assert dec_writer_score > empty_writer_score + 20.0
+
+    sqls = [q["sql"].lower() for q in ctx.captured_queries]
+    author_article_queries = [s for s in sqls if 'from "discovery_author_article"' in s]
+    # Only: (1) consolidated stats+lang, (2) SQL-aggregated unscored decisions,
+    # (3) missing_lang canonical fallback, (4) topic sample, (5) source attribution — NO raw pair dump!
+    lang_queries = [s for s in author_article_queries if '"detected_language"' in s]
+    assert len(lang_queries) == 1, f"CatalogItem language must be folded into main AuthorArticle agg: {lang_queries}"
+    assert "group by" in lang_queries[0]
+
+    # Never select raw (author_id, catalog_item_id) pairs without GROUP BY for fallback.
+    raw_pair_queries = [
+        s
+        for s in author_article_queries
+        if '"catalog_item_id"' in s and "group by" not in s and "limit" not in s
+    ]
+    assert raw_pair_queries == [], f"Unexpected unaggregated AuthorArticle UUID pair scan: {raw_pair_queries}"
+    # Never issue a standalone ArticleDecision IN (...) list for unscored writer items.
+    standalone_decision_queries = [
+        s
+        for s in sqls
+        if s.strip().startswith('select "discovery_article_decision"')
+    ]
+    assert standalone_decision_queries == [], f"Expected ArticleDecision aggregation inside SQL: {standalone_decision_queries}"

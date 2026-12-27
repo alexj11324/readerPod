@@ -1292,6 +1292,41 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
         siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/publishers/upsert")) &&
         siblingCalls.some((c) => c.name === "replica-1" && c.pathname.endsWith("/v1/internal/feeds/due"))
     );
+
+    // Verify fetchDiscoverDirectoryAuthority grants fallback a fresh un-aborted signal even when primary takes >50% of timeoutMs before disconnecting.
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    const seenSignals = [];
+    const slowDisconnectEnv = {
+      WORKER_SHARED_SECRET: "sec",
+      DJANGO_BACKEND: {
+        __getContainer(name) {
+          return {
+            async fetch(req) {
+              seenSignals.push({ name, aborted: req.signal?.aborted ?? false, signal: req.signal });
+              if (name === "primary") {
+                await new Promise((resolve) => setTimeout(resolve, 45));
+                return new Response("Container suddenly disconnected, try again", { status: 500 });
+              }
+              await new Promise((resolve) => setTimeout(resolve, 35));
+              assert.equal(req.signal?.aborted, false, "Fallback request must receive a fresh un-aborted AbortSignal");
+              return Response.json({
+                sources: [{ feed_url: "https://example.org/fresh-fallback.xml" }],
+                writers: [],
+              });
+            },
+          };
+        },
+      },
+    };
+    const fallbackBudgetRes = await fetchDiscoverDirectoryAuthority(
+      slowDisconnectEnv,
+      fetch,
+      new Date(),
+      { timeoutMs: 60 }
+    );
+    assert.equal(fallbackBudgetRes.sources.length, 1);
+    assert.equal(seenSignals.length, 2);
+    assert.notEqual(seenSignals[0].signal, seenSignals[1].signal, "Fallback must allocate an independent AbortController");
   });
 
   it("enforces full Clerk session/delegation claim parity (sid, sts, act, sub bounds) before admitting, caching, or delegating X-ReaderPod-Api-User-Id", async (t) => {
