@@ -218,6 +218,7 @@ export interface FetchDjangoWithCapacityFallbackOptions {
   primaryInstance: string;
   fallbackInstance: string | null;
   makeRequest: () => Request;
+  makeFallbackRequest?: () => Request;
   getStub: (instanceName: string) => ContainerStubLike;
   allowNonCapacityGetFallback?: boolean;
   isTimeoutError?: (error: unknown) => boolean;
@@ -227,35 +228,39 @@ export async function fetchDjangoWithCapacityFallback({
   primaryInstance,
   fallbackInstance,
   makeRequest,
+  makeFallbackRequest,
   getStub,
   allowNonCapacityGetFallback = false,
   isTimeoutError = () => false,
 }: FetchDjangoWithCapacityFallbackOptions): Promise<Response> {
   const canFallback = Boolean(fallbackInstance && fallbackInstance !== primaryInstance);
   const firstRequest = makeRequest();
-  const fallbackRequest = canFallback && !firstRequest.bodyUsed ? firstRequest.clone() : null;
-  const method = (fallbackRequest?.method || firstRequest.method).toUpperCase();
+  const clonedFallback =
+    !makeFallbackRequest && canFallback && !firstRequest.bodyUsed ? firstRequest.clone() : null;
+  const method = (clonedFallback?.method || firstRequest.method).toUpperCase();
   const isSafeMethod = method === "GET" || method === "HEAD";
 
   try {
     const response = await getStub(primaryInstance).fetch(firstRequest);
-    if (canFallback && fallbackInstance && fallbackRequest) {
+    if (canFallback && fallbackInstance && (makeFallbackRequest || clonedFallback)) {
       const failureKind = await classifyNonJsonContainerFailure(response);
       if (
         failureKind === "capacity" ||
         (failureKind === "transient_proxy" && allowNonCapacityGetFallback && isSafeMethod)
       ) {
         await response.body?.cancel().catch(() => {});
-        return getStub(fallbackInstance).fetch(fallbackRequest);
+        const retryRequest = makeFallbackRequest ? makeFallbackRequest() : clonedFallback!;
+        return getStub(fallbackInstance).fetch(retryRequest);
       }
     }
     return response;
   } catch (error) {
-    if (!canFallback || !fallbackInstance || !fallbackRequest || isTimeoutError(error)) {
+    if (!canFallback || !fallbackInstance || (!makeFallbackRequest && !clonedFallback) || isTimeoutError(error)) {
       throw error;
     }
     if ((allowNonCapacityGetFallback && isSafeMethod) || isContainerCapacityError(error)) {
-      return getStub(fallbackInstance).fetch(fallbackRequest);
+      const retryRequest = makeFallbackRequest ? makeFallbackRequest() : clonedFallback!;
+      return getStub(fallbackInstance).fetch(retryRequest);
     }
     throw error;
   }

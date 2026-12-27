@@ -59,7 +59,7 @@ export const DIRECTORY_SYNC_LOCK_TTL_MS = 5 * 60 * 1000;
 export const DIRECTORY_MAX_OUTBOUND_CONCURRENCY = 5;
 export const FAST_BOOTSTRAP_BUDGET_MS = 2_200;
 export const RSSHUB_SYNC_TIMEOUT_MS = 12_000;
-export const DISCOVER_AUTHORITY_TIMEOUT_MS = 15_000;
+export const DISCOVER_AUTHORITY_TIMEOUT_MS = 25_000;
 export const APPLE_LOOKUP_BATCH_SIZE = 15;
 export const FETCH_REGISTRY_MAX_BODY_BYTES = 4 * 1024 * 1024;
 export const FETCH_FEED_MAX_BODY_BYTES = 1 * 1024 * 1024;
@@ -3298,32 +3298,54 @@ export async function fetchDiscoverDirectoryAuthority(
     writers: DirectoryCandidate[];
   }> => {
     const startedAtMs = Date.now();
-    const { controller, cleanup } = createScopedAbortController(timeoutMs);
-    try {
-      const headers: Record<string, string> = {
-        Accept: "application/json",
-        "X-Worker-Secret": workerSecret,
-        "Cache-Control": "no-store, no-cache",
+    let attemptStartedAtMs = startedAtMs;
+    const cleanups: Array<() => void> = [];
+    let currentCleanup: (() => void) | null = null;
+    const createAttemptInit = (): { init: RequestInit; signal: AbortSignal } => {
+      if (currentCleanup) {
+        currentCleanup();
+        currentCleanup = null;
+      }
+      attemptStartedAtMs = Date.now();
+      const scoped = createScopedAbortController(timeoutMs);
+      currentCleanup = scoped.cleanup;
+      cleanups.push(scoped.cleanup);
+      return {
+        signal: scoped.controller.signal,
+        init: {
+          method: "GET",
+          redirect: "manual",
+          signal: scoped.controller.signal,
+          headers: {
+            Accept: "application/json",
+            "X-Worker-Secret": workerSecret,
+            "Cache-Control": "no-store, no-cache",
+          },
+        },
       };
-      const init: RequestInit = {
-        method: "GET",
-        redirect: "manual",
-        signal: controller.signal,
-        headers,
-      };
+    };
 
+    let activeSignal: AbortSignal | null = null;
+    try {
       let resp: Response;
       const authorityPath = "/v1/discover/catalog/directory-authority?limit=300&writers_limit=120";
       if (backendOrigin) {
-        resp = await fetchImpl(`${backendOrigin}${authorityPath}`, init);
+        const attempt = createAttemptInit();
+        activeSignal = attempt.signal;
+        resp = await fetchImpl(`${backendOrigin}${authorityPath}`, attempt.init);
       } else {
         const backendBinding = env.DJANGO_BACKEND as never;
         const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+        const makeContainerRequest = () => {
+          const attempt = createAttemptInit();
+          activeSignal = attempt.signal;
+          return new Request(`https://django.readerpod.internal${authorityPath}`, attempt.init);
+        };
         resp = await fetchDjangoWithCapacityFallback({
           primaryInstance,
           fallbackInstance,
-          makeRequest: () =>
-            new Request(`https://django.readerpod.internal${authorityPath}`, init),
+          makeRequest: makeContainerRequest,
+          makeFallbackRequest: makeContainerRequest,
           getStub: (name) => getDjangoContainerStub(backendBinding, name),
           allowNonCapacityGetFallback: true,
           isTimeoutError: isUpstreamTimeoutError,
@@ -3341,7 +3363,7 @@ export async function fetchDiscoverDirectoryAuthority(
         );
         return { sources: [], writers: [] };
       }
-      const remainingBodyMs = Math.max(100, timeoutMs - (Date.now() - startedAtMs));
+      const remainingBodyMs = Math.max(100, timeoutMs - (Date.now() - attemptStartedAtMs));
       const bytes = await readBoundedBytes(resp, FETCH_REGISTRY_MAX_BODY_BYTES, remainingBodyMs);
       const rawText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
       let payload: unknown = null;
@@ -3361,7 +3383,7 @@ export async function fetchDiscoverDirectoryAuthority(
       return parseDiscoverAuthorityPayload(payload, now);
     } catch (err) {
       const isAbort =
-        controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
+        Boolean(activeSignal?.aborted) || (err instanceof Error && err.name === "AbortError");
       console.warn(
         JSON.stringify({
           event: isAbort
@@ -3375,11 +3397,14 @@ export async function fetchDiscoverDirectoryAuthority(
       );
       return { sources: [], writers: [] };
     } finally {
-      cleanup();
+      for (const cleanup of cleanups) {
+        cleanup();
+      }
     }
   };
 
-  return options.runInSlot ? options.runInSlot(execute) : execute();
+  // Internal Durable Object container RPC does not consume external TCP sockets; only gate external URLs.
+  return options.runInSlot && via === "backend_origin" ? options.runInSlot(execute) : execute();
 }
 
 interface MergedFeedAccumulator {

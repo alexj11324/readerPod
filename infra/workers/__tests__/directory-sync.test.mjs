@@ -1218,6 +1218,48 @@ export const FEED_INFO_LIST = createFeedInfoList([
       warnings.some((w) => w.includes("directory_discover_authority_timeout")),
       `Expected structured timeout warning, got: ${JSON.stringify(warnings)}`
     );
+
+    // Internal DO container RPC bypasses the external HTTP slot semaphore, while BACKEND_ORIGIN honors it.
+    let containerSlotCalls = 0;
+    const containerRes = await fetchDiscoverDirectoryAuthority(
+      {
+        WORKER_SHARED_SECRET: "sec",
+        DJANGO_BACKEND: {
+          idFromName: (name) => name,
+          get: () => ({
+            fetch: async () =>
+              Response.json({
+                sources: [],
+                writers: [],
+              }),
+          }),
+        },
+      },
+      fetch,
+      new Date(),
+      {
+        runInSlot: async (fn) => {
+          containerSlotCalls += 1;
+          return fn();
+        },
+      }
+    );
+    assert.deepEqual(containerRes, { sources: [], writers: [] });
+    assert.equal(containerSlotCalls, 0, "Internal DO container calls must not consume external HTTP slots");
+
+    let originSlotCalls = 0;
+    await fetchDiscoverDirectoryAuthority(
+      { BACKEND_ORIGIN: "https://django.example", WORKER_SHARED_SECRET: "sec" },
+      async () => Response.json({ sources: [], writers: [] }),
+      new Date(),
+      {
+        runInSlot: async (fn) => {
+          originSlotCalls += 1;
+          return fn();
+        },
+      }
+    );
+    assert.equal(originSlotCalls, 1, "External BACKEND_ORIGIN fetches must still respect runInSlot");
   });
 
   it("Apple Podcasts batches <= 15 IDs with clean headers, falls back to iTunes RSS top chart and iTunes Search exact-ID on lookup 403, and logs structured warnings", async () => {
