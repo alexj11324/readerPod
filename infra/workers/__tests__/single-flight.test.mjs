@@ -237,13 +237,13 @@ describe("Request-safe single-flight, deferred coalescing, and key mutex", () =>
     assert.equal(coordinator.size, 0);
   });
 
-  it("IsolateKeyMutex stores zero functions or Promises inside shared locks map", async () => {
+  it("stores zero functions or Promises inside shared coordinator maps across single-flight, deferred, and mutex", async () => {
     const assertPlainDataOnly = (value, seen = new Set()) => {
       if (value === null || typeof value !== "object") {
-        assert.notEqual(typeof value, "function", "Mutex state must not hold foreign resolve/reject/wake callbacks");
+        assert.notEqual(typeof value, "function", "Coordinator state must not hold foreign resolve/reject/wake/subscriber callbacks");
         return;
       }
-      assert.equal(value instanceof Promise, false, "Mutex state must not hold Promise instances");
+      assert.equal(value instanceof Promise, false, "Coordinator state must not hold Promise instances");
       if (seen.has(value)) return;
       seen.add(value);
       if (Array.isArray(value) || value instanceof Set) {
@@ -256,6 +256,27 @@ describe("Request-safe single-flight, deferred coalescing, and key mutex", () =>
       }
       for (const prop of Object.values(value)) assertPlainDataOnly(prop, seen);
     };
+
+    const coordinator = new IsolateSingleFlightCoordinator(200);
+    let releaseLeader;
+    const leaderGate = new Promise((resolve) => {
+      releaseLeader = resolve;
+    });
+    const p1 = coordinator.run("k", () => leaderGate);
+    const p2 = coordinator.run("k", async () => "unused");
+    assertPlainDataOnly(coordinator.entries);
+    releaseLeader("done");
+    assert.deepEqual(await Promise.all([p1, p2]), ["done", "done"]);
+
+    const deferred = new IsolateDeferredCoordinator(200);
+    const dLeader = deferred.acquireOrJoin("d");
+    const dFollower = deferred.acquireOrJoin("d");
+    assert.equal(dLeader.leader, true);
+    assert.equal(dFollower.leader, false);
+    const dWait = dFollower.wait();
+    assertPlainDataOnly(deferred.entries);
+    dLeader.handle.settle("ok");
+    assert.equal(await dWait, "ok");
 
     const mutex = new IsolateKeyMutex(200);
     let releaseMutex;

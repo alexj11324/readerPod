@@ -2,18 +2,17 @@
  * Request-safe single-flight, deferred coalescing, and per-key mutex primitives
  * for Cloudflare Workers (`handle_cross_request_promise_resolution` compatible).
  *
- * Raw `Promise` instances created in one request `IoContext` must NEVER be stored
- * in module-level isolate maps and `await`ed by later requests: if the creator
- * request ends or cancels, awaiting its `Promise` throws
- * `"This promise was created by a request that has since ended, so it can never settle"`.
+ * Raw `Promise` instances AND foreign `resolve`/`reject`/subscriber callbacks
+ * created in one request `IoContext` must NEVER be stored in module-level
+ * isolate maps or invoked from another request: if the creator request ends or
+ * is canceled without an `AbortSignal`, settling its `Promise` from another
+ * request triggers Cloudflare's cross-request promise resolution warning,
+ * cancels continuations, and can strand mutex leases.
  *
- * In addition, `IsolateKeyMutex` must NEVER invoke a foreign waiter's `resolve` /
- * `reject` callback from another request's `release()`: if the queued request was
- * canceled without an `AbortSignal` (e.g. a queue consumer or client disconnect),
- * cross-request resolution cancels its continuation after marking `active = true`,
- * stranding the lock for the full `maxHoldMs` lease. `IsolateKeyMutex` stores only
- * plain data in `locks` and each queued caller claims ownership inside its own
- * request-local timer callback.
+ * Instead, all three coordinators store ONLY plain state data (`settled`,
+ * `active`, deadlines, and plain waiter metadata). Every waiting caller creates
+ * and settles its OWN local `Promise` driven solely by timers and signals
+ * inside its own request context.
  */
 
 export interface SingleFlightExecutionContext {
@@ -118,7 +117,6 @@ type SingleFlightOutcome<T> =
   | { settled: false; reason: "caller_aborted" | "waiter_timeout" };
 
 interface SingleFlightEntry<T> {
-  subscribers: Set<(outcome: SingleFlightOutcome<T>) => void>;
   deadlineAtMs: number;
   settled: boolean;
   settledOutcome?: SingleFlightOutcome<T>;
@@ -143,21 +141,12 @@ export class IsolateSingleFlightCoordinator<T> {
       if (entry.settled) continue;
       entry.settled = true;
       entry.settledOutcome = { settled: false, reason: "waiter_timeout" };
-      const subs = [...entry.subscribers];
-      entry.subscribers.clear();
-      for (const notify of subs) {
-        try {
-          notify({ settled: false, reason: "waiter_timeout" });
-        } catch {
-          // Ignore follower already closed.
-        }
-      }
     }
   }
 
   /**
-   * Coalesce concurrent callers for `key` without storing cross-request Promises.
-   * Each follower creates and awaits a Promise scoped strictly to its own request.
+   * Coalesce concurrent callers for `key` without storing cross-request Promises or callbacks.
+   * Each follower awaits its own request-local Promise driven strictly by local timers/signals.
    */
   async run(
     key: string,
@@ -193,7 +182,6 @@ export class IsolateSingleFlightCoordinator<T> {
     }
 
     const entry: SingleFlightEntry<T> = {
-      subscribers: new Set(),
       deadlineAtMs: nowMs + maxFlightMs,
       settled: false,
     };
@@ -205,15 +193,6 @@ export class IsolateSingleFlightCoordinator<T> {
       entry.settledOutcome = outcome;
       if (this.entries.get(key) === entry) {
         this.entries.delete(key);
-      }
-      const subs = [...entry.subscribers];
-      entry.subscribers.clear();
-      for (const notify of subs) {
-        try {
-          notify(outcome);
-        } catch {
-          // Ignore follower already closed.
-        }
       }
     };
 
@@ -283,57 +262,43 @@ export class IsolateSingleFlightCoordinator<T> {
     entry: SingleFlightEntry<T>,
     callerSignal?: AbortSignal
   ): Promise<SingleFlightOutcome<T>> {
-    if (callerSignal?.aborted) {
-      return Promise.resolve({ settled: false, reason: "caller_aborted" });
-    }
-    if (entry.settled && entry.settledOutcome) {
-      return Promise.resolve(entry.settledOutcome);
-    }
-    return new Promise<SingleFlightOutcome<T>>((resolve) => {
-      let done = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-
-      const finish = (outcome: SingleFlightOutcome<T>) => {
-        if (done) return;
-        done = true;
-        if (timer !== undefined) clearTimeout(timer);
-        callerSignal?.removeEventListener("abort", onAbort);
-        entry.subscribers.delete(subscriber);
-        resolve(outcome);
-      };
-
-      const subscriber = (outcome: SingleFlightOutcome<T>) => finish(outcome);
-      const onAbort = () => finish({ settled: false, reason: "caller_aborted" });
-
-      callerSignal?.addEventListener("abort", onAbort, { once: true });
-      const remainingMs = Math.max(1, entry.deadlineAtMs - Date.now());
-      timer = setTimeout(() => {
-        if (this.entries.get(key) === entry) {
-          this.entries.delete(key);
+    const startedAtMs = Date.now();
+    return awaitRequestLocalPoll<SingleFlightOutcome<T>>(
+      () => {
+        if (entry.settled && entry.settledOutcome) {
+          return { done: true, value: entry.settledOutcome };
         }
-        if (!entry.settled) {
-          entry.settled = true;
-          entry.settledOutcome = { settled: false, reason: "waiter_timeout" };
-          const subs = [...entry.subscribers];
-          entry.subscribers.clear();
-          for (const notify of subs) {
-            try {
-              notify({ settled: false, reason: "waiter_timeout" });
-            } catch {
-              // Ignore follower already closed.
-            }
+        const remainingMs = entry.deadlineAtMs - Date.now();
+        if (remainingMs <= 0) {
+          if (this.entries.get(key) === entry) {
+            this.entries.delete(key);
           }
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.settledOutcome = { settled: false, reason: "waiter_timeout" };
+          }
+          return {
+            done: true,
+            value: entry.settledOutcome ?? { settled: false, reason: "waiter_timeout" },
+          };
         }
-        finish({ settled: false, reason: "waiter_timeout" });
-      }, remainingMs);
-
-      entry.subscribers.add(subscriber);
-    });
+        return {
+          done: false,
+          delayMs: nextRequestLocalPollMs(startedAtMs, remainingMs),
+        };
+      },
+      {
+        callerSignal,
+        onAbort: () => ({
+          resolve: true,
+          value: { settled: false, reason: "caller_aborted" },
+        }),
+      }
+    );
   }
 }
 
 interface DeferredEntry<T> {
-  subscribers: Set<(value: T | null) => void>;
   deadlineAtMs: number;
   settled: boolean;
   settledValue?: T | null;
@@ -350,7 +315,7 @@ export type DeferredJoinResult<T> =
 
 /**
  * Deferred single-flight coordinator where one leader resolves keys incrementally
- * (e.g., streaming block translations) and followers subscribe using per-request Promises.
+ * (e.g., streaming block translations) and followers wait inside their own request contexts.
  */
 export class IsolateDeferredCoordinator<T> {
   private readonly entries = new Map<string, DeferredEntry<T>>();
@@ -381,15 +346,6 @@ export class IsolateDeferredCoordinator<T> {
       if (entry.settled) continue;
       entry.settled = true;
       entry.settledValue = null;
-      const subs = [...entry.subscribers];
-      entry.subscribers.clear();
-      for (const notify of subs) {
-        try {
-          notify(null);
-        } catch {
-          // Ignore follower already closed.
-        }
-      }
     }
   }
 
@@ -407,7 +363,6 @@ export class IsolateDeferredCoordinator<T> {
     }
 
     const entry: DeferredEntry<T> = {
-      subscribers: new Set(),
       deadlineAtMs: nowMs + Math.max(100, maxWaitMs ?? this.defaultMaxWaitMs),
       settled: false,
     };
@@ -424,15 +379,6 @@ export class IsolateDeferredCoordinator<T> {
           if (this.entries.get(key) === entry) {
             this.entries.delete(key);
           }
-          const subs = [...entry.subscribers];
-          entry.subscribers.clear();
-          for (const notify of subs) {
-            try {
-              notify(value);
-            } catch {
-              // Ignore follower already closed.
-            }
-          }
         },
       },
     };
@@ -443,55 +389,33 @@ export class IsolateDeferredCoordinator<T> {
     entry: DeferredEntry<T>,
     callerSignal?: AbortSignal
   ): Promise<T | null> {
-    if (callerSignal?.aborted) {
-      return Promise.resolve(null);
-    }
-    if (entry.settled) {
-      return Promise.resolve(entry.settledValue ?? null);
-    }
-    if (Date.now() >= entry.deadlineAtMs) {
-      return Promise.resolve(null);
-    }
-    return new Promise<T | null>((resolve) => {
-      let done = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-
-      const finish = (value: T | null) => {
-        if (done) return;
-        done = true;
-        if (timer !== undefined) clearTimeout(timer);
-        callerSignal?.removeEventListener("abort", onAbort);
-        entry.subscribers.delete(subscriber);
-        resolve(value);
-      };
-
-      const subscriber = (value: T | null) => finish(value);
-      const onAbort = () => finish(null);
-
-      callerSignal?.addEventListener("abort", onAbort, { once: true });
-      const remainingMs = Math.max(1, entry.deadlineAtMs - Date.now());
-      timer = setTimeout(() => {
-        if (this.entries.get(key) === entry) {
-          this.entries.delete(key);
+    const startedAtMs = Date.now();
+    return awaitRequestLocalPoll<T | null>(
+      () => {
+        if (entry.settled) {
+          return { done: true, value: entry.settledValue ?? null };
         }
-        if (!entry.settled) {
-          entry.settled = true;
-          entry.settledValue = null;
-          const subs = [...entry.subscribers];
-          entry.subscribers.clear();
-          for (const notify of subs) {
-            try {
-              notify(null);
-            } catch {
-              // Ignore follower already closed.
-            }
+        const remainingMs = entry.deadlineAtMs - Date.now();
+        if (remainingMs <= 0) {
+          if (this.entries.get(key) === entry) {
+            this.entries.delete(key);
           }
+          if (!entry.settled) {
+            entry.settled = true;
+            entry.settledValue = null;
+          }
+          return { done: true, value: entry.settledValue ?? null };
         }
-        finish(null);
-      }, remainingMs);
-
-      entry.subscribers.add(subscriber);
-    });
+        return {
+          done: false,
+          delayMs: nextRequestLocalPollMs(startedAtMs, remainingMs),
+        };
+      },
+      {
+        callerSignal,
+        onAbort: () => ({ resolve: true, value: null }),
+      }
+    );
   }
 }
 
@@ -665,7 +589,12 @@ export class IsolateKeyMutex {
 
     const removeWaiter = (targetState: MutexState) => {
       const idx = targetState.waiters.indexOf(waiter);
-      if (idx !== -1) targetState.waiters.splice(idx, 1);
+      if (idx !== -1) {
+        targetState.waiters.splice(idx, 1);
+        if (idx === 0 && !targetState.active && targetState.waiters.length > 0) {
+          targetState.unlockedAtMs = Date.now();
+        }
+      }
       if (!targetState.active && targetState.waiters.length === 0 && this.locks.get(key) === targetState) {
         this.locks.delete(key);
       }
@@ -678,7 +607,7 @@ export class IsolateKeyMutex {
           removeWaiter(activeState);
           return { done: true, error: new DOMException("Mutex cleared", "AbortError") };
         }
-        if (nowCheck >= waiter.deadlineAtMs) {
+        if (waiter.aborted || nowCheck >= waiter.deadlineAtMs) {
           waiter.aborted = true;
           removeWaiter(activeState);
           return {

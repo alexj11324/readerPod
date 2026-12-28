@@ -513,9 +513,9 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     );
     const singleFlightSrc = readText("infra/workers/single-flight.ts");
     assert.equal(
-      /\bwake\s*:|\bfail\s*:|new\s+(?:Map|WeakMap|Set)\s*<[^\n>]*\bPromise\b/.test(singleFlightSrc),
+      /\bsubscribers\s*:|\bwake\s*:|\bfail\s*:|new\s+(?:Map|WeakMap|Set)\s*<[^\n>]*\bPromise\b/.test(singleFlightSrc),
       false,
-      "single-flight.ts IsolateKeyMutex must keep lock state callback-free so Promises only settle inside their creating request context"
+      "single-flight.ts must keep coordinator maps free of foreign callbacks and Promises so Promises only settle inside their creating request context"
     );
   });
 });
