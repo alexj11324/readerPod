@@ -242,12 +242,14 @@ def test_parse_database_url_preserves_planetscale_sslmode_verify_full():
     cfg = parse_database_url(pscale_url)
     assert cfg["ENGINE"] == "django.db.backends.postgresql"
     assert cfg["CONN_MAX_AGE"] == 60
+    assert cfg["CONN_HEALTH_CHECKS"] is True
     assert cfg["OPTIONS"]["sslmode"] == "verify-full"
     assert cfg["OPTIONS"]["sslrootcert"] == "system"
 
     # Postgres URLs without an explicit sslmode still fail-closed to sslmode=require.
     bare_pg_url = "postgresql://readerpod:secret@gcp-us-east4-1.pg.psdb.cloud:5432/postgres"
     bare_cfg = parse_database_url(bare_pg_url)
+    assert bare_cfg["CONN_HEALTH_CHECKS"] is True
     assert bare_cfg["OPTIONS"]["sslmode"] == "require"
 
     # Empty sslmode query values also fall back to sslmode=require.
@@ -259,6 +261,7 @@ def test_parse_database_url_preserves_planetscale_sslmode_verify_full():
     sqlite_cfg = parse_database_url("sqlite:///tmp/readerpod-test.sqlite3")
     assert sqlite_cfg["ENGINE"] == "django.db.backends.sqlite3"
     assert sqlite_cfg["CONN_MAX_AGE"] == 0
+    assert sqlite_cfg["CONN_HEALTH_CHECKS"] is False
     assert "sslmode" not in sqlite_cfg.get("OPTIONS", {})
 
 

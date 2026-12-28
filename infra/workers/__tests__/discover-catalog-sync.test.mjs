@@ -2053,4 +2053,71 @@ describe("Streaming / OOM-safe outbox & isolate batch bounds", () => {
       mock.mock.restore();
     }
   });
+
+  it("retries transient HTTP 5xx once on directory and operating-policy GETs while failing closed on 4xx or 304", async t => {
+    const { fetchDiscoverCatalogSourceDirectory, fetchDiscoverOperatingPolicy } =
+      await import("../discover-catalog-sync.ts");
+    const { DEFAULT_DISCOVER_OPERATING_POLICY } =
+      await import("../discover-operating-policy.ts");
+    const env = { BACKEND_ORIGIN: "https://backend.example", WORKER_SHARED_SECRET: "test" };
+
+    // 1. Transient 500 recovers on the bounded retry for source-directory?purpose=acquisition.
+    let dirAttempts = 0;
+    let mock = t.mock.method(globalThis, "fetch", async () => {
+      dirAttempts++;
+      if (dirAttempts === 1) return new Response("transient", { status: 500 });
+      return Response.json({
+        purpose: "acquisition",
+        sources: [{
+          slug: source.slug,
+          name: source.name,
+          domain: source.domain,
+          feed_url: source.feedUrl,
+          is_active: true,
+          is_withdrawn: false,
+        }],
+      });
+    });
+    try {
+      const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", "acquisition");
+      assert.equal(dirAttempts, 2);
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].feed_url, source.feedUrl);
+    } finally {
+      mock.mock.restore();
+    }
+
+    // 2. Client/cache statuses (304 / 403) do NOT retry.
+    for (const status of [304, 403]) {
+      let blockedAttempts = 0;
+      mock = t.mock.method(globalThis, "fetch", async () => {
+        blockedAttempts++;
+        return new Response(null, { status });
+      });
+      try {
+        const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", "acquisition");
+        assert.equal(blockedAttempts, 1);
+        assert.deepEqual(rows, []);
+      } finally {
+        mock.mock.restore();
+      }
+    }
+
+    // 3. Transient 500 on operating-policy recovers cleanly on the bounded retry.
+    let policyAttempts = 0;
+    mock = t.mock.method(globalThis, "fetch", async () => {
+      policyAttempts++;
+      if (policyAttempts === 1) return new Response("transient", { status: 500 });
+      return Response.json(DEFAULT_DISCOVER_OPERATING_POLICY, {
+        headers: { "Cache-Control": "private, no-store" },
+      });
+    });
+    try {
+      const policy = await fetchDiscoverOperatingPolicy(env, "current");
+      assert.equal(policyAttempts, 2);
+      assert.equal(policy.revision, DEFAULT_DISCOVER_OPERATING_POLICY.revision);
+    } finally {
+      mock.mock.restore();
+    }
+  });
 });
