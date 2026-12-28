@@ -5821,22 +5821,32 @@ struct ReaderTranslationAdmissionTests {
         }
     }
 
-    @Test("A real SSE error after one translated paragraph keeps it and offers Retry only online")
-    func partialStreamFailureKeepsRevealedParagraph() async throws {
+    @Test("A partial 200 result keeps verified text and Retry only requests the missing paragraph",
+          arguments: ["error", "done", "eof", "json"])
+    func partialResponseKeepsRevealedParagraph(ending: String) async throws {
+        let first = #"{"type":"block","locator_id":"admission-block-0","translated_text":"先保留这段"}"#
+        let unknown = #"{"type":"block","locator_id":"not-requested","translated_text":"拒绝此段"}"#
+        let suffix = switch ending {
+        case "error": "data: {\"type\":\"error\",\"message\":\"Upstream interrupted the stream\"}\n\n"
+        case "done": "data: {\"type\":\"done\",\"validated_count\":1}\n\n"
+        default: ""
+        }
+        let isJSON = ending == "json"
         QuotaTranslationURLProtocol.prepare(
-            streamStatus: 200, streamBody: """
-            data: {"type":"block","locator_id":"admission-block-0","translated_text":"先保留这段"}
-
-            data: {"type":"error","message":"Upstream interrupted the stream"}
-
-
-            """
+            streamStatus: isJSON ? 502 : 200,
+            streamBody: isJSON ? "" : "data: \(first)\n\ndata: \(first)\n\ndata: \(unknown)\n\n\(suffix)",
+            jsonStatus: 200, jsonBody: #"{"blocks":[\#(first),\#(first),\#(unknown)]}"#
         )
         let (cache, fileURL) = makeCache()
         defer { try? FileManager.default.removeItem(at: fileURL) }
-        let blocks = makeBlocks(2)
+        let blocks = makeBlocks(2) + [ContentBlock(
+            locatorID: "code-block", position: 2, blockType: "code", plainText: "let example = 1"
+        )]
         await request(cache, blocks: blocks)
-        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        #expect(QuotaTranslationURLProtocol.requests.count == (isJSON ? 2 : 1))
+        #expect(QuotaTranslationURLProtocol.submissions == Array(
+            repeating: ["admission-block-0", "admission-block-1"], count: isJSON ? 2 : 1
+        ))
         #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "先保留这段")
         #expect(cache.committedTranslatedText(for: blocks[1], targetLanguage: .zhHans) == nil)
         let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
@@ -5866,6 +5876,7 @@ struct ReaderTranslationAdmissionTests {
         )
         await request(cache, blocks: blocks, userInitiated: true)
         #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        #expect(QuotaTranslationURLProtocol.submissions == [["admission-block-1"]])
         #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "先保留这段")
         #expect(cache.committedTranslatedText(for: blocks[1], targetLanguage: .zhHans) == "补完第二段")
         #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
@@ -5965,12 +5976,14 @@ private struct FixtureTranslationTransport: LiveTranslationCache.NetworkTranspor
         onResponse: @Sendable (URLResponse) async throws -> Bool,
         onEvent: @Sendable (SSEEvent) async throws -> Bool
     ) async throws {
+        QuotaTranslationURLProtocol.recordSubmission(request)
         try await LiveTranslationCache.DefaultNetworkTransport(client: client, now: now)
             .streamSSE(for: request, onHeaders: onHeaders, onResponse: onResponse, onEvent: onEvent)
     }
 
     func fetchData(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try await LiveTranslationCache.DefaultNetworkTransport(client: client, now: now).fetchData(for: request)
+        QuotaTranslationURLProtocol.recordSubmission(request)
+        return try await LiveTranslationCache.DefaultNetworkTransport(client: client, now: now).fetchData(for: request)
     }
 
     func bearerToken() async -> String? { nil }
@@ -5985,11 +5998,21 @@ private final class QuotaTranslationURLProtocol: URLProtocol, @unchecked Sendabl
         let retryAfter: String?
         let stallStreamBody: Bool
         var requests: [String] = []
+        var submissions: [[String]] = []
     }
 
     private static let scenario = OSAllocatedUnfairLock<Scenario?>(initialState: nil)
 
     static var requests: [String] { scenario.withLock { $0?.requests ?? [] } }
+    static var submissions: [[String]] { scenario.withLock { $0?.submissions ?? [] } }
+
+    static func recordSubmission(_ request: URLRequest) {
+        guard let data = request.httpBody,
+              let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let blocks = payload["blocks"] as? [[String: Any]] else { return }
+        let locatorIDs = blocks.compactMap { $0["locator_id"] as? String }
+        scenario.withLock { $0?.submissions.append(locatorIDs) }
+    }
 
     static func prepare(
         streamStatus: Int, streamBody: String = "", jsonStatus: Int = 500, jsonBody: String = "",

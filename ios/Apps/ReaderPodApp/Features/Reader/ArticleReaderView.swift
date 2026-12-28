@@ -314,9 +314,15 @@ public struct ArticleReaderView: View {
         let translatableBlocks = canShowTranslationBanner
             ? translationCache.viewportDescriptors(for: blocks, targetLanguage: targetLanguage).filter(\.isTranslatable)
             : []
-        let showsTranslationBanner = canShowTranslationBanner
-            && (translatableBlocks.contains { !$0.isTranslated } || (translatableBlocks.isEmpty && translationFailure != nil))
-        let hasPartialTranslation = showsTranslationBanner && translatableBlocks.contains(where: \.isTranslated)
+        let hasUntranslatedParagraphs = translatableBlocks.contains { !$0.isTranslated }
+        let readingTitle = currentItem.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasUntranslatedTitle = canShowTranslationBanner && translationFailure != nil && !readingTitle.isEmpty
+            && translationCache.translatedTitle(
+                for: currentItem.articleID, originalTitle: readingTitle, targetLanguage: targetLanguage
+            ) == nil
+            && ArticleTranslationHelper.translatedTitle(readingTitle, targetLanguage: targetLanguage) == readingTitle
+        let showsTranslationBanner = canShowTranslationBanner && (hasUntranslatedParagraphs || hasUntranslatedTitle)
+        let hasPartialTranslation = hasUntranslatedParagraphs && translatableBlocks.contains(where: \.isTranslated)
 
         let findHighlightSignature = findController.isNavigatorVisible
             ? "vis|\(findController.currentQuery)|\(findController.matchCount)|\(findController.highlightedMatchIndex ?? -1)"

@@ -3113,20 +3113,19 @@ public final class LiveTranslationCache {
             }
             let decoded = try JSONDecoder().decode(EdgeTranslationResponseDTO.self, from: data)
             let pairs: [(String, String)] = decoded.blocks.compactMap { block in
-                guard let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                guard let sourceText = sourceTextByLocatorID[block.locator_id],
+                      let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !rawText.isEmpty,
                       !rawText.hasPrefix(fallbackPrefix) else {
                     return nil
                 }
                 if rawText == Self.noTranslationNeededSentinel {
-                    guard let sourceText = sourceTextByLocatorID[block.locator_id], !sourceText.isEmpty else {
-                        return nil
-                    }
+                    guard !sourceText.isEmpty else { return nil }
                     return (block.locator_id, sourceText)
                 }
                 return (block.locator_id, rawText)
             }
-            return (pairs, !batch.isEmpty && pairs.isEmpty, nil)
+            return (pairs, Set(pairs.map { $0.0 }).count < sourceTextByLocatorID.count, nil)
         } catch let failure as ReaderTranslationFailure {
             throw failure
         } catch is CancellationError {
@@ -3337,7 +3336,8 @@ public final class LiveTranslationCache {
             }
             result = BatchStreamResult(
                 batchIndex: batchIndex,
-                failed: !Task.isCancelled && !batch.isEmpty && snapshot.receivedLocatorIDs.isEmpty,
+                // A healthy HTTP stream can finish cleanly with only the verified subset.
+                failed: !Task.isCancelled && snapshot.receivedLocatorIDs.count < sourceTextByLocatorID.count,
                 didModify: snapshot.didModify,
                 rateLimitRetryAfter: nil
             )
