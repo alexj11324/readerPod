@@ -78,6 +78,13 @@ if [[ "$*" == 'simctl list devices booted --json' ]]; then
   exit 0
 fi
 [[ "$*" == 'xcdevice list --timeout 2' ]] || exit 3
+case "${DEVICE_INVENTORY:-normal}" in
+  timeout) sleep 15; exit 8 ;;
+  failed) printf 'private-fixture-canary'; exit 9 ;;
+  malformed) printf '{private-fixture-canary'; exit 0 ;;
+  non-array) printf '{"name":"private-fixture-canary"}'; exit 0 ;;
+  ambiguous) TWO="$ONE" ;;
+esac
 printf '[{"platform":"com.apple.platform.iphonesimulator","available":true,"identifier":"%s","name":"Fixture one","operatingSystemVersion":"27.3"},{"platform":"com.apple.platform.iphonesimulator","available":true,"identifier":"%s","name":"Fixture two","operatingSystemVersion":"27.3"}]' "$ONE" "$TWO"
 EOF
 cat > "$qa/bin/ps" <<'EOF'
@@ -314,6 +321,34 @@ HANG_PROBE=yes deny hanging-probe run a "$ONE"
 (( SECONDS - t < 12 ))
 deny requested-clones run a "$ONE" -parallel-testing-enabled YES
 SIM_BOOTED=no deny shutdown-simulator run a "$ONE"
+
+destination_denial() {
+  local mode="$1" target="$2" reason="$3" status=0
+  local marker="$qa/device-$reason" log="$qa/device-$reason.log"
+  DEVICE_INVENTORY="$mode" OUT="$marker" run a "$target" >"$log" 2>&1 || status=$?
+  [[ "$status" != 0 && ! -e "$marker" ]]
+  grep -Fq 'ReaderPod build refused: test destination did not resolve to one available device; use an exact ID' "$log"
+  grep -Fq "[reason=$reason]" "$log"
+  if grep -Eq 'private-fixture-canary|Fixture one|Fixture two|[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}' "$log"; then
+    printf 'destination refusal leaked fixture inventory or selector\n' >&2
+    return 1
+  fi
+  printf 'PASS: destination %s refused before mock Xcode (exit %s)\n' "$mode:$reason" "$status"
+}
+t=$SECONDS
+destination_denial timeout "$ONE" inventory_timeout
+(( SECONDS - t < 12 ))
+destination_denial failed "$ONE" inventory_failed
+destination_denial malformed "$ONE" inventory_invalid
+destination_denial non-array "$ONE" inventory_invalid
+destination_denial normal '' destination_invalid
+destination_denial normal 33333333-3333-3333-3333-333333333333 destination_no_match
+destination_denial ambiguous "$ONE" destination_ambiguous
+OUT="$qa/device-exact" run a "$ONE" >"$qa/device-exact.log" 2>&1
+[[ -s "$qa/device-exact" ]]
+if grep -Fq '[reason=' "$qa/device-exact.log"; then exit 1; fi
+printf 'PASS: one exact destination reached mock Xcode\n'
+
 FREE=31457279 deny low-capacity run a "$ONE"
 
 # Real lease contention around mock Xcode only, on two test-owned checkout roots.

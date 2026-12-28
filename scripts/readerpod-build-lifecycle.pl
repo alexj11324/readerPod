@@ -114,6 +114,9 @@ sub stop_probe {
 }
 sub capture_probe {
     my (@args) = @_;
+    # Only the selected-device preflight requests a diagnostic.
+    my $diagnostic = ref($args[0]) eq 'SCALAR' ? shift @args : undef;
+    $$diagnostic = 'inventory_failed' if $diagnostic;
     my $deadline = clock_gettime(CLOCK_MONOTONIC) + 4;
     if (defined($process_scan_deadline) && $process_scan_deadline < $deadline) {
         $deadline = $process_scan_deadline;
@@ -132,11 +135,15 @@ sub capture_probe {
     close($writer);
     my $fd = IO::Select->new($out);
     my $value = '';
+    my $read_failed;
     while (clock_gettime(CLOCK_MONOTONIC) < $deadline) {
         my $remaining = $deadline - clock_gettime(CLOCK_MONOTONIC);
         last if $remaining <= 0 || !$fd->can_read($remaining);
         my $n = sysread($out, my $chunk, 4096);
-        last unless defined $n;
+        if (!defined $n) {
+            $read_failed = 1;
+            last;
+        }
         if ($n == 0) {
             close($out);
             my $status = reap_until($pid, $deadline);
@@ -144,7 +151,16 @@ sub capture_probe {
             last;
         }
         $value .= $chunk;
-        last if length($value) > 4 * 1024 * 1024;
+        if (length($value) > 4 * 1024 * 1024) {
+            $read_failed = 1;
+            last;
+        }
+    }
+    if ($diagnostic && !$read_failed) {
+        # Diagnostic timing must not change the existing refusal's status.
+        local $!;
+        local $?;
+        $$diagnostic = 'inventory_timeout' if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
     }
     close($out) if defined fileno($out);
     stop_probe($pid, 1);
@@ -170,10 +186,13 @@ sub performance_command {
         /\A-only-testing(?::|=).*ReaderPodPerformanceUITests(?:\/|\z)/ } @_;
 }
 sub inventory {
-    my $raw = capture_probe('/usr/bin/xcrun', 'xcdevice', 'list', '--timeout', '2');
+    my ($diagnostic) = @_;
+    my $raw = capture_probe(($diagnostic ? ($diagnostic) : ()), '/usr/bin/xcrun', 'xcdevice', 'list', '--timeout', '2');
     return unless defined $raw;
     my $devices = eval { decode_json($raw) };
-    return ref($devices) eq 'ARRAY' ? $devices : undef;
+    return $devices if ref($devices) eq 'ARRAY';
+    $$diagnostic = 'inventory_invalid' if $diagnostic;
+    return;
 }
 sub selected_simulator_is_booted {
     my ($id) = @_;
@@ -190,8 +209,9 @@ sub selected_simulator_is_booted {
     return @matches == 1;
 }
 sub device_destination {
-    my ($raw, $devices) = @_;
+    my ($raw, $devices, $diagnostic) = @_;
     return unless ref($devices) eq 'ARRAY';
+    $$diagnostic = 'destination_invalid' if $diagnostic;
     my %wanted;
     for my $field (split /,/, $raw) {
         my ($key, $value) = split /=/, $field, 2;
@@ -222,7 +242,10 @@ sub device_destination {
         next if exists($wanted{arch}) && $wanted{arch} ne ($device->{architecture} // '');
         push @matched, $id;
     }
-    return unless @matched == 1;
+    unless (@matched == 1) {
+        $$diagnostic = @matched ? 'destination_ambiguous' : 'destination_no_match' if $diagnostic;
+        return;
+    }
     return [$platform, $matched[0]];
 }
 sub peer_arguments {
@@ -623,8 +646,10 @@ my $exclusive = performance_command(@command);
 my $device;
 if ($device_operation) {
     refuse("use exactly one verified iOS test destination") unless @test_destinations == 1;
-    $device = device_destination($test_destinations[0], inventory())
-        // refuse("test destination did not resolve to one available device; use an exact ID");
+    my $diagnostic;
+    my $devices = inventory(\$diagnostic);
+    $device = device_destination($test_destinations[0], $devices, \$diagnostic)
+        // refuse("test destination did not resolve to one available device; use an exact ID [reason=$diagnostic]");
     refuse("selected simulator must already be booted; the wrapper never boots one")
         if $device->[0] eq 'iOS Simulator' && !selected_simulator_is_booted($device->[1]);
     my $exact = "platform=$device->[0],id=$device->[1]";
