@@ -20,6 +20,7 @@ export const DJANGO_CATALOG_SYNC_TIMEOUT_MS = 300_000;
 const DJANGO_SIGNAL_SYNC_TIMEOUT_MS = 6_000;
 // Directory projection runs in background jobs and may include a container cold start.
 const DJANGO_DIRECTORY_TIMEOUT_MS = 45_000;
+const TRANSIENT_CATALOG_GET_RETRY_DELAY_MS = 100;
 export const DJANGO_SYNC_BATCH_SIZE = 50;
 export const DJANGO_SYNC_MAX_CHUNKS_PER_INVOCATION = 16;
 const DJANGO_SYNC_PROGRESS_FLUSH_EVERY_CHUNKS = 4;
@@ -917,11 +918,64 @@ function fetchDjangoCatalogContainer(
   });
 }
 
+async function fetchCatalogGetWithTransientRetry(
+  env: DiscoverCatalogPgSyncEnv,
+  path: string,
+  init: RequestInit,
+  signal: AbortSignal,
+  allowTransientServerRetry = true,
+): Promise<Response | null> {
+  const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
+  const url = backendOrigin
+    ? `${backendOrigin}/v1/discover${path}`
+    : `https://django.readerpod.internal/v1/discover${path}`;
+
+  const attemptFetch = async (): Promise<Response | null> => {
+    if (backendOrigin) {
+      return fetch(url, init);
+    }
+    if (env.DJANGO_BACKEND) {
+      return fetchDjangoCatalogContainer(
+        env,
+        () => new Request(url, init),
+        true
+      );
+    }
+    return null;
+  };
+
+  let resp: Response | null;
+  try {
+    resp = await attemptFetch();
+  } catch (error) {
+    if (!allowTransientServerRetry || signal.aborted || isUpstreamTimeoutError(error)) {
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, TRANSIENT_CATALOG_GET_RETRY_DELAY_MS));
+    if (signal.aborted) {
+      throw error;
+    }
+    return attemptFetch();
+  }
+
+  // Only retry 5xx transient server/proxy errors when enabled; leave 304 and 4xx fail-closed immediately.
+  if (!allowTransientServerRetry || !resp || resp.status < 500 || signal.aborted) {
+    return resp;
+  }
+  await resp.body?.cancel().catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, TRANSIENT_CATALOG_GET_RETRY_DELAY_MS));
+  if (signal.aborted) {
+    return resp;
+  }
+  return attemptFetch();
+}
+
 export async function fetchDiscoverCatalogGetJson(
   env: DiscoverCatalogPgSyncEnv,
   path: string,
   timeoutMs = DJANGO_SIGNAL_SYNC_TIMEOUT_MS,
   verification?: "current",
+  allowTransientServerRetry = false,
 ): Promise<unknown | null> {
   if (!backendConfigured(env)) return null;
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
@@ -934,28 +988,19 @@ export async function fetchDiscoverCatalogGetJson(
     // response, even if valid for display, may hide an intervening withdrawal.
     if (verification) headers["Cache-Control"] = "no-store, no-cache";
     const policy = verification ? { cache: "no-store" as const, redirect: "manual" as const } : {};
-    let resp: Response;
-    const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
-    if (backendOrigin) {
-      resp = await fetch(`${backendOrigin}/v1/discover${path}`, {
-        method: "GET", ...policy,
+    const resp = await fetchCatalogGetWithTransientRetry(
+      env,
+      path,
+      {
+        method: "GET",
+        ...policy,
         signal: controller.signal,
         headers,
-      });
-    } else if (env.DJANGO_BACKEND) {
-      resp = await fetchDjangoCatalogContainer(
-        env,
-        () =>
-          new Request(`https://django.readerpod.internal/v1/discover${path}`, {
-            method: "GET", ...policy,
-            signal: controller.signal,
-            headers,
-          }),
-        true
-      );
-    } else {
-      return null;
-    }
+      },
+      controller.signal,
+      allowTransientServerRetry,
+    );
+    if (!resp) return null;
     if (!resp.ok) return null;
     if (verification) {
       const status = resp.headers.get("CF-Cache-Status")?.trim().toUpperCase();
@@ -1022,17 +1067,13 @@ export async function fetchDiscoverOperatingPolicy(
       signal: controller.signal,
       headers,
     };
-    let resp: Response;
-    const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
-    if (backendOrigin) {
-      resp = await fetch(`${backendOrigin}/v1/discover/catalog/operating-policy`, init);
-    } else if (env.DJANGO_BACKEND) {
-      resp = await fetchDjangoCatalogContainer(
-        env,
-        () => new Request("https://django.readerpod.internal/v1/discover/catalog/operating-policy", init),
-        true
-      );
-    } else {
+    const resp = await fetchCatalogGetWithTransientRetry(
+      env,
+      "/catalog/operating-policy",
+      init,
+      controller.signal,
+    );
+    if (!resp) {
       return DEFAULT_DISCOVER_OPERATING_POLICY;
     }
     if (!resp.ok) {
@@ -1073,10 +1114,11 @@ export async function fetchDiscoverCatalogSourceDirectoryWithPolicy(
   env: DiscoverCatalogPgSyncEnv,
   verification?: "current",
   purpose?: "acquisition",
+  allowTransientServerRetry = false,
 ): Promise<DiscoverCatalogSourceDirectoryWithPolicy> {
   const path = "/catalog/source-directory" + (purpose ? "?purpose=" + purpose : "");
   const payload = (await fetchDiscoverCatalogGetJson(
-    env, path, DJANGO_DIRECTORY_TIMEOUT_MS, verification,
+    env, path, DJANGO_DIRECTORY_TIMEOUT_MS, verification, allowTransientServerRetry,
   )) as {
     sources?: DiscoverCatalogSourceDirectoryEntry[];
     purpose?: unknown;
@@ -1103,8 +1145,11 @@ export async function fetchDiscoverCatalogSourceDirectoryWithPolicy(
 
 export async function fetchDiscoverCatalogSourceDirectory(
   env: DiscoverCatalogPgSyncEnv, verification?: "current", purpose?: "acquisition",
+  allowTransientServerRetry = false,
 ): Promise<DiscoverCatalogSourceDirectoryEntry[]> {
-  const { sources } = await fetchDiscoverCatalogSourceDirectoryWithPolicy(env, verification, purpose);
+  const { sources } = await fetchDiscoverCatalogSourceDirectoryWithPolicy(
+    env, verification, purpose, allowTransientServerRetry,
+  );
   return sources;
 }
 

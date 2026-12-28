@@ -2831,3 +2831,96 @@ def test_reading_refresh_honors_verified_host_aliases_and_safe_subdomains(
     else:
         assert ack["items_upserted"] == 0 and ack["blocked_items"] == 1
         assert not ArticleDecision.objects.filter(catalog_item=row).exists()
+
+
+def test_upsert_edge_daily_run_ledger_recovers_from_concurrent_create_integrity_error(monkeypatch):
+    from datetime import timedelta
+
+    from django.db import IntegrityError
+    from django.utils import timezone
+
+    from apps.discovery.catalog_sync_api import (
+        DiscoverCatalogSyncRunSchema,
+        _upsert_edge_daily_run_ledger,
+    )
+    from apps.discovery.models import DiscoverDailyRunLedger
+
+    run_date = "2026-12-28"
+    first_at = timezone.now()
+    second_at = first_at + timedelta(seconds=5)
+    # Concurrent worker already committed the run_date row outside this transaction's initial snapshot.
+    DiscoverDailyRunLedger(
+        run_date=run_date,
+        started_at=first_at,
+        completed_at=first_at,
+        status="completed",
+        sources_eligible=188,
+        sources_synced=185,
+        items_created=8000,
+        per_source_metrics={
+            "edge_snapshot": {"generated_at": first_at.isoformat(), "item_count": 8000}
+        },
+    ).save()
+
+    orig_select_for_update = DiscoverDailyRunLedger.objects.select_for_update
+    select_calls = {"count": 0}
+    create_calls = {"count": 0}
+
+    def select_missing_first():
+        select_calls["count"] += 1
+        if select_calls["count"] == 1:
+            return orig_select_for_update().none()
+        return orig_select_for_update()
+
+    def create_raises_integrity_error(**kwargs):
+        create_calls["count"] += 1
+        raise IntegrityError("duplicate key value violates unique constraint")
+
+    monkeypatch.setattr(DiscoverDailyRunLedger.objects, "select_for_update", select_missing_first)
+    monkeypatch.setattr(DiscoverDailyRunLedger.objects, "create", create_raises_integrity_error)
+    run = DiscoverCatalogSyncRunSchema(
+        generated_at=second_at,
+        source_count=188,
+        synced_sources=185,
+        item_count=8961,
+    )
+    assert _upsert_edge_daily_run_ledger(run_date, run) is True
+    assert select_calls["count"] == 2
+    assert create_calls["count"] == 1
+    ledger = DiscoverDailyRunLedger.objects.get(run_date=run_date)
+    assert ledger.items_created == 8961
+
+
+def test_upsert_batch_skips_redundant_source_updates_within_verification_window(catalog_sync_client):
+    from datetime import timedelta
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from django.utils import timezone
+
+    url1 = "https://www.bbc.com/news/articles/chunk-1"
+    url2 = "https://www.bbc.com/news/articles/chunk-2"
+    first_resp = catalog_sync_client.post(_BATCH, headers=_AUTH, json=_payload(url1))
+    assert first_resp.status_code == 200
+    src = DiscoverySource.objects.get(feed_url="https://feeds.bbci.co.uk/news/rss.xml")
+    first_verified_at = src.feed_verified_at
+    assert first_verified_at is not None
+
+    with CaptureQueriesContext(connection) as second_queries:
+        second_resp = catalog_sync_client.post(_BATCH, headers=_AUTH, json=_payload(url2))
+    assert second_resp.status_code == 200
+    src.refresh_from_db()
+    assert src.feed_verified_at == first_verified_at
+    assert not any(
+        'update "discovery_source"' in q["sql"].lower()
+        for q in second_queries
+    )
+
+    # Stale verification (>15m) or descriptive metadata changes still persist cleanly.
+    stale_at = timezone.now() - timedelta(minutes=20)
+    DiscoverySource.objects.filter(pk=src.pk).update(feed_verified_at=stale_at)
+    third_resp = catalog_sync_client.post(_BATCH, headers=_AUTH, json=_payload(url1))
+    assert third_resp.status_code == 200
+    src.refresh_from_db()
+    assert src.feed_verified_at > stale_at
+

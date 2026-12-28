@@ -8,11 +8,11 @@ import logging
 import re
 import time
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.db.models.functions import Lower
 from django.http import HttpResponse
@@ -100,6 +100,7 @@ router.add_router("", operating_policy_router)
 logger = logging.getLogger(__name__)
 
 MAX_CATALOG_SYNC_BATCH = 100
+SOURCE_VERIFICATION_REFRESH_INTERVAL = timedelta(minutes=15)
 
 
 class DiscoverCatalogSyncSourceSchema(Schema):
@@ -326,12 +327,24 @@ def _upsert_edge_daily_run_ledger(run_date: str, run: DiscoverCatalogSyncRunSche
             .first()
         )
         if ledger is None:
-            DiscoverDailyRunLedger.objects.create(
-                run_date=run_date,
-                started_at=incoming_generated_at,
-                **values,
-            )
-            return True
+            try:
+                with transaction.atomic():
+                    DiscoverDailyRunLedger.objects.create(
+                        run_date=run_date,
+                        started_at=incoming_generated_at,
+                        **values,
+                    )
+                return True
+            except IntegrityError:
+                # Another concurrent sync worker won the initial run_date insert; re-lock its row
+                # and apply the normal monotonicity/idempotency rules below instead of failing 500.
+                ledger = (
+                    DiscoverDailyRunLedger.objects.select_for_update()
+                    .filter(run_date=run_date)
+                    .first()
+                )
+                if ledger is None:
+                    raise
 
         metrics = ledger.per_source_metrics or {}
         edge_snapshot = metrics.get("edge_snapshot") or {}
@@ -1189,52 +1202,71 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
     source_by_slug: dict[str, DiscoverySource] = {}
     # Reading assessments never register a source, including on a stale retry.
     sources_to_sync = [] if reading_refresh or manual_refresh else payload.sources
+    sync_now = timezone.now()
+    verification_cutoff = sync_now - SOURCE_VERIFICATION_REFRESH_INTERVAL
+    existing_sources_by_feed_url = (
+        {
+            existing_source.feed_url: existing_source
+            for existing_source in DiscoverySource.objects.filter(
+                feed_url__in=[s.feed_url for s in sources_to_sync]
+            )
+        }
+        if sources_to_sync
+        else {}
+    )
     for source_payload in sources_to_sync:
-        source, created = DiscoverySource.objects.get_or_create(
-            feed_url=source_payload.feed_url,
-            defaults={
-                "source_kind": _source_kind_for_adapter(source_payload.adapter, source_payload.source_category),
-                "source_category": source_payload.source_category
-                if source_payload.source_category in DiscoverySource.SourceCategory.values
-                else DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
-                "name": source_payload.name,
-                "site_domain": source_payload.domain,
-                "default_topics": source_payload.topics,
-                "is_active": True,
-                "display_scope": DiscoverySource.DisplayScope.METADATA_AND_EXCERPT,
-                "discovery_method": "edge_discover_v2",
-                "feed_verified_at": timezone.now(),
-                "daily_candidate_budget": max(1, source_payload.daily_candidate_budget),
-            },
-        )
+        target_budget = max(1, source_payload.daily_candidate_budget)
+        source = existing_sources_by_feed_url.get(source_payload.feed_url)
+        created = False
+        if source is None:
+            source, created = DiscoverySource.objects.get_or_create(
+                feed_url=source_payload.feed_url,
+                defaults={
+                    "source_kind": _source_kind_for_adapter(source_payload.adapter, source_payload.source_category),
+                    "source_category": source_payload.source_category
+                    if source_payload.source_category in DiscoverySource.SourceCategory.values
+                    else DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+                    "name": source_payload.name,
+                    "site_domain": source_payload.domain,
+                    "default_topics": source_payload.topics,
+                    "is_active": True,
+                    "display_scope": DiscoverySource.DisplayScope.METADATA_AND_EXCERPT,
+                    "discovery_method": "edge_discover_v2",
+                    "feed_verified_at": sync_now,
+                    "daily_candidate_budget": target_budget,
+                },
+            )
+            existing_sources_by_feed_url[source_payload.feed_url] = source
         if selective_refresh:
             source_by_slug[source_payload.slug] = source
             continue
+        verification_stale = source.feed_verified_at is None or source.feed_verified_at < verification_cutoff
         if not created and source.discovery_method == "edge_discover_v2":
             # Edge metadata refreshes descriptive catalog facts only for rows the Edge projection
             # itself created. Runtime lifecycle and operator-curated directory rows remain
             # authoritative in PostgreSQL and must not be overwritten by the next poll batch.
             # A derived snapshot may tighten a channel to feed-only. It is
             # not authority to rebind its host, expand scope or clear a hold.
+            update_fields: list[str] = []
             feed_only = source_payload.source_category == DiscoverySource.SourceCategory.SUBSTACK
-            if feed_only:
+            if feed_only and source.source_category != DiscoverySource.SourceCategory.SUBSTACK:
                 source.source_category = DiscoverySource.SourceCategory.SUBSTACK
-            source.name = source_payload.name
-            source.default_topics = source_payload.topics
-            source.feed_verified_at = timezone.now()
-            source.daily_candidate_budget = max(1, source_payload.daily_candidate_budget)
-            source.save(
-                update_fields=[
-                    *(["source_category"] if feed_only else []),
-                    "name",
-                    "default_topics",
-                    "feed_verified_at",
-                    "daily_candidate_budget",
-                    "updated_at",
-                ]
-            )
-        elif not created:
-            source.feed_verified_at = timezone.now()
+                update_fields.append("source_category")
+            if source.name != source_payload.name:
+                source.name = source_payload.name
+                update_fields.append("name")
+            if source.default_topics != source_payload.topics:
+                source.default_topics = source_payload.topics
+                update_fields.append("default_topics")
+            if source.daily_candidate_budget != target_budget:
+                source.daily_candidate_budget = target_budget
+                update_fields.append("daily_candidate_budget")
+            if verification_stale or update_fields:
+                source.feed_verified_at = sync_now
+                update_fields.extend(["feed_verified_at", "updated_at"])
+                source.save(update_fields=update_fields)
+        elif not created and verification_stale:
+            source.feed_verified_at = sync_now
             source.save(update_fields=["feed_verified_at", "updated_at"])
         source_by_slug[source_payload.slug] = source
 
@@ -1651,7 +1683,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
             skipped += len(decision_rows)
 
     if facet_ids:
-        refresh_editorial_facets(facet_ids)
+        refresh_editorial_facets(list(dict.fromkeys(facet_ids)))
 
     if payload.run is not None and not selective_refresh:
         stored = _upsert_edge_daily_run_ledger(payload.run_date, payload.run)
