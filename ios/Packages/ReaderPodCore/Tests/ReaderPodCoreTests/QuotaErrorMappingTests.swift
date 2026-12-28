@@ -53,6 +53,18 @@ struct QuotaErrorMappingTests {
         }
     }
 
+    @Test("Reader access messages can use normalized error codes without parsing unbounded or invalid text")
+    func responseCodeUsesBoundedErrorEnvelope() {
+        #expect(EdgeQuotaError.responseCode(from: Data(#"{"code":"token_expired","message":"Diagnostic"}"#.utf8))
+                == "TOKEN_EXPIRED")
+        #expect(EdgeQuotaError.responseCode(from: Data(#"{"code":"account_access_unavailable"}"#.utf8))
+                == "ACCOUNT_ACCESS_UNAVAILABLE")
+        #expect(EdgeQuotaError.responseCode(from: Data("<html>token_expired</html>".utf8)) == nil)
+        #expect(EdgeQuotaError.responseCode(from: Data(
+            ("{\"code\":\"TOKEN_EXPIRED\",\"message\":\"" + String(repeating: "x", count: 65_000) + "\"}").utf8
+        )) == nil)
+    }
+
     // MARK: - GET /v1/quota/me Decoding
 
     @Test("Decodes public Edge GET /v1/quota/me snake_case payload with ratios and trial timestamps")

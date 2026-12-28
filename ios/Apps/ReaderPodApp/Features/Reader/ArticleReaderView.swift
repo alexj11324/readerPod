@@ -304,17 +304,19 @@ public struct ArticleReaderView: View {
         let needsTranslation = LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
         let translationCache = LiveTranslationCache.shared
         let translationFailure = translationCache.failure(articleID: currentItem.articleID, targetLanguage: targetLanguage)
-        let showsTranslationBanner = languageMode != .original && needsTranslation && (
+        let canShowTranslationBanner = languageMode != .original && needsTranslation && (
             translationFailure?.isAdmissionFailure == true
             || (
                 !translationCache.isTranslating(articleID: currentItem.articleID, targetLanguage: targetLanguage)
                 && (translationFailure != nil || store.isOfflineMode)
-                && !blocks.contains { block in
-                    translationCache.translatedText(for: block, targetLanguage: targetLanguage) != nil
-                        || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
-                }
             )
         )
+        let translatableBlocks = canShowTranslationBanner
+            ? translationCache.viewportDescriptors(for: blocks, targetLanguage: targetLanguage).filter(\.isTranslatable)
+            : []
+        let showsTranslationBanner = canShowTranslationBanner
+            && (translatableBlocks.contains { !$0.isTranslated } || (translatableBlocks.isEmpty && translationFailure != nil))
+        let hasPartialTranslation = showsTranslationBanner && translatableBlocks.contains(where: \.isTranslated)
 
         let findHighlightSignature = findController.isNavigatorVisible
             ? "vis|\(findController.currentQuery)|\(findController.matchCount)|\(findController.highlightedMatchIndex ?? -1)"
@@ -348,6 +350,7 @@ public struct ArticleReaderView: View {
             articleRefererURL: articleRefererURL,
             heroLoadFailed: heroLoadFailed,
             showsTranslationBanner: showsTranslationBanner,
+            hasPartialTranslation: hasPartialTranslation,
             showsAccessBanner: showsAccessBanner,
             isActivelyTranslating: isActivelyTranslatingThisArticle,
             isAudioActiveOnThisArticle: isAudioActiveOnThisArticle,

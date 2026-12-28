@@ -5710,6 +5710,173 @@ struct ReaderTranslationAdmissionTests {
         #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
     }
 
+    @Test("Translation identifies sign-in, an expired token, and neutral 403 on either transport", arguments: [true, false])
+    func accessFailureKeepsActualCause(fromStream: Bool) async throws {
+        let cases: [(Int, String, ReaderTranslationFailure, String, String)] = [
+            (401, "sign_in_required", .signInRequired(sessionExpired: false),
+             "Sign in to ReaderPod to translate this article.", "请登录 ReaderPod 以翻译这篇文章。"),
+            (401, "TOKEN_EXPIRED", .signInRequired(sessionExpired: true),
+             "Your session has expired. Sign in again to translate this article.", "登录已过期。请重新登录以翻译这篇文章。"),
+            (403, "UNKNOWN_SKU", .startUnavailable,
+             "ReaderPod can’t start this translation right now.", "ReaderPod 暂时无法开始翻译。")
+        ]
+        for (status, code, expected, english, chinese) in cases {
+            let payload = #"{"code":"\#(code)","message":"Internal diagnostic, not user copy"}"#
+            QuotaTranslationURLProtocol.prepare(
+                streamStatus: fromStream ? status : 502, streamBody: fromStream ? payload : "",
+                jsonStatus: status, jsonBody: payload
+            )
+            let (cache, fileURL) = makeCache()
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            await request(cache, blocks: blocks)
+            let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            #expect(failure == expected)
+            let notice = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: false, theme: .paper, onRetry: {})
+            #expect(localized(notice.title, "en") == english)
+            #expect(localized(notice.title, "zh-Hans") == chinese)
+            #expect(!notice.showsRetry(at: Date()))
+            await request(cache, blocks: blocks, userInitiated: true)
+            #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 1 : 2))
+        }
+    }
+
+    @Test("The two monthly causes stay distinct and only the returned tier is shown")
+    func monthlyNoticeUsesServerTierOnly() throws {
+        let tiers: [(String, String?, String?)] = [
+            ("free", "Free", "免费版"), ("trial", "Trial", "试用"), ("plus", "Plus", "Plus"),
+            ("pro", "Pro", "Pro"), ("unknown", nil, nil), ("", nil, nil)
+        ]
+        let reasons = [
+            ("TRANSLATION_LIMIT_EXCEEDED", "You’ve reached your monthly limit for translated articles.", "本月可翻译的文章篇数已用完。"),
+            ("MONTHLY_QUOTA_EXCEEDED", "Your remaining monthly AI allowance can’t cover this translation.", "本月剩余的 AI 额度不足以完成这次翻译。")
+        ]
+        let url = try #require(URL(string: "https://example.invalid/translations/blocks"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
+        for (reason, english, chinese) in reasons {
+            for (tier, planEN, planZH) in tiers {
+                let tierField = tier.isEmpty ? "" : #","current_tier":"\#(tier)""#
+                let payload = #"{"code":"QUOTA_EXCEEDED","reason":"\#(reason)","reset_at":"\#(Self.resetAt.ISO8601Format())"\#(tierField)}"#
+                let failure = try #require(ReaderTranslationFailure.from(
+                    response: response, data: Data(payload.utf8), now: Self.resetAt.addingTimeInterval(-3600)
+                ))
+                let notice = ReaderTranslationFailureNotice(
+                    failure: failure, isOfflineMode: false, hasPartialTranslation: true, theme: .paper, onRetry: {}
+                )
+                #expect(localized(notice.title, "en") == english)
+                #expect(localized(notice.title, "zh-Hans") == chinese)
+                #expect(notice.currentPlanName.map { localized($0, "en") } == planEN)
+                #expect(notice.currentPlanName.map { localized($0, "zh-Hans") } == planZH)
+                #expect(notice.showsPartialDetail)
+                #expect(!notice.showsRetry(at: Self.resetAt.addingTimeInterval(-1)))
+                #expect(notice.showsRetry(at: Self.resetAt))
+            }
+        }
+    }
+
+    @Test("Only a certified paid requirement names a minimum plan")
+    func planRequirementDoesNotGuess() throws {
+        let url = try #require(URL(string: "https://example.invalid/translations/blocks"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
+        let now = Self.resetAt.addingTimeInterval(-3600)
+        for (code, tier, english, chinese, canRecheck) in [
+            ("TIER_REQUIRED", "pro", "This translation requires ReaderPod Pro.", "这项翻译需要 ReaderPod Pro。", false),
+            ("TIER_REQUIRED", "plus", "This translation requires ReaderPod Plus or Pro.", "这项翻译需要 ReaderPod Plus 或 Pro。", false),
+            ("TIER_REQUIRED", "unknown", "Translation was refused. We couldn’t confirm why.", "翻译请求被拒绝，暂时无法确认原因。", true),
+            ("UNRECOGNIZED", "pro", "Translation was refused. We couldn’t confirm why.", "翻译请求被拒绝，暂时无法确认原因。", true)
+        ] {
+            let payload = #"{"code":"\#(code)","current_tier":"free","required_tier":"\#(tier)"}"#
+            let failure = try #require(ReaderTranslationFailure.from(response: response, data: Data(payload.utf8), now: now))
+            let notice = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: false, theme: .paper, onRetry: {})
+            #expect(localized(notice.title, "en") == english)
+            #expect(localized(notice.title, "zh-Hans") == chinese)
+            #expect(notice.currentPlanName == nil)
+            #expect(!failure.hasConfirmedResetTime)
+            #expect(!notice.showsRetry(at: now))
+            #expect(notice.showsRetry(at: now.addingTimeInterval(60)) == canRecheck)
+        }
+    }
+
+    @Test("Account and membership verification outages stay distinct and do not trigger fallback")
+    func verificationFailureCopy() async throws {
+        for (code, expected, english, chinese): (String, ReaderTranslationFailure, String, String) in [
+            ("account_access_unavailable", .accountVerificationUnavailable,
+             "We couldn’t check your account right now.", "暂时无法核实你的账号状态。"),
+            ("MEMBERSHIP_UNAVAILABLE", .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil),
+             "We couldn’t verify your membership right now.", "暂时无法验证你的会员状态。")
+        ] {
+            QuotaTranslationURLProtocol.prepare(streamStatus: 503, streamBody: #"{"code":"\#(code)"}"#)
+            let (cache, fileURL) = makeCache()
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            await request(cache, blocks: blocks)
+            await request(cache, blocks: blocks)
+            #expect(QuotaTranslationURLProtocol.requests.count == 1)
+            let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            #expect(failure == expected)
+            let notice = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: false, theme: .paper, onRetry: {})
+            #expect(localized(notice.title, "en") == english)
+            #expect(localized(notice.title, "zh-Hans") == chinese)
+            #expect(notice.showsRetry(at: Date()))
+        }
+    }
+
+    @Test("A real SSE error after one translated paragraph keeps it and offers Retry only online")
+    func partialStreamFailureKeepsRevealedParagraph() async throws {
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 200, streamBody: """
+            data: {"type":"block","locator_id":"admission-block-0","translated_text":"先保留这段"}
+
+            data: {"type":"error","message":"Upstream interrupted the stream"}
+
+
+            """
+        )
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(2)
+        await request(cache, blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "先保留这段")
+        #expect(cache.committedTranslatedText(for: blocks[1], targetLanguage: .zhHans) == nil)
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        #expect(failure == .unavailable)
+        let online = ReaderTranslationFailureNotice(
+            failure: failure, isOfflineMode: false, hasPartialTranslation: true, theme: .paper, onRetry: {}
+        )
+        let offline = ReaderTranslationFailureNotice(
+            failure: failure, isOfflineMode: true, hasPartialTranslation: true, theme: .paper, onRetry: {}
+        )
+        #expect(localized(online.title, "en") == "The rest of this article hasn’t been translated.")
+        #expect(localized(online.title, "zh-Hans") == "这篇文章还有部分段落未翻译。")
+        #expect(online.showsRetry(at: Date()))
+        #expect(localized(offline.title, "en") == "You’re offline. Connect to the internet to translate this article.")
+        #expect(localized(offline.title, "zh-Hans") == "当前离线。请联网后再翻译这篇文章。")
+        #expect(offline.showsPartialDetail)
+        #expect(!offline.showsRetry(at: Date()))
+
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 200, streamBody: """
+            data: {"type":"block","locator_id":"admission-block-1","translated_text":"补完第二段"}
+
+            data: {"type":"done"}
+
+
+            """
+        )
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "先保留这段")
+        #expect(cache.committedTranslatedText(for: blocks[1], targetLanguage: .zhHans) == "补完第二段")
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+    }
+
+    private func localized(_ resource: LocalizedStringResource, _ locale: String) -> String {
+        var resource = resource
+        resource.locale = Locale(identifier: locale)
+        return String(localized: resource)
+    }
+
     @Test("Translation refusal notice renders at Accessibility 3 in both launch languages")
     func refusalNoticeRendersWithLargeText() throws {
         let quota = EdgeQuotaError.quotaExceeded(
@@ -5718,7 +5885,7 @@ struct ReaderTranslationAdmissionTests {
         )
         for locale in ["en", "zh-Hans"] {
             let notice = ReaderTranslationFailureNotice(
-                failure: .admission(quota, retryAt: Self.resetAt), isOfflineMode: false,
+                failure: .admission(quota, retryAt: Self.resetAt), isOfflineMode: false, hasPartialTranslation: true,
                 theme: .paper, onRetry: {}
             )
             .environment(\.locale, Locale(identifier: locale))

@@ -871,6 +871,11 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         )
     }
 
+    /// Read a structured Edge error code without using its diagnostic message as UI copy.
+    public static func responseCode(from data: Data?) -> String? {
+        decodePayloadSafely(from: data)?.normalizedCode
+    }
+
     private static func parse(
         statusCode: Int, data: Data?, retryAfterHeader: String?, isTranslation: Bool
     ) -> EdgeQuotaError? {

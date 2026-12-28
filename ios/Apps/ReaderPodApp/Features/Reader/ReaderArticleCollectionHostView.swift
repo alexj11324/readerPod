@@ -163,6 +163,7 @@ struct ReaderArticleCollectionSnapshot {
     let articleRefererURL: URL?
     let heroLoadFailed: Bool
     let showsTranslationBanner: Bool
+    var hasPartialTranslation: Bool = false
     let showsAccessBanner: Bool
     let isActivelyTranslating: Bool
     let isAudioActiveOnThisArticle: Bool
@@ -416,7 +417,7 @@ extension ReaderArticleCollectionCoordinator {
         case .hero:
             return "hero|\(snapshot.heroVideo?.locatorID ?? "none")|\(snapshot.heroBannerURL?.absoluteString ?? "none")|\(snapshot.heroLoadFailed)|\(snapshot.visualStyleSignature)"
         case .translationBanner:
-            return "trbanner|\(snapshot.sessionArticleKey)|\(snapshot.targetLanguage.rawValue)|\(snapshot.isDeviceOffline)|\(snapshot.visualStyleSignature)"
+            return "trbanner|\(snapshot.sessionArticleKey)|\(snapshot.targetLanguage.rawValue)|\(snapshot.isDeviceOffline)|\(snapshot.hasPartialTranslation)|\(snapshot.visualStyleSignature)"
         case .accessBanner:
             return "access|\(snapshot.item.accessState.rawValue)|\(snapshot.item.fallbackReason ?? "")|\(snapshot.visualStyleSignature)"
         case .unavailableFallback:
@@ -534,6 +535,7 @@ extension ReaderArticleCollectionCoordinator {
                 articleID: snap.item.articleID,
                 targetLanguage: snap.targetLanguage,
                 isOfflineMode: snap.isDeviceOffline,
+                hasPartialTranslation: snap.hasPartialTranslation,
                 theme: snap.appearance.theme,
                 onRetry: cbs.onRetryTranslation
             )

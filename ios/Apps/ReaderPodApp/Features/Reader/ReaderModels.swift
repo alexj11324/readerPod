@@ -1532,7 +1532,9 @@ public final class BlockTranslationSlot {
 
 enum ReaderTranslationFailure: Error, Equatable, Sendable {
     case unavailable
-    case accessDenied
+    case signInRequired(sessionExpired: Bool)
+    case startUnavailable
+    case accountVerificationUnavailable
     case unconfirmedQuota(retryAt: Date)
     case admission(EdgeQuotaError, retryAt: Date?)
 
@@ -1542,7 +1544,7 @@ enum ReaderTranslationFailure: Error, Equatable, Sendable {
         switch self {
         case .unconfirmedQuota(let retryAt): return retryAt
         case .admission(_, let retryAt): return retryAt
-        case .unavailable, .accessDenied: return nil
+        case .unavailable, .signInRequired, .startUnavailable, .accountVerificationUnavailable: return nil
         }
     }
 
@@ -1556,7 +1558,8 @@ enum ReaderTranslationFailure: Error, Equatable, Sendable {
     func allowsRequest(userInitiated: Bool, now: Date) -> Bool {
         switch self {
         case .unavailable: return true
-        case .accessDenied: return false
+        case .signInRequired, .startUnavailable: return false
+        case .accountVerificationUnavailable: return userInitiated
         case .unconfirmedQuota(let retryAt): return userInitiated && now >= retryAt
         case .admission(let quota, let retryAt):
             switch quota {
@@ -1583,8 +1586,8 @@ enum ReaderTranslationFailure: Error, Equatable, Sendable {
         switch self {
         case .admission(.quotaExceeded(_, _, _, _, let code, _), _):
             return code == "DAILY_QUOTA_EXCEEDED" ? 3 : 4
-        case .admission(.tierRequired, _), .accessDenied: return 2
-        case .unconfirmedQuota, .admission(.membershipUnavailable, _): return 1
+        case .admission(.tierRequired, _), .signInRequired, .startUnavailable: return 2
+        case .unconfirmedQuota, .admission(.membershipUnavailable, _), .accountVerificationUnavailable: return 1
         case .admission(.rateLimited, _): return 0
         case .unavailable: return -1
         }
@@ -1598,7 +1601,11 @@ enum ReaderTranslationFailure: Error, Equatable, Sendable {
 
     static func from(response: HTTPURLResponse, data: Data?, now: Date) -> Self? {
         let status = response.statusCode
-        if status == 401 || status == 403 { return .accessDenied }
+        if status == 401 {
+            return .signInRequired(sessionExpired: EdgeQuotaError.responseCode(from: data) == "TOKEN_EXPIRED")
+        }
+        // Even an authenticated request can receive 403 UNKNOWN_SKU. Do not infer an account restriction.
+        if status == 403 { return .startUnavailable }
         if let quota = EdgeQuotaError.parseTranslationResponse(response: response, data: data) {
             let resetAt = quota.resetAt.flatMap { date in
                 let delay = date.timeIntervalSince(now)
@@ -1612,8 +1619,13 @@ enum ReaderTranslationFailure: Error, Equatable, Sendable {
             return .admission(quota, retryAt: retryAt)
         }
         if status == 402 { return .unconfirmedQuota(retryAt: now.addingTimeInterval(unknownResetCooldown)) }
-        if status == 503, membershipUnavailableHeader(response) {
-            return .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)
+        if status == 503 {
+            if membershipUnavailableHeader(response) {
+                return .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)
+            }
+            if EdgeQuotaError.responseCode(from: data) == "ACCOUNT_ACCESS_UNAVAILABLE" {
+                return .accountVerificationUnavailable
+            }
         }
         return nil
     }
@@ -1671,7 +1683,7 @@ public final class LiveTranslationCache {
             let (bytes, response) = try await client.bytes(for: request)
             await onHeaders(response)
             if let http = response as? HTTPURLResponse {
-                if [402, 429, 503].contains(http.statusCode) {
+                if [401, 402, 429, 503].contains(http.statusCode) {
                     var body = Data()
                     do {
                         // One extra byte lets the shared decoder reject a truncated body.
@@ -1753,7 +1765,7 @@ public final class LiveTranslationCache {
     }
 
     private struct SSEAttemptState: Sendable {
-        var receivedBlocks: Int = 0
+        var receivedLocatorIDs: Set<String> = []
         var didModify: Bool = false
         var timedOut: Bool = false
         var rateLimitRetryAfter: TimeInterval?
@@ -3182,10 +3194,8 @@ public final class LiveTranslationCache {
                 return true
             }
             if eventType == "error" {
-                if attemptState.withLock({ $0.receivedBlocks }) == 0 {
-                    throw ResilientHTTPClientError.invalidHTTPResponse
-                }
-                return true
+                // This is an in-stream provider error, not another Edge admission response.
+                throw ResilientHTTPClientError.invalidHTTPResponse
             }
             if eventType == "delta",
                let locatorID = event.locator_id,
@@ -3204,21 +3214,20 @@ public final class LiveTranslationCache {
                 )
             } else if eventType == "block",
                       let locatorID = event.locator_id,
+                      let original = sourceTextByLocatorID[locatorID],
                       let rawText = event.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !rawText.isEmpty,
                       !rawText.hasPrefix(fallbackPrefix) {
                 let resolvedText: String
                 if rawText == Self.noTranslationNeededSentinel {
-                    guard let original = sourceTextByLocatorID[locatorID], !original.isEmpty else {
-                        return false
-                    }
+                    guard !original.isEmpty else { return false }
                     resolvedText = original
                 } else {
                     resolvedText = rawText
                 }
                 let alreadyTimedOut = attemptState.withLock { state -> Bool in
                     if state.timedOut { return true }
-                    state.receivedBlocks += 1
+                    state.receivedLocatorIDs.insert(locatorID)
                     return false
                 }
                 if alreadyTimedOut {
@@ -3284,7 +3293,7 @@ public final class LiveTranslationCache {
                 group.addTask {
                     try await Task.sleep(for: config.firstBlockStallTimeout)
                     let stalled = attemptState.withLock { state -> SSEAttemptState? in
-                        guard state.receivedBlocks == 0, state.rateLimitRetryAfter == nil else { return nil }
+                        guard state.receivedLocatorIDs.isEmpty, state.rateLimitRetryAfter == nil else { return nil }
                         state.timedOut = true
                         return state
                     }
@@ -3328,7 +3337,7 @@ public final class LiveTranslationCache {
             }
             result = BatchStreamResult(
                 batchIndex: batchIndex,
-                failed: !Task.isCancelled && !batch.isEmpty && snapshot.receivedBlocks == 0,
+                failed: !Task.isCancelled && !batch.isEmpty && snapshot.receivedLocatorIDs.isEmpty,
                 didModify: snapshot.didModify,
                 rateLimitRetryAfter: nil
             )
@@ -3348,8 +3357,12 @@ public final class LiveTranslationCache {
             let snapshot = attemptState.withLock { $0 }
             if Task.isCancelled {
                 result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
-            } else if snapshot.receivedBlocks > 0 {
-                result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
+            } else if !snapshot.receivedLocatorIDs.isEmpty {
+                // Preserve revealed translations and let an explicit Retry request only missing blocks.
+                result = BatchStreamResult(
+                    batchIndex: batchIndex, failed: snapshot.receivedLocatorIDs.count < sourceTextByLocatorID.count,
+                    didModify: snapshot.didModify, rateLimitRetryAfter: nil
+                )
             } else {
                 // Transparent fallback to non-streaming JSON endpoint if SSE route stalls or is temporarily unreachable
                 do {
