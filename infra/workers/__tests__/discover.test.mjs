@@ -155,7 +155,7 @@ function buildSyntheticSnapshot() {
   const now = Date.now();
   const mk = (overrides) => ({
     id: `id-${overrides.slug}`,
-    jev_assessed: true, jev_assessed_at: new Date().toISOString(), jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
+    jev_assessed: true, jev_assessed_at: new Date(now).toISOString(), jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
     canonical_url: `https://${overrides.domain}/articles/${overrides.slug}`,
     title: overrides.title,
     summary: overrides.summary || `Detailed essay about ${overrides.title}.`,
@@ -2081,7 +2081,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     const bucket = makeMemoryR2Bucket();
     const nowIso = new Date().toISOString();
     const makeItem = (idx, title) => ({
-      jev_assessed: true, jev_assessed_at: new Date().toISOString(), jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
+      jev_assessed: true, jev_assessed_at: nowIso, jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
       id: `item_${idx}`,
       article_id: `art_${idx}`,
       canonical_url: `https://example.com/article-${idx}`,
@@ -2299,12 +2299,13 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.deepEqual(parseImageDimensionsFromBytes(pngHeader), { width: 1200, height: 480 });
 
     // Cover absence is not an article-quality gate: text cards stay eligible, while qualified covers only receive a ranking bonus.
+    const syntheticItems = buildSyntheticSnapshot().items.slice(0, 6);
     const nowMs = Date.now();
     const mixedCatalog = [
-      ...buildSyntheticSnapshot().items.slice(0, 6),
+      ...syntheticItems,
       {
         id: "no-cover-pg",
-        jev_assessed: true, jev_assessed_at: new Date().toISOString(), jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
+        jev_assessed: true, jev_assessed_at: new Date(nowMs).toISOString(), jev_triage_action: "pass", jev_content_format: "standalone_essay_or_report",
         canonical_url: "https://paulgraham.com/ace.html",
         title: "Billionaires Build",
         summary: "No cover artwork essay",
