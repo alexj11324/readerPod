@@ -2061,9 +2061,23 @@ describe("Streaming / OOM-safe outbox & isolate batch bounds", () => {
       await import("../discover-operating-policy.ts");
     const env = { BACKEND_ORIGIN: "https://backend.example", WORKER_SHARED_SECRET: "test" };
 
-    // 1. Transient 500 recovers on the bounded retry for source-directory?purpose=acquisition.
-    let dirAttempts = 0;
+    // 1. Transient 500 recovers when allowTransientServerRetry=true (background acquisition path),
+    //    while interactive callers using the default (false) fail fast on a single attempt.
+    let interactiveAttempts = 0;
     let mock = t.mock.method(globalThis, "fetch", async () => {
+      interactiveAttempts++;
+      return new Response("transient", { status: 500 });
+    });
+    try {
+      const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", "acquisition");
+      assert.equal(interactiveAttempts, 1);
+      assert.deepEqual(rows, []);
+    } finally {
+      mock.mock.restore();
+    }
+
+    let dirAttempts = 0;
+    mock = t.mock.method(globalThis, "fetch", async () => {
       dirAttempts++;
       if (dirAttempts === 1) return new Response("transient", { status: 500 });
       return Response.json({
@@ -2079,7 +2093,7 @@ describe("Streaming / OOM-safe outbox & isolate batch bounds", () => {
       });
     });
     try {
-      const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", "acquisition");
+      const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", "acquisition", true);
       assert.equal(dirAttempts, 2);
       assert.equal(rows.length, 1);
       assert.equal(rows[0].feed_url, source.feedUrl);
@@ -2087,7 +2101,7 @@ describe("Streaming / OOM-safe outbox & isolate batch bounds", () => {
       mock.mock.restore();
     }
 
-    // 2. Client/cache statuses (304 / 403) do NOT retry.
+    // 2. Client/cache statuses (304 / 403) do NOT retry even with retry enabled.
     for (const status of [304, 403]) {
       let blockedAttempts = 0;
       mock = t.mock.method(globalThis, "fetch", async () => {
@@ -2095,7 +2109,7 @@ describe("Streaming / OOM-safe outbox & isolate batch bounds", () => {
         return new Response(null, { status });
       });
       try {
-        const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", "acquisition");
+        const rows = await fetchDiscoverCatalogSourceDirectory(env, "current", "acquisition", true);
         assert.equal(blockedAttempts, 1);
         assert.deepEqual(rows, []);
       } finally {

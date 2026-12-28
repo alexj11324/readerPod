@@ -75,8 +75,11 @@ type ActiveReadingSources = ((item: DiscoverCatalogArticle, directOnly?: boolean
 export async function activeReadingSources(
   env: DiscoverEnv, publicationFacts?: ReadonlySet<string>,
   purpose?: "acquisition", policy?: ReadonlySet<string>,
+  allowTransientServerRetry = false,
 ): Promise<ActiveReadingSources | null> {
-  const { sources: rows, operatingPolicy } = await fetchDiscoverCatalogSourceDirectoryWithPolicy(env, "current", purpose);
+  const { sources: rows, operatingPolicy } = await fetchDiscoverCatalogSourceDirectoryWithPolicy(
+    env, "current", purpose, allowTransientServerRetry,
+  );
   if (!rows.length) return null;
   const facts = publicationFacts ?? await rssOnlyOrigins(env.CONTENT_BUCKET);
   const current = new Map<string, boolean>();
@@ -554,7 +557,7 @@ async function verifyArticles(
       ? undefined
       : await cachedDailyCatalogEvidence(env, day, requestCache, pin, wantedUrls);
     const active = directory === undefined
-      ? await (publication?.directory() ?? activeReadingSources(env, facts, purpose))
+      ? await (publication?.directory() ?? activeReadingSources(env, facts, purpose, undefined, purpose === "acquisition"))
       : directory;
     if (!active) throw new Error("reading_sources_unavailable");
     const current = publication?.current() ?? new Map(snapshot!.items.map(i => [i.canonical_url, i]));

@@ -1114,10 +1114,11 @@ export async function fetchDiscoverCatalogSourceDirectoryWithPolicy(
   env: DiscoverCatalogPgSyncEnv,
   verification?: "current",
   purpose?: "acquisition",
+  allowTransientServerRetry = false,
 ): Promise<DiscoverCatalogSourceDirectoryWithPolicy> {
   const path = "/catalog/source-directory" + (purpose ? "?purpose=" + purpose : "");
   const payload = (await fetchDiscoverCatalogGetJson(
-    env, path, DJANGO_DIRECTORY_TIMEOUT_MS, verification, purpose === "acquisition",
+    env, path, DJANGO_DIRECTORY_TIMEOUT_MS, verification, allowTransientServerRetry,
   )) as {
     sources?: DiscoverCatalogSourceDirectoryEntry[];
     purpose?: unknown;
@@ -1144,8 +1145,11 @@ export async function fetchDiscoverCatalogSourceDirectoryWithPolicy(
 
 export async function fetchDiscoverCatalogSourceDirectory(
   env: DiscoverCatalogPgSyncEnv, verification?: "current", purpose?: "acquisition",
+  allowTransientServerRetry = false,
 ): Promise<DiscoverCatalogSourceDirectoryEntry[]> {
-  const { sources } = await fetchDiscoverCatalogSourceDirectoryWithPolicy(env, verification, purpose);
+  const { sources } = await fetchDiscoverCatalogSourceDirectoryWithPolicy(
+    env, verification, purpose, allowTransientServerRetry,
+  );
   return sources;
 }
 
