@@ -236,4 +236,103 @@ describe("Request-safe single-flight, deferred coalescing, and key mutex", () =>
     ]);
     assert.equal(coordinator.size, 0);
   });
+
+  it("IsolateKeyMutex stores zero functions or Promises inside shared locks map", async () => {
+    const assertPlainDataOnly = (value, seen = new Set()) => {
+      if (value === null || typeof value !== "object") {
+        assert.notEqual(typeof value, "function", "Mutex state must not hold foreign resolve/reject/wake callbacks");
+        return;
+      }
+      assert.equal(value instanceof Promise, false, "Mutex state must not hold Promise instances");
+      if (seen.has(value)) return;
+      seen.add(value);
+      if (Array.isArray(value) || value instanceof Set) {
+        for (const item of value) assertPlainDataOnly(item, seen);
+        return;
+      }
+      if (value instanceof Map) {
+        for (const entry of value.values()) assertPlainDataOnly(entry, seen);
+        return;
+      }
+      for (const prop of Object.values(value)) assertPlainDataOnly(prop, seen);
+    };
+
+    const mutex = new IsolateKeyMutex(200);
+    let releaseMutex;
+    const mutexGate = new Promise((resolve) => {
+      releaseMutex = resolve;
+    });
+    const m1 = mutex.run("m", () => mutexGate);
+    const m2 = mutex.run("m", async () => "second");
+    assertPlainDataOnly(mutex.locks);
+    releaseMutex("first");
+    assert.deepEqual(await Promise.all([m1, m2]), ["first", "second"]);
+  });
+
+  it("IsolateKeyMutex evicts canceled/dropped head waiters within deadHeadGraceMs without stranding the lock for maxHoldMs", async () => {
+    const mutex = new IsolateKeyMutex(2_000, { deadHeadGraceMs: 25, pollIntervalMs: 3 });
+    const events = [];
+
+    let releaseHolder;
+    const holderGate = new Promise((resolve) => {
+      releaseHolder = resolve;
+    });
+
+    const holder = mutex.run("origin:import-queue.example", async () => {
+      events.push("holder:start");
+      await holderGate;
+      events.push("holder:end");
+    });
+
+    // Simulate a queued Cloudflare request canceled externally without AbortSignal:
+    // its waiter record sits at head of queue when released, never claiming ownership.
+    const internalLocks = mutex.locks;
+    const state = internalLocks.get("origin:import-queue.example");
+    assert.ok(state, "Expected active mutex state while holder is running");
+    state.waiters.push({
+      maxHoldMs: 2_000,
+      deadlineAtMs: Date.now() + 10_000,
+      aborted: false,
+      evicted: false,
+    });
+
+    const liveFollower = mutex.run("origin:import-queue.example", async () => {
+      events.push("liveFollower:start");
+      return "recovered-fast";
+    });
+
+    const startedAt = Date.now();
+    releaseHolder();
+    assert.equal(await liveFollower, "recovered-fast");
+    await holder;
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.deepEqual(events, ["holder:start", "holder:end", "liveFollower:start"]);
+    assert.ok(
+      elapsedMs < 500,
+      `Expected recovery in ~25ms deadHeadGraceMs instead of 2000ms maxHoldMs lease stall (took ${elapsedMs}ms)`
+    );
+    assert.equal(internalLocks.size, 0);
+
+    // Also verify a fresh caller arriving after deadHeadGraceMs evicts an idle dead head immediately.
+    let releaseHolder2;
+    const holder2Gate = new Promise((resolve) => {
+      releaseHolder2 = resolve;
+    });
+    const holder2 = mutex.run("origin:orphan.example", () => holder2Gate);
+    internalLocks.get("origin:orphan.example").waiters.push({
+      maxHoldMs: 2_000,
+      deadlineAtMs: Date.now() + 10_000,
+      aborted: false,
+      evicted: false,
+    });
+    releaseHolder2();
+    await holder2;
+    await new Promise((r) => setTimeout(r, 35));
+    const startedAfter = Date.now();
+    const freshCallerResult = await mutex.run("origin:orphan.example", async () => "immediate");
+    assert.equal(freshCallerResult, "immediate");
+    assert.ok(Date.now() - startedAfter < 250);
+    assert.equal(internalLocks.size, 0);
+  });
 });

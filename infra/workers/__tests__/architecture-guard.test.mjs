@@ -490,7 +490,8 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     );
 
     // 6. Workers must never store raw cross-request Promise instances in module-level Maps/Sets/vars
-    // (causes `This promise was created by a request that has since ended` 500/502 under compatibility_date 2026-12-01).
+    // (causes `This promise was created by a request that has since ended` 500/502 under compatibility_date 2026-12-01),
+    // AND `single-flight.ts` must never store foreign Promise resolve/reject or subscriber callbacks in shared state.
     const workerTsFiles = fs
       .readdirSync(WORKERS_DIR)
       .filter((name) => name.endsWith(".ts") && name !== "single-flight.ts");
@@ -509,6 +510,12 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       rawPromiseStoreViolations,
       [],
       `Workers must coordinate cross-request work via single-flight.ts instead of storing raw Promises (${rawPromiseStoreViolations.join(", ")})`
+    );
+    const singleFlightSrc = readText("infra/workers/single-flight.ts");
+    assert.equal(
+      /\bwake\s*:|\bfail\s*:|new\s+(?:Map|WeakMap|Set)\s*<[^\n>]*\bPromise\b/.test(singleFlightSrc),
+      false,
+      "single-flight.ts IsolateKeyMutex must keep lock state callback-free so Promises only settle inside their creating request context"
     );
   });
 });

@@ -743,7 +743,7 @@ export async function handleFeedDirectoryGet(
         }
         return bootstrap.snapshot;
       },
-      { ctx: options?.ctx }
+      { ctx: options?.ctx, callerSignal: request.signal }
     );
   }
 
