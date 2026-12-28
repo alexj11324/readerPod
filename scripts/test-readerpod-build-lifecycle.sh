@@ -97,8 +97,20 @@ if [[ "$1" == -axo ]]; then
     printf ready > "$EXIT_GATE.ready"
     while [[ ! -e "$EXIT_GATE.release" ]]; do sleep .04; done
   fi
+  if [[ -z "${PROCESS_TABLE_AFTER:-}" || -e "$PROCESS_TABLE_AFTER" ]] &&
+     [[ -z "${PROCESS_TABLE_RECHECK:-}" || -e "$PROCESS_TABLE_RECHECK" ]]; then
+    case "${PROCESS_TABLE_MODE:-}" in
+      timeout) sleep 15; exit 8 ;;
+      failed) printf 'private-process-canary'; exit 9 ;;
+      malformed) printf 'private-process-canary\n'; exit 0 ;;
+      duplicate) printf '%s 1 perl\n%s 1 private-process-canary\n' "$PPID" "$PPID"; exit 0 ;;
+      missing) printf '0 -1 kernel\n1 0 private-process-canary\n'; exit 0 ;;
+    esac
+  fi
   printf '0 -1 kernel\n1 0 launchd\n%s 1 perl\n' "$PPID"
-  if [[ -n "$peer" ]]; then printf '999999 1 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild\n'; fi
+  if [[ -n "$peer" && ( -z "${PROCESS_TABLE_RECHECK:-}" || ! -e "$PROCESS_TABLE_RECHECK" ) ]]; then
+    printf '999999 1 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild\n'
+  fi
 elif [[ "$1" == -ww ]]; then
   case "$peer" in
     distinct|unproven-output|managed-fd|managed-fd-replaced|managed-fd-unlocked) printf '/usr/bin/xcodebuild test -destination "platform=iOS Simulator,name=Fixture two" -derivedDataPath "%s/b/DerivedData"\n' "$QA" ;;
@@ -106,6 +118,7 @@ elif [[ "$1" == -ww ]]; then
     wrong) printf '/usr/bin/xcodebuild test -destination "platform=iOS,id=%s" -derivedDataPath "%s/b/DerivedData"\n' "$TWO" "$QA" ;;
     unknown) printf '/usr/bin/xcodebuild test -destination "platform=iOS,name=Unresolved" -derivedDataPath "%s/b/DerivedData"\n' "$QA" ;;
     settings) printf '/usr/bin/xcodebuild -showBuildSettings\n' ;;
+    recheck) : > "${PROCESS_TABLE_RECHECK:?}"; exit 1 ;;
     *) exit 1 ;;
   esac
 else
@@ -350,6 +363,43 @@ if grep -Fq '[reason=' "$qa/device-exact.log"; then exit 1; fi
 printf 'PASS: one exact destination reached mock Xcode\n'
 
 FREE=31457279 deny low-capacity run a "$ONE"
+
+process_table_denial() {
+  local phase="$1" mode="$2" reason="$3" status=0
+  local out="$qa/snapshot-$phase-$mode"
+  if [[ "$phase" == waiting ]]; then
+    PROCESS_TABLE_MODE="$mode" OUT="$out" run a "$ONE" >"$out.log" 2>&1 || status=$?
+    [[ "$status" != 0 && ! -e "$out" ]]
+    grep -Fq 'ReaderPod build waiting: unverified local process table' "$out.log"
+  else
+    local recheck='' peer=unknown
+    if [[ "$phase" == recheck ]]; then recheck="$out.recheck"; peer=recheck; fi
+    PROCESS_TABLE_MODE="$mode" PROCESS_TABLE_AFTER="$out.started" PROCESS_TABLE_RECHECK="$recheck" \
+      OUT="$out" HOLD="$out.hold" RACE="$out.started" RACE_PEER="$peer" run a "$ONE" >"$out.log" 2>&1 || status=$?
+    [[ "$status" == 75 && -s "$out" && "$(cat "$out.stopped")" == 85 ]]
+    [[ "$phase" != recheck || -e "$recheck" ]]
+    grep -Fq 'ReaderPod protected stop (owned Xcode only): unverified local process table' "$out.log"
+  fi
+  grep -Fq "[reason=$reason]" "$out.log"
+  if grep -Eq 'private-process-canary|999999|/Applications/Xcode.app' "$out.log"; then
+    printf 'process-table diagnostic leaked synthetic process data\n' >&2
+    return 1
+  fi
+  printf 'PASS: process table %s %s enforced (exit %s)\n' "$phase" "$mode" "$status"
+}
+for phase in waiting running; do
+  process_table_denial "$phase" failed process_probe_failed
+  process_table_denial "$phase" timeout process_probe_timeout
+  process_table_denial "$phase" malformed process_invalid_row
+  process_table_denial "$phase" duplicate process_duplicate_pid
+  process_table_denial "$phase" missing process_guard_missing
+done
+process_table_denial recheck malformed process_invalid_row
+PEER=recheck PROCESS_TABLE_RECHECK="$qa/disappeared-peer.recheck" OUT="$qa/disappeared-peer" \
+  run a "$ONE" >"$qa/disappeared-peer.log" 2>&1
+[[ -e "$qa/disappeared-peer.recheck" && -s "$qa/disappeared-peer" && ! -e "$qa/disappeared-peer.stopped" ]]
+if grep -Fq '[reason=' "$qa/disappeared-peer.log"; then exit 1; fi
+printf 'PASS: valid recheck for a vanished peer still admits mock Xcode\n'
 
 # Real lease contention around mock Xcode only, on two test-owned checkout roots.
 OUT="$qa/first" HOLD="$qa/release" run a "$ONE" &

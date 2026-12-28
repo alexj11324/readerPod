@@ -114,14 +114,17 @@ sub stop_probe {
 }
 sub capture_probe {
     my (@args) = @_;
-    # Only the selected-device preflight requests a diagnostic.
+    # Optional classification shared by the device inventory and process snapshot.
     my $diagnostic = ref($args[0]) eq 'SCALAR' ? shift @args : undef;
-    $$diagnostic = 'inventory_failed' if $diagnostic;
+    $$diagnostic = 'probe_failed' if $diagnostic;
     my $deadline = clock_gettime(CLOCK_MONOTONIC) + 4;
     if (defined($process_scan_deadline) && $process_scan_deadline < $deadline) {
         $deadline = $process_scan_deadline;
     }
-    return unless clock_gettime(CLOCK_MONOTONIC) < $deadline;
+    unless (clock_gettime(CLOCK_MONOTONIC) < $deadline) {
+        $$diagnostic = 'probe_timeout' if $diagnostic;
+        return;
+    }
     pipe(my $out, my $writer) or return;
     my $pid = fork();
     return unless defined $pid;
@@ -160,7 +163,7 @@ sub capture_probe {
         # Diagnostic timing must not change the existing refusal's status.
         local $!;
         local $?;
-        $$diagnostic = 'inventory_timeout' if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
+        $$diagnostic = 'probe_timeout' if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
     }
     close($out) if defined fileno($out);
     stop_probe($pid, 1);
@@ -188,7 +191,10 @@ sub performance_command {
 sub inventory {
     my ($diagnostic) = @_;
     my $raw = capture_probe(($diagnostic ? ($diagnostic) : ()), '/usr/bin/xcrun', 'xcdevice', 'list', '--timeout', '2');
-    return unless defined $raw;
+    unless (defined $raw) {
+        $$diagnostic = $$diagnostic eq 'probe_timeout' ? 'inventory_timeout' : 'inventory_failed' if $diagnostic;
+        return;
+    }
     my $devices = eval { decode_json($raw) };
     return $devices if ref($devices) eq 'ARRAY';
     $$diagnostic = 'inventory_invalid' if $diagnostic;
@@ -275,17 +281,30 @@ sub overlaps_output {
     return $left eq $right || index($left, "$right/")==0 || index($right, "$left/")==0;
 }
 sub process_table {
-    my $raw = capture_probe('/bin/ps', '-axo', 'pid=,ppid=,comm=');
-    return unless defined $raw;
+    my ($diagnostic) = @_;
+    my $probe;
+    my $raw = capture_probe(($diagnostic ? (\$probe) : ()), '/bin/ps', '-axo', 'pid=,ppid=,comm=');
+    unless (defined $raw) {
+        $$diagnostic = $probe eq 'probe_timeout' ? 'process_probe_timeout' : 'process_probe_failed' if $diagnostic;
+        return;
+    }
     my %rows;
     for my $line (split /\n/, $raw) {
-        return unless $line =~ /^\s*(\d+)\s+(-?\d+)\s+(\S.*?)\s*$/;
+        unless ($line =~ /^\s*(\d+)\s+(-?\d+)\s+(\S.*?)\s*$/) {
+            $$diagnostic = 'process_invalid_row' if $diagnostic;
+            return;
+        }
         my ($pid, $parent, $name) = ($1, $2, $3);
-        return if exists $rows{$pid};
+        if (exists $rows{$pid}) {
+            $$diagnostic = 'process_duplicate_pid' if $diagnostic;
+            return;
+        }
         $name =~ s{.*/}{};
         $rows{$pid} = [$parent, $name];
     }
-    return exists $rows{$$} ? \%rows : undef;
+    return \%rows if exists $rows{$$};
+    $$diagnostic = 'process_guard_missing' if $diagnostic;
+    return;
 }
 sub descends_from {
     my ($rows, $pid, $root_pid) = @_;
@@ -351,9 +370,10 @@ sub peer_output_lease {
     return;
 }
 sub peer_conflict {
-    my ($own_device, $exclusive, $owned_pid) = @_;
+    my ($own_device, $exclusive, $owned_pid, $diagnostic) = @_;
+    $$diagnostic = undef if $diagnostic;
     local $process_scan_deadline = clock_gettime(CLOCK_MONOTONIC) + 6;
-    my $rows = process_table() // return "unverified local process table";
+    my $rows = process_table($diagnostic) // return "unverified local process table";
     my $devices;
     my @unparented_compilers;
     my @proven_peer_outputs;
@@ -372,7 +392,7 @@ sub peer_conflict {
         next unless $name eq 'xcodebuild';
         my $argv = peer_arguments($pid);
         if (!defined($argv)) {
-            my $latest = process_table() // return "unverified local process table";
+            my $latest = process_table($diagnostic) // return "unverified local process table";
             next unless exists $latest->{$pid};
             return "unverified active Xcode command";
         }
@@ -438,12 +458,17 @@ sub lock_handle {
     refuse("managed lease or ancestry changed") unless cache_identity() eq $cache_id && same_lease($path, $lease);
     return $lease;
 }
+sub diagnostic_suffix {
+    my ($reason) = @_;
+    return defined $reason ? " [reason=$reason]" : '';
+}
 sub queue_until_clear {
     my ($target, $exclusive, $deadline) = @_;
     my $last = '';
-    while (my $reason = peer_conflict($target, $exclusive, undef)) {
+    my $diagnostic;
+    while (my $reason = peer_conflict($target, $exclusive, undef, \$diagnostic)) {
         if ($reason ne $last) {
-            print STDERR "ReaderPod build waiting: $reason\n";
+            print STDERR "ReaderPod build waiting: $reason", diagnostic_suffix($diagnostic), "\n";
             $last = $reason;
         }
         refuse("protected local queue wait expired") unless clock_gettime(CLOCK_MONOTONIC) < $deadline;
@@ -749,10 +774,10 @@ while (1) {
     my $dead = waitpid($child, WNOHANG);
     if ($dead == $child) { $status = $?; last; }
     refuse("lost owned Xcode process status") if $dead < 0;
-    my $reason;
+    my ($reason, $diagnostic);
     if (!$stopped) {
         $reason = "interrupted by caller" if $requested_stop;
-        $reason //= peer_conflict($device, $exclusive, $child);
+        $reason //= peer_conflict($device, $exclusive, $child, \$diagnostic);
         my $now = clock_gettime(CLOCK_MONOTONIC);
         if ($now - $volume_checked_at >= 5) {
             $volume_checked_at = $now;
@@ -764,7 +789,7 @@ while (1) {
             my $finished = waitpid($child, WNOHANG);
             if ($finished == $child) { $status = $?; last; }
             refuse("lost owned Xcode process status") if $finished < 0;
-            print STDERR "ReaderPod protected stop (owned Xcode only): $reason\n";
+            print STDERR "ReaderPod protected stop (owned Xcode only): $reason", diagnostic_suffix($diagnostic), "\n";
             kill('INT', -$child);
             $stopped = 1;
             $stop_at = $now;
