@@ -860,6 +860,20 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         data: Data?,
         retryAfterHeader: String? = nil
     ) -> EdgeQuotaError? {
+        parse(statusCode: statusCode, data: data, retryAfterHeader: retryAfterHeader, isTranslation: false)
+    }
+
+    /// Translation reports its two distinct monthly limits and does not infer a plan from an opaque 402.
+    public static func parseTranslationResponse(response: HTTPURLResponse, data: Data?) -> EdgeQuotaError? {
+        parse(
+            statusCode: response.statusCode, data: data,
+            retryAfterHeader: response.value(forHTTPHeaderField: "Retry-After"), isTranslation: true
+        )
+    }
+
+    private static func parse(
+        statusCode: Int, data: Data?, retryAfterHeader: String?, isTranslation: Bool
+    ) -> EdgeQuotaError? {
         if statusCode == 503 {
             guard let payload = decodePayloadSafely(from: data) else {
                 return nil
@@ -894,7 +908,9 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                 && (normalizedReason == "DAILY_QUOTA_EXCEEDED" || normalizedReason == "MCP_DAILY_LIMIT_EXCEEDED") {
                 return normalizedReason
             }
-            if isQuotaExceededCode(normalizedCode) && normalizedReason == "FRONTIER_TTS_DURATION_EXCEEDED" {
+            if isQuotaExceededCode(normalizedCode),
+               normalizedReason == "FRONTIER_TTS_DURATION_EXCEEDED"
+                || (isTranslation && ["TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED"].contains(normalizedReason)) {
                 return normalizedReason
             }
             return normalizedCode
@@ -915,6 +931,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         }
 
         if statusCode == 402 {
+            if isTranslation, normalizedCode != "TIER_REQUIRED" || explicitRequiredTier?.isPaid != true { return nil }
             let tierCode: String = {
                 if normalizedReason == "STANDARD_TTS_REQUIRES_PLUS"
                     && (normalizedCode.isEmpty || normalizedCode == "TIER_REQUIRED") {
@@ -1088,9 +1105,8 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                     return min(intValue, EdgeQuotaError.maxRetryAfterSeconds)
                 }
                 if let doubleValue = try? container.decodeIfPresent(Double.self, forKey: key),
-                   doubleValue.isFinite, doubleValue > 0 {
-                    let ceiled = Int(ceil(doubleValue))
-                    return min(max(1, ceiled), EdgeQuotaError.maxRetryAfterSeconds)
+                   let parsed = EdgeQuotaError.boundedRetryAfterSeconds(doubleValue) {
+                    return parsed
                 }
                 if let stringValue = try? container.decodeIfPresent(String.self, forKey: key),
                    let parsed = EdgeQuotaError.parseRetryAfterHeader(stringValue) {
@@ -1163,11 +1179,12 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
     }
 
     private static func parseRetryAfterHeader(_ rawHeader: String?) -> Int? {
-        guard let seconds = ResilientHTTPClient.parseRetryAfter(rawHeader),
-              seconds.isFinite, seconds > 0 else {
-            return nil
-        }
-        return min(max(1, Int(ceil(seconds))), maxRetryAfterSeconds)
+        ResilientHTTPClient.parseRetryAfter(rawHeader).flatMap(boundedRetryAfterSeconds)
+    }
+
+    private static func boundedRetryAfterSeconds(_ seconds: Double) -> Int? {
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        return Int(min(ceil(seconds), Double(maxRetryAfterSeconds)))
     }
 
     private static func sanitizeServerMessage(_ raw: String?) -> String? {

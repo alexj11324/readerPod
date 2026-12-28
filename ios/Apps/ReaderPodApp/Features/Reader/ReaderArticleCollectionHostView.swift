@@ -532,7 +532,6 @@ extension ReaderArticleCollectionCoordinator {
         case .translationBanner:
             ReaderTranslationUnavailableBanner(
                 articleID: snap.item.articleID,
-                displayBlocks: snap.blocks,
                 targetLanguage: snap.targetLanguage,
                 isOfflineMode: snap.isDeviceOffline,
                 theme: snap.appearance.theme,
@@ -624,7 +623,7 @@ extension ReaderArticleCollectionCoordinator {
         case .header: return 190
         case .summary: return 180
         case .hero: return ceil(columnWidth / 1.5)
-        case .translationBanner: return 52
+        case .translationBanner: return 88
         case .accessBanner: return 132
         case .unavailableFallback: return 220
         case .paywallHandoff: return 340

@@ -302,13 +302,19 @@ public struct ArticleReaderView: View {
             && (currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull || !isVerifiedOrLegacyFull)
 
         let needsTranslation = LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
-        let isTranslationFailedOrOffline = languageMode != .original && needsTranslation
-            && !LiveTranslationCache.shared.isTranslating(articleID: currentItem.articleID, targetLanguage: targetLanguage)
-            && (LiveTranslationCache.shared.hasFailed(articleID: currentItem.articleID, targetLanguage: targetLanguage) || store.isOfflineMode)
-        let showsTranslationBanner = isTranslationFailedOrOffline && !blocks.contains { block in
-            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
-        }
+        let translationCache = LiveTranslationCache.shared
+        let translationFailure = translationCache.failure(articleID: currentItem.articleID, targetLanguage: targetLanguage)
+        let showsTranslationBanner = languageMode != .original && needsTranslation && (
+            translationFailure?.isAdmissionFailure == true
+            || (
+                !translationCache.isTranslating(articleID: currentItem.articleID, targetLanguage: targetLanguage)
+                && (translationFailure != nil || store.isOfflineMode)
+                && !blocks.contains { block in
+                    translationCache.translatedText(for: block, targetLanguage: targetLanguage) != nil
+                        || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+                }
+            )
+        )
 
         let findHighlightSignature = findController.isNavigatorVisible
             ? "vis|\(findController.currentQuery)|\(findController.matchCount)|\(findController.highlightedMatchIndex ?? -1)"
@@ -517,7 +523,7 @@ public struct ArticleReaderView: View {
             onRetryTranslation: {
                 Task {
                     translationGenerationApprovedTargetLanguage = targetLanguage
-                    await requestLiveTranslationsIfNeeded(blocks: blocks)
+                    await requestLiveTranslationsIfNeeded(blocks: blocks, userInitiatedRetry: true)
                 }
             },
             onOpenOriginal: { presentWebView() },
@@ -973,7 +979,9 @@ public struct ArticleReaderView: View {
         liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText) }
     }
 
-    func requestLiveTranslationsIfNeeded(blocks precomputedBlocks: [ContentBlock]? = nil) async {
+    func requestLiveTranslationsIfNeeded(
+        blocks precomputedBlocks: [ContentBlock]? = nil, userInitiatedRetry: Bool = false
+    ) async {
         guard ReaderTranslationPolicy.allowsTranslationGenerationRequest(
             translationGenerationApproved: translationGenerationApprovedTargetLanguage == targetLanguage,
             languageMode: languageMode,
@@ -996,7 +1004,8 @@ public struct ArticleReaderView: View {
             targetLanguage: targetLanguage,
             articleTitle: currentItem.title,
             priorityLocatorID: priorityLocator,
-            sourceLanguage: detectedArticleLanguage
+            sourceLanguage: detectedArticleLanguage,
+            userInitiatedRetry: userInitiatedRetry
         )
     }
 

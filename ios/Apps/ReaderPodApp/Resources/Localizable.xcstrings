@@ -1,6 +1,116 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Allowance resets": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "额度重置时间"
+          }
+        }
+      }
+    },
+    "Too many translation requests. Please wait a moment.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译请求过于频繁，请稍后再试。"
+          }
+        }
+      }
+    },
+    "Translation access couldn’t be verified.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法验证翻译权限。"
+          }
+        }
+      }
+    },
+    "Translation isn’t available on your current plan.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前套餐不支持这项翻译。"
+          }
+        }
+      }
+    },
+    "Translation was refused. We couldn’t confirm why.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "翻译请求被拒绝，暂时无法确认原因。"
+          }
+        }
+      }
+    },
+    "Try again after": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在此时间后重试"
+          }
+        }
+      }
+    },
+    "We couldn’t verify your membership right now.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法验证你的会员状态。"
+          }
+        }
+      }
+    },
+    "You’ve reached a translation usage limit.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已达到翻译使用上限。"
+          }
+        }
+      }
+    },
+    "You’ve reached your monthly limit for translated articles.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本月可翻译的文章篇数已用完。"
+          }
+        }
+      }
+    },
+    "Your remaining AI allowance today can’t cover this translation.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日剩余 AI 额度不足，无法翻译。"
+          }
+        }
+      }
+    },
+    "Your remaining monthly AI allowance can’t cover this translation.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本月剩余 AI 额度不足，无法翻译。"
+          }
+        }
+      }
+    },
     "": {
       "shouldTranslate": false
     },

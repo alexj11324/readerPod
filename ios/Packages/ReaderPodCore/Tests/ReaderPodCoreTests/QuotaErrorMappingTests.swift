@@ -581,6 +581,30 @@ struct QuotaErrorMappingTests {
         }
     }
 
+    @Test("Translation quota parsing distinguishes monthly reasons without changing generic consumers")
+    func translationQuotaReasonsAndRetryBounds() throws {
+        let response = try makeHTTPResponse(statusCode: 402)
+        for reason in ["TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED"] {
+            let data = Data("""
+            {"code":"QUOTA_EXCEEDED","reason":"\(reason)","current_tier":"plus","reset_at":"2099-01-01T00:00:00Z"}
+            """.utf8)
+            let quota = try #require(EdgeQuotaError.parseTranslationResponse(response: response, data: data))
+            #expect(quota.errorCode == reason)
+            #expect(quota.resetAt != nil)
+            #expect(EdgeQuotaError.parse(response: response, data: data)?.errorCode == "QUOTA_EXCEEDED")
+        }
+        #expect(EdgeQuotaError.parseTranslationResponse(response: response, data: Data()) == nil)
+
+        let hugeRetry = try makeHTTPResponse(statusCode: 429, headers: ["Retry-After": "1e100"])
+        let pace = try #require(EdgeQuotaError.parseTranslationResponse(response: hugeRetry, data: nil))
+        #expect(pace.retryAfterSeconds == 366 * 86_400)
+        let pacedBody = Data(#"{"code":"RATE_LIMITED","retry_after_seconds":1e100}"#.utf8)
+        let bodyPace = try #require(EdgeQuotaError.parseTranslationResponse(
+            response: makeHTTPResponse(statusCode: 429), data: pacedBody
+        ))
+        #expect(bodyPace.retryAfterSeconds == pace.retryAfterSeconds)
+    }
+
     @Test("Ignores non-quota HTTP status codes", arguments: [200, 204, 400, 401, 403, 404, 410, 500, 502, 503])
     func ignoresNonQuotaStatusCodes(statusCode: Int) {
         let parsed = EdgeQuotaError.parse(

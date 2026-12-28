@@ -695,7 +695,10 @@ public final class ReaderPodAppStore {
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         let lease = LiveServicesManager.productReadLease
-        if accountOnboarding.owner != lease { onboardingRequestID = nil }
+        if accountOnboarding.owner != lease {
+            onboardingRequestID = nil
+            LiveTranslationCache.shared.clearAccountTranslationRequests()
+        }
         accountOnboarding.select(lease, cachedCompletion: lease.map { onboardingReceipt(for: $0).matches() } ?? false)
         subscriptionStatus.switchAccount(to: lease)
         complimentaryTrial.switchAccount(to: lease)

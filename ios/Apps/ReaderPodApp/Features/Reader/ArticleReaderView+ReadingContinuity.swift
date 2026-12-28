@@ -486,43 +486,103 @@ extension ArticleReaderView {
 
 struct ReaderTranslationUnavailableBanner: View {
     let articleID: String
-    let displayBlocks: [ContentBlock]
     let targetLanguage: SupportedLanguage
     let isOfflineMode: Bool
     let theme: ReaderTheme
     let onRetry: () -> Void
 
+    var body: some View {
+        let failure = LiveTranslationCache.shared.failure(articleID: articleID, targetLanguage: targetLanguage)
+            ?? .unavailable
+        ReaderTranslationFailureNotice(
+            failure: failure, isOfflineMode: isOfflineMode, theme: theme, onRetry: onRetry
+        )
+    }
+}
+
+struct ReaderTranslationFailureNotice: View {
+    let failure: ReaderTranslationFailure
+    let isOfflineMode: Bool
+    let theme: ReaderTheme
+    let onRetry: () -> Void
+
     @Environment(\.colorScheme) private var systemColorScheme
+    @State private var now = Date()
+
+    private var title: LocalizedStringKey {
+        switch failure {
+        case .unavailable: "Translation unavailable"
+        case .accessDenied: "Translation access couldn’t be verified."
+        case .unconfirmedQuota: "Translation was refused. We couldn’t confirm why."
+        case .admission(let quota, _):
+            switch quota.errorCode {
+            case "TRANSLATION_LIMIT_EXCEEDED": "You’ve reached your monthly limit for translated articles."
+            case "MONTHLY_QUOTA_EXCEEDED": "Your remaining monthly AI allowance can’t cover this translation."
+            case "DAILY_QUOTA_EXCEEDED": "Your remaining AI allowance today can’t cover this translation."
+            case "MEMBERSHIP_UNAVAILABLE": "We couldn’t verify your membership right now."
+            default:
+                switch quota {
+                case .quotaExceeded: "You’ve reached a translation usage limit."
+                case .rateLimited: "Too many translation requests. Please wait a moment."
+                case .tierRequired: "Translation isn’t available on your current plan."
+                case .membershipUnavailable: "We couldn’t verify your membership right now."
+                }
+            }
+        }
+    }
 
     var body: some View {
-        let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: articleID, targetLanguage: targetLanguage)
-        let hasCachedTranslations = displayBlocks.contains { block in
-            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
-        }
-        let isUnavailable = !isTranslating && !hasCachedTranslations
-            && (LiveTranslationCache.shared.hasFailed(articleID: articleID, targetLanguage: targetLanguage) || isOfflineMode)
-        if isUnavailable {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.subheadline)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
                     .font(.subheadline)
-                    .foregroundStyle(.orange)
-                Text("Translation unavailable")
-                    .font(.subheadline)
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                Spacer()
-                Button(action: onRetry) {
-                    Text("Retry")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .systemBlue))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
+                    .accessibilityIdentifier("reader-translation-failure")
+                if let retryAt = failure.retryAt, retryAt > now {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if failure.hasConfirmedResetTime {
+                            Text("Allowance resets")
+                        } else {
+                            Text("Try again after")
+                        }
+                        Text(retryAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+                    }
+                    .font(.footnote)
+                    .accessibilityElement(children: .combine)
                 }
-                .buttonStyle(.plain)
-                .disabled(isOfflineMode)
+                if failure.allowsRequest(userInitiated: true, now: now) {
+                    Button(action: onRetry) {
+                        Text("Retry")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(uiColor: .systemBlue))
+                    .disabled(isOfflineMode)
+                    .accessibilityIdentifier("reader-translation-retry")
+                }
             }
-            .padding(.horizontal, 14)
-            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .task(id: failure.retryAt) {
+            now = Date()
+            guard let retryAt = failure.retryAt, retryAt > now else { return }
+            do {
+                try await Task.sleep(for: .seconds(retryAt.timeIntervalSince(now)))
+                now = Date()
+            } catch is CancellationError {
+                return
+            } catch {
+                return
+            }
         }
     }
 }
