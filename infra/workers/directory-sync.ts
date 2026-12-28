@@ -5197,8 +5197,10 @@ async function runFastBootstrapSync(
     };
 
     if (options.ctx && typeof options.ctx.waitUntil === "function") {
+      // Yield past any coalesced single-flight followers' response serialization turn before running
+      // JSON.stringify + R2 put in the background.
       options.ctx.waitUntil(
-        new Promise<void>((resolve) => setTimeout(resolve, 0)).then(persistAsync)
+        new Promise<void>((resolve) => setTimeout(resolve, 25)).then(persistAsync)
       );
     } else {
       await persistAsync();
