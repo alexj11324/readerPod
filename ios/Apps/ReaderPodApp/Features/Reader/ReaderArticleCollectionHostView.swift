@@ -219,6 +219,11 @@ struct ReaderArticleCollectionSnapshot {
     var visualStyleSignature: String {
         "\(layoutMetricsSignature)|\(appearance.theme.rawValue)|\(systemColorScheme == .dark ? "d" : "l")"
     }
+
+    func chromeHeightCacheID(for itemID: String) -> String {
+        guard itemID == ReaderCollectionItem.translationBanner.id else { return itemID }
+        return "\(itemID)|\(isDeviceOffline)|\(hasPartialTranslation)"
+    }
 }
 
 struct ReaderArticleCollectionCallbacks {

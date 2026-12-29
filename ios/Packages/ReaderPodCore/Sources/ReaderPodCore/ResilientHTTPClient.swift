@@ -118,7 +118,10 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
     }
 
     /// The reader handles its own 429 pacing and explicit account verification refusals.
-    public func data(for request: URLRequest, handlingTranslationAdmission: Bool) async throws -> (Data, URLResponse) {
+    public func data(
+        for request: URLRequest, handlingTranslationAdmission: Bool,
+        shouldRetry: (@Sendable () async -> Bool)? = nil
+    ) async throws -> (Data, URLResponse) {
         let host = request.url?.host?.lowercased() ?? "unknown"
         let scope = Self.circuitBreakerScope(for: request.url)
         try checkCircuitBreaker(scope: scope, host: host)
@@ -133,6 +136,11 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
 
         while attempt < maxAttempts {
             try Task.checkCancellation()
+            // A different batch may have been refused during HTTP or network backoff.
+            if attempt > 0, let shouldRetry {
+                guard await shouldRetry() else { throw CancellationError() }
+                try Task.checkCancellation()
+            }
             do {
                 let (data, response) = try await transport.data(for: effectiveRequest)
                 guard let http = response as? HTTPURLResponse else {
