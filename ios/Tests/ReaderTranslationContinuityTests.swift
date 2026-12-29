@@ -2852,7 +2852,7 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         )
     }
 
-    @Test("A stationary translation banner updates its actions and height on disconnect, partial results and reconnect")
+    @Test("A stationary translation banner stays compact offline and restores Retry on reconnect")
     func translationBannerRefreshesWithoutScrolling() throws {
         let item = makeExtractedXArticle(id: UUID().uuidString, articleID: UUID().uuidString, title: "Translation")
         let store = ReaderPodAppStore(
@@ -2866,8 +2866,10 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         }
         let online = snapshot(offline: false)
         let offline = snapshot(offline: true)
-        var partial = offline
-        partial.hasPartialTranslation = true
+        var partialOffline = offline
+        partialOffline.hasPartialTranslation = true
+        var partialOnline = online
+        partialOnline.hasPartialTranslation = true
         let layout = ReaderArticleCollectionLayout()
         let callbacks = makeNoOpCallbacks()
         let coordinator = ReaderArticleCollectionCoordinator(
@@ -2886,24 +2888,34 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         let index = try #require(layout.index(forItemID: bannerID))
         let path = IndexPath(item: index, section: 0)
         let cell = try #require(collection.cellForItem(at: path) as? ReaderHostedSwiftUICell)
-        let initial = try #require(cell.lastConfigSignature)
-        func apply(_ next: ReaderArticleCollectionSnapshot) throws -> (signature: String, height: CGFloat) {
-            coordinator.applySnapshot(next, callbacks: callbacks)
-            collection.layoutIfNeeded()
+        func measure() throws -> (signature: String, height: CGFloat) {
             #expect(collection.cellForItem(at: path) === cell)
             let attributes = try #require(layout.layoutAttributesForItem(at: path))
             return (try #require(cell.lastConfigSignature), cell.preferredLayoutAttributesFitting(attributes).size.height)
         }
+        func apply(_ next: ReaderArticleCollectionSnapshot) throws -> (signature: String, height: CGFloat) {
+            coordinator.applySnapshot(next, callbacks: callbacks)
+            collection.layoutIfNeeded()
+            return try measure()
+        }
 
+        let initial = try measure()
         let disconnected = try apply(offline)
-        #expect(disconnected.signature != initial)
-        #expect(offline.chromeHeightCacheID(for: bannerID) != online.chromeHeightCacheID(for: bannerID))
-        let incomplete = try apply(partial)
-        #expect(incomplete.signature != disconnected.signature)
-        #expect(incomplete.height > disconnected.height)
-        #expect(partial.chromeHeightCacheID(for: bannerID) != offline.chromeHeightCacheID(for: bannerID))
-        let reconnected = try apply(online)
-        #expect(reconnected.signature == initial)
+        #expect(disconnected.height > 0)
+        #expect(disconnected.height < initial.height)
+        let incomplete = try apply(partialOffline)
+        #expect(incomplete.height == disconnected.height)
+        let reconnected = try apply(partialOnline)
+        #expect(reconnected.height > incomplete.height)
+        let restored = try apply(online)
+        #expect(restored.signature == initial.signature)
+        #expect(restored.height == initial.height)
+
+        // The two offline states show the same reason but still require distinct configurations.
+        let signatures = [initial.signature, disconnected.signature, incomplete.signature, reconnected.signature]
+        let cacheIDs = [online, offline, partialOffline, partialOnline].map { $0.chromeHeightCacheID(for: bannerID) }
+        #expect(Set(signatures).count == 4)
+        #expect(Set(cacheIDs).count == 4)
     }
     #endif
 
@@ -6548,9 +6560,10 @@ struct ReaderTranslationAdmissionTests {
             currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
             retryAfterSeconds: nil, code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
         )
+        let dailyReset = Date().addingTimeInterval(86_400)
         let daily = EdgeQuotaError.quotaExceeded(
-            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
-            retryAfterSeconds: 3600, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
+            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: dailyReset,
+            retryAfterSeconds: 86_400, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
         )
         let burst = EdgeQuotaError.rateLimited(
             retryAfterSeconds: 60, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil
@@ -6560,7 +6573,7 @@ struct ReaderTranslationAdmissionTests {
         )
         let cases: [(String, ReaderTranslationFailure)] = [
             ("Translation limit", .admission(monthly, retryAt: Self.resetAt)),
-            ("Daily allowance", .admission(daily, retryAt: Self.resetAt)),
+            ("Daily allowance", .admission(daily, retryAt: dailyReset)),
             ("Burst rate limit", .admission(burst, retryAt: Date().addingTimeInterval(60))),
             ("Membership required", .admission(required, retryAt: nil)),
             ("Membership check unavailable", .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)),
