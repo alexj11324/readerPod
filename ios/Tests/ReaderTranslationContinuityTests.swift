@@ -1709,6 +1709,55 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
         #expect(cache.hasFailed(articleID: "art-429-exhaust", targetLanguage: .zhHans))
     }
 
+    @Test("A quota refusal during a 429 pause preserves the already completed batch behind the gap")
+    func quotaDuringPacingCommitsBufferedBatch() async throws {
+        let file = makeTempCacheURL("quota-during-pacing")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let thirdStarted = CancellationSafeGate()
+        let pauseStarted = CancellationSafeGate()
+        let reset = Date().addingTimeInterval(3600)
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            switch locators.first {
+            case "p0":
+                try await thirdStarted.wait()
+                do {
+                    _ = try await onResponse(MockTranslationNetworkTransport.rateLimitedHTTPResponse(for: request))
+                } catch {
+                    await pauseStarted.open()
+                    throw error
+                }
+                await pauseStarted.open()
+            case "p4":
+                guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+            default:
+                await thirdStarted.open()
+                try await pauseStarted.wait()
+                // Model a response arriving inside the one-second backoff.
+                try await Task.sleep(for: .milliseconds(50))
+                throw ReaderTranslationFailure.admission(.quotaExceeded(
+                    currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: reset, retryAfterSeconds: nil,
+                    code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
+                ), retryAt: reset)
+            }
+        }
+        let cache = LiveTranslationCache(cacheFileURL: file, migrateLegacyUserDefaults: false, networkTransport: transport)
+        let blocks = makeBlocks(count: 12)
+        await cache.requestArticleTranslation(
+            articleID: "pacing-quota", blocks: blocks, targetLanguage: .zhHans, sourceLanguage: "en"
+        )
+        #expect(transport.telemetry.sseBatches.count == 3)
+        #expect(transport.telemetry.jsonBatches.isEmpty)
+        #expect(cache.failure(articleID: "pacing-quota", targetLanguage: .zhHans)?.retryAt == reset)
+        for block in blocks {
+            let expected = (4..<8).contains(block.position) ? "译-\(block.locatorID)" : nil
+            #expect(cache.committedTranslatedText(for: block, targetLanguage: .zhHans) == expected)
+        }
+    }
+
     @Test("Micro-scrolling before or after a 429 honors Retry-After without flashing Batch 1",
           arguments: [false, true])
     func rateLimitWithPendingMicroScrollNeverFlashesBatch1OutOfOrder(scrollAfterHeaders: Bool) async throws {
@@ -5931,10 +5980,84 @@ struct ReaderTranslationAdmissionTests {
         now.withLock { $0 = start.addingTimeInterval(59) }
         await request(cache, blocks: blocks)
         await request(cache, blocks: blocks, userInitiated: true)
+        await request(cache, articleID: "another-article", blocks: blocks)
+        await cache.requestArticleTranslation(
+            articleID: Self.articleID, blocks: blocks, targetLanguage: .ja, sourceLanguage: "en",
+            userInitiatedRetry: true
+        )
+        #expect(cache.failure(articleID: "another-article", targetLanguage: .zhHans)?.retryAt == retryAt)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .ja)?.retryAt == retryAt)
         #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 1 : 2))
         now.withLock { $0 = start.addingTimeInterval(60) }
+        await request(cache, articleID: "another-article", blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 1 : 2))
         await request(cache, blocks: blocks, userInitiated: true)
         #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 2 : 4))
+        cache.clearAccountTranslationRequests()
+        await request(cache, articleID: "another-article", blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 3 : 6))
+    }
+
+    @Test("Unconfirmed 429s, allowance and plan denials remain scoped to their article", arguments: [true, false])
+    func nonBurstDenialsDoNotBlockOtherArticles(fromStream: Bool) async throws {
+        for (status, body) in [
+            (429, "{}"),
+            (429, Self.quotaPayload(reason: "DAILY_QUOTA_EXCEEDED", code: "RATE_LIMITED")),
+            (402, Self.quotaPayload(reason: "MONTHLY_QUOTA_EXCEEDED")),
+            (402, #"{"code":"TIER_REQUIRED","required_tier":"plus","current_tier":"free"}"#)
+        ] {
+            QuotaTranslationURLProtocol.prepare(
+                streamStatus: fromStream ? status : 404, streamBody: fromStream ? body : "",
+                jsonStatus: status, jsonBody: body, retryAfter: status == 429 ? "60" : nil
+            )
+            let (cache, fileURL) = makeCache()
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            await request(cache, blocks: blocks)
+            let original = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            await request(cache, articleID: "second-article", blocks: blocks)
+            #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 2 : 4))
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == original)
+        }
+    }
+
+    @Test("A confirmed burst on another article stops a pending JSON retry", arguments: [true, false])
+    func burstDuringAnotherArticlesBackoff(fromStream: Bool) async throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = OSAllocatedUnfairLock(initialState: start)
+        let body = #"{"code":"RATE_LIMIT_EXCEEDED","retry_after_seconds":60}"#
+        let json = BackoffTranslationTransport(timeout: false, denial: Data(body.utf8), status: 429)
+        let release = CancellationSafeGate()
+        QuotaTranslationURLProtocol.prepare(streamStatus: 404)
+        let (cache, fileURL) = makeCache(now: { now.withLock { $0 } }, jsonTransport: json, sleeper: { _ in
+            await json.sleeping.open()
+            try await release.wait()
+        })
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(1)
+        let pending = Task { await request(cache, blocks: blocks) }
+        try await json.sleeping.wait()
+        if fromStream {
+            QuotaTranslationURLProtocol.prepare(streamStatus: 429, streamBody: body, retryAfter: "60")
+        }
+        await request(cache, articleID: "burst-trigger", blocks: blocks)
+        await release.open()
+        await pending.value
+        #expect(json.requests.withLock { $0 } == (fromStream ? 1 : 2))
+        let held = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        #expect(held.retryAt == start.addingTimeInterval(60))
+        #expect(!held.hasConfirmedResetTime)
+        now.withLock { $0 = start.addingTimeInterval(60) }
+        QuotaTranslationURLProtocol.prepare(streamStatus: 200, streamBody: """
+        data: {"type":"block","locator_id":"admission-block-0","translated_text":"已恢复"}
+
+        data: {"type":"done"}
+
+
+        """)
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "已恢复")
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
     }
 
     @Test("Changing the translation language cannot cut a short Retry-After delay")
@@ -6516,6 +6639,7 @@ struct ReaderTranslationAdmissionTests {
 private struct BackoffTranslationTransport: HTTPTransport {
     let timeout: Bool
     let denial: Data
+    var status = 402
     let sleeping = CancellationSafeGate()
     let requests = OSAllocatedUnfairLock(initialState: 0)
 
@@ -6531,7 +6655,7 @@ private struct BackoffTranslationTransport: HTTPTransport {
         }
         let url = try #require(request.url)
         let response = try #require(HTTPURLResponse(
-            url: url, statusCode: attempt == 2 ? 402 : 502, httpVersion: nil, headerFields: nil
+            url: url, statusCode: attempt == 2 ? status : 502, httpVersion: nil, headerFields: nil
         ))
         return (attempt == 2 ? denial : Data(), response)
     }

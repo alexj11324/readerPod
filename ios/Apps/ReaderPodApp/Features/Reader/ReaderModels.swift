@@ -1997,6 +1997,7 @@ public final class LiveTranslationCache {
     @ObservationIgnored private let quotaNow: @Sendable () -> Date
     // Both reader endpoints share the Edge translation burst limit, across articles and languages.
     @ObservationIgnored private var nextTranslationAttempt: ContinuousClock.Instant?
+    @ObservationIgnored private var translationBurstRetryAt: Date?
 
     private static var defaultCacheFileURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
@@ -2578,6 +2579,7 @@ public final class LiveTranslationCache {
 
     func clearAccountTranslationRequests() {
         nextTranslationAttempt = nil
+        translationBurstRetryAt = nil
         for cycle in activeCycleByFlightKey.values {
             cycle.cycleTask?.cancel()
         }
@@ -3562,11 +3564,23 @@ public final class LiveTranslationCache {
         nextTranslationAttempt = max(nextTranslationAttempt ?? deadline, deadline)
     }
 
+    // Long bursts require a manual recheck. Keep only the deadline, never a response body.
+    private var activeTranslationBurst: ReaderTranslationFailure? {
+        guard let retryAt = translationBurstRetryAt, retryAt > quotaNow() else { return nil }
+        return .admission(
+            .rateLimited(retryAfterSeconds: nil, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil), retryAt: retryAt
+        )
+    }
+
     // One monotonic deadline covers a queued viewport, a scroll pivot and either transport.
     // A later response may extend it or replace the pending retry with a definitive refusal.
     private func canStartTranslationRequest(config: BatchStreamConfig) async -> Bool {
         while let cycle = currentCycle(for: config),
               canDispatchTranslation(cycle: cycle, flightKey: resolvedFlightKey(for: config.flightKey)) {
+            if let burst = activeTranslationBurst {
+                recordAdmissionFailure(burst, config: config)
+                return false
+            }
             guard let deadline = nextTranslationAttempt, deadline > .now else { return true }
             do {
                 try await Task.sleep(until: deadline, clock: .continuous)
@@ -3578,6 +3592,12 @@ public final class LiveTranslationCache {
     private func recordAdmissionFailure(_ failure: ReaderTranslationFailure, config: BatchStreamConfig) {
         guard let cycle = currentCycle(for: config) else { return }
         let key = resolvedFlightKey(for: config.flightKey)
+        // A bare 429 can still be a daily allowance refusal. Only the confirmed
+        // route code may pause a different article after automatic pacing declined it.
+        if case .admission(.rateLimited(_?, "RATE_LIMIT_EXCEEDED", _), let retryAt?) = failure,
+           Self.automaticPacingDelay(for: failure, now: config.now()) == nil {
+            translationBurstRetryAt = max(translationBurstRetryAt ?? retryAt, retryAt)
+        }
         // The first refusal stops new batches, but a late admitted result or rekey must not
         // replace a more specific/longer held allowance with ordinary pacing.
         let bestInCycle = cycle.failure?.preferring(failure) ?? failure
@@ -3606,6 +3626,10 @@ public final class LiveTranslationCache {
         guard !Task.isCancelled, activeTaskTokensByFlightKey[postPlanFlightKey] == workerToken else { return }
         guard !plan.untranslatedBlocks.isEmpty || plan.needsTitleTranslation else {
             if !plan.hasMissingParagraphs { failuresByFlightKey.removeValue(forKey: postPlanFlightKey) }
+            return
+        }
+        if let burst = activeTranslationBurst {
+            failuresByFlightKey[postPlanFlightKey] = failuresByFlightKey[postPlanFlightKey]?.preferring(burst) ?? burst
             return
         }
 
@@ -3770,6 +3794,17 @@ public final class LiveTranslationCache {
             clearStreamingKeys(for: endFlightKey)
             if let failure = activeCycle.failure {
                 failuresByFlightKey[endFlightKey] = failuresByFlightKey[endFlightKey]?.preferring(failure) ?? failure
+                // A refusal may strand the frontier in backoff. The cycle has ended,
+                // so keep verified later blocks even when that retry never ran.
+                if failure.isAdmissionFailure {
+                    let accepted = activeCycle.revealBuffer.drainAllBufferedTranslations()
+                    if commitBatchPairs(
+                        accepted.map { ($0.locatorID, $0.text) }, targetLanguage: targetLanguage,
+                        flightKey: endFlightKey, workerToken: workerToken, schedulePersistence: true
+                    ) {
+                        activeCycle.didModifyAny = true
+                    }
+                }
             } else if failuresByFlightKey[endFlightKey]?.retainsQuotaOnCancellation() != true {
                 failuresByFlightKey.removeValue(forKey: endFlightKey)
             }
