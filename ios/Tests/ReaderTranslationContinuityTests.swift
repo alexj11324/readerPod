@@ -889,8 +889,10 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
     private let state = OSAllocatedUnfairLock<Telemetry>(initialState: Telemetry())
     private let sseHandler: SSEHandler
     private let jsonHandler: JSONHandler
+    private let token: @Sendable () -> String?
 
     init(
+        token: @escaping @Sendable () -> String? = { "test-bearer-token" },
         sseHandler: @escaping SSEHandler,
         jsonHandler: @escaping JSONHandler = { locatorIDs, request in
             let url = request.url ?? URL(string: "https://example.com/v1/translations/blocks")!
@@ -900,6 +902,7 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
     ) {
         self.sseHandler = sseHandler
         self.jsonHandler = jsonHandler
+        self.token = token
     }
 
     var telemetry: Telemetry {
@@ -956,6 +959,7 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
 
     func streamSSE(
         for request: URLRequest,
+        onHeaders: @Sendable (URLResponse) async -> Void,
         onResponse: @Sendable (URLResponse) async throws -> Bool,
         onEvent: @Sendable (SSEEvent) async throws -> Bool
     ) async throws {
@@ -972,7 +976,10 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
             }
         }
         do {
-            try await sseHandler(locators, request, onResponse, onEvent)
+            try await sseHandler(locators, request, { response in
+                await onHeaders(response)
+                return try await onResponse(response)
+            }, onEvent)
         } catch is CancellationError {
             state.withLock { $0.cancelledSSEBatches.append(locators) }
             throw CancellationError()
@@ -982,7 +989,9 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
         }
     }
 
-    func fetchData(for request: URLRequest) async throws -> (Data, URLResponse) {
+    func fetchData(
+        for request: URLRequest, shouldRetry: @escaping @Sendable () async -> Bool
+    ) async throws -> (Data, URLResponse) {
         let locators = Self.decodeLocatorIDs(from: request)
         state.withLock {
             $0.jsonBatches.append(locators)
@@ -991,9 +1000,7 @@ private final class MockTranslationNetworkTransport: LiveTranslationCache.Networ
         return try await jsonHandler(locators, request)
     }
 
-    func bearerToken() async -> String? {
-        "test-bearer-token"
-    }
+    func bearerToken() async -> String? { token() }
 }
 
 @Suite("LiveTranslationCache Ordered Reveal, Scroll Pivot & Stall Guard Tests")
@@ -1442,6 +1449,28 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
         }
     }
 
+    @Test("A rejected streaming admission is not treated as a stall or fetched via JSON again")
+    func rejectedStreamAdmissionDoesNotFetchJSON() async throws {
+        let tempFile = makeTempCacheURL("rejected-admission")
+        defer { try? FileManager.default.removeItem(at: tempFile) }
+        let transport = MockTranslationNetworkTransport { _, request, onResponse, _ in
+            let url = try #require(request.url)
+            let rejection = try #require(HTTPURLResponse(
+                url: url, statusCode: 402, httpVersion: nil, headerFields: nil
+            ))
+            _ = try await onResponse(rejection)
+        }
+        let cache = LiveTranslationCache(
+            cacheFileURL: tempFile, migrateLegacyUserDefaults: false, networkTransport: transport
+        )
+        await cache.requestArticleTranslation(
+            articleID: "art-rejected-admission", blocks: makeBlocks(count: 1),
+            targetLanguage: .zhHans, articleTitle: "", sourceLanguage: "en"
+        )
+        #expect(transport.telemetry.sseBatches == [["p0"]])
+        #expect(transport.telemetry.jsonBatches.isEmpty)
+    }
+
     @Test("Client first-block stall timeout aborts hung SSE stream promptly, verifies 25s/20s timeouts, and falls back cleanly to JSON")
     func clientFirstBlockStallTimeoutAbortsHungSSEAndFallsBackToJSON() async throws {
         let tempFile = makeTempCacheURL("stall-timeout")
@@ -1680,22 +1709,81 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
         #expect(cache.hasFailed(articleID: "art-429-exhaust", targetLanguage: .zhHans))
     }
 
-    @Test("HTTP 429 on Batch 0 with a non-preempting micro-scroll pending (p0 -> p1) never flashes buffered Batch 1 ahead of p1..p3")
-    func rateLimitWithPendingMicroScrollNeverFlashesBatch1OutOfOrder() async throws {
+    @Test("A quota refusal during a 429 pause preserves the already completed batch behind the gap")
+    func quotaDuringPacingCommitsBufferedBatch() async throws {
+        let file = makeTempCacheURL("quota-during-pacing")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let thirdStarted = CancellationSafeGate()
+        let pauseStarted = CancellationSafeGate()
+        let reset = Date().addingTimeInterval(3600)
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            switch locators.first {
+            case "p0":
+                try await thirdStarted.wait()
+                do {
+                    _ = try await onResponse(MockTranslationNetworkTransport.rateLimitedHTTPResponse(for: request))
+                } catch {
+                    await pauseStarted.open()
+                    throw error
+                }
+                await pauseStarted.open()
+            case "p4":
+                guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+                for id in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+            default:
+                await thirdStarted.open()
+                try await pauseStarted.wait()
+                // Model a response arriving inside the one-second backoff.
+                try await Task.sleep(for: .milliseconds(50))
+                throw ReaderTranslationFailure.admission(.quotaExceeded(
+                    currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: reset, retryAfterSeconds: nil,
+                    code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
+                ), retryAt: reset)
+            }
+        }
+        let cache = LiveTranslationCache(cacheFileURL: file, migrateLegacyUserDefaults: false, networkTransport: transport)
+        let blocks = makeBlocks(count: 12)
+        await cache.requestArticleTranslation(
+            articleID: "pacing-quota", blocks: blocks, targetLanguage: .zhHans, sourceLanguage: "en"
+        )
+        #expect(transport.telemetry.sseBatches.count == 3)
+        #expect(transport.telemetry.jsonBatches.isEmpty)
+        #expect(cache.failure(articleID: "pacing-quota", targetLanguage: .zhHans)?.retryAt == reset)
+        for block in blocks {
+            let expected = (4..<8).contains(block.position) ? "译-\(block.locatorID)" : nil
+            #expect(cache.committedTranslatedText(for: block, targetLanguage: .zhHans) == expected)
+        }
+    }
+
+    @Test("Micro-scrolling before or after a 429 honors Retry-After without flashing Batch 1",
+          arguments: [false, true])
+    func rateLimitWithPendingMicroScrollNeverFlashesBatch1OutOfOrder(scrollAfterHeaders: Bool) async throws {
         let tempFile = makeTempCacheURL("429-micro-scroll")
         defer { try? FileManager.default.removeItem(at: tempFile) }
 
         let batch0Started = SignalLatch()
         let releaseBatch0RateLimit = CancellationSafeGate()
+        let rateLimitReceived = SignalLatch()
         let batch1Buffered = SignalLatch()
         let cycle2Started = SignalLatch()
         let releaseCycle2 = CancellationSafeGate()
+        let retryTimes = OSAllocatedUnfairLock<[ContinuousClock.Instant]>(initialState: [])
 
         let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
             if locators.first == "p0" {
                 await batch0Started.signal()
                 try await releaseBatch0RateLimit.wait()
-                _ = try await onResponse(MockTranslationNetworkTransport.rateLimitedHTTPResponse(for: request, retryAfterSeconds: "1"))
+                retryTimes.withLock { $0.append(.now) }
+                do {
+                    _ = try await onResponse(MockTranslationNetworkTransport.rateLimitedHTTPResponse(for: request))
+                } catch {
+                    await rateLimitReceived.signal()
+                    throw error
+                }
+                await rateLimitReceived.signal()
                 return
             }
             if locators.first == "p4" {
@@ -1709,6 +1797,7 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
             }
             // Cycle 2 starting at p1: gate before emitting so we can inspect slots right after Cycle 1 exits!
             if locators.first == "p1" {
+                retryTimes.withLock { $0.append(.now) }
                 await cycle2Started.signal()
                 try await releaseCycle2.wait()
             }
@@ -1752,6 +1841,10 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
 
         await batch0Started.wait()
         await batch1Buffered.wait()
+        if scrollAfterHeaders {
+            await releaseBatch0RateLimit.open()
+            await rateLimitReceived.wait()
+        }
 
         // Micro-scroll from p0 -> p1 (inside frontier Batch 0): sets pendingRequestByFlightKey without cancelling Cycle 1.
         let microScrollTask = Task { @MainActor in
@@ -1766,8 +1859,8 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
         }
         for _ in 0..<5 { await Task.yield() }
 
-        // Now Batch 0 returns 429 while micro-scroll p1 is pending -> Cycle 1 exits and Cycle 2 starts at p1!
-        await releaseBatch0RateLimit.open()
+        // The pending cycle must wait out Retry-After before starting at p1.
+        if !scrollAfterHeaders { await releaseBatch0RateLimit.open() }
         await cycle2Started.wait()
         await Task.yield()
 
@@ -1780,6 +1873,9 @@ struct LiveTranslationCacheOrderedRevealAndPivotTests {
         await microScrollTask.value
         await initialTask.value
 
+        let times = retryTimes.withLock { $0 }
+        try #require(times.count == 2)
+        #expect(times[0].duration(to: times[1]) >= .seconds(1))
         #expect(revealOrder.withLock { $0 } == ["p1", "p2", "p3", "p4", "p5", "p6", "p7"])
         #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == nil)
         for idx in 1..<8 {
@@ -2688,7 +2784,9 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         item: LibraryItemViewModel,
         store: ReaderPodAppStore,
         sessionArticleKey: String,
-        isSummaryExpanded: Bool = true
+        isSummaryExpanded: Bool = true,
+        showsTranslationBanner: Bool = false,
+        isDeviceOffline: Bool = false
     ) -> ReaderArticleCollectionSnapshot {
         let appearance = store.appearance
         let stackBase = CGFloat(ReaderTypographyMetrics.listItemSpacing(fontSize: appearance.fontSize))
@@ -2726,7 +2824,7 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
             heroBannerURL: nil,
             articleRefererURL: nil,
             heroLoadFailed: false,
-            showsTranslationBanner: false,
+            showsTranslationBanner: showsTranslationBanner,
             showsAccessBanner: false,
             isActivelyTranslating: true,
             isAudioActiveOnThisArticle: true,
@@ -2737,7 +2835,7 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
             findController: ReaderDocumentFindController(),
             findHighlightSignature: "hidden",
             citationFlashLocatorID: nil,
-            isDeviceOffline: false,
+            isDeviceOffline: isDeviceOffline,
             safeAreaInsets: EdgeInsets(top: 108, leading: 0, bottom: 34, trailing: 0),
             hideTopScrollEdge: false,
             isReaderForegroundVisible: true,
@@ -2752,6 +2850,60 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
             blockSpacingByID: spacingMap,
             sessionArticleKeyOverride: sessionArticleKey
         )
+    }
+
+    @Test("A stationary translation banner updates its actions and height on disconnect, partial results and reconnect")
+    func translationBannerRefreshesWithoutScrolling() throws {
+        let item = makeExtractedXArticle(id: UUID().uuidString, articleID: UUID().uuidString, title: "Translation")
+        let store = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(), seedItems: [item], apiBaseURL: nil, overrideOnboardingCompleted: true
+        )
+        func snapshot(offline: Bool) -> ReaderArticleCollectionSnapshot {
+            makeCollectionSnapshot(
+                item: item, store: store, sessionArticleKey: item.articleID, isSummaryExpanded: false,
+                showsTranslationBanner: true, isDeviceOffline: offline
+            )
+        }
+        let online = snapshot(offline: false)
+        let offline = snapshot(offline: true)
+        var partial = offline
+        partial.hasPartialTranslation = true
+        let layout = ReaderArticleCollectionLayout()
+        let callbacks = makeNoOpCallbacks()
+        let coordinator = ReaderArticleCollectionCoordinator(
+            layout: layout, snapshot: online, callbacks: callbacks, scrollMetrics: ReaderScrollMetrics(),
+            bottomPillState: ReaderBottomPillState(), audioFollowOverlayState: ReaderAudioFollowOverlayState()
+        )
+        let controller = ReaderArticleCollectionViewController(layout: layout)
+        controller.coordinator = coordinator
+        controller.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        controller.view.layoutIfNeeded()
+        let collection = controller.collectionView
+        coordinator.attach(to: collection)
+        collection.layoutIfNeeded()
+
+        let bannerID = ReaderCollectionItem.translationBanner.id
+        let index = try #require(layout.index(forItemID: bannerID))
+        let path = IndexPath(item: index, section: 0)
+        let cell = try #require(collection.cellForItem(at: path) as? ReaderHostedSwiftUICell)
+        let initial = try #require(cell.lastConfigSignature)
+        func apply(_ next: ReaderArticleCollectionSnapshot) throws -> (signature: String, height: CGFloat) {
+            coordinator.applySnapshot(next, callbacks: callbacks)
+            collection.layoutIfNeeded()
+            #expect(collection.cellForItem(at: path) === cell)
+            let attributes = try #require(layout.layoutAttributesForItem(at: path))
+            return (try #require(cell.lastConfigSignature), cell.preferredLayoutAttributesFitting(attributes).size.height)
+        }
+
+        let disconnected = try apply(offline)
+        #expect(disconnected.signature != initial)
+        #expect(offline.chromeHeightCacheID(for: bannerID) != online.chromeHeightCacheID(for: bannerID))
+        let incomplete = try apply(partial)
+        #expect(incomplete.signature != disconnected.signature)
+        #expect(incomplete.height > disconnected.height)
+        #expect(partial.chromeHeightCacheID(for: bannerID) != offline.chromeHeightCacheID(for: bannerID))
+        let reconnected = try apply(online)
+        #expect(reconnected.signature == initial)
     }
     #endif
 
@@ -5250,3 +5402,1365 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(queueSource.contains("!store.isSameReconciledItem(oldID, newID)"))
     }
 }
+
+#if canImport(UIKit)
+@Suite("Translation admission responses", .serialized)
+@MainActor
+struct ReaderTranslationAdmissionTests {
+    private static let articleID = "synthetic-translation-admission"
+    private static let resetAt = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) + 30 * 86_400)
+
+    @Test("Monthly refusal stops fallback and remaining batches; a translated paragraph survives")
+    func monthlyArticleLimitStopsQueue() async throws {
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 402, streamBody: Self.quotaPayload(reason: "TRANSLATION_LIMIT_EXCEEDED")
+        )
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(20)
+        cache.commitTranslationForTesting(
+            locatorID: blocks[0].locatorID, text: "已翻译", targetLanguage: .zhHans, articleID: Self.articleID
+        )
+        await request(cache, blocks: blocks)
+        try #require(QuotaTranslationURLProtocol.requests.contains(where: { $0.hasSuffix("/stream") }))
+        #expect(QuotaTranslationURLProtocol.requests.count <= 2)
+        #expect(QuotaTranslationURLProtocol.requests.allSatisfy { $0.hasSuffix("/stream") })
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "已翻译")
+        #expect(cache.committedTranslatedText(for: blocks[1], targetLanguage: .zhHans) == nil)
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        let day = Self.resetAt
+        #expect(failure == .admission(.quotaExceeded(
+            currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: day, retryAfterSeconds: nil,
+            code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
+        ), retryAt: day))
+        #expect(!failure.allowsRequest(userInitiated: true, now: day.addingTimeInterval(-1)))
+        #expect(failure.allowsRequest(userInitiated: true, now: day))
+
+        let requestCount = QuotaTranslationURLProtocol.requests.count
+        cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+        await request(cache, blocks: blocks, priority: blocks[9].locatorID)
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == requestCount)
+
+        cache.rekeyArticleTranslation(fromArticleID: Self.articleID, toArticleID: "canonical-translation")
+        #expect(cache.failure(articleID: "canonical-translation", targetLanguage: .zhHans) == failure)
+        #expect(cache.failure(articleID: "different-article", targetLanguage: .zhHans) == nil)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .en) == nil)
+        cache.clearAll()
+        #expect(cache.failure(articleID: "canonical-translation", targetLanguage: .zhHans) == nil)
+    }
+
+    @Test("402 headers stop fallback even when the error body stalls past the stream watchdog")
+    func stalled402BodyDoesNotFallBack() async throws {
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 402, streamBody: Self.quotaPayload(reason: "TRANSLATION_LIMIT_EXCEEDED"),
+            stallStreamBody: true
+        )
+        let (cache, fileURL) = makeCache(firstBlockStallTimeout: .milliseconds(500))
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        await request(cache, blocks: makeBlocks(1))
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        #expect(QuotaTranslationURLProtocol.requests.first?.hasSuffix("/stream") == true)
+        guard case .unconfirmedQuota = cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) else {
+            Issue.record("A 402 without a usable body should stay an unconfirmed quota")
+            return
+        }
+    }
+
+    @Test("An in-flight monthly refusal takes precedence over an earlier long pacing response")
+    func monthlyRefusalTakesPrecedenceOverPacing() async throws {
+        let deadline = Self.resetAt
+        let releaseQuota = CancellationSafeGate()
+        let transport = MockTranslationNetworkTransport { locators, _, _, _ in
+            if locators.first == "admission-block-0" {
+                throw ReaderTranslationFailure.admission(
+                    .rateLimited(retryAfterSeconds: 3600, code: "RATE_LIMITED", serverMessage: nil),
+                    retryAt: Date().addingTimeInterval(3600)
+                )
+            }
+            try await releaseQuota.wait()
+            throw ReaderTranslationFailure.admission(.quotaExceeded(
+                currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: deadline, retryAfterSeconds: nil,
+                code: "MONTHLY_QUOTA_EXCEEDED", serverMessage: nil
+            ), retryAt: deadline)
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("translation-pacing-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let cache = LiveTranslationCache(cacheFileURL: url, migrateLegacyUserDefaults: false, networkTransport: transport)
+        let blocks = makeBlocks(8)
+        let work = Task { await request(cache, blocks: blocks) }
+        var firstWasPacing = false
+        for _ in 0..<100 {
+            if case .admission(.rateLimited, _) = cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) {
+                firstWasPacing = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await releaseQuota.open()
+        await work.value
+        #expect(firstWasPacing)
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        guard case .admission(let quota, _) = failure else { Issue.record("Expected monthly quota"); return }
+        #expect(quota.errorCode == "MONTHLY_QUOTA_EXCEEDED")
+        #expect(failure.retryAt == deadline)
+        #expect(transport.telemetry.sseBatches.count == 2)
+        #expect(transport.telemetry.jsonBatches.isEmpty)
+    }
+
+    @Test("A visible Retry waits for the other admitted batch and honors a later quota refusal",
+          arguments: [false, true])
+    func retryWhileSiblingIsFinishing(lateQuota: Bool) async throws {
+        let deadline = Self.resetAt
+        let rejection = ReaderTranslationFailure.accountVerificationUnavailable
+        let siblingStarted = CancellationSafeGate()
+        let finishSibling = CancellationSafeGate()
+        let firstAttempts = OSAllocatedUnfairLock(initialState: 0)
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            if locators.first == "admission-block-0" {
+                if firstAttempts.withLock({ $0 += 1; return $0 }) == 1 {
+                    try await siblingStarted.wait()
+                    throw rejection
+                }
+            } else {
+                await siblingStarted.open()
+                try await finishSibling.wait()
+                if lateQuota {
+                    throw ReaderTranslationFailure.admission(.quotaExceeded(
+                        currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: deadline, retryAfterSeconds: nil,
+                        code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
+                    ), retryAt: deadline)
+                }
+            }
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "译-\(id)"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("translation-recheck-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let cache = LiveTranslationCache(cacheFileURL: url, migrateLegacyUserDefaults: false, networkTransport: transport)
+        let blocks = makeBlocks(8)
+        let work = Task { await request(cache, blocks: blocks) }
+        let timeout = ContinuousClock.now + .seconds(3)
+        while cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil, ContinuousClock.now < timeout {
+            await Task.yield()
+        }
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == rejection)
+        // This main-actor task runs after the tap has registered its pending request.
+        let release = Task { @MainActor in await finishSibling.open() }
+        await request(cache, blocks: blocks, userInitiated: true)
+        await release.value
+        await work.value
+        #expect(transport.telemetry.sseBatches.count == (lateQuota ? 2 : 3))
+        #expect(transport.telemetry.jsonBatches.isEmpty)
+        if lateQuota {
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans)?.retryAt == deadline)
+        } else {
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+            #expect(blocks.allSatisfy { cache.committedTranslatedText(for: $0, targetLanguage: .zhHans) != nil })
+        }
+    }
+
+    @Test("Both monthly limits survive language changes and require manual Retry after the Edge's reset",
+          arguments: ["TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED"])
+    func monthlyResetAllowsOneExplicitRecheck(reason: String) async throws {
+        let deadline = Self.resetAt
+        let now = OSAllocatedUnfairLock(initialState: deadline.addingTimeInterval(-10))
+        QuotaTranslationURLProtocol.prepare(streamStatus: 402, streamBody: Self.quotaPayload(reason: reason))
+        let (cache, fileURL) = makeCache(now: { now.withLock { $0 } })
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        await request(cache, blocks: makeBlocks(1))
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        #expect(failure.hasConfirmedResetTime)
+        #expect(failure.retryAt == Self.resetAt)
+        let followUp = makeBlocks(20)
+        now.withLock { $0 = deadline.addingTimeInterval(-1) }
+        // The actual target-language change handler uses this default cancellation on each outgoing language.
+        cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+        cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .ja)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == failure)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .ja) == nil)
+        await request(cache, blocks: followUp)
+        await request(cache, blocks: followUp, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+
+        now.withLock { $0 = deadline.addingTimeInterval(1) }
+        await request(cache, blocks: followUp)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        await request(cache, blocks: followUp, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 2)
+        #expect(QuotaTranslationURLProtocol.requests.allSatisfy { $0.hasSuffix("/stream") })
+        // A server still returning the expired reset does not allow an immediate loop.
+        await request(cache, blocks: followUp, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 2)
+    }
+
+    @Test("Banner Retry finds the missing paragraph from a translated prefix or a stale end anchor",
+          arguments: [true, false], [true, false])
+    func retrySkipsTranslatedPrefix(monthly: Bool, staleEndAnchor: Bool) async throws {
+        let now = OSAllocatedUnfairLock(initialState: Self.resetAt.addingTimeInterval(-1))
+        let (cache, fileURL) = makeCache(now: { now.withLock { $0 } })
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(TranslationViewportPlanner.lookaheadTarget + 2)
+        let missing = blocks[TranslationViewportPlanner.lookaheadTarget]
+        for block in blocks where block.locatorID != missing.locatorID {
+            cache.commitTranslationForTesting(
+                locatorID: block.locatorID, text: "已翻译", targetLanguage: .zhHans, articleID: Self.articleID
+            )
+        }
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: monthly ? 402 : 502,
+            streamBody: monthly ? Self.quotaPayload(reason: "MONTHLY_QUOTA_EXCEEDED") : ""
+        )
+        await request(cache, blocks: blocks, priority: missing.locatorID)
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        let reset = Self.resetAt
+        now.withLock { $0 = reset }
+
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 200, streamBody: """
+            data: {"type":"block","locator_id":"\(missing.locatorID)","translated_text":"补译"}
+
+            data: {"type":"done"}
+
+
+            """
+        )
+        // Scrolling to the banner must not erase the error, even when the last visible anchor lags.
+        let anchor = staleEndAnchor ? blocks.last?.locatorID : blocks.first?.locatorID
+        await request(cache, blocks: blocks, priority: anchor)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == failure)
+        #expect(QuotaTranslationURLProtocol.requests.isEmpty)
+        await request(cache, blocks: blocks, priority: anchor, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.submissions == [[missing.locatorID]])
+        #expect(cache.committedTranslatedText(for: missing, targetLanguage: .zhHans) == "补译")
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "已翻译")
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+    }
+
+    @Test("A required plan stays blocked across mode switches but can be checked in a fresh reading session")
+    func tierRequirementSurvivesModeSwitch() async throws {
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 402, streamBody: #"{"code":"TIER_REQUIRED","required_tier":"plus","current_tier":"free"}"#
+        )
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(1)
+        await request(cache, blocks: blocks)
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        #expect(!failure.allowsRequest(userInitiated: true, now: Date()))
+        cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+        await request(cache, blocks: blocks)
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == failure)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        cache.cancelArticleTranslation(articleID: Self.articleID)
+        await request(cache, blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == 2)
+    }
+
+    @Test("An inconsistent plan requirement stays neutral on stream and JSON", arguments: [true, false])
+    func contradictoryTierDoesNotOfferUpgrade(fromStream: Bool) async throws {
+        let now = Self.resetAt
+        for (current, required) in [("plus", "plus"), ("pro", "plus"), ("pro", "pro"), ("trial", "plus")] {
+            let payload = #"{"code":"TIER_REQUIRED","required_tier":"\#(required)","current_tier":"\#(current)"}"#
+            QuotaTranslationURLProtocol.prepare(
+                streamStatus: fromStream ? 402 : 502, streamBody: fromStream ? payload : "",
+                jsonStatus: 402, jsonBody: payload
+            )
+            let (cache, fileURL) = makeCache(now: { now })
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            await request(cache, blocks: blocks)
+            let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            #expect(failure == .unconfirmedQuota(retryAt: now.addingTimeInterval(60)))
+            await request(cache, blocks: blocks, userInitiated: true)
+            #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 1 : 2))
+        }
+    }
+
+    @Test("An upgrade only permits a manual check for a newly eligible plan or higher confirmed article limit")
+    func verifiedUpgradeReleasesOnlyMatchingDenials() async throws {
+        let freeArticles = #"{"code":"QUOTA_EXCEEDED","reason":"TRANSLATION_LIMIT_EXCEEDED","current_tier":"free"}"#
+        let plusRequired = #"{"code":"TIER_REQUIRED","required_tier":"plus","current_tier":"free"}"#
+        let proRequired = #"{"code":"TIER_REQUIRED","required_tier":"pro","current_tier":"free"}"#
+        for (body, old, new, eligible): (String, SubscriptionTier, SubscriptionTier, Bool) in [
+            (freeArticles, .free, .plus, true), (freeArticles, .free, .free, false),
+            (freeArticles, .plus, .pro, false), (plusRequired, .free, .plus, true),
+            (proRequired, .free, .plus, false), (proRequired, .free, .pro, true),
+            (Self.quotaPayload(reason: "TRANSLATION_LIMIT_EXCEEDED"), .plus, .pro, true),
+            (Self.quotaPayload(reason: "MONTHLY_QUOTA_EXCEEDED"), .plus, .pro, false),
+            (#"{"code":"QUOTA_EXCEEDED","reason":"TRANSLATION_LIMIT_EXCEEDED","current_tier":"trial"}"#, .free, .plus, false),
+            (#"{"code":"QUOTA_EXCEEDED","reason":"TRANSLATION_LIMIT_EXCEEDED"}"#, .free, .pro, false)
+        ] {
+            QuotaTranslationURLProtocol.prepare(streamStatus: 402, streamBody: body)
+            let (cache, fileURL) = makeCache()
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            await request(cache, blocks: blocks)
+            let denial = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            cache.releaseTranslationDenialsAfterUpgrade(from: old, to: new)
+            let pending = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            #expect(pending == (eligible ? .planChanged : denial))
+            await request(cache, blocks: blocks)
+            #expect(QuotaTranslationURLProtocol.requests.count == 1)
+            await request(cache, blocks: blocks, userInitiated: true)
+            #expect(QuotaTranslationURLProtocol.requests.count == (eligible ? 2 : 1))
+        }
+    }
+
+    @Test("Without a reset date, only an explicit retry after the local cooldown rechecks",
+          arguments: [true, false])
+    func unknownResetHasAControlledManualRecovery(opaqueBody: Bool) async throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = OSAllocatedUnfairLock(initialState: start)
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 402,
+            streamBody: opaqueBody ? "" : #"{"code":"QUOTA_EXCEEDED","reason":"MONTHLY_QUOTA_EXCEEDED"}"#
+        )
+        let (cache, fileURL) = makeCache(now: { now.withLock { $0 } })
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        await request(cache, blocks: makeBlocks(1))
+
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        #expect(!failure.hasConfirmedResetTime)
+        let retryAt = try #require(failure.retryAt)
+        let blocks = makeBlocks(20)
+        now.withLock { $0 = retryAt.addingTimeInterval(-1) }
+        await request(cache, blocks: blocks, userInitiated: true)
+        now.withLock { $0 = retryAt }
+        await request(cache, blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 2)
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 2)
+    }
+
+    @Test("The account reset clears the admission and fences a late 402 from the old worker")
+    func clearingAccountDiscardsAnOldInFlightRefusal() async throws {
+        let deadline = Self.resetAt
+        let now = OSAllocatedUnfairLock(initialState: deadline.addingTimeInterval(-10))
+        let authorization = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let sessionToken = OSAllocatedUnfairLock(initialState: "old-translation-fixture")
+        let releaseOldResponse = SignalLatch()
+        let oldQuota = ReaderTranslationFailure.admission(.quotaExceeded(
+            currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: deadline, retryAfterSeconds: nil,
+            code: "MONTHLY_QUOTA_EXCEEDED", serverMessage: nil
+        ), retryAt: deadline)
+        let transport = MockTranslationNetworkTransport(token: { sessionToken.withLock { $0 } }) {
+            locators, request, onResponse, onEvent in
+            switch authorization.withLock({
+                $0.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
+                return $0.count
+            }) {
+            case 1:
+                throw oldQuota
+            case 2:
+                // Model an already returned response whose delivery does not cooperate with task cancellation.
+                await releaseOldResponse.wait()
+                throw oldQuota
+            default:
+                guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+                for locator in locators {
+                    _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(
+                        locatorID: locator, translatedText: "新会话译文"
+                    ))
+                }
+                _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+            }
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("quota-switch-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let cache = LiveTranslationCache(
+            cacheFileURL: file, migrateLegacyUserDefaults: false, networkTransport: transport,
+            quotaNow: { now.withLock { $0 } }
+        )
+        let blocks = makeBlocks(1)
+        await request(cache, blocks: blocks)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == oldQuota)
+        now.withLock { $0 = deadline.addingTimeInterval(1) }
+        let oldWorker = Task { await request(cache, blocks: blocks, userInitiated: true) }
+        for _ in 0..<100 {
+            if authorization.withLock({ $0.count }) == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard authorization.withLock({ $0.count }) == 2 else {
+            oldWorker.cancel()
+            await releaseOldResponse.signal()
+            Issue.record("The old account never sent its explicit recheck")
+            return
+        }
+        // This is the same boundary invoked by the app when the product account lease changes.
+        cache.clearAccountTranslationRequests()
+        sessionToken.withLock { $0 = "new-translation-fixture" }
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+        await request(cache, blocks: blocks)
+        await releaseOldResponse.signal()
+        await oldWorker.value
+
+        #expect(authorization.withLock { $0 } == [
+            "Bearer old-translation-fixture", "Bearer old-translation-fixture", "Bearer new-translation-fixture"
+        ])
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "新会话译文")
+    }
+
+    @Test("Saving to an existing canonical article cannot replace its quota with a provisional failure")
+    func settledRekeyPreservesTheCanonicalQuota() async throws {
+        let deadline = Self.resetAt
+        let now = OSAllocatedUnfairLock(initialState: deadline.addingTimeInterval(-10))
+        let canonical = "quota-canonical"
+        let local = "quota-preview"
+        let (cache, fileURL) = makeCache(now: { now.withLock { $0 } })
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(1)
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 402, streamBody: Self.quotaPayload(reason: "TRANSLATION_LIMIT_EXCEEDED")
+        )
+        await request(cache, articleID: canonical, blocks: blocks)
+        let known = try #require(cache.failure(articleID: canonical, targetLanguage: .zhHans))
+        QuotaTranslationURLProtocol.prepare(streamStatus: 502, jsonStatus: 502)
+        await request(cache, articleID: local, blocks: blocks)
+        #expect(cache.failure(articleID: local, targetLanguage: .zhHans) == .unavailable)
+        #expect(!cache.isTranslating(articleID: local, targetLanguage: .zhHans))
+        #expect(!cache.isTranslating(articleID: canonical, targetLanguage: .zhHans))
+
+        cache.rekeyArticleTranslation(fromArticleID: local, toArticleID: canonical)
+        #expect(cache.failure(articleID: local, targetLanguage: .zhHans) == known)
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 402, streamBody: Self.quotaPayload(reason: "TRANSLATION_LIMIT_EXCEEDED")
+        )
+        await request(cache, articleID: local, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.isEmpty)
+
+        now.withLock { $0 = deadline.addingTimeInterval(1) }
+        await request(cache, articleID: local, blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.isEmpty)
+        await request(cache, articleID: local, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+    }
+
+    @Test("A provisional batch arriving after rekey cannot replace the canonical quota or dispatch more batches")
+    func liveRekeyCannotDowngradeAdmission() async throws {
+        let deadline = Self.resetAt
+        let canonical = "quota-canonical"
+        let local = "quota-preview"
+        let gate = SignalLatch()
+        let quota = ReaderTranslationFailure.admission(.quotaExceeded(
+            currentTier: .pro, recommendedUpgradeTier: nil, resetAt: deadline, retryAfterSeconds: nil,
+            code: "MONTHLY_QUOTA_EXCEEDED", serverMessage: nil
+        ), retryAt: deadline)
+        let transport = MockTranslationNetworkTransport { _, request, _, _ in
+            let body = try #require(request.httpBody)
+            let payload = try JSONDecoder().decode(MockEdgeBatchRequestBody.self, from: body)
+            if payload.article_id == canonical { throw quota }
+            await gate.wait()
+            throw ReaderTranslationFailure.admission(
+                .rateLimited(retryAfterSeconds: 3600, code: "RATE_LIMITED", serverMessage: nil),
+                retryAt: Date().addingTimeInterval(3600)
+            )
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("quota-rekey-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let cache = LiveTranslationCache(cacheFileURL: file, migrateLegacyUserDefaults: false, networkTransport: transport)
+        await request(cache, articleID: canonical, blocks: makeBlocks(1))
+        #expect(cache.failure(articleID: canonical, targetLanguage: .zhHans) == quota)
+        let blocks = makeBlocks(24)
+        let worker = Task { await request(cache, articleID: local, blocks: blocks) }
+        for _ in 0..<100 {
+            if transport.telemetry.sseArticleIDs.filter({ $0 == local }).count == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(transport.telemetry.sseArticleIDs.filter({ $0 == local }).count == 2)
+        cache.rekeyArticleTranslation(fromArticleID: local, toArticleID: canonical)
+        await gate.signal()
+        await worker.value
+
+        #expect(cache.failure(articleID: canonical, targetLanguage: .zhHans) == quota)
+        await request(cache, articleID: canonical, blocks: blocks, userInitiated: true)
+        #expect(transport.telemetry.sseArticleIDs.count == 3)
+        #expect(transport.telemetry.jsonBatches.isEmpty)
+    }
+
+    @Test("A scroll pivot during a rejected stream body cannot open another batch")
+    func pivotAfter402HeadersDoesNotOpenAnotherBatch() async throws {
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 402, streamBody: Self.quotaPayload(reason: "TRANSLATION_LIMIT_EXCEEDED"),
+            stallStreamBody: true
+        )
+        let (cache, fileURL) = makeCache(firstBlockStallTimeout: .seconds(1))
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(24)
+        let worker = Task { await request(cache, blocks: blocks) }
+        var sawRefusalBeforeBody = false
+        for _ in 0..<50 {
+            if case .unconfirmedQuota = cache.failure(articleID: Self.articleID, targetLanguage: .zhHans),
+               cache.isTranslating(articleID: Self.articleID, targetLanguage: .zhHans) {
+                sawRefusalBeforeBody = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(sawRefusalBeforeBody)
+        await request(cache, blocks: blocks, priority: blocks[20].locatorID)
+        await worker.value
+        #expect((1...2).contains(QuotaTranslationURLProtocol.requests.count))
+        #expect(QuotaTranslationURLProtocol.requests.allSatisfy { $0.hasSuffix("/stream") })
+    }
+
+    @Test("JSON fallback preserves the monthly AI cap after a genuinely transient stream failure")
+    func fallbackMonthlyBudgetPreservesReason() async throws {
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 502, jsonStatus: 402, jsonBody: Self.quotaPayload(reason: "MONTHLY_QUOTA_EXCEEDED")
+        )
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(1)
+        await request(cache, blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.compactMap { $0.split(separator: "/").last.map(String.init) } == ["stream", "blocks"])
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        guard case .admission(let quota, _) = failure else { Issue.record("Expected structured quota"); return }
+        #expect(quota.errorCode == "MONTHLY_QUOTA_EXCEEDED")
+        #expect(quota.resetAt == Self.resetAt)
+        await request(cache, blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == 2)
+    }
+
+    @Test("Daily 429 never enters HTTP or reader retries, from either endpoint", arguments: [true, false])
+    func dailyQuotaDoesNotRetry(fromStream: Bool) async throws {
+        let body = Self.quotaPayload(reason: "DAILY_QUOTA_EXCEEDED", code: "RATE_LIMITED")
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: fromStream ? 429 : 502,
+            streamBody: fromStream ? body : "",
+            jsonStatus: 429,
+            jsonBody: body,
+            retryAfter: "3600"
+        )
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        await request(cache, blocks: makeBlocks(1))
+        #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 1 : 2))
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        guard case .admission(let quota, _) = failure else { Issue.record("Expected daily quota"); return }
+        #expect(quota.errorCode == "DAILY_QUOTA_EXCEEDED")
+        #expect(quota.resetAt == Self.resetAt)
+        #expect(!failure.allowsRequest(userInitiated: true, now: Date()))
+        cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+        await request(cache, blocks: makeBlocks(1), userInitiated: true)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == failure)
+        #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 1 : 2))
+    }
+
+    @Test("The Edge burst limiter delays translation without reporting a daily allowance",
+          arguments: [true, false])
+    func burstPacingWaitsForRetryAfter(fromStream: Bool) async throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = OSAllocatedUnfairLock(initialState: start)
+        let body = #"{"code":"RATE_LIMIT_EXCEEDED","retry_after_seconds":60}"#
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: fromStream ? 429 : 502, streamBody: fromStream ? body : "",
+            jsonStatus: 429, jsonBody: body, retryAfter: "60"
+        )
+        let (cache, fileURL) = makeCache(now: { now.withLock { $0 } })
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(1)
+        await request(cache, blocks: blocks)
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        guard case .admission(.rateLimited(let delay, _, _), let retryAt) = failure else {
+            Issue.record("A burst limit must not be labeled as allowance exhaustion")
+            return
+        }
+        #expect(delay == 60)
+        #expect(retryAt == start.addingTimeInterval(60))
+        #expect(!failure.hasConfirmedResetTime)
+        cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+        now.withLock { $0 = start.addingTimeInterval(59) }
+        await request(cache, blocks: blocks)
+        await request(cache, blocks: blocks, userInitiated: true)
+        await request(cache, articleID: "another-article", blocks: blocks)
+        await cache.requestArticleTranslation(
+            articleID: Self.articleID, blocks: blocks, targetLanguage: .ja, sourceLanguage: "en",
+            userInitiatedRetry: true
+        )
+        #expect(cache.failure(articleID: "another-article", targetLanguage: .zhHans)?.retryAt == retryAt)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .ja)?.retryAt == retryAt)
+        #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 1 : 2))
+        now.withLock { $0 = start.addingTimeInterval(60) }
+        await request(cache, articleID: "another-article", blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 1 : 2))
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 2 : 4))
+        cache.clearAccountTranslationRequests()
+        await request(cache, articleID: "another-article", blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 3 : 6))
+    }
+
+    @Test("Unconfirmed 429s, allowance and plan denials remain scoped to their article", arguments: [true, false])
+    func nonBurstDenialsDoNotBlockOtherArticles(fromStream: Bool) async throws {
+        for (status, body) in [
+            (429, "{}"),
+            (429, Self.quotaPayload(reason: "DAILY_QUOTA_EXCEEDED", code: "RATE_LIMITED")),
+            (402, Self.quotaPayload(reason: "MONTHLY_QUOTA_EXCEEDED")),
+            (402, #"{"code":"TIER_REQUIRED","required_tier":"plus","current_tier":"free"}"#)
+        ] {
+            QuotaTranslationURLProtocol.prepare(
+                streamStatus: fromStream ? status : 404, streamBody: fromStream ? body : "",
+                jsonStatus: status, jsonBody: body, retryAfter: status == 429 ? "60" : nil
+            )
+            let (cache, fileURL) = makeCache()
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            await request(cache, blocks: blocks)
+            let original = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            await request(cache, articleID: "second-article", blocks: blocks)
+            #expect(QuotaTranslationURLProtocol.requests.count == (fromStream ? 2 : 4))
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == original)
+        }
+    }
+
+    @Test("A confirmed burst on another article stops a pending JSON retry", arguments: [true, false])
+    func burstDuringAnotherArticlesBackoff(fromStream: Bool) async throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = OSAllocatedUnfairLock(initialState: start)
+        let body = #"{"code":"RATE_LIMIT_EXCEEDED","retry_after_seconds":60}"#
+        let json = BackoffTranslationTransport(timeout: false, denial: Data(body.utf8), status: 429)
+        let release = CancellationSafeGate()
+        QuotaTranslationURLProtocol.prepare(streamStatus: 404)
+        let (cache, fileURL) = makeCache(now: { now.withLock { $0 } }, jsonTransport: json, sleeper: { _ in
+            await json.sleeping.open()
+            try await release.wait()
+        })
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(1)
+        let pending = Task { await request(cache, blocks: blocks) }
+        try await json.sleeping.wait()
+        if fromStream {
+            QuotaTranslationURLProtocol.prepare(streamStatus: 429, streamBody: body, retryAfter: "60")
+        }
+        await request(cache, articleID: "burst-trigger", blocks: blocks)
+        await release.open()
+        await pending.value
+        #expect(json.requests.withLock { $0 } == (fromStream ? 1 : 2))
+        let held = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        #expect(held.retryAt == start.addingTimeInterval(60))
+        #expect(!held.hasConfirmedResetTime)
+        now.withLock { $0 = start.addingTimeInterval(60) }
+        QuotaTranslationURLProtocol.prepare(streamStatus: 200, streamBody: """
+        data: {"type":"block","locator_id":"admission-block-0","translated_text":"已恢复"}
+
+        data: {"type":"done"}
+
+
+        """)
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "已恢复")
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+    }
+
+    @Test("Changing the translation language cannot cut a short Retry-After delay")
+    func shortPauseSurvivesLanguageChange() async throws {
+        let headers = SignalLatch()
+        let times = OSAllocatedUnfairLock<[ContinuousClock.Instant]>(initialState: [])
+        let transport = MockTranslationNetworkTransport { locators, request, onResponse, onEvent in
+            let first = times.withLock { attempts in
+                attempts.append(.now)
+                return attempts.count == 1
+            }
+            if first {
+                do {
+                    _ = try await onResponse(MockTranslationNetworkTransport.rateLimitedHTTPResponse(for: request))
+                } catch {
+                    await headers.signal()
+                    throw error
+                }
+                await headers.signal()
+                return
+            }
+            guard try await onResponse(MockTranslationNetworkTransport.okHTTPResponse(for: request)) else { return }
+            for id in locators {
+                _ = try await onEvent(MockTranslationNetworkTransport.sseBlockEvent(locatorID: id, translatedText: "訳文"))
+            }
+            _ = try await onEvent(MockTranslationNetworkTransport.sseDoneEvent())
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("translation-language-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let cache = LiveTranslationCache(cacheFileURL: url, migrateLegacyUserDefaults: false, networkTransport: transport)
+        let blocks = makeBlocks(1)
+        let old = Task { await request(cache, blocks: blocks) }
+        await headers.wait()
+        cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+        await old.value
+        await cache.requestArticleTranslation(
+            articleID: Self.articleID, blocks: blocks, targetLanguage: .ja, sourceLanguage: "en"
+        )
+        let attempts = times.withLock { $0 }
+        try #require(attempts.count == 2)
+        #expect(attempts[0].duration(to: attempts[1]) >= .seconds(1))
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .ja) == "訳文")
+        #expect(transport.telemetry.jsonBatches.isEmpty)
+    }
+
+    @Test("Access and pacing headers stop scroll pivots even while the response body stalls",
+          .timeLimit(.minutes(1)), arguments: [401, 403, 429, 503])
+    func pivotAfter429HeadersRespectsServerPause(status: Int) async throws {
+        let headers = SignalLatch()
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: status, streamBody: "{}",
+            retryAfter: status == 429 ? "3600" : nil, stallStreamBody: true,
+            verificationHeader: status == 503 ? "MEMBERSHIP_UNAVAILABLE" : nil
+        )
+        let (cache, fileURL) = makeCache(firstBlockStallTimeout: .seconds(1), receivedHeaders: headers)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(24)
+        let worker = Task { await request(cache, blocks: blocks) }
+        await headers.wait()
+        let expected = [401: "SIGN_IN_REQUIRED", 403: "START_UNAVAILABLE", 429: "RATE_LIMITED", 503: "MEMBERSHIP_UNAVAILABLE"]
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans)?.diagnosticReason == expected[status])
+        if status == 429 {
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans)?.retryAt != nil)
+        }
+        await request(cache, blocks: blocks, priority: blocks[20].locatorID)
+        await worker.value
+        #expect((1...2).contains(QuotaTranslationURLProtocol.requests.count))
+        #expect(QuotaTranslationURLProtocol.requests.allSatisfy { $0.hasSuffix("/stream") })
+    }
+
+    @Test("A sibling's confirmed quota stops an already sleeping JSON retry", arguments: [false, true])
+    func siblingQuotaStopsHTTPBackoff(timeout: Bool) async throws {
+        QuotaTranslationURLProtocol.prepare(streamStatus: 404)
+        let json = BackoffTranslationTransport(
+            timeout: timeout, denial: Data(Self.quotaPayload(reason: "TRANSLATION_LIMIT_EXCEEDED").utf8)
+        )
+        let release = CancellationSafeGate()
+        let (cache, fileURL) = makeCache(jsonTransport: json, sleeper: { _ in
+            await json.sleeping.open()
+            try await release.wait()
+        })
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let work = Task { await request(cache, blocks: makeBlocks(8)) }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        await release.open()
+        await work.value
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans)?.retryAt == Self.resetAt)
+        #expect(json.requests.withLock { $0 } == 2)
+        #expect(QuotaTranslationURLProtocol.requests.count == 2)
+    }
+
+    @Test("Malformed 402 never claims a plan or causes another request", arguments: ["<html>not JSON</html>", ""])
+    func opaque402BlocksWithoutTier(responseBody: String) async {
+        QuotaTranslationURLProtocol.prepare(streamStatus: 402, streamBody: responseBody)
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        await request(cache, blocks: makeBlocks(1))
+        guard case .unconfirmedQuota = cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) else {
+            Issue.record("A 402 without a usable body should stay an unconfirmed quota")
+            return
+        }
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+    }
+
+    @Test("Membership 503 has manual Retry only; ordinary 503 can fall back")
+    func membership503IsNotAProviderOutage() async throws {
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 503, streamBody: #"{"code":"MEMBERSHIP_UNAVAILABLE"}"#
+        )
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(1)
+        await request(cache, blocks: blocks)
+        await request(cache, blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans)
+            == .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil))
+
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 503, streamBody: #"{"code":"UPSTREAM_UNAVAILABLE"}"#,
+            jsonStatus: 200, jsonBody: #"{"blocks":[{"locator_id":"admission-block-0","translated_text":"回退翻译"}]}"#
+        )
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 2)
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "回退翻译")
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+    }
+
+    @Test("Account and membership verification refusals do not cause transport retries or trip the breaker",
+          arguments: [true, false])
+    func verificationOutagesDoNotTripBreaker(fromStream: Bool) async throws {
+        let membership = ReaderTranslationFailure.admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)
+        for (body, header, expected): (String, String?, ReaderTranslationFailure) in [
+            (#"{"code":"account_access_unavailable"}"#, nil, .accountVerificationUnavailable),
+            (#"{"code":"QUOTA_LEDGER_UNAVAILABLE"}"#, nil, .quotaVerificationUnavailable),
+            (#"{"code":"MEMBERSHIP_UNAVAILABLE"}"#, nil, membership),
+            ("", "MEMBERSHIP_UNAVAILABLE", membership)
+        ] {
+            // A missing stream route takes the JSON fallback without consuming a circuit-breaker failure.
+            QuotaTranslationURLProtocol.prepare(
+                streamStatus: fromStream ? 503 : 404, streamBody: fromStream ? body : "",
+                jsonStatus: 503, jsonBody: body, verificationHeader: header
+            )
+            let (cache, fileURL) = makeCache()
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            for attempt in 1...6 {
+                await request(cache, blocks: blocks, userInitiated: attempt > 1)
+                #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == expected)
+                #expect(QuotaTranslationURLProtocol.requests.count == attempt * (fromStream ? 1 : 2))
+            }
+        }
+    }
+
+    @Test("A disconnected device avoids fallback while an interrupted stream can recover over JSON",
+          arguments: [true, false])
+    func networkInterruptionKeepsManualRecovery(offline: Bool) async throws {
+        let transport = MockTranslationNetworkTransport(
+            sseHandler: { _, _, _, _ in
+                throw URLError(offline ? .notConnectedToInternet : .networkConnectionLost)
+            },
+            jsonHandler: { _, _ in throw URLError(.networkConnectionLost) }
+        )
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("connection-\(UUID()).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let cache = LiveTranslationCache(cacheFileURL: url, migrateLegacyUserDefaults: false, networkTransport: transport)
+        let blocks = makeBlocks(1)
+        await request(cache, blocks: blocks)
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        #expect(failure == .connectionInterrupted)
+        #expect(failure.allowsRequest(userInitiated: true, now: Date()))
+        #expect(transport.telemetry.sseBatches.count == 1)
+        #expect(transport.telemetry.jsonBatches.count == (offline ? 0 : 1))
+    }
+
+    @Test("Translation diagnostics only expose fixed reasons")
+    func diagnosticsExcludePayloadAndMembershipDetails() {
+        let privateMessage = "synthetic diagnostic content"
+        let opaqueQuota = ReaderTranslationFailure.admission(.quotaExceeded(
+            currentTier: .pro, recommendedUpgradeTier: nil, resetAt: nil, retryAfterSeconds: nil,
+            code: "QUOTA_EXCEEDED_\(privateMessage)", serverMessage: privateMessage
+        ), retryAt: nil)
+        #expect(opaqueQuota.diagnosticReason == "QUOTA_EXCEEDED")
+        for reason in ["TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED", "DAILY_QUOTA_EXCEEDED"] {
+            let failure = ReaderTranslationFailure.admission(.quotaExceeded(
+                currentTier: .free, recommendedUpgradeTier: .plus, resetAt: nil, retryAfterSeconds: nil,
+                code: reason, serverMessage: privateMessage
+            ), retryAt: nil)
+            #expect(failure.diagnosticReason == reason)
+        }
+        let burst = ReaderTranslationFailure.admission(
+            .rateLimited(retryAfterSeconds: nil, code: privateMessage, serverMessage: privateMessage), retryAt: nil
+        )
+        #expect(burst.diagnosticReason == "RATE_LIMITED")
+    }
+
+    @Test("Offline and temporary errors are not mislabeled as quota failures")
+    func ordinaryNetworkFailureRetainsRetry() async {
+        QuotaTranslationURLProtocol.prepare(streamStatus: 503, jsonStatus: 503)
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        await request(cache, blocks: makeBlocks(1))
+        #expect(QuotaTranslationURLProtocol.requests.count >= 2)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == .unavailable)
+        #expect(ReaderTranslationFailure.unavailable.allowsRequest(userInitiated: true, now: Date()))
+        cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+    }
+
+    @Test("Translation identifies sign-in, an expired token, and neutral 403 on either transport", arguments: [true, false])
+    func accessFailureKeepsActualCause(fromStream: Bool) async throws {
+        let cases: [(Int, String, ReaderTranslationFailure, String, String)] = [
+            (401, "sign_in_required", .signInRequired(sessionExpired: false),
+             "Sign in to ReaderPod to translate this article.", "请登录 ReaderPod 以翻译这篇文章。"),
+            (401, "TOKEN_EXPIRED", .signInRequired(sessionExpired: true),
+             "Your session has expired. Sign in again to translate this article.", "登录已过期。请重新登录以翻译这篇文章。"),
+            (403, "UNKNOWN_SKU", .startUnavailable,
+             "ReaderPod can’t start this translation right now.", "ReaderPod 暂时无法开始翻译。")
+        ]
+        for (status, code, expected, english, chinese) in cases {
+            let payload = #"{"code":"\#(code)","message":"Internal diagnostic, not user copy"}"#
+            QuotaTranslationURLProtocol.prepare(
+                streamStatus: fromStream ? status : 502, streamBody: fromStream ? payload : "",
+                jsonStatus: status, jsonBody: payload
+            )
+            let (cache, fileURL) = makeCache()
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            await request(cache, blocks: blocks)
+            let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            #expect(failure == expected)
+            let notice = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: false, theme: .paper, onAction: { _ in })
+            #expect(localized(notice.title, "en") == english)
+            #expect(localized(notice.title, "zh-Hans") == chinese)
+            #expect(!notice.showsRetry(at: Date()))
+            if status == 401 {
+                let expired = code == "TOKEN_EXPIRED"
+                let action = try #require(notice.action(at: Date()))
+                #expect(action == .signIn(again: expired))
+                #expect(localized(action.title, "en") == (expired ? "Sign In Again" : "Sign In"))
+                #expect(localized(action.title, "zh-Hans") == (expired ? "重新登录" : "登录"))
+            } else {
+                #expect(notice.action(at: Date()) == nil)
+            }
+            let requestsPerAttempt = fromStream ? 1 : 2
+            cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == expected)
+            await request(cache, blocks: blocks)
+            await request(cache, blocks: blocks, userInitiated: true)
+            #expect(QuotaTranslationURLProtocol.requests.count == requestsPerAttempt)
+
+            cache.releaseTranslationSignInDenials()
+            cache.cancelArticleTranslation(articleID: Self.articleID, targetLanguage: .zhHans)
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans)
+                == (status == 401 ? .signInCompleted : expected))
+            await request(cache, blocks: blocks)
+            #expect(QuotaTranslationURLProtocol.requests.count == requestsPerAttempt)
+            await request(cache, blocks: blocks, userInitiated: true)
+            let attempts = status == 401 ? 2 : 1
+            #expect(QuotaTranslationURLProtocol.requests.count == requestsPerAttempt * attempts)
+
+            cache.cancelArticleTranslation(articleID: Self.articleID)
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+            await request(cache, blocks: blocks)
+            #expect(QuotaTranslationURLProtocol.requests.count == requestsPerAttempt * (attempts + 1))
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == expected)
+            cache.clearAccountTranslationRequests()
+            #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+        }
+    }
+
+    @Test("The two monthly causes stay distinct and only the returned tier is shown")
+    func monthlyNoticeUsesServerTierOnly() throws {
+        let tiers: [(String, String?, String?)] = [
+            ("free", "Free", "免费版"), ("trial", "Trial", "试用"), ("plus", "Plus", "Plus"),
+            ("pro", "Pro", "Pro"), ("unknown", nil, nil), ("", nil, nil)
+        ]
+        let reasons = [
+            ("TRANSLATION_LIMIT_EXCEEDED", "You’ve reached your monthly limit for translated articles.", "本月可翻译的文章篇数已用完。"),
+            ("MONTHLY_QUOTA_EXCEEDED", "Your remaining monthly AI allowance can’t cover this translation.", "本月剩余的 AI 额度不足以完成这次翻译。")
+        ]
+        let url = try #require(URL(string: "https://example.invalid/translations/blocks"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
+        for (reason, english, chinese) in reasons {
+            for (tier, planEN, planZH) in tiers {
+                let tierField = tier.isEmpty ? "" : #","current_tier":"\#(tier)""#
+                let payload = #"{"code":"QUOTA_EXCEEDED","reason":"\#(reason)","reset_at":"\#(Self.resetAt.ISO8601Format())"\#(tierField)}"#
+                let failure = try #require(ReaderTranslationFailure.from(
+                    response: response, data: Data(payload.utf8), now: Self.resetAt.addingTimeInterval(-3600)
+                ))
+                let notice = ReaderTranslationFailureNotice(
+                    failure: failure, isOfflineMode: false, hasPartialTranslation: true, theme: .paper, onAction: { _ in }
+                )
+                #expect(localized(notice.title, "en") == english)
+                #expect(localized(notice.title, "zh-Hans") == chinese)
+                #expect(notice.currentPlanName.map { localized($0, "en") } == planEN)
+                #expect(notice.currentPlanName.map { localized($0, "zh-Hans") } == planZH)
+                #expect(notice.showsPartialDetail)
+                #expect(!notice.showsRetry(at: Self.resetAt.addingTimeInterval(-1)))
+                #expect(notice.showsRetry(at: Self.resetAt))
+                let plansForFreeLimit = tier == "free" && reason == "TRANSLATION_LIMIT_EXCEEDED"
+                #expect(notice.action(at: Self.resetAt.addingTimeInterval(-1)) == (plansForFreeLimit ? .viewPlans(.plus) : nil))
+                #expect(notice.action(at: Self.resetAt) == .retry)
+            }
+        }
+    }
+
+    @Test("Only a certified paid requirement names a minimum plan")
+    func planRequirementDoesNotGuess() throws {
+        let url = try #require(URL(string: "https://example.invalid/translations/blocks"))
+        let response = try #require(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
+        let now = Self.resetAt.addingTimeInterval(-3600)
+        for (code, tier, english, chinese, canRecheck) in [
+            ("TIER_REQUIRED", "pro", "This translation requires ReaderPod Pro.", "翻译这篇文章需要开通 ReaderPod Pro。", false),
+            ("TIER_REQUIRED", "plus", "This translation requires ReaderPod Plus or Pro.", "翻译这篇文章需要开通 ReaderPod Plus 或 Pro。", false),
+            ("TIER_REQUIRED", "unknown", "Translation was refused. We couldn’t confirm why.", "翻译请求被拒绝，暂时无法确认原因。", true),
+            ("UNRECOGNIZED", "pro", "Translation was refused. We couldn’t confirm why.", "翻译请求被拒绝，暂时无法确认原因。", true)
+        ] {
+            let payload = #"{"code":"\#(code)","current_tier":"free","required_tier":"\#(tier)"}"#
+            let failure = try #require(ReaderTranslationFailure.from(response: response, data: Data(payload.utf8), now: now))
+            let notice = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: false, theme: .paper, onAction: { _ in })
+            #expect(localized(notice.title, "en") == english)
+            #expect(localized(notice.title, "zh-Hans") == chinese)
+            if canRecheck {
+                #expect(notice.currentPlanName == nil)
+                #expect(notice.action(at: now) == nil)
+            } else {
+                #expect(notice.currentPlanName.map { localized($0, "zh-Hans") } == "免费版")
+                let action = try #require(notice.action(at: now))
+                #expect(action == .viewPlans(tier == "pro" ? .pro : .plus))
+                #expect(localized(action.title, "en") == "View Plans")
+                #expect(localized(action.title, "zh-Hans") == "查看方案")
+            }
+            #expect(!failure.hasConfirmedResetTime)
+            #expect(!notice.showsRetry(at: now))
+            #expect(notice.showsRetry(at: now.addingTimeInterval(60)) == canRecheck)
+        }
+    }
+
+    @Test("Account, membership and allowance verification outages stay distinct and do not trigger fallback")
+    func verificationFailureCopy() async throws {
+        for (code, expected, english, chinese): (String, ReaderTranslationFailure, String, String) in [
+            ("account_access_unavailable", .accountVerificationUnavailable,
+             "We couldn’t check your account right now.", "暂时无法核实你的账号状态。"),
+            ("QUOTA_LEDGER_UNAVAILABLE", .quotaVerificationUnavailable,
+             "We couldn’t check your remaining allowance. Please try again later.", "暂时无法查询你的剩余额度，请稍后重试。"),
+            ("MEMBERSHIP_UNAVAILABLE", .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil),
+             "We couldn’t verify your membership right now.", "暂时无法验证你的会员状态。")
+        ] {
+            QuotaTranslationURLProtocol.prepare(streamStatus: 503, streamBody: #"{"code":"\#(code)"}"#)
+            let (cache, fileURL) = makeCache()
+            defer { try? FileManager.default.removeItem(at: fileURL) }
+            let blocks = makeBlocks(1)
+            await request(cache, blocks: blocks)
+            await request(cache, blocks: blocks)
+            #expect(QuotaTranslationURLProtocol.requests.count == 1)
+            let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+            #expect(failure == expected)
+            let notice = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: false, theme: .paper, onAction: { _ in })
+            #expect(localized(notice.title, "en") == english)
+            #expect(localized(notice.title, "zh-Hans") == chinese)
+            #expect(notice.showsRetry(at: Date()))
+        }
+    }
+
+    @Test("A partial 200 result keeps verified text and Retry only requests the missing paragraph",
+          arguments: ["error", "done", "eof", "json"])
+    func partialResponseKeepsRevealedParagraph(ending: String) async throws {
+        let first = #"{"type":"block","locator_id":"admission-block-0","translated_text":"先保留这段"}"#
+        let unknown = #"{"type":"block","locator_id":"not-requested","translated_text":"拒绝此段"}"#
+        let suffix = switch ending {
+        case "error": "data: {\"type\":\"error\",\"message\":\"Upstream interrupted the stream\"}\n\n"
+        case "done": "data: {\"type\":\"done\",\"validated_count\":1}\n\n"
+        default: ""
+        }
+        let isJSON = ending == "json"
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: isJSON ? 502 : 200,
+            streamBody: isJSON ? "" : "data: \(first)\n\ndata: \(first)\n\ndata: \(unknown)\n\n\(suffix)",
+            jsonStatus: 200, jsonBody: #"{"blocks":[\#(first),\#(first),\#(unknown)]}"#
+        )
+        let (cache, fileURL) = makeCache()
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let blocks = makeBlocks(2) + [ContentBlock(
+            locatorID: "code-block", position: 2, blockType: "code", plainText: "let example = 1"
+        )]
+        await request(cache, blocks: blocks)
+        #expect(QuotaTranslationURLProtocol.requests.count == (isJSON ? 2 : 1))
+        #expect(QuotaTranslationURLProtocol.submissions == Array(
+            repeating: ["admission-block-0", "admission-block-1"], count: isJSON ? 2 : 1
+        ))
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "先保留这段")
+        #expect(cache.committedTranslatedText(for: blocks[1], targetLanguage: .zhHans) == nil)
+        let failure = try #require(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans))
+        #expect(failure == .unavailable)
+        let online = ReaderTranslationFailureNotice(
+            failure: failure, isOfflineMode: false, hasPartialTranslation: true, theme: .paper, onAction: { _ in }
+        )
+        let offline = ReaderTranslationFailureNotice(
+            failure: failure, isOfflineMode: true, hasPartialTranslation: true, theme: .paper, onAction: { _ in }
+        )
+        #expect(localized(online.title, "en") == "The rest of this article hasn’t been translated.")
+        #expect(localized(online.title, "zh-Hans") == "这篇文章还有部分段落未翻译。")
+        #expect(online.showsRetry(at: Date()))
+        #expect(localized(offline.title, "en") == "You’re offline. Connect to the internet to translate this article.")
+        #expect(localized(offline.title, "zh-Hans") == "当前离线。请联网后再翻译这篇文章。")
+        #expect(offline.showsPartialDetail)
+        #expect(!offline.showsRetry(at: Date()))
+
+        QuotaTranslationURLProtocol.prepare(
+            streamStatus: 200, streamBody: """
+            data: {"type":"block","locator_id":"admission-block-1","translated_text":"补完第二段"}
+
+            data: {"type":"done"}
+
+
+            """
+        )
+        await request(cache, blocks: blocks, userInitiated: true)
+        #expect(QuotaTranslationURLProtocol.requests.count == 1)
+        #expect(QuotaTranslationURLProtocol.submissions == [["admission-block-1"]])
+        #expect(cache.committedTranslatedText(for: blocks[0], targetLanguage: .zhHans) == "先保留这段")
+        #expect(cache.committedTranslatedText(for: blocks[1], targetLanguage: .zhHans) == "补完第二段")
+        #expect(cache.failure(articleID: Self.articleID, targetLanguage: .zhHans) == nil)
+    }
+
+    private func localized(_ resource: LocalizedStringResource, _ locale: String) -> String {
+        var resource = resource
+        resource.locale = Locale(identifier: locale)
+        return String(localized: resource)
+    }
+
+    @Test("Translation notices only offer actions that can help with the reported failure")
+    func translationNoticeActions() throws {
+        let now = Self.resetAt.addingTimeInterval(-60)
+        let cases: [(ReaderTranslationFailure, String, String, ReaderTranslationFailureNotice.Action?)] = [
+            (.admission(.quotaExceeded(
+                currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
+                retryAfterSeconds: 60, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
+            ), retryAt: Self.resetAt), "Your remaining AI allowance today can’t cover this translation.",
+             "今天剩余的 AI 额度不足以完成这次翻译。", nil),
+            (.admission(.rateLimited(
+                retryAfterSeconds: 60, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil
+            ), retryAt: Self.resetAt), "Too many translation requests.", "翻译请求过于频繁。", nil),
+            (.admission(.tierRequired(
+                requiredTier: .plus, currentTier: nil, code: "TIER_REQUIRED", serverMessage: nil
+            ), retryAt: nil), "This translation requires ReaderPod Plus or Pro.",
+             "翻译这篇文章需要开通 ReaderPod Plus 或 Pro。", .viewPlans(.plus)),
+            (.signInCompleted, "Signed in. Try translating again.", "已登录，请重试翻译。", .retry),
+            (.planChanged, "Your plan has changed. Try translating again.", "会员方案已更新，请重试。", .retry),
+            (.connectionInterrupted, "We couldn’t reach ReaderPod right now. Check your connection and try again.",
+             "暂时无法连接 ReaderPod。请检查网络后重试。", .retry),
+            (.unavailable, "The translation service isn’t available right now.", "翻译服务暂时不可用。", .retry)
+        ]
+        for (failure, english, chinese, action) in cases {
+            let notice = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: false, theme: .paper, onAction: { _ in })
+            #expect(localized(notice.title, "en") == english)
+            #expect(localized(notice.title, "zh-Hans") == chinese)
+            #expect(notice.currentPlanName == nil)
+            #expect(notice.action(at: now) == action)
+            if failure.retryAt != nil { #expect(notice.action(at: Self.resetAt) == .retry) }
+            let offline = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: true, theme: .paper, onAction: { _ in })
+            #expect(offline.action(at: Self.resetAt) == nil)
+        }
+    }
+
+    @Test("Monthly, daily, burst, membership and transient notices render at Accessibility 3 in both launch languages")
+    func refusalNoticeRendersWithLargeText() throws {
+        let monthly = EdgeQuotaError.quotaExceeded(
+            currentTier: .pro, recommendedUpgradeTier: nil, resetAt: Self.resetAt,
+            retryAfterSeconds: nil, code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
+        )
+        let freeMonthly = EdgeQuotaError.quotaExceeded(
+            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
+            retryAfterSeconds: nil, code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
+        )
+        let daily = EdgeQuotaError.quotaExceeded(
+            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
+            retryAfterSeconds: 3600, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
+        )
+        let burst = EdgeQuotaError.rateLimited(
+            retryAfterSeconds: 60, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil
+        )
+        let required = EdgeQuotaError.tierRequired(
+            requiredTier: .plus, currentTier: .free, code: "TIER_REQUIRED", serverMessage: nil
+        )
+        let cases: [(String, ReaderTranslationFailure)] = [
+            ("Translation limit", .admission(monthly, retryAt: Self.resetAt)),
+            ("Free article limit with plans", .admission(freeMonthly, retryAt: Self.resetAt)),
+            ("Daily allowance", .admission(daily, retryAt: Self.resetAt)),
+            ("Burst rate limit", .admission(burst, retryAt: Date().addingTimeInterval(60))),
+            ("Membership required", .admission(required, retryAt: nil)),
+            ("Membership check unavailable", .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)),
+            ("Temporary outage", .unavailable)
+        ]
+        for locale in ["en", "zh-Hans"] {
+            for (label, failure) in cases {
+                try checkTranslationNotice(failure, label: label, locale: locale)
+            }
+        }
+    }
+
+    private func checkTranslationNotice(_ failure: ReaderTranslationFailure, label: String, locale: String) throws {
+        let notice = ReaderTranslationFailureNotice(
+            failure: failure, isOfflineMode: false, hasPartialTranslation: failure != .unavailable,
+            theme: .paper, onAction: { _ in }
+        )
+        .environment(\.locale, Locale(identifier: locale))
+        .environment(\.dynamicTypeSize, .accessibility3)
+        let width: CGFloat = 300
+        let renderer = ImageRenderer(content: notice.frame(width: width))
+        let image = try #require(renderer.uiImage)
+        #expect(image.size.width == width)
+
+        // Use the Reader's actual hosting cell and the same estimate passed by its collection layout.
+        let cell = ReaderHostedSwiftUICell(frame: CGRect(x: 0, y: 0, width: width, height: 88))
+        cell.contentConfiguration = UIHostingConfiguration { notice }.margins(.all, 0).background(.clear)
+        cell.layoutIfNeeded()
+        let estimate = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: 0, section: 0))
+        estimate.size = CGSize(width: width, height: 88)
+        let fitted = cell.preferredLayoutAttributesFitting(estimate)
+        #expect(fitted.size.width == width)
+        #expect(fitted.size.height >= image.size.height - 1)
+        #expect(fitted.size.height > 88)
+        Attachment.record(image, named: "\(label) – \(locale) – AX3")
+    }
+
+    private static func quotaPayload(reason: String, code: String = "QUOTA_EXCEEDED") -> String {
+        """
+        {"code":"\(code)","reason":"\(reason)","current_tier":"plus","reset_at":"\(resetAt.ISO8601Format())"}
+        """
+    }
+
+    private func makeCache(
+        firstBlockStallTimeout: Duration = .seconds(15), now: @escaping @Sendable () -> Date = { Date() },
+        receivedHeaders: SignalLatch? = nil, jsonTransport: (any HTTPTransport)? = nil,
+        sleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { _ in }
+    ) -> (LiveTranslationCache, URL) {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [QuotaTranslationURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let client = ResilientHTTPClient(
+            transport: jsonTransport ?? session, streamingSession: session, sleeper: sleeper
+        )
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("translation-admission-\(UUID().uuidString).json")
+        return (LiveTranslationCache(
+            cacheFileURL: fileURL, migrateLegacyUserDefaults: false,
+            networkTransport: FixtureTranslationTransport(client: client, now: now, receivedHeaders: receivedHeaders),
+            firstBlockStallTimeout: firstBlockStallTimeout,
+            quotaNow: now
+        ), fileURL)
+    }
+
+    private func makeBlocks(_ count: Int) -> [ContentBlock] {
+        (0..<count).map {
+            ContentBlock(
+                locatorID: "admission-block-\($0)", position: $0, blockType: "paragraph",
+                plainText: "This is a synthetic example of a reasonably long English sentence. "
+                    + String(repeating: "Translation is only needed for new paragraphs. ", count: 3)
+            )
+        }
+    }
+
+    private func request(
+        _ cache: LiveTranslationCache, articleID: String = Self.articleID, blocks: [ContentBlock],
+        priority: String? = nil, userInitiated: Bool = false
+    ) async {
+        await cache.requestArticleTranslation(
+            articleID: articleID, blocks: blocks, targetLanguage: .zhHans, articleTitle: "",
+            priorityLocatorID: priority, sourceLanguage: "en", userInitiatedRetry: userInitiated
+        )
+    }
+}
+
+private struct BackoffTranslationTransport: HTTPTransport {
+    let timeout: Bool
+    let denial: Data
+    var status = 402
+    let sleeping = CancellationSafeGate()
+    let requests = OSAllocatedUnfairLock(initialState: 0)
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let attempt = requests.withLock { count in
+            count += 1
+            return count
+        }
+        if attempt == 2 {
+            try await sleeping.wait()
+        } else if timeout {
+            throw URLError(.timedOut)
+        }
+        let url = try #require(request.url)
+        let response = try #require(HTTPURLResponse(
+            url: url, statusCode: attempt == 2 ? status : 502, httpVersion: nil, headerFields: nil
+        ))
+        return (attempt == 2 ? denial : Data(), response)
+    }
+}
+
+private struct FixtureTranslationTransport: LiveTranslationCache.NetworkTransport {
+    let client: ResilientHTTPClient
+    let now: @Sendable () -> Date
+    let receivedHeaders: SignalLatch?
+
+    func streamSSE(
+        for request: URLRequest,
+        onHeaders: @Sendable (URLResponse) async -> Void,
+        onResponse: @Sendable (URLResponse) async throws -> Bool,
+        onEvent: @Sendable (SSEEvent) async throws -> Bool
+    ) async throws {
+        QuotaTranslationURLProtocol.recordSubmission(request)
+        try await LiveTranslationCache.DefaultNetworkTransport(client: client, now: now)
+            .streamSSE(for: request, onHeaders: { response in
+                await onHeaders(response)
+                await receivedHeaders?.signal()
+            }, onResponse: onResponse, onEvent: onEvent)
+    }
+
+    func fetchData(
+        for request: URLRequest, shouldRetry: @escaping @Sendable () async -> Bool
+    ) async throws -> (Data, URLResponse) {
+        QuotaTranslationURLProtocol.recordSubmission(request)
+        return try await LiveTranslationCache.DefaultNetworkTransport(client: client, now: now)
+            .fetchData(for: request, shouldRetry: shouldRetry)
+    }
+
+    func bearerToken() async -> String? { nil }
+}
+
+private final class QuotaTranslationURLProtocol: URLProtocol, @unchecked Sendable {
+    private struct Scenario: Sendable {
+        let streamStatus: Int
+        let streamBody: String
+        let jsonStatus: Int
+        let jsonBody: String
+        let retryAfter: String?
+        let stallStreamBody: Bool
+        let verificationHeader: String?
+        var requests: [String] = []
+        var submissions: [[String]] = []
+    }
+
+    private static let scenario = OSAllocatedUnfairLock<Scenario?>(initialState: nil)
+
+    static var requests: [String] { scenario.withLock { $0?.requests ?? [] } }
+    static var submissions: [[String]] { scenario.withLock { $0?.submissions ?? [] } }
+
+    static func recordSubmission(_ request: URLRequest) {
+        guard let data = request.httpBody,
+              let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let blocks = payload["blocks"] as? [[String: Any]] else { return }
+        let locatorIDs = blocks.compactMap { $0["locator_id"] as? String }
+        scenario.withLock { $0?.submissions.append(locatorIDs) }
+    }
+
+    static func prepare(
+        streamStatus: Int, streamBody: String = "", jsonStatus: Int = 500, jsonBody: String = "",
+        retryAfter: String? = nil, stallStreamBody: Bool = false, verificationHeader: String? = nil
+    ) {
+        scenario.withLock {
+            $0 = Scenario(
+                streamStatus: streamStatus, streamBody: streamBody, jsonStatus: jsonStatus,
+                jsonBody: jsonBody, retryAfter: retryAfter, stallStreamBody: stallStreamBody,
+                verificationHeader: verificationHeader
+            )
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, request.httpMethod == "POST",
+              url.path.hasSuffix("/translations/blocks") || url.path.hasSuffix("/translations/blocks/stream"),
+              let fixture = Self.scenario.withLock({ state -> Scenario? in
+                  state?.requests.append(url.path)
+                  return state
+              }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let stream = url.path.hasSuffix("/stream")
+        let data = Data((stream ? fixture.streamBody : fixture.jsonBody).utf8)
+        var headers = ["Content-Type": "application/json", "Content-Length": String(data.count)]
+        headers["Retry-After"] = fixture.retryAfter
+        headers["X-ReaderPod-Error-Code"] = fixture.verificationHeader
+        guard let response = HTTPURLResponse(
+            url: url, statusCode: stream ? fixture.streamStatus : fixture.jsonStatus,
+            httpVersion: "HTTP/1.1", headerFields: headers
+        ) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if stream && fixture.stallStreamBody {
+            client?.urlProtocol(self, didLoad: Data(data.prefix(1)))
+            return
+        }
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+#endif

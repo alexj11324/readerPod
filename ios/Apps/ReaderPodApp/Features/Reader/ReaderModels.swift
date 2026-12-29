@@ -1530,6 +1530,152 @@ public final class BlockTranslationSlot {
     }
 }
 
+enum ReaderTranslationFailure: Error, Equatable, Sendable {
+    case unavailable
+    case connectionInterrupted
+    case signInRequired(sessionExpired: Bool)
+    case signInCompleted
+    case startUnavailable
+    case accountVerificationUnavailable
+    case quotaVerificationUnavailable
+    case planChanged
+    case unconfirmedQuota(retryAt: Date)
+    case admission(EdgeQuotaError, retryAt: Date?)
+
+    private static let unknownResetCooldown: TimeInterval = 60
+
+    var retryAt: Date? {
+        switch self {
+        case .unconfirmedQuota(let retryAt): return retryAt
+        case .admission(_, let retryAt): return retryAt
+        default: return nil
+        }
+    }
+
+    var hasConfirmedResetTime: Bool {
+        if case .admission(let quota, let retryAt) = self {
+            return quota.resetAt != nil && quota.resetAt == retryAt
+        }
+        return false
+    }
+
+    func allowsRequest(userInitiated: Bool, now: Date) -> Bool {
+        switch self {
+        case .unavailable: return true
+        case .signInRequired, .startUnavailable: return false
+        case .accountVerificationUnavailable, .quotaVerificationUnavailable, .planChanged, .signInCompleted,
+             .connectionInterrupted:
+            return userInitiated
+        case .unconfirmedQuota(let retryAt): return userInitiated && now >= retryAt
+        case .admission(let quota, let retryAt):
+            switch quota {
+            case .quotaExceeded: return userInitiated && (retryAt.map { now >= $0 } ?? false)
+            case .rateLimited, .membershipUnavailable:
+                return userInitiated && (retryAt.map { now >= $0 } ?? true)
+            case .tierRequired: return false
+            }
+        }
+    }
+
+    // A denial is visible even if earlier batches or the disk cache supplied some translations.
+    var isAdmissionFailure: Bool { self != .unavailable }
+
+    // A viewport cancellation or language change cannot resolve an access or quota refusal.
+    func retainsQuotaOnCancellation(endingSession: Bool = false, now: Date = .distantPast) -> Bool {
+        switch self {
+        case .unconfirmedQuota, .admission(.quotaExceeded, _): true
+        case .admission(.tierRequired, _), .planChanged, .signInRequired, .signInCompleted, .startUnavailable:
+            !endingSession
+        case .admission(.rateLimited, let retryAt): (retryAt ?? .distantPast) > now
+        default: false
+        }
+    }
+
+    var priority: Int {
+        switch self {
+        case .admission(.quotaExceeded(_, _, _, _, let code, _), _):
+            return code == "DAILY_QUOTA_EXCEEDED" ? 3 : 4
+        case .admission(.tierRequired, _), .signInRequired, .startUnavailable: return 2
+        case .unconfirmedQuota, .admission(.membershipUnavailable, _), .accountVerificationUnavailable,
+             .quotaVerificationUnavailable: return 1
+        case .admission(.rateLimited, _), .planChanged, .signInCompleted, .connectionInterrupted: return 0
+        case .unavailable: return -1
+        }
+    }
+
+    // Only fixed local categories may be written to the public log. Never include
+    // arbitrary server codes, messages, article identifiers or subscription details.
+    var diagnosticReason: String {
+        switch self {
+        case .unavailable: "TRANSLATION_UNAVAILABLE"
+        case .connectionInterrupted: "CONNECTION_INTERRUPTED"
+        case .signInRequired(let expired): expired ? "TOKEN_EXPIRED" : "SIGN_IN_REQUIRED"
+        case .signInCompleted: "SIGN_IN_COMPLETED"
+        case .startUnavailable: "START_UNAVAILABLE"
+        case .accountVerificationUnavailable: "ACCOUNT_ACCESS_UNAVAILABLE"
+        case .quotaVerificationUnavailable: "QUOTA_LEDGER_UNAVAILABLE"
+        case .planChanged: "PLAN_CHANGED"
+        case .unconfirmedQuota: "UNCONFIRMED_402"
+        case .admission(.tierRequired, _): "TIER_REQUIRED"
+        case .admission(.membershipUnavailable, _): "MEMBERSHIP_UNAVAILABLE"
+        case .admission(.rateLimited, _): "RATE_LIMITED"
+        case .admission(.quotaExceeded(_, _, _, _, let code, _), _):
+            switch code {
+            case "TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED", "DAILY_QUOTA_EXCEEDED": code
+            default: "QUOTA_EXCEEDED"
+            }
+        }
+    }
+
+    func preferring(_ other: Self) -> Self {
+        if priority != other.priority { return priority > other.priority ? self : other }
+        // The body may confirm token expiry after the initial 401 headers.
+        if case .signInRequired(false) = self, case .signInRequired(true) = other { return other }
+        // When both refusals are equally specific, never replace the later bound with an earlier one.
+        return (retryAt ?? .distantPast) >= (other.retryAt ?? .distantPast) ? self : other
+    }
+
+    static func from(response: HTTPURLResponse, data: Data?, now: Date) -> Self? {
+        let status = response.statusCode
+        if status == 401 {
+            return .signInRequired(sessionExpired: EdgeQuotaError.responseCode(from: data) == "TOKEN_EXPIRED")
+        }
+        // Even an authenticated request can receive 403 UNKNOWN_SKU. Do not infer an account restriction.
+        if status == 403 { return .startUnavailable }
+        if let quota = EdgeQuotaError.parseTranslationResponse(response: response, data: data) {
+            if case .tierRequired(let required, let current?, _, _) = quota {
+                // Trial has no paid-tier equivalent. Never suggest buying an
+                // already satisfied or unverifiable upgrade.
+                guard let paid = current.paidTierEquivalent, paid < required else {
+                    return .unconfirmedQuota(retryAt: now.addingTimeInterval(unknownResetCooldown))
+                }
+            }
+            let resetAt = quota.resetAt.flatMap { date in
+                let delay = date.timeIntervalSince(now)
+                return delay > 0 && delay <= 366 * 86_400 ? date : nil
+            }
+            let retryAt = resetAt ?? quota.retryAfterSeconds.map { now.addingTimeInterval(TimeInterval($0)) }
+            if case .quotaExceeded = quota, retryAt == nil {
+                // No server reset was supplied. Limit manual rechecks without claiming an allowance reset.
+                return .admission(quota, retryAt: now.addingTimeInterval(unknownResetCooldown))
+            }
+            return .admission(quota, retryAt: retryAt)
+        }
+        if status == 402 { return .unconfirmedQuota(retryAt: now.addingTimeInterval(unknownResetCooldown)) }
+        if status == 503 {
+            if EdgeQuotaError.hasMembershipUnavailableHeader(response) {
+                return .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)
+            }
+            switch EdgeQuotaError.responseCode(from: data) {
+            case "ACCOUNT_ACCESS_UNAVAILABLE": return .accountVerificationUnavailable
+            case "QUOTA_LEDGER_UNAVAILABLE": return .quotaVerificationUnavailable
+            default: return nil
+            }
+        }
+        return nil
+    }
+}
+
 @Observable
 @MainActor
 public final class LiveTranslationCache {
@@ -1550,20 +1696,58 @@ public final class LiveTranslationCache {
     protocol NetworkTransport: Sendable {
         func streamSSE(
             for request: URLRequest,
+            onHeaders: @Sendable (URLResponse) async -> Void,
             onResponse: @Sendable (URLResponse) async throws -> Bool,
             onEvent: @Sendable (SSEEvent) async throws -> Bool
         ) async throws
-        func fetchData(for request: URLRequest) async throws -> (Data, URLResponse)
+        func fetchData(
+            for request: URLRequest, shouldRetry: @escaping @Sendable () async -> Bool
+        ) async throws -> (Data, URLResponse)
         func bearerToken() async -> String?
     }
 
-    private struct DefaultNetworkTransport: NetworkTransport {
+    struct DefaultNetworkTransport: NetworkTransport {
+        let client: ResilientHTTPClient
+        let now: @Sendable () -> Date
+
+        init(client: ResilientHTTPClient = .shared, now: @escaping @Sendable () -> Date = { Date() }) {
+            self.client = client
+            self.now = now
+        }
+
         func streamSSE(
             for request: URLRequest,
+            onHeaders: @Sendable (URLResponse) async -> Void,
             onResponse: @Sendable (URLResponse) async throws -> Bool,
             onEvent: @Sendable (SSEEvent) async throws -> Bool
         ) async throws {
-            let (bytes, response) = try await ResilientHTTPClient.shared.bytes(for: request)
+            let (bytes, response) = try await client.bytes(for: request)
+            await onHeaders(response)
+            if let http = response as? HTTPURLResponse {
+                if [401, 402, 429, 503].contains(http.statusCode) {
+                    var body = Data()
+                    do {
+                        // One extra byte lets the shared decoder reject a truncated body.
+                        for try await byte in bytes.prefix(64_001) {
+                            try Task.checkCancellation()
+                            body.append(byte)
+                        }
+                    } catch {
+                        try Task.checkCancellation()
+                        body.removeAll()
+                    }
+                    if let failure = ReaderTranslationFailure.from(response: http, data: body, now: now()) {
+                        // bytes(for:) counts 5xx before its caller can inspect the body.
+                        // These 503s concern verification and should leave the provider breaker unchanged.
+                        if http.statusCode == 503, !EdgeQuotaError.hasMembershipUnavailableHeader(http) {
+                            client.revertCircuitBreakerFailure(for: request.url)
+                        }
+                        throw failure
+                    }
+                } else if let failure = ReaderTranslationFailure.from(response: http, data: nil, now: now()) {
+                    throw failure
+                }
+            }
             guard try await onResponse(response) else { return }
             var parser = SSEEventParser()
             var finished = false
@@ -1588,8 +1772,10 @@ public final class LiveTranslationCache {
             }
         }
 
-        func fetchData(for request: URLRequest) async throws -> (Data, URLResponse) {
-            try await ResilientHTTPClient.shared.data(for: request)
+        func fetchData(
+            for request: URLRequest, shouldRetry: @escaping @Sendable () async -> Bool
+        ) async throws -> (Data, URLResponse) {
+            try await client.data(for: request, handlingTranslationAdmission: true, shouldRetry: shouldRetry)
         }
 
         func bearerToken() async -> String? {
@@ -1604,7 +1790,7 @@ public final class LiveTranslationCache {
         var cycleTask: Task<Void, Never>?
         var isCancelledForPivot: Bool = false
         var didModifyAny: Bool = false
-        var anyBatchFailed: Bool = false
+        var failure: ReaderTranslationFailure?
 
         init(workerToken: UUID, cycleToken: UUID, batches: [[String]]) {
             self.workerToken = workerToken
@@ -1623,10 +1809,12 @@ public final class LiveTranslationCache {
     }
 
     private struct SSEAttemptState: Sendable {
-        var receivedBlocks: Int = 0
+        var receivedLocatorIDs: Set<String> = []
         var didModify: Bool = false
         var timedOut: Bool = false
         var rateLimitRetryAfter: TimeInterval?
+        var rejectionResponse: HTTPURLResponse?
+        var rejectionReceivedAt: ContinuousClock.Instant?
     }
 
     fileprivate struct ArticleTranslationBucket: Codable, Sendable {
@@ -1722,11 +1910,14 @@ public final class LiveTranslationCache {
         let articleTitle: String
         let priorityLocatorID: String?
         let sourceLanguage: ArticleLanguageCode?
+        let userInitiatedRetry: Bool
+        let recheckingAdmission: Bool
     }
     private struct ViewportExecutionPlan {
         let anchorIndex: Int
         let viewportPlan: TranslationViewportPlan
         let untranslatedBlocks: [ContentBlock]
+        let hasMissingParagraphs: Bool
         let trimmedTitle: String
         let titleLocatorID: String
         let needsTitleTranslation: Bool
@@ -1773,6 +1964,7 @@ public final class LiveTranslationCache {
         let cycleToken: UUID
         let transport: any NetworkTransport
         let firstBlockStallTimeout: Duration
+        let now: @Sendable () -> Date
     }
 
     private struct BatchStreamResult: Sendable {
@@ -1785,7 +1977,7 @@ public final class LiveTranslationCache {
     @ObservationIgnored public private(set) var translations: [String: String]
     @ObservationIgnored public private(set) var streamingTranslations: [String: String] = [:]
     public private(set) var inFlightArticleKeys: Set<String> = []
-    public private(set) var failedArticleKeys: Set<String> = []
+    private var failuresByFlightKey: [String: ReaderTranslationFailure] = [:]
     @ObservationIgnored private var slotsByKey: [String: BlockTranslationSlot] = [:]
     @ObservationIgnored private var activeRequestByFlightKey: [String: PendingTranslationRequest] = [:]
     @ObservationIgnored private var pendingRequestByFlightKey: [String: PendingTranslationRequest] = [:]
@@ -1802,6 +1994,10 @@ public final class LiveTranslationCache {
     @ObservationIgnored private let persistenceActor: TranslationDiskPersistenceActor
     @ObservationIgnored private let networkTransport: any NetworkTransport
     @ObservationIgnored private let firstBlockStallTimeout: Duration
+    @ObservationIgnored private let quotaNow: @Sendable () -> Date
+    // Both reader endpoints share the Edge translation burst limit, across articles and languages.
+    @ObservationIgnored private var nextTranslationAttempt: ContinuousClock.Instant?
+    @ObservationIgnored private var translationBurstRetryAt: Date?
 
     private static var defaultCacheFileURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
@@ -1845,8 +2041,10 @@ public final class LiveTranslationCache {
         persistenceDebounce: Duration = LiveTranslationCache.defaultPersistenceDebounce,
         migrateLegacyUserDefaults: Bool = true,
         networkTransport: any NetworkTransport,
-        firstBlockStallTimeout: Duration = LiveTranslationCache.defaultFirstBlockStallTimeout
+        firstBlockStallTimeout: Duration = LiveTranslationCache.defaultFirstBlockStallTimeout,
+        quotaNow: @escaping @Sendable () -> Date = { Date() }
     ) {
+        self.quotaNow = quotaNow
         let fileURL = cacheFileURL ?? Self.defaultCacheFileURL
         self.cacheFileURL = fileURL
         self.networkTransport = networkTransport
@@ -2041,11 +2239,17 @@ public final class LiveTranslationCache {
                 let movedInFlight = inFlightArticleKeys.remove(oldFlightKey) != nil
                 if movedInFlight {
                     inFlightArticleKeys.insert(newFlightKey)
-                    failedArticleKeys.remove(newFlightKey)
+                    if !targetHadTaskBeforeRekey, failuresByFlightKey[newFlightKey]?.retainsQuotaOnCancellation() != true {
+                        failuresByFlightKey.removeValue(forKey: newFlightKey)
+                    }
                 }
-                if failedArticleKeys.remove(oldFlightKey) != nil,
-                   !inFlightArticleKeys.contains(newFlightKey) {
-                    failedArticleKeys.insert(newFlightKey)
+                if let incoming = failuresByFlightKey.removeValue(forKey: oldFlightKey) {
+                    let existing = failuresByFlightKey[newFlightKey]
+                    if incoming.retainsQuotaOnCancellation() || existing?.retainsQuotaOnCancellation() == true {
+                        failuresByFlightKey[newFlightKey] = existing?.preferring(incoming) ?? incoming
+                    } else if !inFlightArticleKeys.contains(newFlightKey) {
+                        failuresByFlightKey[newFlightKey] = incoming
+                    }
                 }
                 if let task = activeTasksByFlightKey.removeValue(forKey: oldFlightKey) {
                     if activeTasksByFlightKey[newFlightKey] == nil {
@@ -2217,8 +2421,12 @@ public final class LiveTranslationCache {
     }
 
     public func hasFailed(articleID: String, targetLanguage: SupportedLanguage) -> Bool {
+        failure(articleID: articleID, targetLanguage: targetLanguage) != nil
+    }
+
+    func failure(articleID: String, targetLanguage: SupportedLanguage) -> ReaderTranslationFailure? {
         let canonical = canonicalArticleID(for: articleID)
-        return failedArticleKeys.contains("\(targetLanguage.rawValue)::\(canonical)")
+        return failuresByFlightKey["\(targetLanguage.rawValue)::\(canonical)"]
     }
 
     private func clearStreamingKeys(for flightKey: String) {
@@ -2297,10 +2505,14 @@ public final class LiveTranslationCache {
                 .union(activeCycleByFlightKey.keys)
                 .union(pendingRequestByFlightKey.keys)
                 .union(inFlightArticleKeys)
-                .union(failedArticleKeys)
+                .union(failuresByFlightKey.keys)
                 .union(streamingKeysByFlightKey.keys)
             matchingKeys = allKeys.filter { key in suffixes.contains(where: { key.hasSuffix($0) }) }
         }
+        cancelTranslationRequests(for: matchingKeys, endingSession: targetLanguage == nil)
+    }
+
+    private func cancelTranslationRequests(for matchingKeys: [String], endingSession: Bool) {
         var didCommitBuffered = false
         for key in matchingKeys {
             if let cycle = activeCycleByFlightKey.removeValue(forKey: key) {
@@ -2324,8 +2536,8 @@ public final class LiveTranslationCache {
             if inFlightArticleKeys.contains(key) {
                 inFlightArticleKeys.remove(key)
             }
-            if failedArticleKeys.contains(key) {
-                failedArticleKeys.remove(key)
+            if failuresByFlightKey[key]?.retainsQuotaOnCancellation(endingSession: endingSession, now: quotaNow()) != true {
+                failuresByFlightKey.removeValue(forKey: key)
             }
             clearStreamingKeys(for: key)
         }
@@ -2335,7 +2547,39 @@ public final class LiveTranslationCache {
         }
     }
 
-    public func clearAll() {
+    /// Completing sign-in can leave the same active Clerk session in place.
+    /// Only permit a manual recheck of translations blocked on authentication.
+    func releaseTranslationSignInDenials() {
+        for (key, failure) in failuresByFlightKey {
+            guard case .signInRequired = failure else { continue }
+            cancelTranslationRequests(for: [key], endingSession: false)
+            failuresByFlightKey[key] = .signInCompleted
+        }
+    }
+
+    /// A verified upgrade can change access or the article count limit. Keep
+    /// the reader paused until a manual request obtains the new server decision.
+    func releaseTranslationDenialsAfterUpgrade(from previous: SubscriptionTier, to current: SubscriptionTier) {
+        guard current > previous else { return }
+        for (key, failure) in failuresByFlightKey {
+            guard case .admission(let quota, _) = failure else { continue }
+            switch quota {
+            case .tierRequired(let required, let tier, _, _):
+                guard previous < required, current >= required,
+                      tier == nil || tier?.paidTierEquivalent == previous else { continue }
+            case .quotaExceeded(let tier, _, _, _, "TRANSLATION_LIMIT_EXCEEDED", _):
+                guard tier?.paidTierEquivalent == previous else { continue }
+            default:
+                continue
+            }
+            cancelTranslationRequests(for: [key], endingSession: false)
+            failuresByFlightKey[key] = .planChanged
+        }
+    }
+
+    func clearAccountTranslationRequests() {
+        nextTranslationAttempt = nil
+        translationBurstRetryAt = nil
         for cycle in activeCycleByFlightKey.values {
             cycle.cycleTask?.cancel()
         }
@@ -2348,8 +2592,16 @@ public final class LiveTranslationCache {
         activeRequestByFlightKey = [:]
         pendingRequestByFlightKey = [:]
         streamingKeysByFlightKey = [:]
-        translations = [:]
+        let discardedStreamingKeys = Array(streamingTranslations.keys)
         streamingTranslations = [:]
+        for key in discardedStreamingKeys { syncSlot(forKey: key) }
+        if !inFlightArticleKeys.isEmpty { inFlightArticleKeys = [] }
+        if !failuresByFlightKey.isEmpty { failuresByFlightKey = [:] }
+    }
+
+    public func clearAll() {
+        clearAccountTranslationRequests()
+        translations = [:]
         articleBuckets = [:]
         articleIDAliases = [:]
         titleLocatorAliases = [:]
@@ -2362,8 +2614,6 @@ public final class LiveTranslationCache {
             if existingSlot.isStreaming { existingSlot.isStreaming = false }
         }
         slotsByKey = [:]
-        if !inFlightArticleKeys.isEmpty { inFlightArticleKeys = [] }
-        if !failedArticleKeys.isEmpty { failedArticleKeys = [] }
         try? FileManager.default.removeItem(at: cacheFileURL)
         let actor = persistenceActor
         Task {
@@ -2385,8 +2635,15 @@ public final class LiveTranslationCache {
         let anchorIdx = request.priorityLocatorID.flatMap { id in
             blocks.firstIndex(where: { $0.locatorID == id })
         } ?? 0
-        let windowStart = anchorIdx
         let descriptors = viewportDescriptors(for: blocks, targetLanguage: targetLanguage)
+        // Only an explicit tap on the banner can move beyond a translated window.
+        // If the visible anchor still points at the end, retry the first earlier gap.
+        var windowStart = anchorIdx
+        if request.userInitiatedRetry {
+            windowStart = descriptors[anchorIdx...].firstIndex(where: { !$0.isTranslated })
+                ?? descriptors[..<anchorIdx].firstIndex(where: { !$0.isTranslated })
+                ?? anchorIdx
+        }
         let viewportPlan = TranslationViewportPlanner.plan(blocks: descriptors, anchorIndex: windowStart)
         let targetLocatorSet = Set(viewportPlan.locatorIDsToTranslate)
         let untranslatedBlocks = blocks[windowStart...].filter { targetLocatorSet.contains($0.locatorID) }
@@ -2397,9 +2654,10 @@ public final class LiveTranslationCache {
             && translations[titleKey] == nil
             && ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) == trimmedTitle
         return ViewportExecutionPlan(
-            anchorIndex: anchorIdx,
+            anchorIndex: windowStart,
             viewportPlan: viewportPlan,
             untranslatedBlocks: Array(untranslatedBlocks),
+            hasMissingParagraphs: !targetLocatorSet.isEmpty || descriptors.contains { !$0.isTranslated },
             trimmedTitle: trimmedTitle,
             titleLocatorID: titleLocator,
             needsTitleTranslation: needsTitleTranslation
@@ -2412,7 +2670,8 @@ public final class LiveTranslationCache {
         targetLanguage: SupportedLanguage,
         articleTitle: String = "",
         priorityLocatorID: String? = nil,
-        sourceLanguage: ArticleLanguageCode? = nil
+        sourceLanguage: ArticleLanguageCode? = nil,
+        userInitiatedRetry: Bool = false
     ) async {
         let detectedSource = sourceLanguage
             ?? LanguagePreferences.detectArticleLanguage(title: articleTitle, blocks: blocks)
@@ -2424,18 +2683,24 @@ public final class LiveTranslationCache {
 
         let canonicalArticle = canonicalArticleID(for: articleID)
         let flightKey = "\(targetLanguage.rawValue)::\(canonicalArticle)"
+        let failure = failuresByFlightKey[flightKey]
+        if let failure, !failure.allowsRequest(userInitiated: userInitiatedRetry, now: quotaNow()) { return }
+
         let request = PendingTranslationRequest(
             blocks: blocks,
             articleTitle: articleTitle,
             priorityLocatorID: priorityLocatorID,
-            sourceLanguage: detectedSource
+            sourceLanguage: detectedSource,
+            userInitiatedRetry: userInitiatedRetry,
+            recheckingAdmission: failure?.isAdmissionFailure == true
         )
 
         // If a worker is already running for this (article, language), save the full fresh request
         // (updated blocks, title, and anchor — even when priorityLocatorID is nil) so newly extracted
         // blocks or scroll updates are never dropped or replayed with stale placeholder blocks.
         if let existingTask = activeTasksByFlightKey[flightKey] {
-            if pendingRequestByFlightKey[flightKey] != nil || activeRequestByFlightKey[flightKey] != request {
+            if request.recheckingAdmission || pendingRequestByFlightKey[flightKey] != nil
+                || activeRequestByFlightKey[flightKey] != request {
                 pendingRequestByFlightKey[flightKey] = request
                 maybePreemptActiveCycleForScrollPivot(
                     flightKey: flightKey,
@@ -2452,15 +2717,11 @@ public final class LiveTranslationCache {
         let initialPlan = buildExecutionPlan(articleID: canonicalArticle, request: request, targetLanguage: targetLanguage)
         guard !Task.isCancelled else { return }
         guard !initialPlan.untranslatedBlocks.isEmpty || initialPlan.needsTitleTranslation else {
-            if failedArticleKeys.contains(flightKey) {
-                failedArticleKeys.remove(flightKey)
-            }
+            if !initialPlan.hasMissingParagraphs { failuresByFlightKey.removeValue(forKey: flightKey) }
             return
         }
 
-        if failedArticleKeys.contains(flightKey) {
-            failedArticleKeys.remove(flightKey)
-        }
+        failuresByFlightKey.removeValue(forKey: flightKey)
         if !inFlightArticleKeys.contains(flightKey) {
             inFlightArticleKeys.insert(flightKey)
         }
@@ -2483,7 +2744,7 @@ public final class LiveTranslationCache {
                 }
             }
 
-            var currentRequest: PendingTranslationRequest? = self.pendingRequestByFlightKey.removeValue(
+            var currentRequest: PendingTranslationRequest? = request.userInitiatedRetry ? request : self.pendingRequestByFlightKey.removeValue(
                 forKey: self.resolvedFlightKey(for: flightKey)
             ) ?? request
             while let activeReq = currentRequest {
@@ -2501,12 +2762,21 @@ public final class LiveTranslationCache {
                 let postCycleFlightKey = self.resolvedFlightKey(for: flightKey)
                 if Task.isCancelled || self.activeTaskTokensByFlightKey[postCycleFlightKey] != workerToken { break }
                 currentRequest = self.pendingRequestByFlightKey.removeValue(forKey: postCycleFlightKey)
+                if let refusal = self.failuresByFlightKey[postCycleFlightKey], refusal.isAdmissionFailure {
+                    // A tap on the visible refusal can arrive before the other admitted batch finishes.
+                    // Never replay a scroll request or bypass a stronger refusal from that last batch.
+                    guard currentRequest?.userInitiatedRetry == true, currentRequest?.recheckingAdmission == true,
+                          refusal.allowsRequest(userInitiated: true, now: self.quotaNow()) else { break }
+                    self.failuresByFlightKey.removeValue(forKey: postCycleFlightKey)
+                }
             }
 
             let finalFlightKey = self.resolvedFlightKey(for: flightKey)
-            if !Task.isCancelled,
-               self.activeTaskTokensByFlightKey[finalFlightKey] == workerToken,
-               self.hasDirtyPersistence {
+            guard !Task.isCancelled, self.activeTaskTokensByFlightKey[finalFlightKey] == workerToken else { return }
+            if let settled = self.failuresByFlightKey[finalFlightKey], userInitiatedRetry || failure != settled {
+                Self.logger.notice("Reader translation paused: \(settled.diagnosticReason, privacy: .public)")
+            }
+            if self.hasDirtyPersistence {
                 self.pruneBucketsIfNeeded()
                 await self.flushPendingPersistence()
             }
@@ -2527,6 +2797,8 @@ public final class LiveTranslationCache {
         let effectiveArticleID = canonicalArticleID(for: articleID)
         guard let activeCycle = activeCycleByFlightKey[effectiveFlightKey],
               !activeCycle.isCancelledForPivot,
+              activeCycle.failure?.isAdmissionFailure != true,
+              !(activeRequestByFlightKey[effectiveFlightKey]?.recheckingAdmission == true && !activeCycle.didModifyAny),
               activeTaskTokensByFlightKey[effectiveFlightKey] == activeCycle.workerToken else {
             return
         }
@@ -2893,15 +3165,17 @@ public final class LiveTranslationCache {
         return String(chunks.joined(separator: "\n\n").prefix(Self.maxArticleContextChars))
     }
 
-    private nonisolated static func resolveRateLimitDelay(from response: HTTPURLResponse) -> TimeInterval {
-        let parsed = ResilientHTTPClient.parseRetryAfter(response.value(forHTTPHeaderField: "Retry-After")) ?? 2.0
-        return min(max(parsed, 1.0), 15.0)
+    private nonisolated static func automaticPacingDelay(for failure: ReaderTranslationFailure, now: Date) -> TimeInterval? {
+        guard case .admission(.rateLimited(let seconds, _, _), let retryAt) = failure else { return nil }
+        let delay = seconds.map(TimeInterval.init) ?? retryAt?.timeIntervalSince(now) ?? 2
+        // Leave long server pauses to the banner rather than retrying earlier than requested.
+        return delay <= 15 ? max(delay, 1) : nil
     }
 
     private nonisolated func translateBatchJSONFallback(
         _ batch: [EdgeBlockInputDTO],
         config: BatchStreamConfig
-    ) async -> (pairs: [(String, String)], failed: Bool, rateLimitRetryAfter: TimeInterval?) {
+    ) async throws -> (pairs: [(String, String)], failed: Bool, rateLimitRetryAfter: TimeInterval?) {
         if Task.isCancelled { return ([], false, nil) }
         var req = URLRequest(url: config.fallbackURL)
         req.httpMethod = "POST"
@@ -2928,39 +3202,51 @@ public final class LiveTranslationCache {
         req.httpBody = bodyData
 
         do {
-            let (data, response) = try await config.transport.fetchData(for: req)
+            let (data, response) = try await config.transport.fetchData(for: req) {
+                await self.canStartTranslationRequest(config: config)
+            }
             guard let http = response as? HTTPURLResponse else {
                 return ([], !Task.isCancelled, nil)
             }
-            if http.statusCode == 429 {
-                return ([], false, Self.resolveRateLimitDelay(from: http))
+            if let failure = ReaderTranslationFailure.from(response: http, data: data, now: config.now()) {
+                if let delay = Self.automaticPacingDelay(for: failure, now: config.now()) {
+                    await pauseTranslationRequests(until: .now + .seconds(delay), config: config)
+                    return ([], false, delay)
+                }
+                throw failure
             }
             guard (200...299).contains(http.statusCode) else {
                 return ([], !Task.isCancelled, nil)
             }
             let decoded = try JSONDecoder().decode(EdgeTranslationResponseDTO.self, from: data)
             let pairs: [(String, String)] = decoded.blocks.compactMap { block in
-                guard let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                guard let sourceText = sourceTextByLocatorID[block.locator_id],
+                      let rawText = block.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !rawText.isEmpty,
                       !rawText.hasPrefix(fallbackPrefix) else {
                     return nil
                 }
                 if rawText == Self.noTranslationNeededSentinel {
-                    guard let sourceText = sourceTextByLocatorID[block.locator_id], !sourceText.isEmpty else {
-                        return nil
-                    }
+                    guard !sourceText.isEmpty else { return nil }
                     return (block.locator_id, sourceText)
                 }
                 return (block.locator_id, rawText)
             }
-            return (pairs, !batch.isEmpty && pairs.isEmpty, nil)
+            return (pairs, Set(pairs.map { $0.0 }).count < sourceTextByLocatorID.count, nil)
+        } catch let failure as ReaderTranslationFailure {
+            throw failure
         } catch is CancellationError {
             return ([], false, nil)
         } catch let urlError as URLError where urlError.code == .cancelled {
             return ([], false, nil)
         } catch {
             if Task.isCancelled { return ([], false, nil) }
-            Self.logger.error("Edge block translation fallback failed for \(config.articleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            if let urlError = error as? URLError {
+                let category = AppNetworkErrorCategory.classify(urlError)
+                if category == .offline || category == .connectionInterrupted {
+                    throw ReaderTranslationFailure.connectionInterrupted
+                }
+            }
             return ([], true, nil)
         }
     }
@@ -2970,7 +3256,7 @@ public final class LiveTranslationCache {
         batch: [EdgeBlockInputDTO],
         config: BatchStreamConfig
     ) async -> BatchStreamResult {
-        if Task.isCancelled {
+        guard await canStartTranslationRequest(config: config) else {
             return BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: false, rateLimitRetryAfter: nil)
         }
         var req = URLRequest(url: config.streamURL)
@@ -3019,10 +3305,8 @@ public final class LiveTranslationCache {
                 return true
             }
             if eventType == "error" {
-                if attemptState.withLock({ $0.receivedBlocks }) == 0 {
-                    throw ResilientHTTPClientError.invalidHTTPResponse
-                }
-                return true
+                // This is an in-stream provider error, not another Edge admission response.
+                throw ResilientHTTPClientError.invalidHTTPResponse
             }
             if eventType == "delta",
                let locatorID = event.locator_id,
@@ -3041,21 +3325,20 @@ public final class LiveTranslationCache {
                 )
             } else if eventType == "block",
                       let locatorID = event.locator_id,
+                      let original = sourceTextByLocatorID[locatorID],
                       let rawText = event.translated_text?.trimmingCharacters(in: .whitespacesAndNewlines),
                       !rawText.isEmpty,
                       !rawText.hasPrefix(fallbackPrefix) {
                 let resolvedText: String
                 if rawText == Self.noTranslationNeededSentinel {
-                    guard let original = sourceTextByLocatorID[locatorID], !original.isEmpty else {
-                        return false
-                    }
+                    guard !original.isEmpty else { return false }
                     resolvedText = original
                 } else {
                     resolvedText = rawText
                 }
                 let alreadyTimedOut = attemptState.withLock { state -> Bool in
                     if state.timedOut { return true }
-                    state.receivedBlocks += 1
+                    state.receivedLocatorIDs.insert(locatorID)
                     return false
                 }
                 if alreadyTimedOut {
@@ -3081,43 +3364,71 @@ public final class LiveTranslationCache {
         do {
             let rateLimitRetryAfter: TimeInterval? = try await withThrowingTaskGroup(of: SSEAttemptOutcome.self) { group in
                 group.addTask {
-                    try await config.transport.streamSSE(
-                        for: capturedRequest,
-                        onResponse: { response in
-                            guard let http = response as? HTTPURLResponse else {
-                                throw ResilientHTTPClientError.invalidHTTPResponse
+                    do {
+                        try await config.transport.streamSSE(
+                            for: capturedRequest,
+                            onHeaders: { response in
+                                if let http = response as? HTTPURLResponse, [401, 402, 403, 429, 503].contains(http.statusCode) {
+                                    let receivedAt = ContinuousClock.now
+                                    attemptState.withLock {
+                                        $0.rejectionResponse = http
+                                        $0.rejectionReceivedAt = receivedAt
+                                    }
+                                    let now = config.now()
+                                    guard let provisional = ReaderTranslationFailure.from(
+                                        response: http, data: nil, now: now
+                                    ) else { return }
+                                    if let delay = Self.automaticPacingDelay(for: provisional, now: now) {
+                                        await self.pauseTranslationRequests(until: receivedAt + .seconds(delay), config: config)
+                                    } else {
+                                        // Do not let a scroll pivot send new work while details arrive.
+                                        await self.recordAdmissionFailure(provisional, config: config)
+                                    }
+                                }
+                            },
+                            onResponse: { response in
+                                guard let http = response as? HTTPURLResponse else {
+                                    throw ResilientHTTPClientError.invalidHTTPResponse
+                                }
+                                if let failure = ReaderTranslationFailure.from(response: http, data: nil, now: config.now()) {
+                                    throw failure
+                                }
+                                guard (200...299).contains(http.statusCode) else {
+                                    throw ResilientHTTPClientError.invalidHTTPResponse
+                                }
+                                return true
+                            },
+                            onEvent: { sseEvent in
+                                try await processEvent(sseEvent)
                             }
-                            if http.statusCode == 429 {
-                                let delay = Self.resolveRateLimitDelay(from: http)
-                                attemptState.withLock { $0.rateLimitRetryAfter = delay }
-                                return false
-                            }
-                            guard (200...299).contains(http.statusCode) else {
-                                throw ResilientHTTPClientError.invalidHTTPResponse
-                            }
-                            return true
-                        },
-                        onEvent: { sseEvent in
-                            try await processEvent(sseEvent)
+                        )
+                    } catch let failure as ReaderTranslationFailure {
+                        guard let delay = Self.automaticPacingDelay(for: failure, now: config.now()) else { throw failure }
+                        let receivedAt = attemptState.withLock { state in
+                            state.rateLimitRetryAfter = delay
+                            return state.rejectionReceivedAt ?? .now
                         }
-                    )
+                        await self.pauseTranslationRequests(until: receivedAt + .seconds(delay), config: config)
+                    }
                     let retryAfter = attemptState.withLock { $0.rateLimitRetryAfter }
                     return .streamCompleted(rateLimitRetryAfter: retryAfter)
                 }
 
                 group.addTask {
                     try await Task.sleep(for: config.firstBlockStallTimeout)
-                    let didStall = attemptState.withLock { state -> Bool in
-                        if state.receivedBlocks > 0 || state.rateLimitRetryAfter != nil {
-                            return false
-                        }
+                    let stalled = attemptState.withLock { state -> SSEAttemptState? in
+                        guard state.receivedLocatorIDs.isEmpty, state.rateLimitRetryAfter == nil else { return nil }
                         state.timedOut = true
-                        return true
+                        return state
                     }
-                    if didStall {
-                        throw StreamStallError.firstBlockTimedOut
+                    guard let stalled else { return .watchdogDisarmed }
+                    // Authentication/quota headers already received are not a hung success stream.
+                    // If their body misses the same deadline, preserve only facts from the headers.
+                    if let response = stalled.rejectionResponse,
+                       let failure = ReaderTranslationFailure.from(response: response, data: nil, now: config.now()) {
+                        throw failure
                     }
-                    return .watchdogDisarmed
+                    throw StreamStallError.firstBlockTimedOut
                 }
 
                 while let outcome = try await group.next() {
@@ -3150,9 +3461,16 @@ public final class LiveTranslationCache {
             }
             result = BatchStreamResult(
                 batchIndex: batchIndex,
-                failed: !Task.isCancelled && !batch.isEmpty && snapshot.receivedBlocks == 0,
+                // A healthy HTTP stream can finish cleanly with only the verified subset.
+                failed: !Task.isCancelled && snapshot.receivedLocatorIDs.count < sourceTextByLocatorID.count,
                 didModify: snapshot.didModify,
                 rateLimitRetryAfter: nil
+            )
+        } catch let failure as ReaderTranslationFailure {
+            let snapshot = attemptState.withLock { $0 }
+            await recordAdmissionFailure(failure, config: config)
+            result = BatchStreamResult(
+                batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil
             )
         } catch is CancellationError {
             let snapshot = attemptState.withLock { $0 }
@@ -3162,34 +3480,58 @@ public final class LiveTranslationCache {
             result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
         } catch {
             let snapshot = attemptState.withLock { $0 }
+            let network = (error as? URLError).map { AppNetworkErrorCategory.classify($0) }
             if Task.isCancelled {
                 result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
-            } else if snapshot.receivedBlocks > 0 {
+            } else if network == .offline || (network == .connectionInterrupted && !snapshot.receivedLocatorIDs.isEmpty) {
+                if snapshot.receivedLocatorIDs.count < sourceTextByLocatorID.count {
+                    await recordAdmissionFailure(.connectionInterrupted, config: config)
+                }
                 result = BatchStreamResult(batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil)
+            } else if !snapshot.receivedLocatorIDs.isEmpty {
+                // Preserve revealed translations and let an explicit Retry request only missing blocks.
+                result = BatchStreamResult(
+                    batchIndex: batchIndex, failed: snapshot.receivedLocatorIDs.count < sourceTextByLocatorID.count,
+                    didModify: snapshot.didModify, rateLimitRetryAfter: nil
+                )
             } else {
                 // Transparent fallback to non-streaming JSON endpoint if SSE route stalls or is temporarily unreachable
-                let fallback = await translateBatchJSONFallback(batch, config: config)
-                var didModify = snapshot.didModify
-                if !Task.isCancelled && !fallback.pairs.isEmpty {
-                    for (locatorID, translatedText) in fallback.pairs {
-                        let committed = await recordOrderedRevealedBlock(
-                            batchIndex: batchIndex,
-                            locatorID: locatorID,
-                            rawText: translatedText,
-                            targetLanguage: config.targetLanguage,
-                            flightKey: config.flightKey,
-                            workerToken: config.workerToken,
-                            cycleToken: config.cycleToken
+                do {
+                    guard await canStartTranslationRequest(config: config) else {
+                        return BatchStreamResult(
+                            batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil
                         )
-                        if committed { didModify = true }
                     }
+                    let fallback = try await translateBatchJSONFallback(batch, config: config)
+                    var didModify = snapshot.didModify
+                    if !Task.isCancelled && !fallback.pairs.isEmpty {
+                        for (locatorID, translatedText) in fallback.pairs {
+                            let committed = await recordOrderedRevealedBlock(
+                                batchIndex: batchIndex,
+                                locatorID: locatorID,
+                                rawText: translatedText,
+                                targetLanguage: config.targetLanguage,
+                                flightKey: config.flightKey,
+                                workerToken: config.workerToken,
+                                cycleToken: config.cycleToken
+                            )
+                            if committed { didModify = true }
+                        }
+                    }
+                    result = BatchStreamResult(
+                        batchIndex: batchIndex,
+                        failed: fallback.failed,
+                        didModify: didModify,
+                        rateLimitRetryAfter: fallback.rateLimitRetryAfter
+                    )
+                } catch {
+                    // Preserve the specific reason for pausing the rest of this request.
+                    let failure = (error as? ReaderTranslationFailure) ?? .unavailable
+                    await recordAdmissionFailure(failure, config: config)
+                    result = BatchStreamResult(
+                        batchIndex: batchIndex, failed: false, didModify: snapshot.didModify, rateLimitRetryAfter: nil
+                    )
                 }
-                result = BatchStreamResult(
-                    batchIndex: batchIndex,
-                    failed: fallback.failed,
-                    didModify: didModify,
-                    rateLimitRetryAfter: fallback.rateLimitRetryAfter
-                )
             }
         }
 
@@ -3201,6 +3543,67 @@ public final class LiveTranslationCache {
             cycleToken: config.cycleToken
         )
         return result
+    }
+
+    private func currentCycle(for config: BatchStreamConfig) -> ActiveCycleState? {
+        let key = resolvedFlightKey(for: config.flightKey)
+        guard !Task.isCancelled,
+              activeTaskTokensByFlightKey[key] == config.workerToken,
+              let cycle = activeCycleByFlightKey[key],
+              cycle.cycleToken == config.cycleToken,
+              !cycle.isCancelledForPivot else { return nil }
+        return cycle
+    }
+
+    private func canDispatchTranslation(cycle: ActiveCycleState, flightKey: String) -> Bool {
+        cycle.failure?.isAdmissionFailure != true && failuresByFlightKey[flightKey]?.retainsQuotaOnCancellation() != true
+    }
+
+    private func pauseTranslationRequests(until deadline: ContinuousClock.Instant, config: BatchStreamConfig) {
+        guard currentCycle(for: config) != nil else { return }
+        nextTranslationAttempt = max(nextTranslationAttempt ?? deadline, deadline)
+    }
+
+    // Long bursts require a manual recheck. Keep only the deadline, never a response body.
+    private var activeTranslationBurst: ReaderTranslationFailure? {
+        guard let retryAt = translationBurstRetryAt, retryAt > quotaNow() else { return nil }
+        return .admission(
+            .rateLimited(retryAfterSeconds: nil, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil), retryAt: retryAt
+        )
+    }
+
+    // One monotonic deadline covers a queued viewport, a scroll pivot and either transport.
+    // A later response may extend it or replace the pending retry with a definitive refusal.
+    private func canStartTranslationRequest(config: BatchStreamConfig) async -> Bool {
+        while let cycle = currentCycle(for: config),
+              canDispatchTranslation(cycle: cycle, flightKey: resolvedFlightKey(for: config.flightKey)) {
+            if let burst = activeTranslationBurst {
+                recordAdmissionFailure(burst, config: config)
+                return false
+            }
+            guard let deadline = nextTranslationAttempt, deadline > .now else { return true }
+            do {
+                try await Task.sleep(until: deadline, clock: .continuous)
+            } catch { return false }
+        }
+        return false
+    }
+
+    private func recordAdmissionFailure(_ failure: ReaderTranslationFailure, config: BatchStreamConfig) {
+        guard let cycle = currentCycle(for: config) else { return }
+        let key = resolvedFlightKey(for: config.flightKey)
+        // A bare 429 can still be a daily allowance refusal. Only the confirmed
+        // route code may pause a different article after automatic pacing declined it.
+        if case .admission(.rateLimited(_?, "RATE_LIMIT_EXCEEDED", _), let retryAt?) = failure,
+           Self.automaticPacingDelay(for: failure, now: config.now()) == nil {
+            translationBurstRetryAt = max(translationBurstRetryAt ?? retryAt, retryAt)
+        }
+        // The first refusal stops new batches, but a late admitted result or rekey must not
+        // replace a more specific/longer held allowance with ordinary pacing.
+        let bestInCycle = cycle.failure?.preferring(failure) ?? failure
+        let best = failuresByFlightKey[key]?.preferring(bestInCycle) ?? bestInCycle
+        cycle.failure = best
+        failuresByFlightKey[key] = best
     }
 
     private func executeSingleViewportCycle(
@@ -3222,7 +3625,11 @@ public final class LiveTranslationCache {
         let postPlanFlightKey = resolvedFlightKey(for: initialFlightKey)
         guard !Task.isCancelled, activeTaskTokensByFlightKey[postPlanFlightKey] == workerToken else { return }
         guard !plan.untranslatedBlocks.isEmpty || plan.needsTitleTranslation else {
-            failedArticleKeys.remove(postPlanFlightKey)
+            if !plan.hasMissingParagraphs { failuresByFlightKey.removeValue(forKey: postPlanFlightKey) }
+            return
+        }
+        if let burst = activeTranslationBurst {
+            failuresByFlightKey[postPlanFlightKey] = failuresByFlightKey[postPlanFlightKey]?.preferring(burst) ?? burst
             return
         }
 
@@ -3281,12 +3688,13 @@ public final class LiveTranslationCache {
                 workerToken: workerToken,
                 cycleToken: cycleToken,
                 transport: transport,
-                firstBlockStallTimeout: stallTimeout
+                firstBlockStallTimeout: stallTimeout,
+                now: self.quotaNow
             )
 
             // Bounded concurrency (`maxConcurrent = 2`) with ordered top-down reveal across concurrent
             // batches and HTTP 429 pause-and-retry that preserves queued batches.
-            let maxConcurrentBatches = 2
+            let maxConcurrentBatches = request.recheckingAdmission ? 1 : 2
             var pendingBatchIndices = Array(batches.indices)
             var rateLimitRetriesByBatch: [Int: Int] = [:]
             var dispatchedCount = 0
@@ -3298,7 +3706,8 @@ public final class LiveTranslationCache {
                     guard !pendingBatchIndices.isEmpty,
                           !Task.isCancelled,
                           self.activeTaskTokensByFlightKey[currentFlightKey] == workerToken,
-                          !activeCycle.isCancelledForPivot else { return }
+                          !activeCycle.isCancelledForPivot,
+                          self.canDispatchTranslation(cycle: activeCycle, flightKey: currentFlightKey) else { return }
                     let hasPendingPivot = self.pendingRequestByFlightKey[currentFlightKey] != nil
                     if dispatchedCount > 0 && hasPendingPivot { return }
                     let batchIndex = pendingBatchIndices.removeFirst()
@@ -3322,27 +3731,23 @@ public final class LiveTranslationCache {
                         break
                     }
                     if result.didModify { activeCycle.didModifyAny = true }
-                    if let retryDelay = result.rateLimitRetryAfter {
+                    if let retryDelay = result.rateLimitRetryAfter,
+                       self.canDispatchTranslation(cycle: activeCycle, flightKey: currentFlightKey) {
                         let attempts = rateLimitRetriesByBatch[result.batchIndex, default: 0] + 1
                         rateLimitRetriesByBatch[result.batchIndex] = attempts
                         if attempts <= Self.maxRateLimitRetriesPerBatch {
-                            if self.pendingRequestByFlightKey[currentFlightKey] == nil {
+                            if self.pendingRequestByFlightKey[currentFlightKey] == nil,
+                               await self.canStartTranslationRequest(config: config) {
                                 pendingBatchIndices.insert(result.batchIndex, at: 0)
-                                try? await Task.sleep(for: .seconds(retryDelay))
-                                let postSleepFlightKey = self.resolvedFlightKey(for: preStreamFlightKey)
-                                if Task.isCancelled
-                                    || self.activeTaskTokensByFlightKey[postSleepFlightKey] != workerToken
-                                    || activeCycle.isCancelledForPivot {
-                                    group.cancelAll()
-                                    break
-                                }
                             }
-                            // If pendingRequestByFlightKey[flightKey] != nil before or during sleep,
-                            // abandon retrying without settling this batch in the reveal buffer so
-                            // ahead-of-frontier Batch k+1 never flashes out of order or above viewport;
-                            // the next cycle translates strictly top-down from the pending anchor.
+                            // A pending pivot also observes the deadline before dispatch. Keep the
+                            // old frontier unsettled so buffered blocks never flash above the pivot.
                         } else {
-                            activeCycle.anyBatchFailed = true
+                            activeCycle.failure = .admission(
+                                .rateLimited(retryAfterSeconds: nil, code: "RATE_LIMITED", serverMessage: nil),
+                                retryAt: config.now().addingTimeInterval(retryDelay)
+                            )
+                            self.failuresByFlightKey[currentFlightKey] = activeCycle.failure
                             _ = self.finishOrderedBatch(
                                 batchIndex: result.batchIndex,
                                 targetLanguage: targetLanguage,
@@ -3352,8 +3757,8 @@ public final class LiveTranslationCache {
                             )
                         }
                     } else {
-                        if result.failed {
-                            activeCycle.anyBatchFailed = true
+                        if result.failed, activeCycle.failure == nil {
+                            activeCycle.failure = .unavailable
                         }
                         _ = self.finishOrderedBatch(
                             batchIndex: result.batchIndex,
@@ -3387,12 +3792,21 @@ public final class LiveTranslationCache {
         let isCurrentWorker = !Task.isCancelled && activeTaskTokensByFlightKey[endFlightKey] == workerToken
         if isCurrentWorker && !wasCancelledForPivot {
             clearStreamingKeys(for: endFlightKey)
-            if activeCycle.anyBatchFailed {
-                if !failedArticleKeys.contains(endFlightKey) {
-                    failedArticleKeys.insert(endFlightKey)
+            if let failure = activeCycle.failure {
+                failuresByFlightKey[endFlightKey] = failuresByFlightKey[endFlightKey]?.preferring(failure) ?? failure
+                // A refusal may strand the frontier in backoff. The cycle has ended,
+                // so keep verified later blocks even when that retry never ran.
+                if failure.isAdmissionFailure {
+                    let accepted = activeCycle.revealBuffer.drainAllBufferedTranslations()
+                    if commitBatchPairs(
+                        accepted.map { ($0.locatorID, $0.text) }, targetLanguage: targetLanguage,
+                        flightKey: endFlightKey, workerToken: workerToken, schedulePersistence: true
+                    ) {
+                        activeCycle.didModifyAny = true
+                    }
                 }
-            } else if failedArticleKeys.contains(endFlightKey) {
-                failedArticleKeys.remove(endFlightKey)
+            } else if failuresByFlightKey[endFlightKey]?.retainsQuotaOnCancellation() != true {
+                failuresByFlightKey.removeValue(forKey: endFlightKey)
             }
         }
 

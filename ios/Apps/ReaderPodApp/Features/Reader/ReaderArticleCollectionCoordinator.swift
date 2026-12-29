@@ -155,6 +155,16 @@ final class ReaderArticleCollectionCoordinator: NSObject,
             if visualStyleChanged || annotationsChanged || findChanged || audioChanged || flashChanged || headerMetadataChanged {
                 reconfigureVisibleCells(forceHostedRefresh: visualStyleChanged)
             }
+            // A retained banner captures these values by copy. Refresh just its hosted cell,
+            // including a prepared cell that UIKit may redisplay without a fresh dequeue.
+            if nextSnapshot.showsTranslationBanner,
+               previousSnapshot.isDeviceOffline != nextSnapshot.isDeviceOffline
+                || previousSnapshot.hasPartialTranslation != nextSnapshot.hasPartialTranslation,
+               let index = layout.index(forItemID: ReaderCollectionItem.translationBanner.id),
+               let cell = collectionView?.cellForItem(at: IndexPath(item: index, section: 0)) as? ReaderHostedSwiftUICell {
+                configureHostedCell(cell, for: .translationBanner)
+                cell.invalidateIntrinsicContentSize()
+            }
         }
 
         lastAnnotationsRevision = nextSnapshot.annotationsRevision
@@ -1069,7 +1079,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
                 )
                 let cacheKey = ReaderChromeHeightCache.Key(
                     articleID: snapshot.articleKey,
-                    itemID: item.id,
+                    itemID: snapshot.chromeHeightCacheID(for: item.id),
                     widthTenths: widthTenths,
                     appearanceLayoutKey: snapshot.appearanceLayoutKey,
                     languageModeRaw: snapshot.languageMode.rawValue,
@@ -1169,7 +1179,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         let columnWidth = layout.columnWidth(for: resolvedViewportWidth(in: collectionView))
         let key = ReaderChromeHeightCache.Key(
             articleID: snapshot.articleKey,
-            itemID: itemID,
+            itemID: snapshot.chromeHeightCacheID(for: itemID),
             widthTenths: Int((max(1, columnWidth) * 10).rounded()),
             appearanceLayoutKey: snapshot.appearanceLayoutKey,
             languageModeRaw: snapshot.languageMode.rawValue,

@@ -156,7 +156,12 @@ public final class ReaderPodAppStore {
     ) {
         guard !Task.isCancelled, LiveServicesManager.productReadLease == account, subscriptionAccount == account
         else { return }
+        let previous = subscriptionStatus.verification()?.tier
         subscriptionStatus.apply(result, for: account)
+        if let previous, case .verified(let verified) = result,
+           subscriptionStatus.verification() == verified, verified.tier > previous {
+            LiveTranslationCache.shared.releaseTranslationDenialsAfterUpgrade(from: previous, to: verified.tier)
+        }
     }
 
     func refreshSubscriptionStatus(for expectedAccount: LiveServicesManager.ProductReadLease? = nil) async {
@@ -695,7 +700,10 @@ public final class ReaderPodAppStore {
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         let lease = LiveServicesManager.productReadLease
-        if accountOnboarding.owner != lease { onboardingRequestID = nil }
+        if accountOnboarding.owner != lease {
+            onboardingRequestID = nil
+            LiveTranslationCache.shared.clearAccountTranslationRequests()
+        }
         accountOnboarding.select(lease, cachedCompletion: lease.map { onboardingReceipt(for: $0).matches() } ?? false)
         subscriptionStatus.switchAccount(to: lease)
         complimentaryTrial.switchAccount(to: lease)
@@ -741,7 +749,11 @@ public final class ReaderPodAppStore {
     }
 
     public func completeSignIn() {
+        let previousAccount = accountOnboarding.owner
         reconcileAuthenticationState()
+        if isAuthenticated, let previousAccount, previousAccount == LiveServicesManager.productReadLease {
+            LiveTranslationCache.shared.releaseTranslationSignInDenials()
+        }
         NotificationCenter.default.post(
             name: Notification.Name("app.readerpod.authDidChange"),
             object: nil
