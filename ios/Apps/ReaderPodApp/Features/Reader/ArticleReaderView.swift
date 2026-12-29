@@ -614,7 +614,7 @@ public struct ArticleReaderView: View {
         isAwaitingExtraction: Bool
     ) -> some View {
         let findKey = findSnapshotKey(for: currentItem, blockCount: blocks.count)
-        let translationTaskKey = "\(readerArticleTaskKey)|\(languageMode.rawValue)|\(targetLanguage.rawValue)|\(translationGenerationApprovedTargetLanguage?.rawValue ?? "none")|\(blocks.count)|\(hasCompletedExtractionCheck)"
+        let translationTaskKey = "\(readerArticleTaskKey)|\(languageMode.rawValue)|\(targetLanguage.rawValue)|\(translationGenerationApprovedTargetLanguage?.rawValue ?? "none")|\(blocks.count)|\(hasCompletedExtractionCheck)|\(store.isOfflineMode)"
         return content
             .readerNativeFindHost(controller: findController)
             .task(id: findKey) {
@@ -991,6 +991,7 @@ public struct ArticleReaderView: View {
     func requestLiveTranslationsIfNeeded(
         blocks precomputedBlocks: [ContentBlock]? = nil, userInitiatedRetry: Bool = false
     ) async {
+        guard !store.isOfflineMode else { return }
         guard ReaderTranslationPolicy.allowsTranslationGenerationRequest(
             translationGenerationApproved: translationGenerationApprovedTargetLanguage == targetLanguage,
             languageMode: languageMode,

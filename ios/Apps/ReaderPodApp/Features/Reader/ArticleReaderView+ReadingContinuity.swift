@@ -485,6 +485,7 @@ extension ArticleReaderView {
 }
 
 struct ReaderTranslationUnavailableBanner: View {
+    let store: ReaderPodAppStore
     let articleID: String
     let targetLanguage: SupportedLanguage
     let isOfflineMode: Bool
@@ -497,26 +498,61 @@ struct ReaderTranslationUnavailableBanner: View {
             ?? .unavailable
         ReaderTranslationFailureNotice(
             failure: failure, isOfflineMode: isOfflineMode, hasPartialTranslation: hasPartialTranslation,
-            theme: theme, onRetry: onRetry
-        )
+            theme: theme
+        ) { action in
+            switch action {
+            case .retry:
+                onRetry()
+            case .viewPlans(let tier):
+                store.openSubscriptionPaywall(preferredTier: tier)
+            case .signIn:
+                // Account-change verification signs out of Clerk. Use the normal sign-in flow here.
+                NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+            }
+        }
     }
 }
 
 struct ReaderTranslationFailureNotice: View {
+    enum Action: Equatable {
+        case retry
+        case viewPlans(SubscriptionTier)
+        case signIn(again: Bool)
+
+        var title: LocalizedStringResource {
+            switch self {
+            case .retry: "Retry"
+            case .viewPlans: "View Plans"
+            case .signIn(true): "Sign In Again"
+            case .signIn(false): "Sign In"
+            }
+        }
+
+        var accessibilityIdentifier: String {
+            switch self {
+            case .retry: "reader-translation-retry"
+            case .viewPlans: "reader-translation-view-plans"
+            case .signIn: "reader-translation-sign-in"
+            }
+        }
+    }
+
     let failure: ReaderTranslationFailure
     let isOfflineMode: Bool
     var hasPartialTranslation: Bool = false
     let theme: ReaderTheme
-    let onRetry: () -> Void
+    let onAction: (Action) -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var now = Date()
 
     var title: LocalizedStringResource {
         switch failure {
-        case .unavailable:
+        case .unavailable, .connectionInterrupted:
             if isOfflineMode {
                 "You’re offline. Connect to the internet to translate this article."
+            } else if failure == .connectionInterrupted {
+                "We couldn’t reach ReaderPod right now. Check your connection and try again."
             } else if hasPartialTranslation {
                 "The rest of this article hasn’t been translated."
             } else {
@@ -528,14 +564,12 @@ struct ReaderTranslationFailureNotice: View {
             } else {
                 "Sign in to ReaderPod to translate this article."
             }
+        case .signInCompleted: "Signed in. Try translating again."
         case .startUnavailable: "ReaderPod can’t start this translation right now."
         case .accountVerificationUnavailable: "We couldn’t check your account right now."
-        case .unconfirmedQuota:
-            if isOfflineMode {
-                "You’re offline. Connect to the internet to translate this article."
-            } else {
-                "Translation was refused. We couldn’t confirm why."
-            }
+        case .quotaVerificationUnavailable: "We couldn’t check your remaining allowance. Please try again later."
+        case .planChanged: "Your plan has changed. Try translating again."
+        case .unconfirmedQuota: "Translation was refused. We couldn’t confirm why."
         case .admission(let quota, _):
             switch quota {
             case .quotaExceeded:
@@ -545,12 +579,7 @@ struct ReaderTranslationFailureNotice: View {
                 case "DAILY_QUOTA_EXCEEDED": "Your remaining AI allowance today can’t cover this translation."
                 default: "You’ve reached a translation usage limit."
                 }
-            case .rateLimited:
-                if isOfflineMode {
-                    "You’re offline. Connect to the internet to translate this article."
-                } else {
-                    "Too many translation requests."
-                }
+            case .rateLimited: "Too many translation requests."
             case .tierRequired(.pro, _, _, _): "This translation requires ReaderPod Pro."
             case .tierRequired(.plus, _, _, _): "This translation requires ReaderPod Plus or Pro."
             case .tierRequired: "ReaderPod can’t start this translation right now."
@@ -560,8 +589,15 @@ struct ReaderTranslationFailureNotice: View {
     }
 
     var currentPlanName: LocalizedStringResource? {
-        guard case .admission(.quotaExceeded(let tier, _, _, _, let code, _), _) = failure,
-              code == "TRANSLATION_LIMIT_EXCEEDED" || code == "MONTHLY_QUOTA_EXCEEDED" else { return nil }
+        let tier: QuotaEffectiveTier?
+        switch failure {
+        case .admission(.tierRequired(_, let current, _, _), _):
+            tier = current
+        case .admission(.quotaExceeded(let current, _, _, _, let code, _), _)
+            where code == "TRANSLATION_LIMIT_EXCEEDED" || code == "MONTHLY_QUOTA_EXCEEDED":
+            tier = current
+        default: return nil
+        }
         return switch tier {
         case .free: "Free"
         case .trial: "Trial"
@@ -575,17 +611,32 @@ struct ReaderTranslationFailureNotice: View {
         !isOfflineMode && failure.allowsRequest(userInitiated: true, now: time)
     }
 
+    func action(at time: Date) -> Action? {
+        guard !isOfflineMode else { return nil }
+        if showsRetry(at: time) { return .retry }
+        switch failure {
+        case .signInRequired(let expired):
+            return .signIn(again: expired)
+        case .admission(.tierRequired(let required, _, _, _), _) where required.isPaid:
+            return .viewPlans(required)
+        case .admission(.quotaExceeded(.free, let next?, _, _, "TRANSLATION_LIMIT_EXCEEDED", _), _) where next.isPaid:
+            // Free includes translations. Only offer plans for an explicitly exhausted article count.
+            return .viewPlans(next)
+        default: return nil
+        }
+    }
+
     var showsPartialDetail: Bool {
         hasPartialTranslation && (failure != .unavailable || isOfflineMode)
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.subheadline)
-                .foregroundStyle(.orange)
+                .foregroundStyle(DesignTokens.Colors.warning)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 Text(title)
                     .font(.subheadline)
                     .accessibilityIdentifier("reader-translation-failure")
@@ -597,8 +648,12 @@ struct ReaderTranslationFailureNotice: View {
                     Text("The rest of this article hasn’t been translated.")
                         .font(.footnote)
                 }
+                if isOfflineMode && failure != .unavailable && failure != .connectionInterrupted {
+                    Text("You’re offline. Connect to the internet to translate this article.")
+                        .font(.footnote)
+                }
                 if let retryAt = failure.retryAt, retryAt > now, !isOfflineMode || failure.hasConfirmedResetTime {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                         if failure.hasConfirmedResetTime {
                             Text("Allowance resets")
                         } else {
@@ -609,24 +664,28 @@ struct ReaderTranslationFailureNotice: View {
                     .font(.footnote)
                     .accessibilityElement(children: .combine)
                 }
-                if showsRetry(at: now) {
-                    Button(action: onRetry) {
-                        Text("Retry")
+                if let action = action(at: now) {
+                    Button {
+                        onAction(action)
+                    } label: {
+                        Text(action.title)
                             .font(.subheadline.weight(.semibold))
-                            .frame(minHeight: 44)
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(Color(uiColor: .systemBlue))
-                    .accessibilityIdentifier("reader-translation-retry")
+                    .foregroundStyle(DesignTokens.Colors.readableLink(for: systemColorScheme))
+                    .accessibilityIdentifier(action.accessibilityIdentifier)
                 }
             }
             .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(DesignTokens.Spacing.md)
+        .background(
+            theme.secondarySurfaceColor(for: systemColorScheme),
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+        )
         .task(id: failure.retryAt) {
             now = Date()
             guard let retryAt = failure.retryAt, retryAt > now else { return }

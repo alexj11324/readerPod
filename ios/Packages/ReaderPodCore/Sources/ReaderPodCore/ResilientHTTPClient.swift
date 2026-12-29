@@ -114,11 +114,11 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
     }
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
-        try await data(for: request, retryRateLimitedResponses: true)
+        try await data(for: request, handlingTranslationAdmission: false)
     }
 
-    /// Let a caller that distinguishes temporary pacing from daily quotas handle its own 429s.
-    public func data(for request: URLRequest, retryRateLimitedResponses: Bool) async throws -> (Data, URLResponse) {
+    /// The reader handles its own 429 pacing and explicit account verification refusals.
+    public func data(for request: URLRequest, handlingTranslationAdmission: Bool) async throws -> (Data, URLResponse) {
         let host = request.url?.host?.lowercased() ?? "unknown"
         let scope = Self.circuitBreakerScope(for: request.url)
         try checkCircuitBreaker(scope: scope, host: host)
@@ -147,8 +147,16 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
                     return (data, response)
                 }
 
+                if handlingTranslationAdmission, http.statusCode == 503 {
+                    let code = EdgeQuotaError.responseCode(from: data)
+                    if code == "ACCOUNT_ACCESS_UNAVAILABLE" || code == "QUOTA_LEDGER_UNAVAILABLE"
+                        || EdgeQuotaError.hasMembershipUnavailableHeader(http) {
+                        return (data, response)
+                    }
+                }
+
                 if configuration.retryableStatusCodes.contains(http.statusCode),
-                   retryRateLimitedResponses || http.statusCode != 429 {
+                   !handlingTranslationAdmission || http.statusCode != 429 {
                     if http.statusCode >= 500 {
                         recordFailure(scope: scope)
                     }
@@ -203,10 +211,7 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         do {
             let (asyncBytes, response) = try await streamingSession.bytes(for: effectiveRequest)
             if let http = response as? HTTPURLResponse, http.statusCode >= 500 {
-                let errorCodeHeader = http.value(forHTTPHeaderField: "X-ReaderPod-Error-Code")?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .uppercased()
-                if !(http.statusCode == 503 && errorCodeHeader == "MEMBERSHIP_UNAVAILABLE") {
+                if !(http.statusCode == 503 && EdgeQuotaError.hasMembershipUnavailableHeader(http)) {
                     recordFailure(scope: scope)
                 }
             } else {

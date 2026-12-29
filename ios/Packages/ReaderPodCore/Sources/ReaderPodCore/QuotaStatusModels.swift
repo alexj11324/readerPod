@@ -876,6 +876,12 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         decodePayloadSafely(from: data)?.normalizedCode
     }
 
+    public static func hasMembershipUnavailableHeader(_ response: HTTPURLResponse) -> Bool {
+        response.value(forHTTPHeaderField: "X-ReaderPod-Error-Code")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() == "MEMBERSHIP_UNAVAILABLE"
+    }
+
     private static func parse(
         statusCode: Int, data: Data?, retryAfterHeader: String?, isTranslation: Bool
     ) -> EdgeQuotaError? {
@@ -908,8 +914,11 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         // and HTTP 402 with structured `reason` (e.g. `FRONTIER_TTS_DURATION_EXCEEDED`,
         // `STANDARD_TTS_REQUIRES_PLUS`) while preserving generic `TIER_REQUIRED`/`QUOTA_EXCEEDED`
         // codes for legacy reasons (`FRONTIER_TTS_REQUIRES_PRO`, `MONTHLY_QUOTA_EXCEEDED`).
+        // checkEdgeRateLimit uses RATE_LIMIT_EXCEEDED for brief bursts. The shared
+        // quota matcher also accepts *_LIMIT_EXCEEDED, so exclude this route code.
+        let translationBurst = isTranslation && statusCode == 429 && normalizedCode == "RATE_LIMIT_EXCEEDED"
         let quotaCode: String = {
-            if statusCode == 429 && normalizedCode == "RATE_LIMITED"
+            if statusCode == 429 && (normalizedCode == "RATE_LIMITED" || translationBurst)
                 && (normalizedReason == "DAILY_QUOTA_EXCEEDED" || normalizedReason == "MCP_DAILY_LIMIT_EXCEEDED") {
                 return normalizedReason
             }
@@ -920,7 +929,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
             }
             return normalizedCode
         }()
-        if isQuotaExceededCode(quotaCode) {
+        if isQuotaExceededCode(quotaCode), !translationBurst || quotaCode != normalizedCode {
             let recommended = resolveUpgradeTierForQuotaExceeded(
                 explicitRequired: explicitRequiredTier,
                 currentTier: currentTier

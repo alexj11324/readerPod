@@ -185,6 +185,144 @@
         }
       }
     },
+    "We couldn’t check your remaining allowance. Please try again later.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We couldn’t check your remaining allowance. Please try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法查询你的剩余额度，请稍后重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前無法查詢你的剩餘額度，請稍後再試。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No hemos podido consultar tu cuota restante. Vuelve a intentarlo más tarde."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de vérifier le quota qu’il vous reste. Veuillez réessayer plus tard."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "利用可能な残りの枠を確認できませんでした。しばらくしてからもう一度お試しください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "남은 이용 한도를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요."
+          }
+        }
+      }
+    },
+    "Signed in. Try translating again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed in. Try translating again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登录，请重试翻译。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登入，請重新嘗試翻譯。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has iniciado sesión. Intenta traducir de nuevo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connexion réussie. Relancez la traduction."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ログインしました。もう一度翻訳をお試しください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "로그인했습니다. 번역을 다시 시도해 주세요."
+          }
+        }
+      }
+    },
+    "Your plan has changed. Try translating again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your plan has changed. Try translating again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会员方案已更新，请重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "會員方案已更新，請再試一次。"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tu plan ha cambiado. Intenta traducir de nuevo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Votre forfait a changé. Relancez la traduction."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プランが変更されました。もう一度翻訳をお試しください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "요금제가 변경되었습니다. 번역을 다시 시도해 주세요."
+          }
+        }
+      }
+    },
     "You’ve reached a translation usage limit.": {
       "localizations": {
         "en": {
@@ -518,13 +656,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这项翻译需要 ReaderPod Pro。"
+            "value": "翻译这篇文章需要开通 ReaderPod Pro。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "這項翻譯需要 ReaderPod Pro。"
+            "value": "翻譯這篇文章需要訂閱 ReaderPod Pro。"
           }
         },
         "es": {
@@ -564,13 +702,13 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这项翻译需要 ReaderPod Plus 或 Pro。"
+            "value": "翻译这篇文章需要开通 ReaderPod Plus 或 Pro。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "這項翻譯需要 ReaderPod Plus 或 Pro。"
+            "value": "翻譯這篇文章需要訂閱 ReaderPod Plus 或 Pro。"
           }
         },
         "es": {

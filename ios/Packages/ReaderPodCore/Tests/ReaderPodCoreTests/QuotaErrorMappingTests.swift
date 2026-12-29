@@ -593,6 +593,20 @@ struct QuotaErrorMappingTests {
         }
     }
 
+    @Test("The translation route's burst limiter and daily allowance share a status but require different recovery",
+          arguments: [1, 60])
+    func translationBurstIsNotAnAllowance(seconds: Int) throws {
+        let response = try makeHTTPResponse(statusCode: 429, headers: ["Retry-After": "\(seconds)"])
+        let burst = Data(#"{"code":"RATE_LIMIT_EXCEEDED","retry_after_seconds":\#(seconds)}"#.utf8)
+        #expect(EdgeQuotaError.parseTranslationResponse(response: response, data: burst)
+                == .rateLimited(retryAfterSeconds: seconds, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil))
+
+        let daily = Data(#"{"code":"RATE_LIMITED","reason":"DAILY_QUOTA_EXCEEDED"}"#.utf8)
+        let quota = try #require(EdgeQuotaError.parseTranslationResponse(response: response, data: daily))
+        #expect(quota.errorCode == "DAILY_QUOTA_EXCEEDED")
+        #expect(quota.retryAfterSeconds == seconds)
+    }
+
     @Test("Translation quota parsing distinguishes monthly reasons without changing generic consumers")
     func translationQuotaReasonsAndRetryBounds() throws {
         let response = try makeHTTPResponse(statusCode: 402)

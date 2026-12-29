@@ -532,6 +532,7 @@ extension ReaderArticleCollectionCoordinator {
 
         case .translationBanner:
             ReaderTranslationUnavailableBanner(
+                store: snap.store,
                 articleID: snap.item.articleID,
                 targetLanguage: snap.targetLanguage,
                 isOfflineMode: snap.isDeviceOffline,
