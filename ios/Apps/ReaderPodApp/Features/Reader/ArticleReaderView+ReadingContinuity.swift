@@ -544,66 +544,44 @@ struct ReaderTranslationFailureNotice: View {
     let onAction: (Action) -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.calendar) private var calendar
     @State private var now = Date()
 
     var title: LocalizedStringResource {
         switch failure {
         case .unavailable, .connectionInterrupted:
             if isOfflineMode {
-                "You’re offline. Connect to the internet to translate this article."
+                "You’re offline"
             } else if failure == .connectionInterrupted {
-                "We couldn’t reach ReaderPod right now. Check your connection and try again."
+                "Can’t reach ReaderPod"
             } else if hasPartialTranslation {
-                "The rest of this article hasn’t been translated."
+                "Some text is untranslated"
             } else {
-                "The translation service isn’t available right now."
+                "Translation unavailable"
             }
-        case .signInRequired(let sessionExpired):
-            if sessionExpired {
-                "Your session has expired. Sign in again to translate this article."
-            } else {
-                "Sign in to ReaderPod to translate this article."
-            }
-        case .signInCompleted: "Signed in. Try translating again."
-        case .startUnavailable: "ReaderPod can’t start this translation right now."
-        case .accountVerificationUnavailable: "We couldn’t check your account right now."
-        case .quotaVerificationUnavailable: "We couldn’t check your remaining allowance. Please try again later."
-        case .planChanged: "Your plan has changed. Try translating again."
-        case .unconfirmedQuota: "Translation was refused. We couldn’t confirm why."
+        case .signInRequired(true): "Session expired"
+        case .signInRequired(false): "Sign-in required for translation"
+        case .signInCompleted: "Signed in"
+        case .startUnavailable: "Can’t start translation"
+        case .accountVerificationUnavailable: "Can’t verify your account"
+        case .quotaVerificationUnavailable: "Can’t check your remaining allowance"
+        case .planChanged: "Your plan changed"
+        case .unconfirmedQuota: "Translation request declined"
         case .admission(let quota, _):
             switch quota {
             case .quotaExceeded:
                 switch quota.errorCode {
-                case "TRANSLATION_LIMIT_EXCEEDED": "You’ve reached your monthly limit for translated articles."
-                case "MONTHLY_QUOTA_EXCEEDED": "Your remaining monthly AI allowance can’t cover this translation."
-                case "DAILY_QUOTA_EXCEEDED": "Your remaining AI allowance today can’t cover this translation."
-                default: "You’ve reached a translation usage limit."
+                case "TRANSLATION_LIMIT_EXCEEDED": "Monthly translation limit reached"
+                case "MONTHLY_QUOTA_EXCEEDED": "Not enough AI allowance this month"
+                case "DAILY_QUOTA_EXCEEDED": "Not enough AI allowance today"
+                default: "Translation limit reached"
                 }
-            case .rateLimited: "Too many translation requests."
-            case .tierRequired(.pro, _, _, _): "This translation requires ReaderPod Pro."
-            case .tierRequired(.plus, _, _, _): "This translation requires ReaderPod Plus or Pro."
-            case .tierRequired: "ReaderPod can’t start this translation right now."
-            case .membershipUnavailable: "We couldn’t verify your membership right now."
+            case .rateLimited: "Too many translation requests"
+            case .tierRequired(.pro, _, _, _): "This translation requires Pro"
+            case .tierRequired(.plus, _, _, _): "This translation requires Plus or Pro"
+            case .tierRequired: "Can’t start translation"
+            case .membershipUnavailable: "Can’t verify your membership"
             }
-        }
-    }
-
-    var currentPlanName: LocalizedStringResource? {
-        let tier: QuotaEffectiveTier?
-        switch failure {
-        case .admission(.tierRequired(_, let current, _, _), _):
-            tier = current
-        case .admission(.quotaExceeded(let current, _, _, _, let code, _), _)
-            where code == "TRANSLATION_LIMIT_EXCEEDED" || code == "MONTHLY_QUOTA_EXCEEDED":
-            tier = current
-        default: return nil
-        }
-        return switch tier {
-        case .free: "Free"
-        case .trial: "Trial"
-        case .plus: "Plus"
-        case .pro: "Pro"
-        case nil: nil
         }
     }
 
@@ -626,45 +604,30 @@ struct ReaderTranslationFailureNotice: View {
         }
     }
 
-    var showsPartialDetail: Bool {
-        hasPartialTranslation && (failure != .unavailable || isOfflineMode)
+    func pendingDeadline(at time: Date) -> Date? {
+        guard let deadline = failure.retryAt, deadline > time,
+              !isOfflineMode || failure.hasConfirmedResetTime else { return nil }
+        return deadline
     }
 
     var body: some View {
+        let action = action(at: now)
+        let deadline = pendingDeadline(at: now)
         HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.subheadline)
                 .foregroundStyle(DesignTokens.Colors.warning)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text(title)
+                let reason = Text(title)
                     .font(.subheadline)
                     .accessibilityIdentifier("reader-translation-failure")
-                if let currentPlanName {
-                    Text("Current plan: \(Text(currentPlanName))")
-                        .font(.footnote)
+                if action != nil, let deadline {
+                    reason.accessibilityValue(timeCue(deadline, detailed: true))
+                } else {
+                    reason
                 }
-                if showsPartialDetail {
-                    Text("The rest of this article hasn’t been translated.")
-                        .font(.footnote)
-                }
-                if isOfflineMode && failure != .unavailable && failure != .connectionInterrupted {
-                    Text("You’re offline. Connect to the internet to translate this article.")
-                        .font(.footnote)
-                }
-                if let retryAt = failure.retryAt, retryAt > now, !isOfflineMode || failure.hasConfirmedResetTime {
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                        if failure.hasConfirmedResetTime {
-                            Text("Allowance resets")
-                        } else {
-                            Text("Try again after")
-                        }
-                        Text(retryAt, format: .dateTime.month(.abbreviated).day().hour().minute())
-                    }
-                    .font(.footnote)
-                    .accessibilityElement(children: .combine)
-                }
-                if let action = action(at: now) {
+                if let action {
                     Button {
                         onAction(action)
                     } label: {
@@ -676,6 +639,10 @@ struct ReaderTranslationFailureNotice: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(DesignTokens.Colors.readableLink(for: systemColorScheme))
                     .accessibilityIdentifier(action.accessibilityIdentifier)
+                } else if let deadline {
+                    timeCue(deadline)
+                        .font(.footnote)
+                        .accessibilityLabel(timeCue(deadline, detailed: true))
                 }
             }
             .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
@@ -698,5 +665,19 @@ struct ReaderTranslationFailureNotice: View {
                 return
             }
         }
+    }
+
+    private func timeCue(_ deadline: Date, detailed: Bool = false) -> Text {
+        // Never round a fractional retry deadline down to an earlier second.
+        let date = Date(timeIntervalSinceReferenceDate: deadline.timeIntervalSinceReferenceDate.rounded(.up))
+        let today = calendar.isDate(date, inSameDayAs: now)
+        let reset = failure.hasConfirmedResetTime
+        var format: Date.FormatStyle = today ? .dateTime : .dateTime.month(.abbreviated).day()
+        if today || !reset || detailed {
+            format = format.hour().minute()
+            if calendar.component(.second, from: date) != 0 { format = format.second() }
+        }
+        let when = Text(date, format: format)
+        return reset ? Text("Resets \(when)") : Text("Retry after \(when)")
     }
 }
