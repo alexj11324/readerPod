@@ -114,6 +114,11 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
     }
 
     public func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        try await data(for: request, retryRateLimitedResponses: true)
+    }
+
+    /// Let a caller that distinguishes temporary pacing from daily quotas handle its own 429s.
+    public func data(for request: URLRequest, retryRateLimitedResponses: Bool) async throws -> (Data, URLResponse) {
         let host = request.url?.host?.lowercased() ?? "unknown"
         let scope = Self.circuitBreakerScope(for: request.url)
         try checkCircuitBreaker(scope: scope, host: host)
@@ -142,7 +147,8 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
                     return (data, response)
                 }
 
-                if configuration.retryableStatusCodes.contains(http.statusCode) {
+                if configuration.retryableStatusCodes.contains(http.statusCode),
+                   retryRateLimitedResponses || http.statusCode != 429 {
                     if http.statusCode >= 500 {
                         recordFailure(scope: scope)
                     }

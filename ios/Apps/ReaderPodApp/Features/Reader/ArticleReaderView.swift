@@ -302,13 +302,27 @@ public struct ArticleReaderView: View {
             && (currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull || !isVerifiedOrLegacyFull)
 
         let needsTranslation = LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
-        let isTranslationFailedOrOffline = languageMode != .original && needsTranslation
-            && !LiveTranslationCache.shared.isTranslating(articleID: currentItem.articleID, targetLanguage: targetLanguage)
-            && (LiveTranslationCache.shared.hasFailed(articleID: currentItem.articleID, targetLanguage: targetLanguage) || store.isOfflineMode)
-        let showsTranslationBanner = isTranslationFailedOrOffline && !blocks.contains { block in
-            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
-        }
+        let translationCache = LiveTranslationCache.shared
+        let translationFailure = translationCache.failure(articleID: currentItem.articleID, targetLanguage: targetLanguage)
+        let canShowTranslationBanner = languageMode != .original && needsTranslation && (
+            translationFailure?.isAdmissionFailure == true
+            || (
+                !translationCache.isTranslating(articleID: currentItem.articleID, targetLanguage: targetLanguage)
+                && (translationFailure != nil || store.isOfflineMode)
+            )
+        )
+        let translatableBlocks = canShowTranslationBanner
+            ? translationCache.viewportDescriptors(for: blocks, targetLanguage: targetLanguage).filter(\.isTranslatable)
+            : []
+        let hasUntranslatedParagraphs = translatableBlocks.contains { !$0.isTranslated }
+        let readingTitle = currentItem.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasUntranslatedTitle = canShowTranslationBanner && translationFailure != nil && !readingTitle.isEmpty
+            && translationCache.translatedTitle(
+                for: currentItem.articleID, originalTitle: readingTitle, targetLanguage: targetLanguage
+            ) == nil
+            && ArticleTranslationHelper.translatedTitle(readingTitle, targetLanguage: targetLanguage) == readingTitle
+        let showsTranslationBanner = canShowTranslationBanner && (hasUntranslatedParagraphs || hasUntranslatedTitle)
+        let hasPartialTranslation = hasUntranslatedParagraphs && translatableBlocks.contains(where: \.isTranslated)
 
         let findHighlightSignature = findController.isNavigatorVisible
             ? "vis|\(findController.currentQuery)|\(findController.matchCount)|\(findController.highlightedMatchIndex ?? -1)"
@@ -342,6 +356,7 @@ public struct ArticleReaderView: View {
             articleRefererURL: articleRefererURL,
             heroLoadFailed: heroLoadFailed,
             showsTranslationBanner: showsTranslationBanner,
+            hasPartialTranslation: hasPartialTranslation,
             showsAccessBanner: showsAccessBanner,
             isActivelyTranslating: isActivelyTranslatingThisArticle,
             isAudioActiveOnThisArticle: isAudioActiveOnThisArticle,
@@ -517,7 +532,7 @@ public struct ArticleReaderView: View {
             onRetryTranslation: {
                 Task {
                     translationGenerationApprovedTargetLanguage = targetLanguage
-                    await requestLiveTranslationsIfNeeded(blocks: blocks)
+                    await requestLiveTranslationsIfNeeded(blocks: blocks, userInitiatedRetry: true)
                 }
             },
             onOpenOriginal: { presentWebView() },
@@ -973,7 +988,9 @@ public struct ArticleReaderView: View {
         liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText) }
     }
 
-    func requestLiveTranslationsIfNeeded(blocks precomputedBlocks: [ContentBlock]? = nil) async {
+    func requestLiveTranslationsIfNeeded(
+        blocks precomputedBlocks: [ContentBlock]? = nil, userInitiatedRetry: Bool = false
+    ) async {
         guard ReaderTranslationPolicy.allowsTranslationGenerationRequest(
             translationGenerationApproved: translationGenerationApprovedTargetLanguage == targetLanguage,
             languageMode: languageMode,
@@ -996,7 +1013,8 @@ public struct ArticleReaderView: View {
             targetLanguage: targetLanguage,
             articleTitle: currentItem.title,
             priorityLocatorID: priorityLocator,
-            sourceLanguage: detectedArticleLanguage
+            sourceLanguage: detectedArticleLanguage,
+            userInitiatedRetry: userInitiatedRetry
         )
     }
 
