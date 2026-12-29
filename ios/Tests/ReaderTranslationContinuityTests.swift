@@ -2852,7 +2852,7 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         )
     }
 
-    @Test("A stationary translation banner updates its actions and height on disconnect, partial results and reconnect")
+    @Test("A stationary translation banner stays compact offline and restores Retry on reconnect")
     func translationBannerRefreshesWithoutScrolling() throws {
         let item = makeExtractedXArticle(id: UUID().uuidString, articleID: UUID().uuidString, title: "Translation")
         let store = ReaderPodAppStore(
@@ -2866,8 +2866,10 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         }
         let online = snapshot(offline: false)
         let offline = snapshot(offline: true)
-        var partial = offline
-        partial.hasPartialTranslation = true
+        var partialOffline = offline
+        partialOffline.hasPartialTranslation = true
+        var partialOnline = online
+        partialOnline.hasPartialTranslation = true
         let layout = ReaderArticleCollectionLayout()
         let callbacks = makeNoOpCallbacks()
         let coordinator = ReaderArticleCollectionCoordinator(
@@ -2886,24 +2888,34 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         let index = try #require(layout.index(forItemID: bannerID))
         let path = IndexPath(item: index, section: 0)
         let cell = try #require(collection.cellForItem(at: path) as? ReaderHostedSwiftUICell)
-        let initial = try #require(cell.lastConfigSignature)
-        func apply(_ next: ReaderArticleCollectionSnapshot) throws -> (signature: String, height: CGFloat) {
-            coordinator.applySnapshot(next, callbacks: callbacks)
-            collection.layoutIfNeeded()
+        func measure() throws -> (signature: String, height: CGFloat) {
             #expect(collection.cellForItem(at: path) === cell)
             let attributes = try #require(layout.layoutAttributesForItem(at: path))
             return (try #require(cell.lastConfigSignature), cell.preferredLayoutAttributesFitting(attributes).size.height)
         }
+        func apply(_ next: ReaderArticleCollectionSnapshot) throws -> (signature: String, height: CGFloat) {
+            coordinator.applySnapshot(next, callbacks: callbacks)
+            collection.layoutIfNeeded()
+            return try measure()
+        }
 
+        let initial = try measure()
         let disconnected = try apply(offline)
-        #expect(disconnected.signature != initial)
-        #expect(offline.chromeHeightCacheID(for: bannerID) != online.chromeHeightCacheID(for: bannerID))
-        let incomplete = try apply(partial)
-        #expect(incomplete.signature != disconnected.signature)
-        #expect(incomplete.height > disconnected.height)
-        #expect(partial.chromeHeightCacheID(for: bannerID) != offline.chromeHeightCacheID(for: bannerID))
-        let reconnected = try apply(online)
-        #expect(reconnected.signature == initial)
+        #expect(disconnected.height > 0)
+        #expect(disconnected.height < initial.height)
+        let incomplete = try apply(partialOffline)
+        #expect(incomplete.height == disconnected.height)
+        let reconnected = try apply(partialOnline)
+        #expect(reconnected.height > incomplete.height)
+        let restored = try apply(online)
+        #expect(restored.signature == initial.signature)
+        #expect(restored.height == initial.height)
+
+        // The two offline states show the same reason but still require distinct configurations.
+        let signatures = [initial.signature, disconnected.signature, incomplete.signature, reconnected.signature]
+        let cacheIDs = [online, offline, partialOffline, partialOnline].map { $0.chromeHeightCacheID(for: bannerID) }
+        #expect(Set(signatures).count == 4)
+        #expect(Set(cacheIDs).count == 4)
     }
     #endif
 
@@ -6274,11 +6286,11 @@ struct ReaderTranslationAdmissionTests {
     func accessFailureKeepsActualCause(fromStream: Bool) async throws {
         let cases: [(Int, String, ReaderTranslationFailure, String, String)] = [
             (401, "sign_in_required", .signInRequired(sessionExpired: false),
-             "Sign in to ReaderPod to translate this article.", "请登录 ReaderPod 以翻译这篇文章。"),
+             "Sign-in required for translation", "翻译需登录"),
             (401, "TOKEN_EXPIRED", .signInRequired(sessionExpired: true),
-             "Your session has expired. Sign in again to translate this article.", "登录已过期。请重新登录以翻译这篇文章。"),
+             "Session expired", "登录已过期"),
             (403, "UNKNOWN_SKU", .startUnavailable,
-             "ReaderPod can’t start this translation right now.", "ReaderPod 暂时无法开始翻译。")
+             "Can’t start translation", "暂时无法开始翻译")
         ]
         for (status, code, expected, english, chinese) in cases {
             let payload = #"{"code":"\#(code)","message":"Internal diagnostic, not user copy"}"#
@@ -6332,20 +6344,17 @@ struct ReaderTranslationAdmissionTests {
         }
     }
 
-    @Test("The two monthly causes stay distinct and only the returned tier is shown")
+    @Test("Monthly causes stay distinct and only the server tier determines plan eligibility")
     func monthlyNoticeUsesServerTierOnly() throws {
-        let tiers: [(String, String?, String?)] = [
-            ("free", "Free", "免费版"), ("trial", "Trial", "试用"), ("plus", "Plus", "Plus"),
-            ("pro", "Pro", "Pro"), ("unknown", nil, nil), ("", nil, nil)
-        ]
+        let tiers = ["free", "trial", "plus", "pro", "unknown", ""]
         let reasons = [
-            ("TRANSLATION_LIMIT_EXCEEDED", "You’ve reached your monthly limit for translated articles.", "本月可翻译的文章篇数已用完。"),
-            ("MONTHLY_QUOTA_EXCEEDED", "Your remaining monthly AI allowance can’t cover this translation.", "本月剩余的 AI 额度不足以完成这次翻译。")
+            ("TRANSLATION_LIMIT_EXCEEDED", "Monthly translation limit reached", "本月翻译额度已用完"),
+            ("MONTHLY_QUOTA_EXCEEDED", "Not enough AI allowance this month", "本月 AI 额度不足")
         ]
         let url = try #require(URL(string: "https://example.invalid/translations/blocks"))
         let response = try #require(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
         for (reason, english, chinese) in reasons {
-            for (tier, planEN, planZH) in tiers {
+            for tier in tiers {
                 let tierField = tier.isEmpty ? "" : #","current_tier":"\#(tier)""#
                 let payload = #"{"code":"QUOTA_EXCEEDED","reason":"\#(reason)","reset_at":"\#(Self.resetAt.ISO8601Format())"\#(tierField)}"#
                 let failure = try #require(ReaderTranslationFailure.from(
@@ -6356,9 +6365,14 @@ struct ReaderTranslationAdmissionTests {
                 )
                 #expect(localized(notice.title, "en") == english)
                 #expect(localized(notice.title, "zh-Hans") == chinese)
-                #expect(notice.currentPlanName.map { localized($0, "en") } == planEN)
-                #expect(notice.currentPlanName.map { localized($0, "zh-Hans") } == planZH)
-                #expect(notice.showsPartialDetail)
+                guard case .admission(.quotaExceeded(let current, _, _, _, _, _), _) = failure else {
+                    Issue.record("Expected an article or monthly AI limit")
+                    return
+                }
+                #expect(current == QuotaEffectiveTier(rawValue: tier))
+                #expect(failure.diagnosticReason == reason)
+                #expect(notice.pendingDeadline(at: Self.resetAt.addingTimeInterval(-1)) == Self.resetAt)
+                #expect(notice.pendingDeadline(at: Self.resetAt) == nil)
                 #expect(!notice.showsRetry(at: Self.resetAt.addingTimeInterval(-1)))
                 #expect(notice.showsRetry(at: Self.resetAt))
                 let plansForFreeLimit = tier == "free" && reason == "TRANSLATION_LIMIT_EXCEEDED"
@@ -6374,10 +6388,10 @@ struct ReaderTranslationAdmissionTests {
         let response = try #require(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
         let now = Self.resetAt.addingTimeInterval(-3600)
         for (code, tier, english, chinese, canRecheck) in [
-            ("TIER_REQUIRED", "pro", "This translation requires ReaderPod Pro.", "翻译这篇文章需要开通 ReaderPod Pro。", false),
-            ("TIER_REQUIRED", "plus", "This translation requires ReaderPod Plus or Pro.", "翻译这篇文章需要开通 ReaderPod Plus 或 Pro。", false),
-            ("TIER_REQUIRED", "unknown", "Translation was refused. We couldn’t confirm why.", "翻译请求被拒绝，暂时无法确认原因。", true),
-            ("UNRECOGNIZED", "pro", "Translation was refused. We couldn’t confirm why.", "翻译请求被拒绝，暂时无法确认原因。", true)
+            ("TIER_REQUIRED", "pro", "This translation requires Pro", "本次翻译需开通 Pro", false),
+            ("TIER_REQUIRED", "plus", "This translation requires Plus or Pro", "本次翻译需开通 Plus 或 Pro", false),
+            ("TIER_REQUIRED", "unknown", "Translation request declined", "翻译请求被拒绝", true),
+            ("UNRECOGNIZED", "pro", "Translation request declined", "翻译请求被拒绝", true)
         ] {
             let payload = #"{"code":"\#(code)","current_tier":"free","required_tier":"\#(tier)"}"#
             let failure = try #require(ReaderTranslationFailure.from(response: response, data: Data(payload.utf8), now: now))
@@ -6385,10 +6399,14 @@ struct ReaderTranslationAdmissionTests {
             #expect(localized(notice.title, "en") == english)
             #expect(localized(notice.title, "zh-Hans") == chinese)
             if canRecheck {
-                #expect(notice.currentPlanName == nil)
+                #expect(failure == .unconfirmedQuota(retryAt: now.addingTimeInterval(60)))
                 #expect(notice.action(at: now) == nil)
             } else {
-                #expect(notice.currentPlanName.map { localized($0, "zh-Hans") } == "免费版")
+                guard case .admission(.tierRequired(_, let current, _, _), _) = failure else {
+                    Issue.record("Expected a confirmed plan requirement")
+                    return
+                }
+                #expect(current == .free)
                 let action = try #require(notice.action(at: now))
                 #expect(action == .viewPlans(tier == "pro" ? .pro : .plus))
                 #expect(localized(action.title, "en") == "View Plans")
@@ -6404,11 +6422,11 @@ struct ReaderTranslationAdmissionTests {
     func verificationFailureCopy() async throws {
         for (code, expected, english, chinese): (String, ReaderTranslationFailure, String, String) in [
             ("account_access_unavailable", .accountVerificationUnavailable,
-             "We couldn’t check your account right now.", "暂时无法核实你的账号状态。"),
+             "Can’t verify your account", "暂时无法核实账号状态"),
             ("QUOTA_LEDGER_UNAVAILABLE", .quotaVerificationUnavailable,
-             "We couldn’t check your remaining allowance. Please try again later.", "暂时无法查询你的剩余额度，请稍后重试。"),
+             "Can’t check your remaining allowance", "暂时无法查询剩余额度"),
             ("MEMBERSHIP_UNAVAILABLE", .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil),
-             "We couldn’t verify your membership right now.", "暂时无法验证你的会员状态。")
+             "Can’t verify your membership", "暂时无法验证会员状态")
         ] {
             QuotaTranslationURLProtocol.prepare(streamStatus: 503, streamBody: #"{"code":"\#(code)"}"#)
             let (cache, fileURL) = makeCache()
@@ -6462,12 +6480,12 @@ struct ReaderTranslationAdmissionTests {
         let offline = ReaderTranslationFailureNotice(
             failure: failure, isOfflineMode: true, hasPartialTranslation: true, theme: .paper, onAction: { _ in }
         )
-        #expect(localized(online.title, "en") == "The rest of this article hasn’t been translated.")
-        #expect(localized(online.title, "zh-Hans") == "这篇文章还有部分段落未翻译。")
+        #expect(localized(online.title, "en") == "Some text is untranslated")
+        #expect(localized(online.title, "zh-Hans") == "部分内容未翻译")
         #expect(online.showsRetry(at: Date()))
-        #expect(localized(offline.title, "en") == "You’re offline. Connect to the internet to translate this article.")
-        #expect(localized(offline.title, "zh-Hans") == "当前离线。请联网后再翻译这篇文章。")
-        #expect(offline.showsPartialDetail)
+        #expect(localized(offline.title, "en") == "You’re offline")
+        #expect(localized(offline.title, "zh-Hans") == "当前离线")
+        #expect(offline.action(at: Date()) == nil)
         #expect(!offline.showsRetry(at: Date()))
 
         QuotaTranslationURLProtocol.prepare(
@@ -6500,30 +6518,35 @@ struct ReaderTranslationAdmissionTests {
             (.admission(.quotaExceeded(
                 currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
                 retryAfterSeconds: 60, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
-            ), retryAt: Self.resetAt), "Your remaining AI allowance today can’t cover this translation.",
-             "今天剩余的 AI 额度不足以完成这次翻译。", nil),
+            ), retryAt: Self.resetAt), "Not enough AI allowance today",
+             "今日 AI 额度不足", nil),
             (.admission(.rateLimited(
                 retryAfterSeconds: 60, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil
-            ), retryAt: Self.resetAt), "Too many translation requests.", "翻译请求过于频繁。", nil),
+            ), retryAt: Self.resetAt), "Too many translation requests", "翻译请求过于频繁", nil),
             (.admission(.tierRequired(
                 requiredTier: .plus, currentTier: nil, code: "TIER_REQUIRED", serverMessage: nil
-            ), retryAt: nil), "This translation requires ReaderPod Plus or Pro.",
-             "翻译这篇文章需要开通 ReaderPod Plus 或 Pro。", .viewPlans(.plus)),
-            (.signInCompleted, "Signed in. Try translating again.", "已登录，请重试翻译。", .retry),
-            (.planChanged, "Your plan has changed. Try translating again.", "会员方案已更新，请重试。", .retry),
-            (.connectionInterrupted, "We couldn’t reach ReaderPod right now. Check your connection and try again.",
-             "暂时无法连接 ReaderPod。请检查网络后重试。", .retry),
-            (.unavailable, "The translation service isn’t available right now.", "翻译服务暂时不可用。", .retry)
+            ), retryAt: nil), "This translation requires Plus or Pro",
+             "本次翻译需开通 Plus 或 Pro", .viewPlans(.plus)),
+            (.signInCompleted, "Signed in", "已登录", .retry),
+            (.planChanged, "Your plan changed", "会员方案已变更", .retry),
+            (.connectionInterrupted, "Can’t reach ReaderPod",
+             "暂时无法连接 ReaderPod", .retry),
+            (.unavailable, "Translation unavailable", "翻译暂不可用", .retry)
         ]
         for (failure, english, chinese, action) in cases {
             let notice = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: false, theme: .paper, onAction: { _ in })
             #expect(localized(notice.title, "en") == english)
             #expect(localized(notice.title, "zh-Hans") == chinese)
-            #expect(notice.currentPlanName == nil)
             #expect(notice.action(at: now) == action)
-            if failure.retryAt != nil { #expect(notice.action(at: Self.resetAt) == .retry) }
+            #expect(notice.pendingDeadline(at: now) == failure.retryAt)
+            if failure.retryAt != nil {
+                #expect(notice.action(at: Self.resetAt) == .retry)
+                #expect(notice.pendingDeadline(at: Self.resetAt) == nil)
+            }
             let offline = ReaderTranslationFailureNotice(failure: failure, isOfflineMode: true, theme: .paper, onAction: { _ in })
+            #expect(offline.action(at: now) == nil)
             #expect(offline.action(at: Self.resetAt) == nil)
+            #expect(offline.pendingDeadline(at: now) == (failure.hasConfirmedResetTime ? Self.resetAt : nil))
         }
     }
 
@@ -6537,9 +6560,10 @@ struct ReaderTranslationAdmissionTests {
             currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
             retryAfterSeconds: nil, code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
         )
+        let dailyReset = Date().addingTimeInterval(86_400)
         let daily = EdgeQuotaError.quotaExceeded(
-            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
-            retryAfterSeconds: 3600, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
+            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: dailyReset,
+            retryAfterSeconds: 86_400, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
         )
         let burst = EdgeQuotaError.rateLimited(
             retryAfterSeconds: 60, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil
@@ -6549,31 +6573,41 @@ struct ReaderTranslationAdmissionTests {
         )
         let cases: [(String, ReaderTranslationFailure)] = [
             ("Translation limit", .admission(monthly, retryAt: Self.resetAt)),
-            ("Free article limit with plans", .admission(freeMonthly, retryAt: Self.resetAt)),
-            ("Daily allowance", .admission(daily, retryAt: Self.resetAt)),
+            ("Daily allowance", .admission(daily, retryAt: dailyReset)),
             ("Burst rate limit", .admission(burst, retryAt: Date().addingTimeInterval(60))),
             ("Membership required", .admission(required, retryAt: nil)),
             ("Membership check unavailable", .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)),
             ("Temporary outage", .unavailable)
         ]
         for locale in ["en", "zh-Hans"] {
+            // The reported 300 pt notice included partial text, a confirmed reset and a plans button.
+            // Allow the reason and button to wrap, but catch a return to the 497/703 pt stack at AX3.
+            let free = ReaderTranslationFailure.admission(freeMonthly, retryAt: Self.resetAt)
+            let label = "Free article limit with plans"
+            try checkTranslationNotice(free, label: label, locale: locale, maxHeight: 260)
+            try checkTranslationNotice(free, label: label, locale: locale, size: .large, maxHeight: 132)
             for (label, failure) in cases {
                 try checkTranslationNotice(failure, label: label, locale: locale)
             }
         }
     }
 
-    private func checkTranslationNotice(_ failure: ReaderTranslationFailure, label: String, locale: String) throws {
+    private func checkTranslationNotice(
+        _ failure: ReaderTranslationFailure, label: String, locale: String,
+        size: DynamicTypeSize = .accessibility3, maxHeight: CGFloat? = nil
+    ) throws {
         let notice = ReaderTranslationFailureNotice(
             failure: failure, isOfflineMode: false, hasPartialTranslation: failure != .unavailable,
             theme: .paper, onAction: { _ in }
         )
         .environment(\.locale, Locale(identifier: locale))
-        .environment(\.dynamicTypeSize, .accessibility3)
+        .environment(\.dynamicTypeSize, size)
         let width: CGFloat = 300
         let renderer = ImageRenderer(content: notice.frame(width: width))
         let image = try #require(renderer.uiImage)
         #expect(image.size.width == width)
+        #expect(image.size.height > 0)
+        if let maxHeight { #expect(image.size.height <= maxHeight) }
 
         // Use the Reader's actual hosting cell and the same estimate passed by its collection layout.
         let cell = ReaderHostedSwiftUICell(frame: CGRect(x: 0, y: 0, width: width, height: 88))
@@ -6583,9 +6617,10 @@ struct ReaderTranslationAdmissionTests {
         estimate.size = CGSize(width: width, height: 88)
         let fitted = cell.preferredLayoutAttributesFitting(estimate)
         #expect(fitted.size.width == width)
-        #expect(fitted.size.height >= image.size.height - 1)
-        #expect(fitted.size.height > 88)
-        Attachment.record(image, named: "\(label) – \(locale) – AX3")
+        // Short notices can fit below the estimate. The fitted cell must still match the full content.
+        #expect(abs(fitted.size.height - image.size.height) <= 1)
+        let sizeName = size == .accessibility3 ? "AX3" : "Default"
+        Attachment.record(image, named: "\(label) – \(locale) – \(sizeName)")
     }
 
     private static func quotaPayload(reason: String, code: String = "QUOTA_EXCEEDED") -> String {

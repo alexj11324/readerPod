@@ -1,1014 +1,922 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "Allowance resets": {
+    "Resets %@": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Allowance resets"
+            "value": "Resets %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "额度重置时间"
+            "value": "%@恢复"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "額度重設時間"
+            "value": "%@恢復"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "La cuota se restablece el"
+            "value": "Reinicio · %@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Renouvellement du quota"
+            "value": "Renouvellement · %@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "利用枠のリセット日時"
+            "value": "%@にリセット"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이용 한도 초기화 시각"
+            "value": "%@에 한도 초기화"
           }
         }
       }
     },
-    "Translation was refused. We couldn’t confirm why.": {
+    "Translation request declined": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Translation was refused. We couldn’t confirm why."
+            "value": "Translation request declined"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻译请求被拒绝，暂时无法确认原因。"
+            "value": "翻译请求被拒绝"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻譯請求遭拒，目前無法確認原因。"
+            "value": "翻譯要求遭拒"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "La solicitud de traducción se rechazó y no se pudo determinar el motivo."
+            "value": "Solicitud de traducción rechazada"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La demande de traduction a été refusée sans motif précis."
+            "value": "Demande de traduction refusée"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻訳のリクエストが拒否されました。理由は確認できませんでした。"
+            "value": "翻訳リクエストが拒否されました"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "번역 요청이 거부되었지만 이유를 확인하지 못했습니다."
+            "value": "번역 요청이 거부됨"
           }
         }
       }
     },
-    "Try again after": {
+    "Retry after %@": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Try again after"
+            "value": "Retry after %@"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请在此时间后重试"
+            "value": "%@ 后重试"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "請於以下時間後再試"
+            "value": "%@ 後再試"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vuelve a intentarlo después de:"
+            "value": "Reintento · %@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Réessayez après :"
+            "value": "Nouvel essai · %@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "次に試せる日時"
+            "value": "%@以降に再試行"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "다시 시도할 수 있는 시각"
+            "value": "%@ 이후 다시 시도"
           }
         }
       }
     },
-    "We couldn’t verify your membership right now.": {
+    "Can’t verify your membership": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "We couldn’t verify your membership right now."
+            "value": "Can’t verify your membership"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "暂时无法验证你的会员状态。"
+            "value": "暂时无法验证会员状态"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前無法確認你的會員狀態。"
+            "value": "暫時無法確認會員資格"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ahora mismo no podemos comprobar tu suscripción."
+            "value": "No se pudo verificar tu suscripción"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nous ne pouvons pas vérifier votre abonnement pour le moment."
+            "value": "Impossible de vérifier votre abonnement"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "現在、メンバーシップの状態を確認できません。"
+            "value": "会員資格を確認できません"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "지금은 구독 상태를 확인할 수 없습니다."
+            "value": "구독 상태를 확인할 수 없음"
           }
         }
       }
     },
-    "We couldn’t check your remaining allowance. Please try again later.": {
+    "Can’t check your remaining allowance": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "We couldn’t check your remaining allowance. Please try again later."
+            "value": "Can’t check your remaining allowance"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "暂时无法查询你的剩余额度，请稍后重试。"
+            "value": "暂时无法查询剩余额度"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前無法查詢你的剩餘額度，請稍後再試。"
+            "value": "暫時無法查詢剩餘額度"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "No hemos podido consultar tu cuota restante. Vuelve a intentarlo más tarde."
+            "value": "No se pudo consultar tu cuota restante"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Impossible de vérifier le quota qu’il vous reste. Veuillez réessayer plus tard."
+            "value": "Impossible de vérifier votre quota restant"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "利用可能な残りの枠を確認できませんでした。しばらくしてからもう一度お試しください。"
+            "value": "残りの利用枠を確認できません"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "남은 이용 한도를 확인할 수 없습니다. 잠시 후 다시 시도해 주세요."
+            "value": "남은 한도를 확인할 수 없음"
           }
         }
       }
     },
-    "Signed in. Try translating again.": {
+    "Your plan changed": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Signed in. Try translating again."
+            "value": "Your plan changed"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已登录，请重试翻译。"
+            "value": "会员方案已变更"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已登入，請重新嘗試翻譯。"
+            "value": "會員方案已變更"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Has iniciado sesión. Intenta traducir de nuevo."
+            "value": "Tu plan ha cambiado"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connexion réussie. Relancez la traduction."
+            "value": "Votre forfait a changé"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ログインしました。もう一度翻訳をお試しください。"
+            "value": "プランが変更されました"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "로그인했습니다. 번역을 다시 시도해 주세요."
+            "value": "요금제가 변경됨"
           }
         }
       }
     },
-    "Your plan has changed. Try translating again.": {
+    "Translation limit reached": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your plan has changed. Try translating again."
+            "value": "Translation limit reached"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "会员方案已更新，请重试。"
+            "value": "已达到翻译上限"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "會員方案已更新，請再試一次。"
+            "value": "已達翻譯上限"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tu plan ha cambiado. Intenta traducir de nuevo."
+            "value": "Límite de traducciones alcanzado"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Votre forfait a changé. Relancez la traduction."
+            "value": "Limite de traductions atteinte"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "プランが変更されました。もう一度翻訳をお試しください。"
+            "value": "翻訳の上限に達しました"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "요금제가 변경되었습니다. 번역을 다시 시도해 주세요."
+            "value": "번역 한도 도달"
           }
         }
       }
     },
-    "You’ve reached a translation usage limit.": {
+    "Monthly translation limit reached": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You’ve reached a translation usage limit."
+            "value": "Monthly translation limit reached"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "已达到翻译使用上限。"
+            "value": "本月翻译额度已用完"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "已達翻譯使用上限。"
+            "value": "本月翻譯額度已用完"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Has alcanzado un límite de uso de traducción."
+            "value": "Límite mensual de traducciones alcanzado"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vous avez atteint une limite d’utilisation de la traduction."
+            "value": "Limite mensuelle de traductions atteinte"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻訳の利用上限に達しました。"
+            "value": "今月の翻訳上限に達しました"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "번역 이용 한도에 도달했습니다."
+            "value": "이번 달 번역 한도 도달"
           }
         }
       }
     },
-    "You’ve reached your monthly limit for translated articles.": {
+    "Not enough AI allowance today": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You’ve reached your monthly limit for translated articles."
+            "value": "Not enough AI allowance today"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本月可翻译的文章篇数已用完。"
+            "value": "今日 AI 额度不足"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "本月可翻譯的文章篇數已用完。"
+            "value": "今日 AI 額度不足"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Has alcanzado el límite mensual de artículos traducidos."
+            "value": "Cuota de IA insuficiente para hoy"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vous avez atteint la limite mensuelle d’articles traduits."
+            "value": "Quota d’IA insuffisant pour aujourd’hui"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "今月翻訳できる記事数の上限に達しました。"
+            "value": "今日のAI利用枠が足りません"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이번 달에 번역할 수 있는 글 수의 한도에 도달했습니다."
+            "value": "오늘 남은 AI 한도 부족"
           }
         }
       }
     },
-    "Your remaining AI allowance today can’t cover this translation.": {
+    "Not enough AI allowance this month": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your remaining AI allowance today can’t cover this translation."
+            "value": "Not enough AI allowance this month"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "今天剩余的 AI 额度不足以完成这次翻译。"
+            "value": "本月 AI 额度不足"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "今天剩餘的 AI 額度不足以完成這次翻譯。"
+            "value": "本月 AI 額度不足"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "La cuota de IA que te queda hoy no alcanza para esta traducción."
+            "value": "Cuota de IA insuficiente para este mes"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Le quota d’IA qu’il vous reste aujourd’hui ne suffit pas pour cette traduction."
+            "value": "Quota d’IA insuffisant pour ce mois"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "本日のAI利用枠の残りでは、この翻訳を完了できません。"
+            "value": "今月のAI利用枠が足りません"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "오늘 남은 AI 이용 한도로는 이 번역을 완료할 수 없습니다."
+            "value": "이번 달 남은 AI 한도 부족"
           }
         }
       }
     },
-    "Your remaining monthly AI allowance can’t cover this translation.": {
+    "Sign-in required for translation": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your remaining monthly AI allowance can’t cover this translation."
+            "value": "Sign-in required for translation"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "本月剩余的 AI 额度不足以完成这次翻译。"
+            "value": "翻译需登录"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "本月剩餘的 AI 額度不足以完成這次翻譯。"
+            "value": "翻譯需登入"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "La cuota de IA que te queda este mes no alcanza para esta traducción."
+            "value": "Debes iniciar sesión para traducir"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Le quota d’IA qu’il vous reste ce mois-ci ne suffit pas pour cette traduction."
+            "value": "Connexion requise pour traduire"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "今月のAI利用枠の残りでは、この翻訳を完了できません。"
+            "value": "翻訳にはサインインが必要です"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이번 달 남은 AI 이용 한도로는 이 번역을 완료할 수 없습니다."
+            "value": "번역하려면 로그인 필요"
           }
         }
       }
     },
-    "Current plan: %@": {
+    "Session expired": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Current plan: %@"
+            "value": "Session expired"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前方案：%@"
+            "value": "登录已过期"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前方案：%@"
+            "value": "登入已逾期"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Plan actual: %@"
+            "value": "Tu sesión ha caducado"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Offre actuelle : %@"
+            "value": "Session expirée"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "現在のプラン：%@"
+            "value": "サインインの有効期限が切れました"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "현재 요금제: %@"
+            "value": "로그인 만료"
           }
         }
       }
     },
-    "Sign in to ReaderPod to translate this article.": {
+    "This translation requires Pro": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sign in to ReaderPod to translate this article."
+            "value": "This translation requires Pro"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请登录 ReaderPod 以翻译这篇文章。"
+            "value": "本次翻译需开通 Pro"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "請登入 ReaderPod 以翻譯這篇文章。"
+            "value": "本次翻譯需訂閱 Pro"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Inicia sesión en ReaderPod para traducir este artículo."
+            "value": "Esta traducción requiere Pro"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connectez-vous à ReaderPod pour traduire cet article."
+            "value": "Cette traduction nécessite Pro"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この記事を翻訳するには、ReaderPodにサインインしてください。"
+            "value": "この翻訳にはProが必要です"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이 글을 번역하려면 ReaderPod에 로그인하세요."
+            "value": "이 번역에는 Pro 필요"
           }
         }
       }
     },
-    "Your session has expired. Sign in again to translate this article.": {
+    "This translation requires Plus or Pro": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your session has expired. Sign in again to translate this article."
+            "value": "This translation requires Plus or Pro"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "登录已过期。请重新登录以翻译这篇文章。"
+            "value": "本次翻译需开通 Plus 或 Pro"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "登入階段已過期。請重新登入以翻譯這篇文章。"
+            "value": "本次翻譯需訂閱 Plus 或 Pro"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Tu sesión ha caducado. Vuelve a iniciar sesión para traducir este artículo."
+            "value": "Esta traducción requiere Plus o Pro"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Votre session a expiré. Reconnectez-vous pour traduire cet article."
+            "value": "Cette traduction nécessite Plus ou Pro"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "セッションの有効期限が切れました。もう一度サインインしてこの記事を翻訳してください。"
+            "value": "この翻訳にはPlusまたはProが必要です"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "로그인 세션이 만료되었습니다. 이 글을 번역하려면 다시 로그인하세요."
+            "value": "이 번역에는 Plus 또는 Pro 필요"
           }
         }
       }
     },
-    "This translation requires ReaderPod Pro.": {
+    "You’re offline": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This translation requires ReaderPod Pro."
+            "value": "You’re offline"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻译这篇文章需要开通 ReaderPod Pro。"
+            "value": "当前离线"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻譯這篇文章需要訂閱 ReaderPod Pro。"
+            "value": "目前離線"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Esta traducción requiere ReaderPod Pro."
+            "value": "Sin conexión"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cette traduction nécessite ReaderPod Pro."
+            "value": "Vous êtes hors ligne"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この翻訳にはReaderPod Proが必要です。"
+            "value": "オフラインです"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이 번역에는 ReaderPod Pro가 필요합니다."
+            "value": "오프라인 상태"
           }
         }
       }
     },
-    "This translation requires ReaderPod Plus or Pro.": {
+    "Can’t start translation": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This translation requires ReaderPod Plus or Pro."
+            "value": "Can’t start translation"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻译这篇文章需要开通 ReaderPod Plus 或 Pro。"
+            "value": "暂时无法开始翻译"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻譯這篇文章需要訂閱 ReaderPod Plus 或 Pro。"
+            "value": "暫時無法開始翻譯"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Esta traducción requiere ReaderPod Plus o Pro."
+            "value": "No se pudo iniciar la traducción"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cette traduction nécessite ReaderPod Plus ou Pro."
+            "value": "Impossible de lancer la traduction"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この翻訳にはReaderPod PlusまたはProが必要です。"
+            "value": "翻訳を開始できません"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이 번역에는 ReaderPod Plus 또는 Pro가 필요합니다."
+            "value": "번역을 시작할 수 없음"
           }
         }
       }
     },
-    "You’re offline. Connect to the internet to translate this article.": {
+    "Some text is untranslated": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You’re offline. Connect to the internet to translate this article."
+            "value": "Some text is untranslated"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前离线。请联网后再翻译这篇文章。"
+            "value": "部分内容未翻译"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前離線。請連上網路後再翻譯這篇文章。"
+            "value": "部分內容尚未翻譯"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "No tienes conexión. Conéctate a internet para traducir este artículo."
+            "value": "Parte del texto está sin traducir"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vous êtes hors ligne. Connectez-vous à Internet pour traduire cet article."
+            "value": "Une partie du texte reste à traduire"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "オフラインです。この記事を翻訳するには、インターネットに接続してください。"
+            "value": "一部の文章が未翻訳です"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "오프라인 상태입니다. 이 글을 번역하려면 인터넷에 연결하세요."
+            "value": "일부 내용이 번역되지 않음"
           }
         }
       }
     },
-    "ReaderPod can’t start this translation right now.": {
+    "Can’t verify your account": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod can’t start this translation right now."
+            "value": "Can’t verify your account"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod 暂时无法开始翻译。"
+            "value": "暂时无法核实账号状态"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod 目前無法開始翻譯。"
+            "value": "暫時無法確認帳號狀態"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod no puede iniciar esta traducción ahora mismo."
+            "value": "No se pudo verificar tu cuenta"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod ne peut pas lancer cette traduction pour le moment."
+            "value": "Impossible de vérifier votre compte"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "現在、ReaderPodでこの翻訳を開始できません。"
+            "value": "アカウントを確認できません"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "지금은 ReaderPod에서 이 번역을 시작할 수 없습니다."
+            "value": "계정을 확인할 수 없음"
           }
         }
       }
     },
-    "The rest of this article hasn’t been translated.": {
+    "Can’t reach ReaderPod": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The rest of this article hasn’t been translated."
+            "value": "Can’t reach ReaderPod"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这篇文章还有部分段落未翻译。"
+            "value": "暂时无法连接 ReaderPod"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "這篇文章還有部分段落尚未翻譯。"
+            "value": "暫時無法連線至 ReaderPod"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Todavía hay partes de este artículo sin traducir."
+            "value": "No se pudo conectar con ReaderPod"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Certaines parties de cet article n’ont pas encore été traduites."
+            "value": "Connexion à ReaderPod impossible"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "この記事にはまだ翻訳されていない箇所があります。"
+            "value": "ReaderPodに接続できません"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "이 글에서 아직 번역되지 않은 부분이 있습니다."
+            "value": "ReaderPod에 연결할 수 없음"
           }
         }
       }
     },
-    "We couldn’t check your account right now.": {
+    "Too many translation requests": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "We couldn’t check your account right now."
+            "value": "Too many translation requests"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "暂时无法核实你的账号状态。"
+            "value": "翻译请求过于频繁"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前無法確認你的帳號狀態。"
+            "value": "翻譯要求過於頻繁"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ahora mismo no podemos comprobar el estado de tu cuenta."
+            "value": "Demasiadas solicitudes de traducción"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nous ne pouvons pas vérifier votre compte pour le moment."
+            "value": "Trop de demandes de traduction"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "現在、アカウントの状態を確認できません。"
+            "value": "翻訳リクエストが多すぎます"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "지금은 계정 상태를 확인할 수 없습니다."
-          }
-        }
-      }
-    },
-    "The translation service isn’t available right now.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The translation service isn’t available right now."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "翻译服务暂时不可用。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "翻譯服務暫時無法使用。"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "El servicio de traducción no está disponible en este momento."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Le service de traduction est momentanément indisponible."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "現在、翻訳サービスを利用できません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "지금은 번역 서비스를 이용할 수 없습니다."
-          }
-        }
-      }
-    },
-    "Too many translation requests.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Too many translation requests."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "翻译请求过于频繁。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "翻譯要求過於頻繁。"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Trop de demandes de traduction."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "翻訳リクエストが多すぎます。"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hay demasiadas solicitudes de traducción."
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "번역 요청이 너무 많습니다."
+            "value": "번역 요청이 너무 많음"
           }
         }
       }
