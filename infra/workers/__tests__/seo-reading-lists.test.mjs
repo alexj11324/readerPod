@@ -29,7 +29,14 @@ test("curated directory entries are finite, distinct, and publicly linked withou
     assert.ok(html.includes(APP_STORE_URL));
     const appPosition = html.indexOf('Download ReaderPod from the App Store');
     assert.ok(appPosition >= 0);
-    if (entry.path !== "/reading-lists") assert.ok(appPosition < html.indexOf('What to read'));
+    if (entry.path !== "/reading-lists") {
+      assert.ok(html.indexOf("What to read") < appPosition);
+      const list = READING_LISTS.find(record => `/reading-lists/${record.slug}` === entry.path);
+      for (const pick of list.picks) assert.ok(html.indexOf(`href="${pick.url}"`) < appPosition);
+    } else {
+      assert.ok(html.indexOf("Choose a reading list") < appPosition);
+      for (const list of READING_LISTS) assert.ok(html.indexOf(`href="/reading-lists/${list.slug}"`) < appPosition);
+    }
     const graph = JSON.parse(html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/)[1])["@graph"];
     const schema = graph.find(node => node["@type"] === "CollectionPage");
     assert.equal(schema.url, origin + entry.path);
