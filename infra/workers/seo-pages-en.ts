@@ -1291,7 +1291,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <h2>What to Do if an Article Does Not Appear</h2>
 <ul>
   <li>Check that you are signed in to the same ReaderPod account on both devices.</li>
-  <li>If the Share Sheet says Not Saved Yet, choose Read Now &amp; Save, or Retry Offline Save when the panel offers it.</li>
+  <li>If the Share Sheet says Not Saved Yet, choose Read Now &amp; Save to open ReaderPod and save the link.</li>
+  <li>If the Share Sheet says Couldn't Save Offline, select Retry Offline Save to try again, or choose Read Now &amp; Save.</li>
   <li>If a link is already saved, look in your library or Archive before saving it again. If a newly saved article has incomplete content, reconnect and give it time to load.</li>
 </ul>`,
     quickAnswers: [

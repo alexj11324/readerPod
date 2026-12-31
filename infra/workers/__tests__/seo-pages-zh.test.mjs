@@ -198,6 +198,15 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
       assert.match(fullText, /保存链接与正文下载完成不是一回事/);
       assert.match(fullText, /保存链接不代表取得出版方订阅权限/);
       assert.match(fullText, /立即阅读并保存/);
+      const saveHelpItems = [...page.bodyHtml.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((match) => stripHtml(match[1]));
+      const needsHandoff = saveHelpItems.find((item) => item.startsWith("如果分享窗口提示「尚未保存」"));
+      const failedOffline = saveHelpItems.find((item) => item.startsWith("如果分享窗口提示「无法离线保存」"));
+      assert.ok(needsHandoff, "尚未保存 must have its own recovery step");
+      assert.match(needsHandoff, /立即阅读并保存/);
+      assert.doesNotMatch(needsHandoff, /重试离线保存/);
+      assert.ok(failedOffline, "无法离线保存 must have its own recovery step");
+      assert.match(failedOffline, /重试离线保存/);
+      assert.match(failedOffline, /立即阅读并保存/);
     } else {
       for (const pattern of expectedNumbers) {
         assert.match(fullText, pattern, `${page.path}: expected accurate plan/quota fact ${pattern}`);

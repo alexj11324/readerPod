@@ -308,6 +308,15 @@ test("pricing, quotas, and product naming strictly match .agents/product-marketi
       assert.match(allText, /Saving a link and having the entire article available offline are separate steps/);
       assert.match(allText, /Save to ReaderPod/);
       assert.match(allText, /Read Now & Save/);
+      const saveHelpItems = [...page.bodyHtml.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((match) => stripHtmlToText(match[1]));
+      const needsHandoff = saveHelpItems.find((item) => item.startsWith("If the Share Sheet says Not Saved Yet"));
+      const failedOffline = saveHelpItems.find((item) => item.startsWith("If the Share Sheet says Couldn't Save Offline"));
+      assert.ok(needsHandoff, "Not Saved Yet must have its own recovery step");
+      assert.match(needsHandoff, /Read Now & Save/);
+      assert.doesNotMatch(needsHandoff, /Retry Offline Save/);
+      assert.ok(failedOffline, "Couldn't Save Offline must have its own recovery step");
+      assert.match(failedOffline, /Retry Offline Save/);
+      assert.match(failedOffline, /Read Now & Save/);
       continue;
     }
     assert.match(allText, /\bFolio\b/, `${page.path} must reference canonical Folio naming`);
