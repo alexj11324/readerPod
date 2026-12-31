@@ -17,6 +17,12 @@ const EXPECTED_PAGES = [
 ];
 
 const BILINGUAL_ALTERNATES = {
+  "/guides/rss-newsletter-reader-iphone": [
+    { hreflang: "en", href: "https://getreaderpod.app/guides/rss-newsletter-reader-iphone" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/rss-newsletter-reader-iphone" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/guides/rss-newsletter-reader-iphone" },
+  ],
+
   "/guides/save-articles-iphone": [
     { hreflang: "en", href: "https://getreaderpod.app/guides/save-articles-iphone" },
     { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/save-articles-iphone" },

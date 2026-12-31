@@ -8,9 +8,16 @@ const EXPECTED_PATHS = [
   "/zh/listen-to-articles",
   "/zh/pocket-alternative",
   "/zh/save-articles-iphone",
+  "/zh/rss-newsletter-reader-iphone",
 ];
 
 const EXPECTED_ALTERNATES = {
+  "/zh/rss-newsletter-reader-iphone": [
+    { hreflang: "en", href: "https://getreaderpod.app/guides/rss-newsletter-reader-iphone" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/rss-newsletter-reader-iphone" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/guides/rss-newsletter-reader-iphone" },
+  ],
+
   "/zh/save-articles-iphone": [
     { hreflang: "en", href: "https://getreaderpod.app/guides/save-articles-iphone" },
     { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/save-articles-iphone" },
@@ -103,7 +110,7 @@ function assertBalancedHtmlTags(route, html) {
   assert.deepEqual(stack, [], `${route}: unclosed HTML tags: ${stack.join(", ")}`);
 }
 
-test("all 5 Simplified Chinese SEO pages exist with lang zh-Hans and unique titles/descriptions", () => {
+test("all 6 Simplified Chinese SEO pages exist with lang zh-Hans and unique titles/descriptions", () => {
   assert.deepEqual(
     ZH_SEO_PAGES.map((p) => p.path),
     EXPECTED_PATHS
@@ -114,7 +121,7 @@ test("all 5 Simplified Chinese SEO pages exist with lang zh-Hans and unique titl
 
   for (const page of ZH_SEO_PAGES) {
     assert.equal(page.lang, "zh-Hans", `${page.path}: lang must be zh-Hans`);
-    const expectedPublished = page.path === "/zh/save-articles-iphone" ? "2026-12-31" : "2026-12-23";
+    const expectedPublished = ["/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone"].includes(page.path) ? "2026-12-31" : "2026-12-23";
     assert.equal(page.lastModified, "2026-12-31", `${page.path}: lastModified mismatch`);
     assert.equal(page.firstPublished, page.schemaType === "Article" ? expectedPublished : undefined);
     assert.ok(page.title.trim().length > 0, `${page.path}: title required`);
@@ -213,6 +220,28 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
       assert.ok(failedOffline, "无法离线保存 must have its own recovery step");
       assert.match(failedOffline, /重试离线保存/);
       assert.match(failedOffline, /立即阅读并保存/);
+    } else if (page.path === "/zh/rss-newsletter-reader-iphone") {
+      assert.match(page.bodyHtml, /<td>RSS 订阅与关注来源数量上限<\/td><td>50<\/td><td>500<\/td><td>2,000<\/td>/);
+      assert.match(page.bodyHtml, /<td>个人电子报转发地址<\/td><td>不含<\/td><td>包含<\/td><td>包含<\/td>/);
+      assert.match(page.bodyHtml, /<td>直接 Gmail 同步<\/td><td>不含<\/td><td>可用时另行授权<\/td><td>可用时另行授权<\/td>/);
+      assert.match(fullText, /Gmail 同步暂不可用/);
+      assert.match(fullText, /Google 登录不代表 Gmail 已授权/);
+      assert.match(fullText, /每日与每月共享 AI 用量限制/);
+      assert.match(fullText, /Standard AI 语音是 Plus 和 Pro 的付费权益/);
+      assert.match(fullText, /符合资格的 Standard AI 语音不消耗该共享额度/);
+      assert.match(fullText, /符合条件的新账号登录后可享 7 天免费试用/);
+      assert.match(fullText, /试用有独立的权益和用量上限/);
+      assert.match(fullText, /不会自动扣费/);
+      assert.match(fullText, /具体邮件接收和朗读权益以账户实际显示为准/);
+      assert.match(fullText, /订阅或保存不能绕过出版方的访问要求/);
+      assert.match(fullText, /刷新来源和接收新内容需要联网/);
+      assert.match(fullText, /添加订阅源/);
+      assert.match(fullText, /添加来源/);
+      assert.match(page.bodyHtml, /复制这个公开的 RSS 订阅地址/);
+      for (const link of ["https://netnewswire.com/", "https://readwise.io/read", "https://readwise.io/pricing", "https://www.getmatter.com/", "https://netnewswire.blog/", "https://netnewswire.blog/feed.xml", "https://www.ruanyifeng.com/blog/weekly/", "/zh/save-articles-iphone", "/zh/bilingual-reading", "/zh/listen-to-articles"]) {
+        assert.ok(page.bodyHtml.includes(`href="${link}"`), `Missing verified source or related guide: ${link}`);
+      }
+      assert.ok(ZH_SEO_PAGES.find((entry) => entry.path === "/zh").bodyHtml.includes('href="/zh/rss-newsletter-reader-iphone"'));
     } else {
       for (const pattern of expectedNumbers) {
         assert.match(fullText, pattern, `${page.path}: expected accurate plan/quota fact ${pattern}`);

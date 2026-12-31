@@ -441,3 +441,36 @@ test("save-articles guide routes are first-party in both languages without fetch
     }
   }
 });
+
+test("RSS guide is first-party in English and Simplified Chinese without fetching Ploy", async () => {
+  const noFetch = () => { throw new Error("RSS guides must not fetch Ploy"); };
+  for (const [route, lang] of [
+    ["/guides/rss-newsletter-reader-iphone", "en"],
+    ["/zh/rss-newsletter-reader-iphone", "zh-Hans"],
+  ]) {
+    for (const method of ["GET", "HEAD"]) {
+      const response = await handlePloySiteProxy(
+        new Request(`https://getreaderpod.app${route}`, { method }),
+        DEFAULT_PLOY_SITE_ORIGIN,
+        noFetch
+      );
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-type") || "", /text\/html/);
+      const html = await response.text();
+      if (method === "HEAD") {
+        assert.equal(html, "");
+      } else {
+        assert.ok(html.includes(`<html lang="${lang}">`));
+        assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${route}" />`));
+        assert.match(html, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/rss-newsletter-reader-iphone"/);
+        assert.match(html, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/rss-newsletter-reader-iphone"/);
+        if (lang === "zh-Hans") {
+          assert.match(html, /Gmail 同步暂不可用/);
+          assert.ok(html.includes('<a href="https://netnewswire.blog/feed.xml">https://netnewswire.blog/feed.xml</a>'));
+          assert.match(html, /复制这个公开的 RSS 订阅地址/);
+          assert.match(html, /iPhone 与 iPad 如何订阅 RSS 和电子报/);
+        }
+      }
+    }
+  }
+});

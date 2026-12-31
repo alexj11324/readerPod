@@ -407,19 +407,14 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
     assert.doesNotMatch(html, /—/, `${entry.path} layout must not inject em-dashes`);
     assertBalancedHtmlTags(entry.path, html);
 
-    // Footer nav contains all required paths
-    for (const navPath of [
-      "/",
-      "/guides",
-      "/bilingual-reading",
-      "/listen-to-articles",
-      "/alternatives/pocket",
-      "/zh",
-      "/privacy",
-      "/terms",
-      "/support",
-    ]) {
-      assert.ok(html.includes(`href="${navPath}"`), `${entry.path} footer must link to ${navPath}`);
+    // Footer nav contains all required paths for the actual locale.
+    const footer = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer>/)?.[0];
+    assert.ok(footer, entry.path);
+    const guidePaths = entry.lang === "zh-Hans"
+      ? ["/zh/save-articles-iphone", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/rss-newsletter-reader-iphone", "/zh/pocket-alternative"]
+      : ["/guides/save-articles-iphone", "/guides/rss-newsletter-reader-iphone", "/bilingual-reading", "/listen-to-articles", "/alternatives/pocket"];
+    for (const navPath of ["/", "/guides", "/zh", "/privacy", "/terms", "/support", ...guidePaths]) {
+      assert.ok(footer.includes(`href="${navPath}"`), `${entry.path} footer must link to ${navPath}`);
     }
 
     // Valid JSON-LD @graph
@@ -481,7 +476,7 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
 });
 
 test("handleSeoContentRoute supports trailing-slash normalization and returns null for unknown paths", async () => {
-  assert.equal(ALL_SEO_PAGES.length, 16);
+  assert.equal(ALL_SEO_PAGES.length, 17);
   const res = handleSeoContentRoute("/bilingual-reading/", SAMPLE_PAGES);
   assert.ok(res instanceof Response);
   assert.equal(res.status, 200);
@@ -490,24 +485,24 @@ test("handleSeoContentRoute supports trailing-slash normalization and returns nu
   assert.equal(handleSeoMetaRoute("/does-not-exist"), null);
 });
 
-test("integrated ALL_SEO_PAGES registry renders all 16 pages cleanly and populates all 20 sitemap URLs", async () => {
+test("integrated ALL_SEO_PAGES registry renders all 17 pages cleanly and populates all 21 sitemap URLs", async () => {
   const paths = ALL_SEO_PAGES.map((p) => p.path);
-  assert.equal(new Set(paths).size, 16, "All 16 SEO pages must have unique paths");
+  assert.equal(new Set(paths).size, 17, "All 17 SEO pages must have unique paths");
 
-  // Sitemap-0 must contain homepage + 3 legal/support + 16 SEO pages = 20 canonical URLs
+  // Sitemap-0 must contain homepage + 3 legal/support + 17 SEO pages = 21 canonical URLs
   const sitemapRes = handleSitemapUrls();
   assert.equal(sitemapRes.status, 200);
   const xml = await sitemapRes.text();
   assert.equal(XMLValidator.validate(xml), true, "Integrated sitemap-0.xml must be valid XML");
   const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   const records = new XMLParser().parse(xml).urlset.url;
-  const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio", "/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative", "/guides/save-articles-iphone", "/zh/save-articles-iphone", "/guides/free-read-it-later-app-iphone"];
-  const newPaths = ["/guides/save-articles-iphone", "/zh/save-articles-iphone", "/guides/free-read-it-later-app-iphone"];
+  const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio", "/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative", "/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone", "/guides/free-read-it-later-app-iphone"];
+  const newPaths = ["/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone", "/guides/free-read-it-later-app-iphone"];
   assert.equal(records.find(record => record.loc === "https://getreaderpod.app/").lastmod, "2026-12-23");
   for (const path of ["/privacy", "/terms", "/support"]) {
     assert.equal(records.find(record => record.loc === `https://getreaderpod.app${path}`).lastmod, path === "/privacy" ? "2026-12-22" : "2026-12-31");
   }
-  assert.equal(locs.length, 20, `Expected 20 canonical URLs in sitemap-0.xml, got ${locs.length}`);
+  assert.equal(locs.length, 21, `Expected 21 canonical URLs in sitemap-0.xml, got ${locs.length}`);
   assert.equal(locs[0], "https://getreaderpod.app/");
   for (const path of ["/guides/save-articles-iphone", "/zh/save-articles-iphone"]) {
     const absolute = `https://getreaderpod.app${path}`;
@@ -518,6 +513,16 @@ test("integrated ALL_SEO_PAGES registry renders all 16 pages cleanly and populat
     assert.match(row, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
     assert.match(row, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/save-articles-iphone"/);
     assert.match(row, /hreflang="x-default" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
+  }
+
+  for (const path of ["/guides/rss-newsletter-reader-iphone", "/zh/rss-newsletter-reader-iphone"]) {
+    const row = [...xml.matchAll(/<url>[\s\S]*?<\/url>/g)].map((m) => m[0])
+      .find((item) => item.includes(`<loc>https://getreaderpod.app${path}</loc>`));
+    assert.ok(row, `missing RSS guide ${path}`);
+    assert.match(row, /<lastmod>2026-12-31<\/lastmod>/);
+    assert.match(row, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/rss-newsletter-reader-iphone"/);
+    assert.match(row, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/rss-newsletter-reader-iphone"/);
+    assert.match(row, /hreflang="x-default" href="https:\/\/getreaderpod\.app\/guides\/rss-newsletter-reader-iphone"/);
   }
 
   for (const entry of ALL_SEO_PAGES) {
@@ -677,6 +682,59 @@ test("saving guides preserve free saving and disclose optional reading plan limi
   }
 });
 
+test("Chinese editorial footer uses localized reading-guide destinations instead of English-only replacements", async () => {
+  for (const entry of ALL_SEO_PAGES.filter(page => page.lang === "zh-Hans")) {
+    const html = await handleSeoContentRoute(entry.path).text();
+    const footer = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer>/)?.[0];
+    assert.ok(footer, entry.path);
+    for (const path of ["/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone", "/privacy", "/terms", "/support"]) {
+      assert.ok(footer.includes(`href="${path}"`), entry.path + ": missing localized destination " + path);
+    }
+    assert.doesNotMatch(footer, /href="\/(?:bilingual-reading|listen-to-articles|alternatives\/pocket|guides\/rss-newsletter-reader-iphone)"/);
+  }
+});
+
+test("Chinese bilingual guide addresses the actual alternatives, task steps and offline limits", async () => {
+  const html = await handleSeoContentRoute("/zh/bilingual-reading").text();
+  const comparison = html.match(/<h2>[^<]*浏览器翻译[^<]*<\/h2>([\s\S]*?)<h2>/)?.[1];
+  assert.ok(comparison);
+  for (const source of [
+    "https://support.apple.com/zh-cn/guide/iphone/iph1fbef4daa/27/ios/27",
+    "https://apps.apple.com/cn/app/trancy-ai%E7%BF%BB%E8%AF%91-%E5%8F%8C%E8%AF%AD%E5%AD%97%E5%B9%95/id6475386403",
+    "https://apps.apple.com/cn/app/clipora-%E7%A8%8D%E5%90%8E%E9%98%85%E8%AF%BB-%E8%AF%BB%E5%90%AC%E8%AE%B0%E5%A4%96%E8%AF%AD%E5%AD%A6%E4%B9%A0%E5%8A%A9%E6%89%8B/id6747252007",
+  ]) assert.ok(comparison.includes(`href="${source}"`), source);
+  assert.match(comparison, /页面菜单.*翻译成/);
+  assert.match(comparison, /已经下载.*已经生成/);
+  const modeStep = [...html.matchAll(/<li>([\s\S]*?)<\/li>/g)].map(match => match[1])
+    .find(item => item.startsWith("<strong>按需切换双语视图</strong>"));
+  assert.match(modeStep, /长按阅读器的翻译按钮.*显示模式（Display Mode）.*双语对照（Bilingual）/);
+  assert.match(modeStep, /翻译为（Translate To）.*简体中文/);
+  assert.match(modeStep, /原文（Original）.*双语对照（Bilingual）.*已翻译（Translated，纯译文）/);
+  assert.match(html, /首次翻译需要联网/);
+  const faq = html.match(/<h3>用 Safari 翻译网页和 ReaderPod 双语阅读有什么区别？<\/h3>\s*<p>([\s\S]*?)<\/p>/)?.[1];
+  assert.match(faq, /联网下载正文并生成译文后，再离线精读/);
+});
+
+test("machine-readable product reference makes bounded saving and paid AI use explicit and points to the actual guides", async () => {
+  const llms = await handleLlmsFullTxt().text();
+  const promise = llms.split("\n").find(line => line.startsWith("- **Core Promise:**"));
+  assert.match(promise, /eligible web links/);
+  assert.match(promise, /downloaded article text/);
+  assert.match(promise, /eligible paid plans or trial/);
+  assert.doesNotMatch(promise, /save anything|whenever you want/i);
+  assert.match(llms, /https:\/\/getreaderpod\.app\/guides\/save-articles-iphone/);
+  assert.match(llms, /https:\/\/getreaderpod\.app\/zh\/bilingual-reading/);
+});
+
+test("Worker fallback homepage exposes an accurate task-oriented title, H1 and search description", async () => {
+  const html = await handlePublicSiteRoute("/").text();
+  const description = html.match(/<meta name="description" content="([^"]+)"/)?.[1];
+  assert.match(description, /read-it-later.*iPhone and iPad/i);
+  assert.match(description, /offline.*bilingual/i);
+  assert.match(html, /<h1>Read later on iPhone and iPad<\/h1>/);
+  assert.match(html, /<title>[^<]*reading library[^<]*<\/title>/i);
+});
+
 test("actual English and Chinese routes share the free app install offer without changing visible optional subscription prices", async () => {
   const homepage = enrichHomepageHtml('<html lang="en"><head><title>ReaderPod</title></head><body></body></html>');
   function apps(html) {
@@ -711,6 +769,7 @@ test("free read-it-later selection guide answers the free annotation decision wi
   const html = await response.text();
   assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${path}" />`));
   assert.match(html, /<h1>Free Read-It-Later Apps for iPhone and iPad<\/h1>/);
+  assert.doesNotMatch(html, /<link rel="alternate" hreflang=/, "no untranslated alternate for this English-only guide");
   const rows = [...html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(match => match[1]);
   for (const [name, source, evidence] of [
     ["Safari Reading List", "https://support.apple.com/guide/iphone/save-pages-to-a-reading-list-iph1a4721132/27/ios/27", /Apple Support.*download|Apple Support.*offline/i],
@@ -740,7 +799,10 @@ test("free read-it-later selection guide answers the free annotation decision wi
   const homepage = enrichHomepageHtml("<html><head></head><body></body></html>");
   assert.ok(homepage.includes(`href="${path}"`));
   const sitemap = await handleSitemapUrls().text();
-  assert.ok(sitemap.includes(`<loc>https://getreaderpod.app${path}</loc>`));
+  const sitemapRow = [...sitemap.matchAll(/<url>[\s\S]*?<\/url>/g)].map(match => match[0]).find(row => row.includes(`<loc>https://getreaderpod.app${path}</loc>`));
+  assert.ok(sitemapRow);
+  assert.doesNotMatch(sitemapRow, /hreflang=/);
+
   const llms = await handleLlmsTxt().text();
   assert.equal(llms.split("\n").filter(line => line.includes(`https://getreaderpod.app${path})`)).length, 1);
 });

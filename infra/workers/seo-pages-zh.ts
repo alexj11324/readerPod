@@ -128,6 +128,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
 <ul>
   <li><a href="/zh/bilingual-reading">iPhone 与 iPad 英文文章双语对照阅读指南</a>：外刊与技术博客的逐段精读流程与配额说明。</li>
   <li><a href="/zh/listen-to-articles">把网页长文与 Newsletter 变成播客：AI 听文章指南</a>：通勤听长文、同步高亮与语音档位对比。</li>
+  <li><a href="/zh/rss-newsletter-reader-iphone">iPhone 与 iPad 如何订阅 RSS 和电子报（Newsletter）</a>：把博客更新和邮件通讯收进订阅列表，再挑出值得细读的文章。</li>
   <li><a href="/zh/pocket-alternative">Pocket 停服后怎么选？iPhone 与 iPad 稍后阅读替代方案对比（2026）</a>：对比 ReaderPod、Readwise Reader、Matter 与 Instapaper。</li>
   <li><a href="/">English Home</a> 与 <a href="/guides">English Reading Guides</a>：浏览英文主页与全部英文专题评测。</li>
 </ul>
@@ -166,12 +167,12 @@ ${PLAN_LIMITS_NOTE}`,
   {
     path: "/zh/bilingual-reading",
     lang: "zh-Hans",
-    title: "iPhone 与 iPad 英文文章双语对照阅读指南",
+    title: "iPhone 与 iPad 网页英文文章双语翻译与离线阅读指南",
     metaDescription:
-      "在 iPhone 与 iPad 上高效精读外刊、英文技术博客与 Substack Newsletter。详解 ReaderPod 逐段双语对照、纯译文切换、离线缓存、译文朗读与 Folio 上下文释义。",
+      "在 iPhone 与 iPad 上翻译英文网页、外刊与技术博客：比较 Safari 翻译、双语扩展与 ReaderPod 离线书库，了解逐段对照、纯译文切换及使用上限。",
     eyebrow: "双语阅读指南",
-    h1: "iPhone 与 iPad 英文文章双语对照阅读指南",
-    lead: "在 iPhone 和 iPad 上阅读英文技术博客、外刊长文或 Substack Newsletter 时，逐段双语对照让你保留原文表达与专业术语，同时快速跨越长难句障碍。使用 ReaderPod，你把文章保存到 Queue 后即可离线打开，一键切换逐段对照或纯译文视图，遇到陌生概念可以直接让 Folio 结合上下文解释。",
+    h1: "iPhone 与 iPad 网页英文文章怎么双语翻译、离线阅读？",
+    lead: "在 iPhone 和 iPad 上阅读英文技术博客、外刊长文或 Substack Newsletter 时，逐段双语对照让你保留原文表达与专业术语，同时快速跨越长难句障碍。使用 ReaderPod，你可以将文章保存到 Queue，联网获取正文并生成译文后，再离线阅读逐段对照或纯译文，遇到陌生概念可以让 Folio 在有网络、用量允许时结合上下文解释。",
     lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
@@ -181,7 +182,12 @@ ${PLAN_LIMITS_NOTE}`,
       { name: "双语对照阅读指南", path: "/zh/bilingual-reading" },
     ],
     alternates: buildAlternates("/bilingual-reading", "/zh/bilingual-reading"),
-    bodyHtml: `<p>很多双语读者在手机上读英文长文时都会遇到同一个阻力：全文看英文遇到长难句需要频繁切出去查词，直接用浏览器整页翻译又会丢失原本的技术术语、隐喻和论证节奏。ReaderPod 把逐段双语对照直接做进离线阅读器内部，让你在 iPhone 竖屏和 iPad 大屏上用同一套排版读完一篇深度文章。</p>
+    bodyHtml: `<p>很多双语读者在手机上读英文长文时都会遇到同一个阻力：全文看英文遇到长难句需要频繁切出去查词，但仅看译文时也可能错过原句里的专业术语、隐喻和论证节奏。ReaderPod 把逐段双语对照直接做进离线阅读器内部，让你在 iPhone 竖屏和 iPad 大屏上用同一套排版读完一篇深度文章。</p>
+
+<h2>什么时候用浏览器翻译，什么时候用稍后阅读应用？</h2>
+<p>如果只想翻译眼前的网页，可以优先试用 Safari 自带的翻译。根据 <a href="https://support.apple.com/zh-cn/guide/iphone/iph1fbef4daa/27/ios/27">Apple 官方说明</a>，在 Safari 打开网页后，轻点页面菜单，再选择翻译成目标语言（仅在该网页、语言与地区支持时可用）。不需要 ReaderPod 订阅。</p>
+<p>若希望直接在原网页保留两种语言，可考虑 <a href="https://apps.apple.com/cn/app/trancy-ai%E7%BF%BB%E8%AF%91-%E5%8F%8C%E8%AF%AD%E5%AD%97%E5%B9%95/id6475386403">Trancy</a> 等提供 Safari 双语网页扩展的工具。若更专注于把日常文章做成外语学习素材，<a href="https://apps.apple.com/cn/app/clipora-%E7%A8%8D%E5%90%8E%E9%98%85%E8%AF%BB-%E8%AF%BB%E5%90%AC%E8%AE%B0%E5%A4%96%E8%AF%AD%E5%AD%A6%E4%B9%A0%E5%8A%A9%E6%89%8B/id6747252007">Clipora</a> 的开发者也介绍了离线保存、双语对照、查词与生词本功能。以上是开发者公开的功能描述，不代表 ReaderPod 是唯一方案。</p>
+<p>如果你在手机和电脑上持续收集公开可访问的英文长文，希望日后按阅读进度找回文章、切换双语或纯译文、保留高亮笔记，可以选择 ReaderPod 的 Queue 与 Notebook。外出前确认正文已经下载、译文已经生成；首次翻译需要联网，也受套餐与独立 AI 用量限制。免费版每月最多翻译 15 篇独立文章，AI 朗读需符合条件的付费套餐或试用资格。</p>
 
 <h2>为什么逐段对照更适合精读英文长文</h2>
 <p>看英文工程博客、学术解读、政策分析或深度商业报道时，信息密度往往集中在关键术语与转折句上。逐段对照把英文原段和简体中文译段上下并置，你可以主看英文、余光核对中文，也可以在精力下降时一键切换到纯译文快速通读，遇到关键论断再切回原文核查原话。</p>
@@ -194,7 +200,7 @@ ${PLAN_LIMITS_NOTE}`,
 <h2>从收集到精读的四步工作流</h2>
 <ol>
   <li><strong>一键收集到 Queue</strong>：在 Safari 或资讯应用里通过 iOS 分享菜单保存长文，在电脑端使用 Chromium 浏览器扩展（Chrome、Brave、Edge、Arc）或网页版（<code>app.getreaderpod.app</code>）收藏链接。常追的英文专栏与博客可以直接放进 Feeds，避免手动反复搬运。</li>
-  <li><strong>按需切换双语视图</strong>：打开文章后开启逐段双语对照，快速浏览全文框架；遇到熟悉的章节可以切回原文，需要高效率消化时切换到纯译文。</li>
+  <li><strong>按需切换双语视图</strong>：在 Queue 打开已导入的文章，长按阅读器的翻译按钮打开菜单，在显示模式（Display Mode）中选择双语对照（Bilingual），并在翻译为（Translate To）中选择简体中文；可在原文（Original）、双语对照（Bilingual）与已翻译（Translated，纯译文）之间切换。轻点翻译按钮则开启或关闭翻译，不是打开菜单。首次翻译需要联网，等所需译文生成后再准备离线阅读。</li>
   <li><strong>用 Folio 解释术语与背景</strong>：技术文章和英文外刊常常默认读者熟悉特定历史事件、机构简称或行业典故。你可以在阅读器内直接向 <strong>Folio</strong> 提问，Folio 会围绕当前文章段落与你的高亮内容作答，省去手动复制段落去外部聊天窗口的来回切换。有用的理解可以直接记录在划线笔记里，汇总到 Notebook 方便日后用 Search 检索。</li>
   <li><strong>切到原文或译文 AI 朗读</strong>：读完一半需要起身走路或通勤时，Plus 与 Pro 订阅者可以直接在同一篇文章里开启 AI 语音朗读，自由选择听英文原版磨耳朵，或听中文译文继续消化剩余章节。</li>
 </ol>
@@ -243,6 +249,11 @@ ${PLAN_LIMITS_NOTE}`,
 <p>如果你希望把双语精读和通勤听书结合起来，可以继续阅读<a href="/zh/listen-to-articles">把网页长文与 Newsletter 变成播客：AI 听文章指南</a>；如果你正在为原 Pocket 书库寻找替代工具，可查看<a href="/zh/pocket-alternative">Pocket 停服后怎么选？稍后阅读替代方案对比</a>，或返回 <a href="/zh">ReaderPod 中文首页</a> 与 <a href="/bilingual-reading">English Bilingual Reading Guide</a>。</p>
 ${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
+      {
+        question: "用 Safari 翻译网页和 ReaderPod 双语阅读有什么区别？",
+        answer:
+          "如果只想翻译正在浏览的网页，可先试用 Safari 自带的翻译（可用语言、地区及页面有限制）或支持双语对照的网页扩展。ReaderPod 适合把文章保存进稍后阅读书库，联网下载正文并生成译文后，再离线精读、切换原文或双语视图，并保留笔记。",
+      },
       {
         question: "同一篇英文文章重复打开会重复扣除每月双语翻译篇数吗？",
         answer:
@@ -581,5 +592,73 @@ ${PLAN_LIMITS_NOTE}`,
     ctaHeading: "试着保存第一篇想读的文章",
     ctaBody: "在 iPhone 或 iPad 安装 ReaderPod，登录后即可使用免费的稍后阅读队列。",
     relatedPaths: ["/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative"],
+  },
+  {
+    path: "/zh/rss-newsletter-reader-iphone",
+    lang: "zh-Hans",
+    title: "iPhone 与 iPad 如何订阅 RSS 和电子报（Newsletter）| ReaderPod",
+    metaDescription: "从添加 RSS 订阅源到接收电子报，了解 iPhone 和 iPad 上如何用 ReaderPod 同时管理博客、Newsletter 和稍后阅读队列，以及免费版订阅数量、邮件转发和 Gmail 同步的使用条件。",
+    eyebrow: "ReaderPod · RSS 与电子报",
+    h1: "iPhone 与 iPad 如何订阅 RSS 和电子报（Newsletter）",
+    lead: "每天看完邮箱又去翻技术博客，最后还要到几个稍后阅读应用里找文章？可以先把常看的来源集中到 Feeds（订阅），只把准备细读的文章放入 Queue（队列）。这篇指南从添加 RSS 地址和接收电子报开始，说明哪些功能免费、哪些需要付费，以及订阅内容不出现时应该先检查什么。",
+    lastModified: "2026-12-31",
+    firstPublished: "2026-12-31",
+    ogType: "article",
+    schemaType: "Article",
+    breadcrumbs: [{ name: "首页", path: "/zh" }, { name: "RSS 和电子报", path: "/zh/rss-newsletter-reader-iphone" }],
+    alternates: buildAlternates("/guides/rss-newsletter-reader-iphone", "/zh/rss-newsletter-reader-iphone"),
+    bodyHtml: `<p>RSS 是网站把新文章主动提供给读者的订阅格式。Newsletter（电子报或邮件通讯）通常由作者按期发送到读者订阅的邮箱。两者都能用来追踪常读的博客和专栏，却采用不同的获取方式。若只是想免费跟踪公开 RSS，<a href="https://netnewswire.com/">NetNewsWire</a> 是支持 Mac、iPhone 和 iPad 的免费开源 RSS 阅读器，可以直接订阅博客。希望同时管理 RSS、电子报和稍后阅读队列，则可以考虑 ReaderPod，先根据所需功能选择免费版或付费方案。</p>
+
+<h2>一、先分清三种内容的入口</h2>
+<table>
+  <thead><tr><th>你想读什么</th><th>该从哪里开始</th><th>在 ReaderPod 哪里找</th></tr></thead>
+  <tbody>
+    <tr><td>经常更新的博客、新闻站</td><td>复制出版方公开的 RSS/Atom 地址，或添加站点地址尝试发现订阅源</td><td>Feeds（订阅）</td></tr>
+    <tr><td>作者发送到邮箱的 Newsletter</td><td>有 Plus 或 Pro 或符合资格的试用邮件权益时，通过个人 ReaderPod 邮箱接收或转发；Gmail 同步另行授权且须可用</td><td>Feeds（订阅）</td></tr>
+    <tr><td>偶然发现的一篇长文</td><td>复制网页链接，或在系统分享菜单选择保存到 ReaderPod</td><td>Queue（队列）</td></tr>
+  </tbody>
+</table>
+<p>例如你想追踪软件更新，可以打开<a href="https://netnewswire.blog/">NetNewsWire 官方博客</a>，复制这个公开的 RSS 订阅地址：<a href="https://netnewswire.blog/feed.xml">https://netnewswire.blog/feed.xml</a>，再粘贴到添加来源界面。这是发布方公开列出的 RSS 地址示例，订阅是否成功仍需以应用的实际反馈为准。对中文技术内容，<a href="https://www.ruanyifeng.com/blog/weekly/">科技爱好者周刊</a>是另一处公开原文目录；它并不是此处提供的 RSS 地址。优先使用网站自己提供的订阅地址；若只想看某一期，直接保存该期文章即可。</p>
+
+<h2>二、在 iPhone 或 iPad 添加一个 RSS 订阅源</h2>
+<ol>
+  <li>安装 ReaderPod 并登录，打开 Feeds（订阅）。没有关注任何来源时，使用「添加订阅源」入口；已在关注列表中时，也可以通过「添加来源」进入添加界面。</li>
+  <li>复制自己想关注的博客网站公开提供的 RSS 或 Atom 地址，粘贴到添加来源界面的输入框。如果手头仅有博客首页，也可以粘贴首页地址并查看是否发现可用的订阅源。</li>
+  <li>核对直接输入的地址或发现的订阅源名称，选择「关注」。不要把同一来源的首页和 RSS 地址都反复添加。</li>
+  <li>返回 Feeds，等来源更新和同步。首次添加时可能需要联网等待；若暂时没有文章，检查订阅地址及发布方是否提供有效内容。</li>
+</ol>
+<p>订阅源可能只提供标题、摘要和原文链接，不保证每一篇都能获取全文。遇到仅限订户的内容，请在发布方网站按其访问规则阅读。不要期待来源能够自动补齐付费内容，或直接订阅所有平台的公众号、私人页面。</p>
+
+<h2>三、怎样把电子报从邮箱移到订阅列表</h2>
+<p>当你的账户具备 Plus、Pro 或符合资格的独立试用邮件通讯接收权益时，可使用自己的 ReaderPod 转发地址。先进入添加来源中的「电子报」或相应的连接设置，查看账号是否已提供个人 <code>@mail.getreaderpod.app</code> 地址，使用复制 ReaderPod 邮箱的操作取出完整地址。没有地址或接收权益时，不要猜测邮箱，也不要把稿件发往别人的地址。</p>
+<p>订阅新的电子报时，可以在作者允许的订阅页面填写自己的 ReaderPod 邮箱，并按发布方要求处理确认流程。已经订阅的电子报，可从原邮箱选择需要转发的邮件。有关转发内容的处理及账户权限，请查看<a href="/privacy">隐私政策</a>。仅转发你希望进入个人阅读库的通讯；账单、验证码、工作机密和其他非阅读内容应保留在自己的邮箱。</p>
+<p>直接 Gmail 同步与个人邮箱转发是两种不同的方式。即使已用 Google 登录 ReaderPod，也未因此授权访问 Gmail。只有在账号具备资格、同步功能当前可用、并另外授予所需只读权限后，才可以使用直接同步。若应用提示「Gmail 同步暂不可用」，可以使用个人转发地址接收电子报，而不必为了读 Newsletter 开启 Gmail 同步。是否会出现具体电子报、需要怎样确认订阅及邮件何时抵达，还取决于发布方与邮箱服务。</p>
+
+<h2>四、把更新列表与稍后阅读分开</h2>
+<p>订阅越多，越需要分清「看过标题」和「读完文章」。可以安排早晨浏览 Feeds，先判断哪些更新与当前关注的主题有关。遇到重要的英文技术长文或专题报道，再保存到 Queue。这样晚上打开 iPad 时，看到的是你自己挑过的文章，而不是必须清空的整份订阅列表。</p>
+<p>有价值的片段可以划线、记笔记，读到一半时保留阅读进度，下次再继续。没有网络的场合，请事先确认文章已下载。想保存一篇独立文章，可以看<a href="/zh/save-articles-iphone">网页文章稍后阅读指南</a>；想精读海外作者的英语通讯，可在正文中按需切换<a href="/zh/bilingual-reading">双语对照</a>。需要通勤收听时，可以查看<a href="/zh/listen-to-articles">AI 朗读的付费权益和使用方式</a>。</p>
+
+<h2>五、免费版够用吗，什么时候需要订阅？</h2>
+<table>
+  <thead><tr><th>功能</th><th>Free</th><th>Plus</th><th>Pro</th></tr></thead>
+  <tbody>
+    <tr><td>RSS 订阅与关注来源数量上限</td><td>50</td><td>500</td><td>2,000</td></tr>
+    <tr><td>个人电子报转发地址</td><td>不含</td><td>包含</td><td>包含</td></tr>
+    <tr><td>直接 Gmail 同步</td><td>不含</td><td>可用时另行授权</td><td>可用时另行授权</td></tr>
+    <tr><td>稍后阅读、已下载内容的离线阅读、高亮笔记</td><td>包含</td><td>包含</td><td>包含</td></tr>
+  </tbody>
+</table>
+<p>主要关注少量公开博客时，可先使用 Free。如果常读的通讯需要邮件转发，再考虑具备相关权益的 Plus 或 Pro。订阅数量上限不同于翻译、Folio 问答和语音朗读的使用额度；翻译、Folio 和 Frontier AI 语音还可能受独立的每日与每月共享 AI 用量限制。Standard AI 语音是 Plus 和 Pro 的付费权益，符合资格的 Standard AI 语音不消耗该共享额度。符合条件的新账号登录后可享 7 天免费试用，无需绑定支付方式，试用结束不会自动扣费。试用有独立的权益和用量上限，具体邮件接收和朗读权益以账户实际显示为准；只有主动选择付费订阅后才会开始计费，实际价格和网页结账可用性以付款页面为准。</p>
+<p>也可以对照其他工具：<a href="https://readwise.io/read">Readwise Reader</a> 同样支持 RSS、邮件通讯和阅读标注，<a href="https://readwise.io/pricing">官方订阅页</a>列出当前方案；<a href="https://www.getmatter.com/">Matter</a> 也可以同步 Newsletter、追踪作者并提供音频阅读。若已经使用其他阅读库，先考虑现有的标注习惯和常用设备，再决定是否迁移，不必仅为多一个订阅入口而更换应用。</p>`,
+    quickAnswers: [
+      { question: "免费版可以订阅多少 RSS？", answer: "ReaderPod Free 最多支持 50 个 RSS 订阅与关注来源，Plus 上限为 500，Pro 上限为 2,000。邮件通讯转发和直接 Gmail 同步不属于免费权益。" },
+      { question: "需要连接 Gmail 才能接收电子报吗？", answer: "不需要。具备 Plus、Pro 或符合资格的独立试用邮件权益的账号可以使用自己的 ReaderPod 转发地址。直接 Gmail 同步需要功能当前可用及另外的只读授权；Google 登录不代表 Gmail 已授权。" },
+      { question: "RSS 订阅和稍后阅读队列有什么区别？", answer: "Feeds 展示关注来源和电子报的更新；Queue 是你自己挑选保存的文章。读完标题后，可以把打算精读的内容保存到 Queue，不必把每一条订阅更新都阅读完。" },
+      { question: "为什么只看到摘要，没有全文？", answer: "有些发布方在 RSS 中只提供标题、摘要和原文链接。订阅或保存不能绕过出版方的访问要求；正文未能完整导入时应回到原网站阅读。" },
+      { question: "离线时可以刷新 RSS 和接收新电子报吗？", answer: "刷新来源和接收新内容需要联网。出行前可以打开已保存的文章，确认正文已经下载，再进行离线阅读。" },
+    ],
+    ctaHeading: "先关注几个你真正想读的来源",
+    ctaBody: "在 iPhone 与 iPad 安装 ReaderPod，登录后可以从免费 RSS 和稍后阅读队列起步。",
+    relatedPaths: ["/zh", "/zh/save-articles-iphone", "/zh/bilingual-reading", "/zh/listen-to-articles"],
   },
 ];

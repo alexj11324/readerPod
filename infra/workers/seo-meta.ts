@@ -92,6 +92,11 @@ const CURATED_EN_LLMS_LINKS: ReadonlyArray<{ path: string; title: string; summar
 
 const CURATED_ZH_LLMS_LINKS: ReadonlyArray<{ path: string; title: string; summary: string }> = [
   {
+    path: "/zh/rss-newsletter-reader-iphone",
+    title: "iPhone 与 iPad RSS 和电子报订阅指南",
+    summary: "添加 RSS 来源、通过个人地址接收电子报、区分 Feeds 与 Queue，并了解免费订阅上限。",
+  },
+  {
     path: "/zh",
     title: "ReaderPod 中文主页",
     summary: "iPhone 与 iPad 离线阅读、双语对照、AI 语音听文章与 Folio 伴读介绍及套餐说明。",
@@ -385,8 +390,8 @@ export function handleLlmsFullTxt(): Response {
 - **Website:** ${SEO_SITE_ORIGIN}
 - **App Store:** ${APP_STORE_URL} (App Store ID: \`6844244508\`)
 - **Companion Web App:** ${WEB_APP_URL}
-- **Positioning:** A personal reading and knowledge library for iPhone and iPad where curious readers collect articles, RSS feeds, newsletters, and DRM-free PDFs to read offline, translate side-by-side, listen with natural AI voices, and think alongside Folio.
-- **Core Promise:** Save anything you want to read in one tap, read it offline in a calm article-first reader, switch on paragraph-by-paragraph bilingual translation or read-along AI narration whenever you want, and ask Folio questions grounded in your reading and highlights.
+- **Positioning:** A personal reading and knowledge library for iPhone and iPad where curious readers collect articles, RSS feeds, newsletters, and DRM-free PDFs to read downloaded content offline, request bilingual translations and Folio answers, and use AI voices on eligible plans or trial.
+- **Core Promise:** Save eligible web links into Queue, read downloaded article text offline, request paragraph-by-paragraph bilingual translation and Folio answers subject to usage allowances, and listen to AI narration with eligible paid plans or trial. Saving a link does not guarantee a complete import or confer publisher access.
 
 ## 2. Platforms and Supported Locales
 
@@ -400,7 +405,7 @@ ReaderPod organizes reading into four primary tabs in order, plus two secondary 
 
 1. **Discover:** Editorial carousels recommending long-form stories based on your interests and reading history.
 2. **Feeds:** RSS subscriptions and newsletters (including your personal \`@mail.getreaderpod.app\` forwarding address on Plus and Pro, and optional read-only Gmail newsletter sync where available).
-3. **Queue:** Saved articles, newsletters, DRM-free PDFs, and podcast or YouTube links ready for offline reading and listening.
+3. **Queue:** Saved articles, newsletters, DRM-free PDFs, and podcast or YouTube links, with offline reading where content is downloaded and optional listening where available.
 4. **Search:** Full search across the public catalog and your personal library.
 
 Secondary destinations:
@@ -410,7 +415,7 @@ Secondary destinations:
 Inside the reader:
 - **Offline Article-First Reader:** Clean, distraction-free offline reading with customizable typeface, spacing, and page color, plus native DRM-free PDF viewing.
 - **Bilingual Translation:** Paragraph-by-paragraph side-by-side translation (including English to Simplified Chinese and other language pairs). Re-opening an already-translated article does not double-count against monthly translation allowances.
-- **Read-Along AI Audio:** Natural AI narration for both original and translated text with synchronized highlighted captions, playback speed controls, and sleep timer.
+- **Read-Along AI Audio:** On eligible paid plans or during an eligible trial, listen to original or translated text with synchronized highlighted captions, playback speed controls, and sleep timer. Free does not include Standard or Frontier AI voices.
 - **Folio (AI Reading Assistant):** In-reader assistant named \`Folio\` for article summaries and passage-grounded Q&A anchored to the specific paragraphs and highlights you are reading.
 - **Connections & Export:** Readwise highlight sync, OAuth MCP connection so you can connect your library to external AI tools, and portable library-copy requests at privacy@getreaderpod.app. On-device Markdown or JSON export is only available when enabled.
 
@@ -440,7 +445,12 @@ U.S. App Store base pricing; the actual storefront or available website checkout
 - **Browser Extension Privacy:** Least-privilege, user-initiated capture only. The Chromium extension does not monitor browsing history in the background and complies with Chrome Web Store Limited Use requirements.
 - **Account Deletion & Data Portability:** Users can delete their account directly inside the app via Settings -> Account -> Delete Account (fail-closed deletion that reports honestly if end-to-end deletion cannot be confirmed) and request a portable library copy at privacy@getreaderpod.app. On-device Markdown or JSON export is only available when enabled.
 
-## 6. Official Links and Contacts
+## 6. Practical Reading Guides
+
+- **Save and read offline:** ${SEO_SITE_ORIGIN}/guides/save-articles-iphone explains saving links, confirming article downloads and recovering unsuccessful saves. Saving a link and obtaining the full article body are separate steps.
+- **Bilingual reading:** ${SEO_SITE_ORIGIN}/bilingual-reading explains original, bilingual and translated modes; ${SEO_SITE_ORIGIN}/zh/bilingual-reading covers the Chinese reading workflow. Generate translations while connected before reading the saved translations offline.
+
+## 7. Official Links and Contacts
 
 - **Website:** ${SEO_SITE_ORIGIN}
 - **App Store:** ${APP_STORE_URL}
@@ -485,7 +495,7 @@ const HOMEPAGE_CHROME_STYLE = `<style id="readerpod-seo-chrome-style">
 
 const HOMEPAGE_WEB_BAR_HTML = `<div id="readerpod-web-bar" role="region" aria-label="ReaderPod Web App and Guides"><div class="rp-bar-inner"><div class="rp-bar-lead"><span class="rp-bar-prompt">Reading on desktop?</span><a class="rp-bar-cta" href="${WEB_APP_URL}?rp_entry=home">Open Web App &rarr;</a></div><nav class="rp-bar-links" aria-label="Quick links"><a href="/guides">Guides</a><a href="/alternatives/pocket">Compare</a><a href="/zh" lang="zh-Hans">中文</a></nav></div></div>`;
 
-const HOMEPAGE_SEO_DIRECTORY_HTML = `<section id="readerpod-seo-links" aria-label="Guides, comparisons and web app"><div class="rp-seo-inner"><div><h2>Guides</h2><ul><li><a href="/guides">All Guides</a></li><li><a href="/guides/save-articles-iphone">Save Articles to Read Later</a></li><li><a href="/guides/free-read-it-later-app-iphone">Free Read-It-Later Apps</a></li><li><a href="/bilingual-reading">Bilingual Reading</a></li><li><a href="/listen-to-articles">Listen to Articles</a></li><li><a href="/guides/rss-newsletter-reader-iphone">RSS &amp; Newsletters</a></li><li><a href="/guides/ai-reading-assistant-folio">Folio AI Assistant</a></li></ul></div><div><h2>Comparisons</h2><ul><li><a href="/alternatives/pocket">Best Pocket Alternative</a></li><li><a href="/alternatives/omnivore">Best Omnivore Alternative</a></li><li><a href="/compare/readwise-reader">ReaderPod vs Readwise Reader</a></li><li><a href="/compare/matter">ReaderPod vs Matter</a></li></ul></div><div><h2>Apps &amp; 中文</h2><ul><li><a href="${WEB_APP_URL}">Open ReaderPod Web App</a></li><li><a href="${APP_STORE_URL}">Download for iPhone &amp; iPad</a></li><li><a href="/zh" lang="zh-Hans">ReaderPod 中文主页</a></li><li><a href="/zh/save-articles-iphone" lang="zh-Hans">网页文章稍后阅读指南</a></li><li><a href="/zh/bilingual-reading" lang="zh-Hans">双语对照阅读指南</a></li><li><a href="/zh/listen-to-articles" lang="zh-Hans">AI 听文章指南</a></li><li><a href="/zh/pocket-alternative" lang="zh-Hans">Pocket 替代方案对比</a></li></ul></div></div></section>`;
+const HOMEPAGE_SEO_DIRECTORY_HTML = `<section id="readerpod-seo-links" aria-label="Guides, comparisons and web app"><div class="rp-seo-inner"><div><h2>Guides</h2><ul><li><a href="/guides">All Guides</a></li><li><a href="/guides/save-articles-iphone">Save Articles to Read Later</a></li><li><a href="/guides/free-read-it-later-app-iphone">Free Read-It-Later Apps</a></li><li><a href="/bilingual-reading">Bilingual Reading</a></li><li><a href="/listen-to-articles">Listen to Articles</a></li><li><a href="/guides/rss-newsletter-reader-iphone">RSS &amp; Newsletters</a></li><li><a href="/guides/ai-reading-assistant-folio">Folio AI Assistant</a></li></ul></div><div><h2>Comparisons</h2><ul><li><a href="/alternatives/pocket">Best Pocket Alternative</a></li><li><a href="/alternatives/omnivore">Best Omnivore Alternative</a></li><li><a href="/compare/readwise-reader">ReaderPod vs Readwise Reader</a></li><li><a href="/compare/matter">ReaderPod vs Matter</a></li></ul></div><div><h2>Apps &amp; 中文</h2><ul><li><a href="${WEB_APP_URL}">Open ReaderPod Web App</a></li><li><a href="${APP_STORE_URL}">Download for iPhone &amp; iPad</a></li><li><a href="/zh" lang="zh-Hans">ReaderPod 中文主页</a></li><li><a href="/zh/save-articles-iphone" lang="zh-Hans">网页文章稍后阅读指南</a></li><li><a href="/zh/rss-newsletter-reader-iphone" lang="zh-Hans">RSS 和电子报订阅指南</a></li><li><a href="/zh/bilingual-reading" lang="zh-Hans">双语对照阅读指南</a></li><li><a href="/zh/listen-to-articles" lang="zh-Hans">AI 听文章指南</a></li><li><a href="/zh/pocket-alternative" lang="zh-Hans">Pocket 替代方案对比</a></li></ul></div></div></section>`;
 
 export function enrichHomepageHtml(html: string): string {
   const headCloseMatch = /<\/head>/i.exec(html);

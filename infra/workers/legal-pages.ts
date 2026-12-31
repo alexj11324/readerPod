@@ -113,9 +113,9 @@ export function handlePublicSiteRoute(pathname: string, webCheckoutListed = fals
   if (normalizedPath === "/" || normalizedPath === "") {
     return renderPage(
       "/",
-      "A personal reading library for iPhone and iPad",
+      "Read-it-later app and reading library for iPhone and iPad",
       "iOS & iPadOS",
-      "Great reads, picked for you.",
+      "Read later on iPhone and iPad",
       `<p>ReaderPod is a personal reading library for iPhone and iPad. Discover recommends stories based on your interests and what you read and save. Follow writers and newsletters in Feeds. Keep articles, PDFs and podcasts in Queue. Use Search to find a passage you remember.</p>
        <p>Choose your typeface, spacing and page color. Highlight a passage, ask <strong>Folio</strong> a question, listen or read in another language.</p>
        <h2>Plans</h2>
@@ -131,7 +131,8 @@ export function handlePublicSiteRoute(pathname: string, webCheckoutListed = fals
          <li>General &amp; Founder: <a href="mailto:founder@getreaderpod.app">founder@getreaderpod.app</a></li>
          <li>Support: <a href="mailto:support@getreaderpod.app">support@getreaderpod.app</a></li>
          <li>Legal &amp; Privacy: <a href="mailto:legal@getreaderpod.app">legal@getreaderpod.app</a> · <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a></li>
-       </ul>`
+       </ul>`,
+      "A read-it-later app for iPhone and iPad. Save articles, read downloaded content offline, use bilingual translation and Folio, and explore eligible AI narration."
     );
   }
 
