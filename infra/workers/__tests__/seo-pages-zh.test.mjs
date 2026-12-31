@@ -7,9 +7,16 @@ const EXPECTED_PATHS = [
   "/zh/bilingual-reading",
   "/zh/listen-to-articles",
   "/zh/pocket-alternative",
+  "/zh/save-articles-iphone",
 ];
 
 const EXPECTED_ALTERNATES = {
+  "/zh/save-articles-iphone": [
+    { hreflang: "en", href: "https://getreaderpod.app/guides/save-articles-iphone" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/save-articles-iphone" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/guides/save-articles-iphone" },
+  ],
+
   "/zh": [
     { hreflang: "en", href: "https://getreaderpod.app/" },
     { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh" },
@@ -96,7 +103,7 @@ function assertBalancedHtmlTags(route, html) {
   assert.deepEqual(stack, [], `${route}: unclosed HTML tags: ${stack.join(", ")}`);
 }
 
-test("all 4 Simplified Chinese SEO pages exist with lang zh-Hans and unique titles/descriptions", () => {
+test("all 5 Simplified Chinese SEO pages exist with lang zh-Hans and unique titles/descriptions", () => {
   assert.deepEqual(
     ZH_SEO_PAGES.map((p) => p.path),
     EXPECTED_PATHS
@@ -107,7 +114,7 @@ test("all 4 Simplified Chinese SEO pages exist with lang zh-Hans and unique titl
 
   for (const page of ZH_SEO_PAGES) {
     assert.equal(page.lang, "zh-Hans", `${page.path}: lang must be zh-Hans`);
-    assert.equal(page.lastModified, "2026-12-23", `${page.path}: lastModified must be 2026-12-23`);
+    assert.equal(page.lastModified, page.path === "/zh/save-articles-iphone" ? "2026-12-31" : "2026-12-23");
     assert.ok(page.title.trim().length > 0, `${page.path}: title required`);
     assert.ok(page.metaDescription.trim().length > 0, `${page.path}: metaDescription required`);
     assert.ok(page.h1.trim().length > 0, `${page.path}: h1 required`);
@@ -181,8 +188,20 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
 
   for (const page of ZH_SEO_PAGES) {
     const fullText = collectPageText(page);
-    for (const pattern of expectedNumbers) {
-      assert.match(fullText, pattern, `${page.path}: expected accurate plan/quota fact ${pattern}`);
+    if (page.path === "/zh/save-articles-iphone") {
+      assert.match(fullText, /Safari 自带的免费阅读列表/);
+      assert.match(page.bodyHtml, /https:\/\/support.apple.com\/guide\/iphone\/save-pages-to-a-reading-list-iph1a4721132\/27\/ios\/27/);
+      assert.match(fullText, /保存到 ReaderPod/);
+      assert.match(fullText, /免费版包含文章保存、离线阅读/);
+      assert.match(fullText, /使用书库需要登录账号/);
+      assert.match(fullText, /AI 语音朗读属于付费功能/);
+      assert.match(fullText, /保存链接与正文下载完成不是一回事/);
+      assert.match(fullText, /保存链接不代表取得出版方订阅权限/);
+      assert.match(fullText, /立即阅读并保存/);
+    } else {
+      for (const pattern of expectedNumbers) {
+        assert.match(fullText, pattern, `${page.path}: expected accurate plan/quota fact ${pattern}`);
+      }
     }
     assert.doesNotMatch(
       fullText,

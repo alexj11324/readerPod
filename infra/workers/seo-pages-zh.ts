@@ -37,6 +37,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     bodyHtml: `<p>ReaderPod 专为高频阅读英文与中文长文的工程师、研究者、学生和双语读者设计。应用支持简体中文、繁体中文、英语、法语、日语、西班牙语和韩语共 7 种界面语言，主导航按顺序分为四个标签页：<strong>Discover</strong>（精选推荐）、<strong>Feeds</strong>（RSS 订阅与 Newsletter）、<strong>Queue</strong>（稍后阅读与收听队列）和 <strong>Search</strong>（目录与个人书库搜索），同时提供 <strong>Notebook</strong>（高亮与笔记）与 <strong>Archive</strong>（归档）作为次级入口。</p>
 
 <h2>核心阅读场景</h2>
+<p>刚开始使用 ReaderPod？先阅读<a href="/zh/save-articles-iphone">如何在 iPhone 保存文章稍后阅读</a>，了解分享菜单、电脑保存与离线准备。</p>
 
 <h3>英文长文逐段双语对照</h3>
 <p>阅读英文技术博客、外刊深度报道或 Substack Newsletter 时，你可以在阅读器内直接开启逐段双语对照，或者一键切换到纯译文与纯原文视图。翻译按独立文章计数，同一篇文章翻译完成后会留在你的私有离线书库里，之后反复重读不会重复消耗配额。</p>
@@ -507,5 +508,68 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       "/zh/listen-to-articles",
       "/alternatives/pocket",
     ],
+  },
+  {
+    path: "/zh/save-articles-iphone",
+    lang: "zh-Hans",
+    title: "iPhone 与 iPad 怎么保存网页文章稍后阅读 | ReaderPod",
+    metaDescription: "教你从 iPhone Safari 分享菜单、电脑 Chrome 扩展或网页版保存网页文章，提前下载供离线阅读，并在 ReaderPod 找回已读进度。",
+    eyebrow: "ReaderPod · 网页文章稍后阅读",
+    h1: "iPhone 与 iPad 怎么保存网页文章稍后阅读",
+    lead: "遇到没时间看的长文，可以先把链接保存到 ReaderPod，等手头空下来再打开阅读。这里介绍手机分享、电脑保存、离线准备，以及如何找回之前读到的位置。",
+    lastModified: "2026-12-31",
+    ogType: "article",
+    schemaType: "Article",
+    breadcrumbs: [{ name: "首页", path: "/zh" }, { name: "稍后阅读", path: "/zh/save-articles-iphone" }],
+    alternates: buildAlternates("/guides/save-articles-iphone", "/zh/save-articles-iphone"),
+    bodyHtml: `<p>如果只是想在 iPhone 上收藏网页稍后看，可以先用 Safari 自带的免费阅读列表。打开网页，点击分享按钮，选择添加到阅读列表，还可以按 <a href="https://support.apple.com/guide/iphone/save-pages-to-a-reading-list-iph1a4721132/27/ios/27">Apple 官方说明</a>设置离线保存。若你平时在不同浏览器和设备上收集长文，希望统一维护稍后阅读队列、划线笔记，或按需使用双语对照与付费 AI 朗读，可以选择 ReaderPod。</p>
+<p>想在 iPhone 或 iPad 上保存网页文章，先在 Safari 打开文章，点击分享按钮，再选择<strong>保存到 ReaderPod</strong>。等分享菜单显示「已保存到 ReaderPod」，就可以关闭菜单，继续浏览其他网页。之后打开 ReaderPod 的 Queue（稍后阅读队列），便能找到当时保存的文章。ReaderPod 免费版包含文章保存、离线阅读、高亮与笔记，登录后可以使用，不需要先购买订阅。</p>
+
+<h2>一、如何通过 iPhone 分享菜单保存文章</h2>
+<ol>
+  <li>安装 ReaderPod 并登录，在 Safari 打开想收藏的那篇文章，尽量直接进入正文页面，而不是刊物首页。</li>
+  <li>点击 Safari 的分享按钮，在系统分享菜单中选择「保存到 ReaderPod」。如果没有看到这个选项，可以先在分享菜单的其他操作中查找。</li>
+  <li>打开这个分享入口后，ReaderPod 会开始保存当前网页链接。请等保存提示出现；如果此前保存过同一链接，也可能看到已经存在的提示。</li>
+  <li>有需要的话，在当前分享界面为文章加一个标签，或写下当初想读它的理由。希望稍后阅读时，不要选中归档。</li>
+  <li>等你有空时打开 ReaderPod，进入 Queue。新保存的文章如果还没有完成导入，请联网稍等，让正文加载完毕。</li>
+</ol>
+<p>其他能够通过系统分享菜单分享网页链接的应用也可以使用相同的入口。例如在社交应用里看到一篇专栏文章，可以把文章链接发送给 ReaderPod。若分享的只是单张图片，或者纯文字里没有网页链接，这个入口就无法按文章保存。此时先打开作者提供的原文地址，再分享链接。</p>
+
+<h2>二、在电脑发现长文，怎样发到手机稍后读</h2>
+<table>
+  <thead><tr><th>你在做什么</th><th>保存方式</th><th>保存后到哪里找</th></tr></thead>
+  <tbody>
+    <tr><td>在手机 Safari 浏览文章</td><td>使用系统分享菜单，选择保存到 ReaderPod</td><td>Queue</td></tr>
+    <tr><td>在电脑 Chrome 等支持的 Chromium 浏览器浏览</td><td>安装 ReaderPod 浏览器扩展，登录后点击扩展保存当前网页</td><td>同一账号的 Queue</td></tr>
+    <tr><td>手头只有复制好的文章链接</td><td>在 ReaderPod 网页版登录，将链接粘贴进保存窗口</td><td>同一账号的 Queue</td></tr>
+  </tbody>
+</table>
+<p>比如工作时在电脑读到一篇长文，但现在没有时间看完，可以在支持的电脑浏览器中安装 ReaderPod 扩展，点击扩展图标保存当前网页。也可以进入<a href="https://app.getreaderpod.app">ReaderPod 网页版</a>，登录后粘贴文章地址，按需要加标签和笔记，再保存到 Queue。手机和平板使用同一个 ReaderPod 账号，在书库完成同步后便能找到对应文章。</p>
+<p>电脑浏览器扩展适合一边工作一边收集资料。iPhone 和 iPad 上的 Safari 则通过系统分享菜单保存，不需要把电脑扩展安装到手机上。选择符合当前设备的入口即可。</p>
+
+<h2>三、保存链接后，如何在断网时阅读</h2>
+<p>保存链接与正文下载完成不是一回事。即便没有网络，系统分享入口也可以尝试将链接保存到本地，等待后续导入；但尚未取得的正文仍需要联网加载。准备坐飞机或前往网络信号不稳定的地方时，建议出发前打开 ReaderPod，确认打算阅读的文章已完成加载并能够离线查看。</p>
+<p>第一次尝试时，可以选一篇无需登录即可打开的网页文章。比如 Apple 的<a href="https://support.apple.com/guide/iphone/listen-to-a-webpage-iph449fc616c/ios">Safari 网页朗读说明</a>提供了可供尝试保存的公开网页链接。保存本身不代表获得了出版方的订阅权益。如果原网站需要付费或登录才能查看全文，请遵循它的访问要求；某些网页也可能无法完整导入，需要返回原网站阅读。</p>
+
+<h2>四、保存后如何整理才不会越积越多</h2>
+<p>不妨把 Queue 当作近期准备读完的文章列表：看到一篇想读的技术博客或长篇报道，再放入其中。工作与私人阅读可以加不同标签；暂时想不起文章的标题时，也可以使用 Search 搜索书库。读到一半退出以后，下次可以回到保存的阅读进度，重要段落的高亮和笔记可以在 Notebook 中查找，读完的文章可以归档。</p>
+<p>如果你关注许多独立作者或订阅 RSS，可在 Feeds 中浏览更新，把确实想细读的内容移到 Queue。需要跨语言阅读时，可以参阅<a href="/zh/bilingual-reading">双语对照阅读指南</a>；希望通勤时把保存的长文变成语音，可参阅<a href="/zh/listen-to-articles">听文章指南</a>。这些阅读功能可以按需使用；翻译有套餐配额，AI 语音朗读属于付费功能，不影响免费保存文章。</p>
+
+<h2>五、为什么保存后没有在书库里看到文章</h2>
+<ul>
+  <li>先核对手机和电脑是否登录同一个 ReaderPod 账号。</li>
+  <li>如果分享窗口提示还没有保存成功，可以按提示重试离线保存，或点击「立即阅读并保存」进入 ReaderPod。</li>
+  <li>已经保存过的文章，可以先搜索书库或检查 Archive；遇到正文尚未加载的情况，联网后稍等再打开。</li>
+</ul>`,
+    quickAnswers: [
+      { question: "免费版能保存网页文章吗？", answer: "可以。ReaderPod Free 包含稍后阅读队列、离线阅读、高亮与笔记，以及通过 iOS 分享菜单和 Chromium 浏览器扩展保存网页。使用书库需要登录账号。" },
+      { question: "没有网络时能保存文章吗？", answer: "iOS 分享菜单可以尝试把网页链接保存到本地，未下载的正文仍需联网获取。出发前请确认所需文章已完成下载。" },
+      { question: "保存后的文章在哪里？", answer: "打开 ReaderPod 的 Queue（稍后阅读队列）。如果保存时选了归档，请到 Archive 查找；记不清标题时也可以搜索书库。" },
+      { question: "能在电脑 Chrome 保存，再用 iPhone 阅读吗？", answer: "可以。使用支持的 Chromium 浏览器中的 ReaderPod 扩展，或在已登录的 ReaderPod 网页版粘贴链接。两台设备使用同一个账号，等待书库同步。" },
+      { question: "保存文章能跳过出版社付费墙吗？", answer: "不能。保存链接不代表取得出版方订阅权限，ReaderPod 尊重原网站的访问要求，也不保证每个网页都能完整导入。" },
+    ],
+    ctaHeading: "试着保存第一篇想读的文章",
+    ctaBody: "在 iPhone 或 iPad 安装 ReaderPod，登录后即可使用免费的稍后阅读队列。",
+    relatedPaths: ["/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative"],
   },
 ];

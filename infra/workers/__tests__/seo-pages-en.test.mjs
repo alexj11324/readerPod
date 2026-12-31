@@ -3,6 +3,7 @@ import test from "node:test";
 import { EN_SEO_PAGES } from "../seo-pages-en.ts";
 
 const EXPECTED_PAGES = [
+  { path: "/guides/save-articles-iphone", schemaType: "Article", lastModified: "2026-12-31" },
   { path: "/guides", schemaType: "CollectionPage" },
   { path: "/alternatives/pocket", schemaType: "Article" },
   { path: "/alternatives/omnivore", schemaType: "Article" },
@@ -15,6 +16,11 @@ const EXPECTED_PAGES = [
 ];
 
 const BILINGUAL_ALTERNATES = {
+  "/guides/save-articles-iphone": [
+    { hreflang: "en", href: "https://getreaderpod.app/guides/save-articles-iphone" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/save-articles-iphone" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/guides/save-articles-iphone" },
+  ],
   "/alternatives/pocket": [
     { hreflang: "en", href: "https://getreaderpod.app/alternatives/pocket" },
     { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/pocket-alternative" },
@@ -90,7 +96,7 @@ function assertBalancedHtmlTags(route, html) {
   assert.deepEqual(stack, [], `${route}: unclosed HTML tags: ${stack.join(", ")}`);
 }
 
-test("all 9 expected English SEO/AEO pages exist with valid metadata, uniqueness, and SEO length bounds", () => {
+test("all 10 expected English SEO/AEO pages exist with valid metadata, uniqueness, and SEO length bounds", () => {
   assert.equal(EN_SEO_PAGES.length, EXPECTED_PAGES.length);
 
   const byPath = new Map(EN_SEO_PAGES.map((p) => [p.path, p]));
@@ -104,7 +110,7 @@ test("all 9 expected English SEO/AEO pages exist with valid metadata, uniqueness
     assert.ok(page, `Missing expected SEO page: ${expected.path}`);
     assert.equal(page.lang, "en", `${expected.path} must have lang "en"`);
     assert.equal(page.schemaType, expected.schemaType, `${expected.path} schemaType mismatch`);
-    assert.equal(page.lastModified, "2026-12-23", `${expected.path} lastModified mismatch`);
+    assert.equal(page.lastModified, expected.lastModified ?? "2026-12-23", `${expected.path} lastModified mismatch`);
 
     assert.ok(
       page.title.length >= 25 && page.title.length <= 68,
@@ -133,7 +139,7 @@ test("all 9 expected English SEO/AEO pages exist with valid metadata, uniqueness
     assert.ok((page.quickAnswers?.length ?? 0) >= 3, `${expected.path} must include at least 3 quickAnswers`);
   }
 
-  // /guides hub must link to all 8 English articles and the /zh hub
+  // /guides hub must link to all 9 English articles and the /zh hub
   const hub = byPath.get("/guides");
   for (const expected of EXPECTED_PAGES) {
     if (expected.path === "/guides") continue;
@@ -249,7 +255,7 @@ test("every Article page has >= 750 words and valid balanced HTML structure with
   }
 });
 
-test("bidirectional hreflang alternates on /alternatives/pocket, /bilingual-reading, and /listen-to-articles are exact", () => {
+test("bidirectional hreflang alternates on all translated guides are exact", () => {
   const byPath = new Map(EN_SEO_PAGES.map((p) => [p.path, p]));
 
   for (const [path, expectedAlternates] of Object.entries(BILINGUAL_ALTERNATES)) {
@@ -287,11 +293,25 @@ test("pricing, quotas, and product naming strictly match .agents/product-marketi
 
   for (const page of EN_SEO_PAGES) {
     const allText = collectAllText(page);
-    assert.match(allText, /\bFolio\b/, `${page.path} must reference canonical Folio naming`);
     for (const bad of STALE_OR_WRONG_PRICES) {
       assert.doesNotMatch(allText, bad, `${page.path} contains wrong pricing or quota claim matching ${bad}`);
     }
-    // Every page referencing pricing must cite accurate ReaderPod Plus & Pro USD rates
+    // A task guide for free saving does not need a duplicate subscription comparison.
+    // Keep the existing pricing and Folio assertions on all preexisting guides.
+    if (page.path === "/guides/save-articles-iphone") {
+      assert.match(allText, /free Safari Reading List/);
+      assert.match(page.bodyHtml, /https:\/\/support.apple.com\/guide\/iphone\/save-pages-to-a-reading-list-iph1a4721132\/27\/ios\/27/);
+      assert.match(allText, /Free plan includes saving, offline reading/);
+      assert.match(allText, /AI narration is a paid feature/);
+      assert.match(allText, /You need an account/);
+      assert.match(allText, /saving its URL does not grant you access/);
+      assert.match(allText, /Saving a link and having the entire article available offline are separate steps/);
+      assert.match(allText, /Save to ReaderPod/);
+      assert.match(allText, /Read Now & Save/);
+      continue;
+    }
+    assert.match(allText, /\bFolio\b/, `${page.path} must reference canonical Folio naming`);
+    // Every preexisting pricing guide must cite accurate ReaderPod Plus & Pro USD rates
     assert.match(allText, /\$9\.99/, `${page.path} must state accurate Plus monthly price ($9.99)`);
     assert.match(allText, /\$83\.99/, `${page.path} must state accurate Plus annual price ($83.99)`);
     assert.match(allText, /\$19\.99/, `${page.path} must state accurate Pro monthly price ($19.99)`);
