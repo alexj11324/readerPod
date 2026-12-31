@@ -167,12 +167,12 @@ ${PLAN_LIMITS_NOTE}`,
   {
     path: "/zh/bilingual-reading",
     lang: "zh-Hans",
-    title: "iPhone 与 iPad 英文文章双语对照阅读指南",
+    title: "iPhone 与 iPad 网页英文文章双语翻译与离线阅读指南",
     metaDescription:
-      "在 iPhone 与 iPad 上高效精读外刊、英文技术博客与 Substack Newsletter。详解 ReaderPod 逐段双语对照、纯译文切换、离线缓存、译文朗读与 Folio 上下文释义。",
+      "在 iPhone 与 iPad 上翻译英文网页、外刊与技术博客：比较 Safari 翻译、双语扩展与 ReaderPod 离线书库，了解逐段对照、纯译文切换及使用上限。",
     eyebrow: "双语阅读指南",
-    h1: "iPhone 与 iPad 英文文章双语对照阅读指南",
-    lead: "在 iPhone 和 iPad 上阅读英文技术博客、外刊长文或 Substack Newsletter 时，逐段双语对照让你保留原文表达与专业术语，同时快速跨越长难句障碍。使用 ReaderPod，你把文章保存到 Queue 后即可离线打开，一键切换逐段对照或纯译文视图，遇到陌生概念可以直接让 Folio 结合上下文解释。",
+    h1: "iPhone 与 iPad 网页英文文章怎么双语翻译、离线阅读？",
+    lead: "在 iPhone 和 iPad 上阅读英文技术博客、外刊长文或 Substack Newsletter 时，逐段双语对照让你保留原文表达与专业术语，同时快速跨越长难句障碍。使用 ReaderPod，你可以将文章保存到 Queue，联网获取正文并生成译文后，再离线阅读逐段对照或纯译文，遇到陌生概念可以让 Folio 在有网络、用量允许时结合上下文解释。",
     lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
@@ -182,7 +182,12 @@ ${PLAN_LIMITS_NOTE}`,
       { name: "双语对照阅读指南", path: "/zh/bilingual-reading" },
     ],
     alternates: buildAlternates("/bilingual-reading", "/zh/bilingual-reading"),
-    bodyHtml: `<p>很多双语读者在手机上读英文长文时都会遇到同一个阻力：全文看英文遇到长难句需要频繁切出去查词，直接用浏览器整页翻译又会丢失原本的技术术语、隐喻和论证节奏。ReaderPod 把逐段双语对照直接做进离线阅读器内部，让你在 iPhone 竖屏和 iPad 大屏上用同一套排版读完一篇深度文章。</p>
+    bodyHtml: `<p>很多双语读者在手机上读英文长文时都会遇到同一个阻力：全文看英文遇到长难句需要频繁切出去查词，但仅看译文时也可能错过原句里的专业术语、隐喻和论证节奏。ReaderPod 把逐段双语对照直接做进离线阅读器内部，让你在 iPhone 竖屏和 iPad 大屏上用同一套排版读完一篇深度文章。</p>
+
+<h2>什么时候用浏览器翻译，什么时候用稍后阅读应用？</h2>
+<p>如果只想翻译眼前的网页，可以优先试用 Safari 自带的翻译。根据 <a href="https://support.apple.com/zh-cn/guide/iphone/iph1fbef4daa/27/ios/27">Apple 官方说明</a>，在 Safari 打开网页后，轻点页面菜单，再选择翻译成目标语言（仅在该网页、语言与地区支持时可用）。不需要 ReaderPod 订阅。</p>
+<p>若希望直接在原网页保留两种语言，可考虑 <a href="https://apps.apple.com/cn/app/trancy-ai%E7%BF%BB%E8%AF%91-%E5%8F%8C%E8%AF%AD%E5%AD%97%E5%B9%95/id6475386403">Trancy</a> 等提供 Safari 双语网页扩展的工具。若更专注于把日常文章做成外语学习素材，<a href="https://apps.apple.com/cn/app/clipora-%E7%A8%8D%E5%90%8E%E9%98%85%E8%AF%BB-%E8%AF%BB%E5%90%AC%E8%AE%B0%E5%A4%96%E8%AF%AD%E5%AD%A6%E4%B9%A0%E5%8A%A9%E6%89%8B/id6747252007">Clipora</a> 的开发者也介绍了离线保存、双语对照、查词与生词本功能。以上是开发者公开的功能描述，不代表 ReaderPod 是唯一方案。</p>
+<p>如果你在手机和电脑上持续收集公开可访问的英文长文，希望日后按阅读进度找回文章、切换双语或纯译文、保留高亮笔记，可以选择 ReaderPod 的 Queue 与 Notebook。外出前确认正文已经下载、译文已经生成；首次翻译需要联网，也受套餐与独立 AI 用量限制。免费版每月最多翻译 15 篇独立文章，AI 朗读需符合条件的付费套餐或试用资格。</p>
 
 <h2>为什么逐段对照更适合精读英文长文</h2>
 <p>看英文工程博客、学术解读、政策分析或深度商业报道时，信息密度往往集中在关键术语与转折句上。逐段对照把英文原段和简体中文译段上下并置，你可以主看英文、余光核对中文，也可以在精力下降时一键切换到纯译文快速通读，遇到关键论断再切回原文核查原话。</p>
@@ -195,7 +200,7 @@ ${PLAN_LIMITS_NOTE}`,
 <h2>从收集到精读的四步工作流</h2>
 <ol>
   <li><strong>一键收集到 Queue</strong>：在 Safari 或资讯应用里通过 iOS 分享菜单保存长文，在电脑端使用 Chromium 浏览器扩展（Chrome、Brave、Edge、Arc）或网页版（<code>app.getreaderpod.app</code>）收藏链接。常追的英文专栏与博客可以直接放进 Feeds，避免手动反复搬运。</li>
-  <li><strong>按需切换双语视图</strong>：打开文章后开启逐段双语对照，快速浏览全文框架；遇到熟悉的章节可以切回原文，需要高效率消化时切换到纯译文。</li>
+  <li><strong>按需切换双语视图</strong>：在 Queue 打开已导入的文章，长按阅读器的翻译按钮打开菜单，在显示模式（Display Mode）中选择双语对照（Bilingual），并在翻译为（Translate To）中选择简体中文；可在原文（Original）、双语对照（Bilingual）与已翻译（Translated，纯译文）之间切换。轻点翻译按钮则开启或关闭翻译，不是打开菜单。首次翻译需要联网，等所需译文生成后再准备离线阅读。</li>
   <li><strong>用 Folio 解释术语与背景</strong>：技术文章和英文外刊常常默认读者熟悉特定历史事件、机构简称或行业典故。你可以在阅读器内直接向 <strong>Folio</strong> 提问，Folio 会围绕当前文章段落与你的高亮内容作答，省去手动复制段落去外部聊天窗口的来回切换。有用的理解可以直接记录在划线笔记里，汇总到 Notebook 方便日后用 Search 检索。</li>
   <li><strong>切到原文或译文 AI 朗读</strong>：读完一半需要起身走路或通勤时，Plus 与 Pro 订阅者可以直接在同一篇文章里开启 AI 语音朗读，自由选择听英文原版磨耳朵，或听中文译文继续消化剩余章节。</li>
 </ol>
@@ -244,6 +249,11 @@ ${PLAN_LIMITS_NOTE}`,
 <p>如果你希望把双语精读和通勤听书结合起来，可以继续阅读<a href="/zh/listen-to-articles">把网页长文与 Newsletter 变成播客：AI 听文章指南</a>；如果你正在为原 Pocket 书库寻找替代工具，可查看<a href="/zh/pocket-alternative">Pocket 停服后怎么选？稍后阅读替代方案对比</a>，或返回 <a href="/zh">ReaderPod 中文首页</a> 与 <a href="/bilingual-reading">English Bilingual Reading Guide</a>。</p>
 ${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
+      {
+        question: "用 Safari 翻译网页和 ReaderPod 双语阅读有什么区别？",
+        answer:
+          "如果只想翻译正在浏览的网页，可先试用 Safari 自带的翻译（可用语言、地区及页面有限制）或支持双语对照的网页扩展。ReaderPod 适合把文章保存进稍后阅读书库，联网下载正文并生成译文后，再离线精读、切换原文或双语视图，并保留笔记。",
+      },
       {
         question: "同一篇英文文章重复打开会重复扣除每月双语翻译篇数吗？",
         answer:

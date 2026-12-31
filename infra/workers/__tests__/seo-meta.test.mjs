@@ -407,19 +407,14 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
     assert.doesNotMatch(html, /—/, `${entry.path} layout must not inject em-dashes`);
     assertBalancedHtmlTags(entry.path, html);
 
-    // Footer nav contains all required paths
-    for (const navPath of [
-      "/",
-      "/guides",
-      "/bilingual-reading",
-      "/listen-to-articles",
-      "/alternatives/pocket",
-      "/zh",
-      "/privacy",
-      "/terms",
-      "/support",
-    ]) {
-      assert.ok(html.includes(`href="${navPath}"`), `${entry.path} footer must link to ${navPath}`);
+    // Footer nav contains all required paths for the actual locale.
+    const footer = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer>/)?.[0];
+    assert.ok(footer, entry.path);
+    const guidePaths = entry.lang === "zh-Hans"
+      ? ["/zh/save-articles-iphone", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/rss-newsletter-reader-iphone", "/zh/pocket-alternative"]
+      : ["/guides/save-articles-iphone", "/guides/rss-newsletter-reader-iphone", "/bilingual-reading", "/listen-to-articles", "/alternatives/pocket"];
+    for (const navPath of ["/", "/guides", "/zh", "/privacy", "/terms", "/support", ...guidePaths]) {
+      assert.ok(footer.includes(`href="${navPath}"`), `${entry.path} footer must link to ${navPath}`);
     }
 
     // Valid JSON-LD @graph
@@ -685,6 +680,59 @@ test("saving guides preserve free saving and disclose optional reading plan limi
     assert.match(cta, /Free plan|免费的稍后阅读队列/, path);
     assert.doesNotMatch(cta, /trial|试用/, path);
   }
+});
+
+test("Chinese editorial footer uses localized reading-guide destinations instead of English-only replacements", async () => {
+  for (const entry of ALL_SEO_PAGES.filter(page => page.lang === "zh-Hans")) {
+    const html = await handleSeoContentRoute(entry.path).text();
+    const footer = html.match(/<footer\b[^>]*>[\s\S]*?<\/footer>/)?.[0];
+    assert.ok(footer, entry.path);
+    for (const path of ["/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone", "/privacy", "/terms", "/support"]) {
+      assert.ok(footer.includes(`href="${path}"`), entry.path + ": missing localized destination " + path);
+    }
+    assert.doesNotMatch(footer, /href="\/(?:bilingual-reading|listen-to-articles|alternatives\/pocket|guides\/rss-newsletter-reader-iphone)"/);
+  }
+});
+
+test("Chinese bilingual guide addresses the actual alternatives, task steps and offline limits", async () => {
+  const html = await handleSeoContentRoute("/zh/bilingual-reading").text();
+  const comparison = html.match(/<h2>[^<]*浏览器翻译[^<]*<\/h2>([\s\S]*?)<h2>/)?.[1];
+  assert.ok(comparison);
+  for (const source of [
+    "https://support.apple.com/zh-cn/guide/iphone/iph1fbef4daa/27/ios/27",
+    "https://apps.apple.com/cn/app/trancy-ai%E7%BF%BB%E8%AF%91-%E5%8F%8C%E8%AF%AD%E5%AD%97%E5%B9%95/id6475386403",
+    "https://apps.apple.com/cn/app/clipora-%E7%A8%8D%E5%90%8E%E9%98%85%E8%AF%BB-%E8%AF%BB%E5%90%AC%E8%AE%B0%E5%A4%96%E8%AF%AD%E5%AD%A6%E4%B9%A0%E5%8A%A9%E6%89%8B/id6747252007",
+  ]) assert.ok(comparison.includes(`href="${source}"`), source);
+  assert.match(comparison, /页面菜单.*翻译成/);
+  assert.match(comparison, /已经下载.*已经生成/);
+  const modeStep = [...html.matchAll(/<li>([\s\S]*?)<\/li>/g)].map(match => match[1])
+    .find(item => item.startsWith("<strong>按需切换双语视图</strong>"));
+  assert.match(modeStep, /长按阅读器的翻译按钮.*显示模式（Display Mode）.*双语对照（Bilingual）/);
+  assert.match(modeStep, /翻译为（Translate To）.*简体中文/);
+  assert.match(modeStep, /原文（Original）.*双语对照（Bilingual）.*已翻译（Translated，纯译文）/);
+  assert.match(html, /首次翻译需要联网/);
+  const faq = html.match(/<h3>用 Safari 翻译网页和 ReaderPod 双语阅读有什么区别？<\/h3>\s*<p>([\s\S]*?)<\/p>/)?.[1];
+  assert.match(faq, /联网下载正文并生成译文后，再离线精读/);
+});
+
+test("machine-readable product reference makes bounded saving and paid AI use explicit and points to the actual guides", async () => {
+  const llms = await handleLlmsFullTxt().text();
+  const promise = llms.split("\n").find(line => line.startsWith("- **Core Promise:**"));
+  assert.match(promise, /eligible web links/);
+  assert.match(promise, /downloaded article text/);
+  assert.match(promise, /eligible paid plans or trial/);
+  assert.doesNotMatch(promise, /save anything|whenever you want/i);
+  assert.match(llms, /https:\/\/getreaderpod\.app\/guides\/save-articles-iphone/);
+  assert.match(llms, /https:\/\/getreaderpod\.app\/zh\/bilingual-reading/);
+});
+
+test("Worker fallback homepage exposes an accurate task-oriented title, H1 and search description", async () => {
+  const html = await handlePublicSiteRoute("/").text();
+  const description = html.match(/<meta name="description" content="([^"]+)"/)?.[1];
+  assert.match(description, /read-it-later.*iPhone and iPad/i);
+  assert.match(description, /offline.*bilingual/i);
+  assert.match(html, /<h1>Read later on iPhone and iPad<\/h1>/);
+  assert.match(html, /<title>[^<]*reading library[^<]*<\/title>/i);
 });
 
 test("actual English and Chinese routes share the free app install offer without changing visible optional subscription prices", async () => {

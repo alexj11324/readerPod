@@ -390,8 +390,8 @@ export function handleLlmsFullTxt(): Response {
 - **Website:** ${SEO_SITE_ORIGIN}
 - **App Store:** ${APP_STORE_URL} (App Store ID: \`6844244508\`)
 - **Companion Web App:** ${WEB_APP_URL}
-- **Positioning:** A personal reading and knowledge library for iPhone and iPad where curious readers collect articles, RSS feeds, newsletters, and DRM-free PDFs to read offline, translate side-by-side, listen with natural AI voices, and think alongside Folio.
-- **Core Promise:** Save anything you want to read in one tap, read it offline in a calm article-first reader, switch on paragraph-by-paragraph bilingual translation or read-along AI narration whenever you want, and ask Folio questions grounded in your reading and highlights.
+- **Positioning:** A personal reading and knowledge library for iPhone and iPad where curious readers collect articles, RSS feeds, newsletters, and DRM-free PDFs to read downloaded content offline, request bilingual translations and Folio answers, and use AI voices on eligible plans or trial.
+- **Core Promise:** Save eligible web links into Queue, read downloaded article text offline, request paragraph-by-paragraph bilingual translation and Folio answers subject to usage allowances, and listen to AI narration with eligible paid plans or trial. Saving a link does not guarantee a complete import or confer publisher access.
 
 ## 2. Platforms and Supported Locales
 
@@ -405,7 +405,7 @@ ReaderPod organizes reading into four primary tabs in order, plus two secondary 
 
 1. **Discover:** Editorial carousels recommending long-form stories based on your interests and reading history.
 2. **Feeds:** RSS subscriptions and newsletters (including your personal \`@mail.getreaderpod.app\` forwarding address on Plus and Pro, and optional read-only Gmail newsletter sync where available).
-3. **Queue:** Saved articles, newsletters, DRM-free PDFs, and podcast or YouTube links ready for offline reading and listening.
+3. **Queue:** Saved articles, newsletters, DRM-free PDFs, and podcast or YouTube links, with offline reading where content is downloaded and optional listening where available.
 4. **Search:** Full search across the public catalog and your personal library.
 
 Secondary destinations:
@@ -415,7 +415,7 @@ Secondary destinations:
 Inside the reader:
 - **Offline Article-First Reader:** Clean, distraction-free offline reading with customizable typeface, spacing, and page color, plus native DRM-free PDF viewing.
 - **Bilingual Translation:** Paragraph-by-paragraph side-by-side translation (including English to Simplified Chinese and other language pairs). Re-opening an already-translated article does not double-count against monthly translation allowances.
-- **Read-Along AI Audio:** Natural AI narration for both original and translated text with synchronized highlighted captions, playback speed controls, and sleep timer.
+- **Read-Along AI Audio:** On eligible paid plans or during an eligible trial, listen to original or translated text with synchronized highlighted captions, playback speed controls, and sleep timer. Free does not include Standard or Frontier AI voices.
 - **Folio (AI Reading Assistant):** In-reader assistant named \`Folio\` for article summaries and passage-grounded Q&A anchored to the specific paragraphs and highlights you are reading.
 - **Connections & Export:** Readwise highlight sync, OAuth MCP connection so you can connect your library to external AI tools, and portable library-copy requests at privacy@getreaderpod.app. On-device Markdown or JSON export is only available when enabled.
 
@@ -445,7 +445,12 @@ U.S. App Store base pricing; the actual storefront or available website checkout
 - **Browser Extension Privacy:** Least-privilege, user-initiated capture only. The Chromium extension does not monitor browsing history in the background and complies with Chrome Web Store Limited Use requirements.
 - **Account Deletion & Data Portability:** Users can delete their account directly inside the app via Settings -> Account -> Delete Account (fail-closed deletion that reports honestly if end-to-end deletion cannot be confirmed) and request a portable library copy at privacy@getreaderpod.app. On-device Markdown or JSON export is only available when enabled.
 
-## 6. Official Links and Contacts
+## 6. Practical Reading Guides
+
+- **Save and read offline:** ${SEO_SITE_ORIGIN}/guides/save-articles-iphone explains saving links, confirming article downloads and recovering unsuccessful saves. Saving a link and obtaining the full article body are separate steps.
+- **Bilingual reading:** ${SEO_SITE_ORIGIN}/bilingual-reading explains original, bilingual and translated modes; ${SEO_SITE_ORIGIN}/zh/bilingual-reading covers the Chinese reading workflow. Generate translations while connected before reading the saved translations offline.
+
+## 7. Official Links and Contacts
 
 - **Website:** ${SEO_SITE_ORIGIN}
 - **App Store:** ${APP_STORE_URL}
