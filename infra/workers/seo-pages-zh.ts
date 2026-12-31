@@ -603,7 +603,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr><td>偶然发现的一篇长文</td><td>复制网页链接，或在系统分享菜单选择保存到 ReaderPod</td><td>Queue（队列）</td></tr>
   </tbody>
 </table>
-<p>例如你想追踪软件更新，可以在<a href="https://netnewswire.blog/">NetNewsWire 官方博客</a>页面找到发布方的 RSS 链接；对中文技术内容，<a href="https://www.ruanyifeng.com/blog/weekly/">科技爱好者周刊</a>是另一处公开原文目录。这些是真实发布者的页面示例，不代表每个链接都能自动订阅。优先使用网站自己提供的订阅地址；若只想看某一期，直接保存该期文章即可。</p>
+<p>例如你想追踪软件更新，可以打开<a href="https://netnewswire.blog/">NetNewsWire 官方博客</a>，复制这个公开的 RSS 订阅地址：<a href="https://netnewswire.blog/feed.xml">https://netnewswire.blog/feed.xml</a>，再粘贴到添加来源界面。这是发布方公开列出的 RSS 地址示例，订阅是否成功仍需以应用的实际反馈为准。对中文技术内容，<a href="https://www.ruanyifeng.com/blog/weekly/">科技爱好者周刊</a>是另一处公开原文目录；它并不是此处提供的 RSS 地址。优先使用网站自己提供的订阅地址；若只想看某一期，直接保存该期文章即可。</p>
 
 <h2>二、在 iPhone 或 iPad 添加一个 RSS 订阅源</h2>
 <ol>

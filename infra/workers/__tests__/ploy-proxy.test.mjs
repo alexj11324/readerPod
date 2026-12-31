@@ -466,6 +466,8 @@ test("RSS guide is first-party in English and Simplified Chinese without fetchin
         assert.match(html, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/rss-newsletter-reader-iphone"/);
         if (lang === "zh-Hans") {
           assert.match(html, /Gmail 同步暂不可用/);
+          assert.ok(html.includes('<a href="https://netnewswire.blog/feed.xml">https://netnewswire.blog/feed.xml</a>'));
+          assert.match(html, /复制这个公开的 RSS 订阅地址/);
           assert.match(html, /iPhone 与 iPad 如何订阅 RSS 和电子报/);
         }
       }

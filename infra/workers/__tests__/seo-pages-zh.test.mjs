@@ -233,7 +233,8 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
       assert.match(fullText, /刷新来源和接收新内容需要联网/);
       assert.match(fullText, /添加订阅源/);
       assert.match(fullText, /添加来源/);
-      for (const link of ["https://netnewswire.com/", "https://readwise.io/read", "https://readwise.io/pricing", "https://www.getmatter.com/", "https://netnewswire.blog/", "https://www.ruanyifeng.com/blog/weekly/", "/zh/save-articles-iphone", "/zh/bilingual-reading", "/zh/listen-to-articles"]) {
+      assert.match(page.bodyHtml, /复制这个公开的 RSS 订阅地址/);
+      for (const link of ["https://netnewswire.com/", "https://readwise.io/read", "https://readwise.io/pricing", "https://www.getmatter.com/", "https://netnewswire.blog/", "https://netnewswire.blog/feed.xml", "https://www.ruanyifeng.com/blog/weekly/", "/zh/save-articles-iphone", "/zh/bilingual-reading", "/zh/listen-to-articles"]) {
         assert.ok(page.bodyHtml.includes(`href="${link}"`), `Missing verified source or related guide: ${link}`);
       }
       assert.ok(ZH_SEO_PAGES.find((entry) => entry.path === "/zh").bodyHtml.includes('href="/zh/rss-newsletter-reader-iphone"'));
