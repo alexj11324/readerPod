@@ -82,24 +82,8 @@ export function buildSoftwareApplicationSchema(): Record<string, unknown> {
     offers: [
       {
         "@type": "Offer",
-        name: "ReaderPod Free",
+        name: "ReaderPod free download",
         price: "0",
-        priceCurrency: "USD",
-        availability: "https://schema.org/InStock",
-        url: APP_STORE_URL,
-      },
-      {
-        "@type": "Offer",
-        name: "ReaderPod Plus",
-        price: "9.99",
-        priceCurrency: "USD",
-        availability: "https://schema.org/InStock",
-        url: APP_STORE_URL,
-      },
-      {
-        "@type": "Offer",
-        name: "ReaderPod Pro",
-        price: "19.99",
         priceCurrency: "USD",
         availability: "https://schema.org/InStock",
         url: APP_STORE_URL,
@@ -299,6 +283,7 @@ function renderFooterNavHtml(lang: SeoPageEntry["lang"]): string {
         ["/guides", "英文指南"],
         ["/zh", "中文首页"],
         ["/zh/save-articles-iphone", "网页文章稍后阅读"],
+        ["/zh/rss-newsletter-reader-iphone", "RSS 与电子报"],
         ["/zh/bilingual-reading", "双语对照阅读"],
         ["/zh/listen-to-articles", "AI 听文章"],
         ["/zh/pocket-alternative", "Pocket 替代方案"],
