@@ -15,7 +15,7 @@ export interface SeoFaqItem {
   answer: string;
 }
 
-export interface SeoPageEntry {
+interface SeoPageEntryBase {
   path: string;
   lang: "en" | "zh-Hans";
   title: string;
@@ -25,7 +25,6 @@ export interface SeoPageEntry {
   lead: string;
   lastModified: string;
   ogType?: "website" | "article";
-  schemaType: "WebPage" | "Article" | "CollectionPage";
   breadcrumbs: readonly SeoBreadcrumb[];
   alternates: readonly SeoAlternateLink[];
   bodyHtml: string;
@@ -34,3 +33,10 @@ export interface SeoPageEntry {
   ctaBody?: string;
   relatedPaths?: readonly string[];
 }
+
+
+// Article publication is independent of subsequent substantive editorial updates.
+export type SeoPageEntry = SeoPageEntryBase & (
+  | { schemaType: "Article"; firstPublished: string }
+  | { schemaType: "WebPage" | "CollectionPage"; firstPublished?: never }
+);

@@ -32,7 +32,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     h1: "ReaderPod Guides and Comparisons",
     lead:
       "Honest comparisons, migration guides, and feature walkthroughs for readers building a calm reading and knowledge library on iPhone and iPad.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "website",
     schemaType: "CollectionPage",
     breadcrumbs: [
@@ -53,7 +53,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <p>No single reading app fits every workflow. These comparisons lay out where ReaderPod excels on iPhone and iPad and where another tool makes more sense.</p>
 <ul>
   <li><a href="/compare/readwise-reader"><strong>ReaderPod vs Readwise Reader</strong></a>: Native iOS reading ergonomics, built-in bilingual translation, AI audio voices, Folio vs Ghostreader, and plan structures.</li>
-  <li><a href="/compare/matter"><strong>ReaderPod vs Matter</strong></a>: Comparing ReaderPod's private library, Discover carousels, RSS and newsletter limits, bilingual reading, and Folio against Matter's social reading graph.</li>
+  <li><a href="/compare/matter"><strong>ReaderPod vs Matter</strong></a>: Comparing ReaderPod's private library, Discover carousels, RSS and newsletter limits, bilingual reading, and Folio against Matter's Co-Reader, curated discovery and library integrations.</li>
 </ul>
 
 <h2>Feature Guides</h2>
@@ -170,9 +170,10 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     h1: "Best Pocket Alternative for iPhone and iPad (2026)",
     lead:
       "Mozilla retired Pocket in 2025, leaving iOS readers searching for a reliable home for saved articles, offline reading, and spoken audio.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },
@@ -202,7 +203,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       <td>Primary platform focus</td>
       <td>Native iPhone &amp; iPad + companion web &amp; Chromium extension</td>
       <td>Cross-platform web, desktop, iOS, and Android</td>
-      <td>iOS-first with web companion</td>
+      <td>iOS, web and <a href="https://github.com/getmatterapp/matter-mac">Mac beta</a></td>
       <td>iOS, Android, and web</td>
     </tr>
     <tr>
@@ -222,8 +223,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Side-by-side bilingual translation</td>
       <td>Native paragraph-by-paragraph + translated audio</td>
-      <td>Manual AI prompt workflows</td>
-      <td>Not a native bilingual reader</td>
+      <td><a href="https://docs.readwise.io/reader/guides/ghostreader/quick-lookup">Quick Lookup</a> translates selections of 1–3 words on mobile; Ghostreader also supports translation prompts</td>
+      <td>Co-Reader and narration; this comparison does not establish an equivalent full-article bilingual layout</td>
       <td>Not built in</td>
     </tr>
     <tr>
@@ -236,8 +237,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>In-reader AI assistant</td>
       <td>Folio (passage-grounded summaries &amp; Q&amp;A) + MCP OAuth</td>
-      <td>Ghostreader</td>
-      <td>Audio and highlight focused</td>
+      <td>Ghostreader document chat and <a href="https://docs.readwise.io/tools/mcp">Readwise MCP</a></td>
+      <td><a href="https://www.getmatter.com/">Co-Reader</a> for in-reader questions and answers, powered by Perplexity</td>
       <td>None</td>
     </tr>
     <tr>
@@ -272,7 +273,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <p>Honest tool selection saves you a second migration later. ReaderPod is built for iPhone and iPad first, so another app may serve you better in specific situations:</p>
 <ul>
   <li><strong>Choose Readwise Reader</strong> if you read on Android, live inside a keyboard-heavy desktop workflow all day, or already pay for Readwise's spaced-repetition highlight review and want one combined subscription.</li>
-  <li><strong>Choose Matter</strong> if you enjoy discovering articles through a social reading graph and following what friends and writers highlight.</li>
+  <li><strong>Choose Matter</strong> if you prefer curated reading recommendations, Co-Reader and Matter's established audio workflow.</li>
   <li><strong>Choose Instapaper</strong> if you want a minimal, text-only bookmark queue without RSS feeds, bilingual translation, or an AI reading assistant.</li>
 </ul>
 
@@ -322,9 +323,10 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     h1: "Best Omnivore Alternative for iPhone and iPad",
     lead:
       "Omnivore shut down in late 2024, leaving RSS, newsletter, and highlight-focused readers looking for a dependable replacement on iPhone and iPad.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },
@@ -354,7 +356,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       <td>Native iPhone &amp; iPad reader</td>
       <td>Yes, with companion web app &amp; Chromium extension</td>
       <td>Yes, plus desktop and Android</td>
-      <td>Yes, iOS-first with web app</td>
+      <td>Yes, with web app and <a href="https://github.com/getmatterapp/matter-mac">Mac beta</a></td>
       <td>Varies by client</td>
     </tr>
     <tr>
@@ -388,15 +390,15 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>AI tool integration</td>
       <td>Built-in Folio + OAuth MCP (5/day Free, unlimited Plus/Pro)</td>
-      <td>Ghostreader</td>
-      <td>Limited external AI hooks</td>
+      <td>Ghostreader document chat and <a href="https://docs.readwise.io/tools/mcp">Readwise MCP</a></td>
+      <td><a href="https://www.getmatter.com/">Co-Reader</a> in-reader Q&amp;A; <a href="https://docs.getmatter.com/api/authentication">Pro library API</a> and <a href="https://github.com/getmatterapp/matter-cli">official command-line client</a></td>
       <td>Manual scripting</td>
     </tr>
     <tr>
       <td>Bilingual translation &amp; AI audio</td>
       <td>Side-by-side translation + Standard &amp; Frontier AI voices</td>
-      <td>TTS narration; prompt-based translation</td>
-      <td>Audio narration; no native bilingual layout</td>
+      <td>Text-to-speech; <a href="https://docs.readwise.io/reader/guides/ghostreader/quick-lookup">Quick Lookup</a> translates selections of 1–3 words on mobile; Ghostreader translation prompts</td>
+      <td>Audio narration and Co-Reader; equivalent full-article bilingual layout not established in these sources</td>
       <td>Seldom built in</td>
     </tr>
   </tbody>
@@ -463,14 +465,15 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     lang: "en",
     title: "ReaderPod vs Readwise Reader: Honest iOS Comparison",
     metaDescription:
-      "Compare ReaderPod and Readwise Reader on iPhone and iPad: native reading, side-by-side bilingual translation, AI voices, Folio vs Ghostreader, and pricing.",
+      "Compare ReaderPod bilingual reading and translated audio with Readwise Reader Ghostreader chat, Quick Lookup, MCP and cross-platform reading.",
     eyebrow: "App Comparison",
     h1: "ReaderPod vs Readwise Reader: Honest Comparison for iOS Readers",
     lead:
       "Readwise Reader is a powerhouse cross-platform inbox. ReaderPod is a calmer, native iPhone and iPad reading library with built-in bilingual translation and read-along AI voices.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },
@@ -503,7 +506,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Bilingual side-by-side reading</td>
       <td>Native paragraph-by-paragraph translation with offline caching and translated audio</td>
-      <td>Requires manual Ghostreader prompts rather than native bilingual layout</td>
+      <td><a href="https://docs.readwise.io/reader/guides/ghostreader/quick-lookup">Quick Lookup</a> translates selections of 1–3 words on mobile; Ghostreader also supports translation prompts</td>
     </tr>
     <tr>
       <td>AI voice narration</td>
@@ -513,7 +516,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>In-reader AI assistant</td>
       <td>Folio (summaries, passage-grounded Q&amp;A, highlight context) + OAuth MCP</td>
-      <td>Ghostreader (custom prompts, summaries, definitions)</td>
+      <td><a href="https://docs.readwise.io/reader/guides/ghostreader/chat">Ghostreader document chat</a>, custom prompts, summaries and definitions; <a href="https://docs.readwise.io/reader/guides/ghostreader/global">Global Ghostreader</a> searches your library on web and desktop</td>
     </tr>
     <tr>
       <td>RSS &amp; newsletters</td>
@@ -528,7 +531,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Highlight ecosystem</td>
       <td>Notebook + Readwise sync + Markdown/JSON export + OAuth MCP</td>
-      <td>Native Readwise sync, spaced repetition, and note-app exports</td>
+      <td>Native Readwise sync, spaced repetition, note-app exports and <a href="https://docs.readwise.io/tools/mcp">Readwise MCP</a> for highlights and Reader documents</td>
     </tr>
     <tr>
       <td>Pricing &amp; free tier</td>
@@ -544,11 +547,11 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 
 <h2>Bilingual Reading and Translated Audio</h2>
 <p>Bilingual reading is one of the sharpest differences between the two apps. If you read English essays, technical blogs, or newsletters as a second-language reader, ReaderPod lets you toggle <a href="/bilingual-reading">paragraph-by-paragraph bilingual translation</a> inside the reader and keep that translation cached offline. Reopening an already-translated article never counts twice against your monthly allowance (15/month on Free, 150/month on Plus, 500/month on Pro).</p>
-<p>You can also listen to the translated audio track with synced highlighted captions on Plus and Pro. In Readwise Reader, translating passages relies on custom Ghostreader prompts instead of a full bilingual layout paired with translated narration.</p>
+<p>You can also listen to the translated audio track with synced highlighted captions on Plus and Pro. Readwise Reader offers Quick Lookup for selections of 1–3 words on mobile and Ghostreader translation prompts. ReaderPod emphasizes reading a complete article alongside its translation, including translated narration.</p>
 
 <h2>Folio vs Ghostreader</h2>
-<p>Ghostreader shines for readers who enjoy writing custom Jinja-style prompt templates and automating document metadata. <strong>Folio</strong> focuses on calm, in-the-moment comprehension inside the article you are reading: summarizing long pieces before you dive in, answering questions grounded in specific paragraphs and highlights, and explaining unfamiliar references without pulling you out of the text.</p>
-<p>ReaderPod also supports <strong>OAuth MCP</strong> (5 requests/day on Free, unlimited on Plus and Pro), allowing you to connect external AI assistants to your reading library under your own authorization.</p>
+<p>Ghostreader offers <a href="https://docs.readwise.io/reader/guides/ghostreader/chat">document chat</a> about the text and reading position, along with custom prompts. <a href="https://docs.readwise.io/reader/guides/ghostreader/global">Global Ghostreader</a> can answer library-wide questions with source citations on web and desktop. <strong>Folio</strong> focuses on calm, in-the-moment comprehension inside the article you are reading: summarizing long pieces before you dive in, answering questions grounded in specific paragraphs and highlights, and explaining unfamiliar references without pulling you out of the text.</p>
+<p>Both apps support external AI workflows. The <a href="https://docs.readwise.io/tools/mcp">Readwise MCP server</a> connects compatible assistants to highlights and Reader documents. ReaderPod supports <strong>OAuth MCP</strong> (5 requests/day on Free, unlimited on Plus and Pro), allowing you to connect external AI assistants to your reading library under your own authorization.</p>
 
 <h2>Native PDFs, Browser Capture, and Plan Structure</h2>
 <p>Both apps handle long-form PDFs and browser saving, yet their entry points differ. Readwise Reader requires a paid subscription once its trial ends. ReaderPod gives you a permanent <strong>Free ($0)</strong> tier covering Queue, offline reading, native DRM-free PDFs, highlights and notes, the iOS Share Sheet, the Chromium browser extension (Chrome, Brave, Edge, and Arc), the companion web app at <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, up to 50 RSS feeds, 15 bilingual translations per month, 30 Folio queries per month, and 5 MCP OAuth requests per day.</p>
@@ -601,21 +604,22 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     lang: "en",
     title: "ReaderPod vs Matter: Comparing iOS Read-It-Later Apps",
     metaDescription:
-      "An honest comparison of ReaderPod and Matter on iPhone and iPad across offline reading, Discover, RSS and newsletters, bilingual translation, Folio, and audio.",
+      "Compare ReaderPod bilingual reading and translated audio with Matter Co-Reader, Mac beta, RSS, narration and Pro library integrations for iPhone and iPad.",
     eyebrow: "App Comparison",
     h1: "ReaderPod vs Matter: Comparing iOS Read-It-Later Apps",
     lead:
       "Both ReaderPod and Matter care about clean reading on iPhone and iPad. Here is how they differ across privacy, Discover, bilingual translation, Folio, audio, and RSS scale.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },
       { name: "ReaderPod vs Matter", path: "/compare/matter" },
     ],
     alternates: [],
-    bodyHtml: `<p><strong>ReaderPod</strong> and <strong>Matter</strong> both target iPhone and iPad readers who value clean typography and audio listening, yet their designs diverge fast. Matter leans into a social reading graph where you follow friends and writers. ReaderPod keeps your library private by default and pairs offline reading with paragraph-by-paragraph bilingual translation, <strong>Folio</strong>, up to 2,000 RSS feeds, and OAuth MCP connections.</p>
+    bodyHtml: `<p><strong>ReaderPod</strong> and <strong>Matter</strong> both target iPhone and iPad readers who value clean typography and audio listening, yet their designs diverge fast. Matter offers curated discovery, article narration and in-reader questions via Co-Reader. ReaderPod combines a private-by-default library, offline reading, paragraph-by-paragraph bilingual translation, <strong>Folio</strong>, up to 2,000 RSS feeds, and OAuth MCP connections.</p>
 
 <h2>Side-by-Side Comparison: ReaderPod vs Matter</h2>
 <p>This table compares core daily workflows across both iOS reading apps.</p>
@@ -631,12 +635,12 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Platforms</td>
       <td>Native iPhone &amp; iPad, iOS Share Sheet, Chromium extension, web app (<code>app.getreaderpod.app</code>)</td>
-      <td>iOS app with web reader and browser extensions</td>
+      <td>iOS app, web reader, browser extensions and <a href="https://github.com/getmatterapp/matter-mac">Mac beta</a></td>
     </tr>
     <tr>
       <td>Discovery model</td>
       <td><strong>Discover</strong> editorial carousels (Plus &amp; Pro); private library stays isolated</td>
-      <td>Social graph of friends, writers, and curated picks</td>
+      <td>Curated reading recommendations and writer discovery</td>
     </tr>
     <tr>
       <td>RSS feeds &amp; Following</td>
@@ -651,12 +655,12 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Bilingual side-by-side translation</td>
       <td>Built-in paragraph-by-paragraph translation + translated audio + offline caching</td>
-      <td>Not a dedicated bilingual side-by-side reader</td>
+      <td>Co-Reader and narration; equivalent full-article bilingual layout not established in these sources</td>
     </tr>
     <tr>
       <td>AI reading assistant</td>
       <td><strong>Folio</strong> grounded in paragraphs and highlights (30 Free / 200 Plus / 600 Pro monthly queries)</td>
-      <td>Focuses on highlighting, audio, and notes rather than an in-reader Q&amp;A assistant</td>
+      <td><a href="https://www.getmatter.com/">Co-Reader</a> answers questions as you read, powered by Perplexity</td>
     </tr>
     <tr>
       <td>AI voice narration</td>
@@ -666,7 +670,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>External AI &amp; highlight workflows</td>
       <td>Readwise sync, Markdown/JSON export, OAuth MCP (5/day Free, unlimited Plus/Pro)</td>
-      <td>Readwise, Obsidian, and note integrations</td>
+      <td>Readwise, Obsidian and note integrations; <a href="https://docs.getmatter.com/api/authentication">Pro library API</a> and <a href="https://github.com/getmatterapp/matter-cli">official command-line client</a> for external tools</td>
     </tr>
     <tr>
       <td>Pricing</td>
@@ -676,8 +680,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
   </tbody>
 </table>
 
-<h2>Private Library vs Social Reading Graph</h2>
-<p>Matter built its early following around social discovery: seeing what favorite thinkers recommend, browsing shared highlights, and following public profiles. For readers who treat reading as a social feed, that network effect is a draw.</p>
+<h2>Discovery and Personal Reading Libraries</h2>
+<p>Matter offers curated recommendations and ways to discover writers. Discovery features do not tell us whether another app shares a reader’s private library. Choose based on the reading experience and the documented privacy policy.</p>
 <p>ReaderPod separates discovery from your private reading room. On Plus and Pro, the <strong>Discover</strong> tab presents editorial carousels tailored to your topics without turning your personal reading into a social profile. Your saved articles, highlights, notes, forwarded newsletters, and DRM-free PDFs stay isolated to your account and never leak into public feeds.</p>
 
 <h2>Bilingual Reading and Multilingual Support</h2>
@@ -685,7 +689,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 
 <h2>Audio Listening and Folio Comprehension</h2>
 <p>Both apps let you turn saved essays into spoken audio during commutes or walks. ReaderPod Plus ($9.99/month or $83.99/year) includes unlimited Standard AI voices with highlighted read-along captions, while Pro ($19.99/month or $143.99/year) adds 5 hours per month of Frontier AI voices with fallback to unlimited Standard voices.</p>
-<p>Inside the same reader screen, <strong>Folio</strong> answers questions anchored to the passage in front of you. When an essay cites an unfamiliar economic concept or historical reference, you ask Folio without copying text into a separate chat app. You can also connect external AI tools to your personal library through OAuth MCP.</p>
+<p>Both apps offer in-reader Q&amp;A: Matter provides Co-Reader and ReaderPod offers <strong>Folio</strong>, which answers questions anchored to the passage in front of you. When an essay cites an unfamiliar economic concept or historical reference, you ask Folio without copying text into a separate chat app. You can also connect external AI tools to your personal library through OAuth MCP. Matter documents a Pro library API with an account-scoped personal token for reading and writing library data, as well as its official command-line client.</p>
 
 <h2>RSS Scale, Native PDFs, and Transparent Tiers</h2>
 <p>ReaderPod gives subscriptions their own dedicated <strong>Feeds</strong> tab so daily posts never clutter the articles you placed in <strong>Queue</strong>. Free ($0) accounts follow up to 50 RSS sources and include Queue, offline reading, native DRM-free PDFs, highlights and notes in <strong>Notebook</strong>, the iOS Share Sheet, the Chromium extension, <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, 15 monthly bilingual translations, 30 Folio queries, and 5 daily MCP OAuth requests. Note that AI voices, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free.</p>
@@ -693,14 +697,14 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 
 <h2>Who Should Choose Matter vs ReaderPod</h2>
 <ul>
-  <li><strong>Choose Matter</strong> if you enjoy a social reading network, want to browse public highlight feeds from people you follow, and prefer Matter's established audio and highlight workflow.</li>
-  <li><strong>Choose ReaderPod</strong> if you prefer a private reading library with zero social noise, need native side-by-side bilingual translation and translated audio, want Folio passage-grounded Q&amp;A and OAuth MCP access, or maintain a large RSS and newsletter list up to 2,000 sources.</li>
+  <li><strong>Choose Matter</strong> if you prefer Matter's curated recommendations, Co-Reader, audio and highlighting, or want to try its Mac beta.</li>
+  <li><strong>Choose ReaderPod</strong> if you prefer a personal reading library, need native side-by-side bilingual translation and translated audio, want Folio passage-grounded Q&amp;A and OAuth MCP access, or maintain a large RSS and newsletter list up to 2,000 sources.</li>
 </ul>`,
     quickAnswers: [
       {
         question: "How is ReaderPod different from Matter?",
         answer:
-          "Matter emphasizes a social reading graph where you follow friends and writers. ReaderPod keeps your library private, separates Discover, Feeds, Queue, and Search, and adds native side-by-side bilingual translation, translated AI audio, Folio passage-grounded Q&A, and OAuth MCP access.",
+          "Both apps offer AI reading assistance and external library connections. Matter has Co-Reader and a Pro library API with an official command-line client. ReaderPod focuses on native side-by-side bilingual translation, translated AI audio, Folio passage-grounded Q&A, and OAuth MCP access.",
       },
       {
         question: "Does ReaderPod support Gmail newsletter sync like Matter?",
@@ -740,9 +744,10 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     h1: "Bilingual Reading on iPhone and iPad: Read Articles Side by Side",
     lead:
       "Paragraph-by-paragraph bilingual reading lets you follow foreign-language essays, research, and newsletters without losing the author's original phrasing.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },
@@ -889,9 +894,10 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     h1: "How to Listen to Web Articles on iPhone and iPad",
     lead:
       "Turn saved essays, newsletters, and RSS posts into natural AI narration with synced highlighted captions, playback speed controls, and Queue continuity.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },
@@ -1000,9 +1006,10 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     h1: "RSS and Newsletter Reader for iPhone and iPad Without Inbox Clutter",
     lead:
       "Keep newsletters out of your work inbox, follow independent writers via RSS, and separate daily browsing from the essays you plan to finish.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },
@@ -1125,6 +1132,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     lastModified: LAST_MODIFIED,
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },
@@ -1244,6 +1252,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-31",
     breadcrumbs: [
       { name: "Home", path: "/" },
       { name: "Guides", path: "/guides" },

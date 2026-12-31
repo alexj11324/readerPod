@@ -223,7 +223,8 @@ export function handleSitemapUrls(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES
   // 1. Canonical homepage with en / zh-Hans / x-default alternates
   byLoc.set(`${SEO_SITE_ORIGIN}/`, {
     loc: `${SEO_SITE_ORIGIN}/`,
-    lastmod: resolveLatestLastmod(pages),
+    // Editorial child updates do not establish a new homepage modification date.
+    lastmod: DEFAULT_LASTMOD,
     alternates: HOMEPAGE_ALTERNATES,
   });
 

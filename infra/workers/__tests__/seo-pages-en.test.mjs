@@ -3,7 +3,7 @@ import test from "node:test";
 import { EN_SEO_PAGES } from "../seo-pages-en.ts";
 
 const EXPECTED_PAGES = [
-  { path: "/guides/save-articles-iphone", schemaType: "Article", lastModified: "2026-12-31" },
+  { path: "/guides/save-articles-iphone", schemaType: "Article" },
   { path: "/guides", schemaType: "CollectionPage" },
   { path: "/alternatives/pocket", schemaType: "Article" },
   { path: "/alternatives/omnivore", schemaType: "Article" },
@@ -110,7 +110,13 @@ test("all 10 expected English SEO/AEO pages exist with valid metadata, uniquenes
     assert.ok(page, `Missing expected SEO page: ${expected.path}`);
     assert.equal(page.lang, "en", `${expected.path} must have lang "en"`);
     assert.equal(page.schemaType, expected.schemaType, `${expected.path} schemaType mismatch`);
-    assert.equal(page.lastModified, expected.lastModified ?? "2026-12-23", `${expected.path} lastModified mismatch`);
+    const updatedPaths = [
+      "/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter",
+      "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/save-articles-iphone",
+    ];
+    const expectedPublished = expected.path === "/guides/save-articles-iphone" ? "2026-12-31" : "2026-12-23";
+    assert.equal(page.lastModified, updatedPaths.includes(expected.path) ? "2026-12-31" : "2026-12-23", `${expected.path} lastModified mismatch`);
+    assert.equal(page.firstPublished, expected.schemaType === "Article" ? expectedPublished : undefined);
 
     assert.ok(
       page.title.length >= 25 && page.title.length <= 68,
@@ -221,7 +227,12 @@ test("zero em-dashes, zero banned engineering jargon, and zero AI slop clichés 
     assert.ok(!page.bodyHtml.includes("&#8212;"), `${page.path} must contain ZERO &#8212; entities`);
 
     for (const pattern of BANNED_JARGON) {
-      assert.doesNotMatch(allText, pattern, `${page.path} contains banned engineering jargon matching ${pattern}`);
+      // Co-Reader is an externally documented product name, not ReaderPod engineering jargon.
+      const comparisonWithMatter = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/matter"].includes(page.path);
+      const text = comparisonWithMatter && pattern.source === /\bCo[-\s]?Reader\b/i.source
+        ? allText.replaceAll("Co-Reader", "")
+        : allText;
+      assert.doesNotMatch(text, pattern, `${page.path} contains banned engineering jargon matching ${pattern}`);
     }
     for (const pattern of FORBIDDEN_SLOP) {
       assert.doesNotMatch(allText, pattern, `${page.path} contains forbidden AI slop matching ${pattern}`);
@@ -356,4 +367,72 @@ test("pricing, quotas, and product naming strictly match .agents/product-marketi
   assert.match(folioText, /200 queries\/month/);
   assert.match(folioText, /600 queries\/month/);
   assert.match(folioText, /5 requests\/day/);
+});
+
+test("comparison pages acknowledge current competitor reading and library tools with official references", async () => {
+  const { ALL_SEO_PAGES, handleSeoContentRoute } = await import("../seo-pages.ts");
+  for (const path of ["/compare/matter", "/alternatives/pocket", "/alternatives/omnivore", "/zh/pocket-alternative"]) {
+    const response = handleSeoContentRoute(path, ALL_SEO_PAGES);
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /Co-Reader/);
+    assert.ok(html.includes('href="https://www.getmatter.com/"'), path + ": Matter source missing");
+    assert.ok(html.includes('href="https://github.com/getmatterapp/matter-mac"'), path + ": Mac beta reference missing");
+  }
+  // Match the factual cells, not incidental terms in unrelated copy or navigation.
+  function cellsFor(html, label) {
+    const rows = [...html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)];
+    const row = rows.map(match => [...match[1].matchAll(/<td>([\s\S]*?)<\/td>/g)].map(cell => cell[1]))
+      .find(cells => cells[0] === label);
+    assert.ok(row, `Expected comparison table row: ${label}`);
+    return row;
+  }
+  const matter = await handleSeoContentRoute("/compare/matter").text();
+  assert.match(cellsFor(matter, "Platforms")[2], /href="https:\/\/github\.com\/getmatterapp\/matter-mac">Mac beta/);
+  assert.match(cellsFor(matter, "AI reading assistant")[2], /href="https:\/\/www\.getmatter\.com\/">Co-Reader<\/a>.*Perplexity/);
+  const matterIntegrations = cellsFor(matter, "External AI &amp; highlight workflows")[2];
+  assert.ok(matterIntegrations.includes('href="https://docs.getmatter.com/api/authentication"'));
+  assert.ok(matterIntegrations.includes('href="https://github.com/getmatterapp/matter-cli"'));
+  const answer = matter.match(/<h3>How is ReaderPod different from Matter\?<\/h3>\s*<p>([\s\S]*?)<\/p>/)?.[1];
+  assert.match(answer, /Both apps offer AI reading assistance.*Co-Reader.*Pro library API.*side-by-side bilingual translation/);
+  const matterMeta = matter.match(/<meta name="description" content="([^"]+)"\s*\/>/)?.[1];
+  assert.match(matterMeta, /Co-Reader, Mac beta/);
+  const zh = await handleSeoContentRoute("/zh/pocket-alternative").text();
+  assert.match(cellsFor(zh, "主力平台")[3], /matter-mac">Mac 测试版/);
+  assert.match(cellsFor(zh, "文章内 AI 伴读")[3], /Co-Reader.*Perplexity/);
+  assert.match(cellsFor(zh, "逐段双语对照翻译")[2], /Quick Lookup.*1–3 个词/);
+  assert.ok(matter.includes('href="https://docs.getmatter.com/api/authentication"'));
+  assert.ok(matter.includes('href="https://github.com/getmatterapp/matter-cli"'));
+  assert.match(matter, /account-scoped personal token/);
+  assert.doesNotMatch(matter, /rather than an in-reader Q&amp;A assistant/);
+  for (const path of ["/compare/readwise-reader", "/alternatives/pocket", "/alternatives/omnivore", "/zh/pocket-alternative"]) {
+    const html = await handleSeoContentRoute(path).text();
+    assert.match(html, /Quick Lookup/);
+    assert.ok(html.includes('href="https://docs.readwise.io/reader/guides/ghostreader/quick-lookup"'), path);
+    assert.doesNotMatch(html, /Requires manual Ghostreader prompts|Manual AI prompt workflows|需借助外部工具或自定义提示词/);
+  }
+  for (const [path, label] of [
+    ["/compare/readwise-reader", "Bilingual side-by-side reading"],
+    ["/alternatives/pocket", "Side-by-side bilingual translation"],
+    ["/alternatives/omnivore", "Bilingual translation &amp; AI audio"],
+  ]) {
+    const html = await handleSeoContentRoute(path).text();
+    assert.match(cellsFor(html, label)[2], /Quick Lookup.*1–3 words on mobile/, path);
+  }
+  const readwise = await handleSeoContentRoute("/compare/readwise-reader").text();
+  assert.match(cellsFor(readwise, "In-reader AI assistant")[2], /Ghostreader document chat.*Global Ghostreader/);
+  assert.match(cellsFor(readwise, "Highlight ecosystem")[2], /Readwise MCP/);
+  const readwiseMeta = readwise.match(/<meta name="description" content="([^"]+)"\s*\/>/)?.[1];
+  assert.match(readwiseMeta, /Ghostreader chat, Quick Lookup, MCP/);
+  assert.ok(readwise.includes('href="https://docs.readwise.io/reader/guides/ghostreader/chat"'));
+  assert.ok(readwise.includes('href="https://docs.readwise.io/reader/guides/ghostreader/global"'));
+  assert.ok(readwise.includes('href="https://docs.readwise.io/tools/mcp"'));
+  assert.match(readwise, /Global Ghostreader/);
+  const { handleLlmsTxt } = await import("../seo-meta.ts");
+  const llms = await handleLlmsTxt().text();
+  const matterSummary = llms.split("\n").find(line => line.includes("/compare/matter)"));
+  const readwiseSummary = llms.split("\n").find(line => line.includes("/compare/readwise-reader)"));
+  assert.match(matterSummary, /Co-Reader/);
+  assert.match(readwiseSummary, /Quick Lookup/);
+  assert.match(readwiseSummary, /MCP/);
 });
