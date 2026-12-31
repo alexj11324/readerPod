@@ -474,7 +474,7 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
 });
 
 test("handleSeoContentRoute supports trailing-slash normalization and returns null for unknown paths", async () => {
-  assert.equal(ALL_SEO_PAGES.length, 15);
+  assert.equal(ALL_SEO_PAGES.length, 16);
   const res = handleSeoContentRoute("/bilingual-reading/", SAMPLE_PAGES);
   assert.ok(res instanceof Response);
   assert.equal(res.status, 200);
@@ -483,11 +483,11 @@ test("handleSeoContentRoute supports trailing-slash normalization and returns nu
   assert.equal(handleSeoMetaRoute("/does-not-exist"), null);
 });
 
-test("integrated ALL_SEO_PAGES registry renders all 15 pages cleanly and populates all 19 sitemap URLs", async () => {
+test("integrated ALL_SEO_PAGES registry renders all 16 pages cleanly and populates all 20 sitemap URLs", async () => {
   const paths = ALL_SEO_PAGES.map((p) => p.path);
-  assert.equal(new Set(paths).size, 15, "All 15 SEO pages must have unique paths");
+  assert.equal(new Set(paths).size, 16, "All 16 SEO pages must have unique paths");
 
-  // Sitemap-0 must contain homepage + 3 legal/support + 15 SEO pages = 19 canonical URLs
+  // Sitemap-0 must contain homepage + 3 legal/support + 16 SEO pages = 20 canonical URLs
   const sitemapRes = handleSitemapUrls();
   assert.equal(sitemapRes.status, 200);
   const xml = await sitemapRes.text();
@@ -497,14 +497,14 @@ test("integrated ALL_SEO_PAGES registry renders all 15 pages cleanly and populat
   const updatedPaths = [
     "/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/zh/pocket-alternative",
     "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/zh",
-    "/guides/save-articles-iphone", "/zh/save-articles-iphone",
+    "/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone",
   ];
-  const newPaths = ["/guides/save-articles-iphone", "/zh/save-articles-iphone"];
+  const newPaths = ["/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone"];
   assert.equal(records.find(record => record.loc === "https://getreaderpod.app/").lastmod, "2026-12-23");
   for (const path of ["/privacy", "/terms", "/support"]) {
     assert.equal(records.find(record => record.loc === `https://getreaderpod.app${path}`).lastmod, "2026-12-22");
   }
-  assert.equal(locs.length, 19, `Expected 19 canonical URLs in sitemap-0.xml, got ${locs.length}`);
+  assert.equal(locs.length, 20, `Expected 20 canonical URLs in sitemap-0.xml, got ${locs.length}`);
   assert.equal(locs[0], "https://getreaderpod.app/");
   for (const path of ["/guides/save-articles-iphone", "/zh/save-articles-iphone"]) {
     const absolute = `https://getreaderpod.app${path}`;
@@ -515,6 +515,16 @@ test("integrated ALL_SEO_PAGES registry renders all 15 pages cleanly and populat
     assert.match(row, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
     assert.match(row, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/save-articles-iphone"/);
     assert.match(row, /hreflang="x-default" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
+  }
+
+  for (const path of ["/guides/rss-newsletter-reader-iphone", "/zh/rss-newsletter-reader-iphone"]) {
+    const row = [...xml.matchAll(/<url>[\s\S]*?<\/url>/g)].map((m) => m[0])
+      .find((item) => item.includes(`<loc>https://getreaderpod.app${path}</loc>`));
+    assert.ok(row, `missing RSS guide ${path}`);
+    assert.match(row, /<lastmod>2026-12-31<\/lastmod>/);
+    assert.match(row, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/rss-newsletter-reader-iphone"/);
+    assert.match(row, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/rss-newsletter-reader-iphone"/);
+    assert.match(row, /hreflang="x-default" href="https:\/\/getreaderpod\.app\/guides\/rss-newsletter-reader-iphone"/);
   }
 
   for (const entry of ALL_SEO_PAGES) {
