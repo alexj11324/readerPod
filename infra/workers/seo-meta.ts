@@ -14,6 +14,7 @@ import {
 import { ALL_SEO_PAGES, normalizeSeoPath } from "./seo-pages";
 
 const DEFAULT_LASTMOD = "2026-12-23";
+const HOMEPAGE_LASTMOD = "2026-12-31"; // Visible curated-directory links added.
 const LEGAL_LASTMOD = "2026-12-22";
 
 const ALLOWED_CRAWLERS = [
@@ -228,8 +229,8 @@ export function handleSitemapUrls(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES
   // 1. Canonical homepage with en / zh-Hans / x-default alternates
   byLoc.set(`${SEO_SITE_ORIGIN}/`, {
     loc: `${SEO_SITE_ORIGIN}/`,
-    // Editorial child updates do not establish a new homepage modification date.
-    lastmod: DEFAULT_LASTMOD,
+    // Only a material homepage change should update this date.
+    lastmod: HOMEPAGE_LASTMOD,
     alternates: HOMEPAGE_ALTERNATES,
   });
 
@@ -377,7 +378,7 @@ ${zhLines.join("\n")}
   });
 }
 
-export function handleLlmsFullTxt(): Response {
+export function handleLlmsFullTxt(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES): Response {
   const md = `# ReaderPod: Complete Product Reference
 
 > Canonical factual reference for ReaderPod (published by Aspectly Labs). Website: ${SEO_SITE_ORIGIN}. App Store ID: 6844244508.
@@ -450,6 +451,8 @@ U.S. App Store base pricing; the actual storefront or available website checkout
 - **Save and read offline:** ${SEO_SITE_ORIGIN}/guides/save-articles-iphone explains saving links, confirming article downloads and recovering unsuccessful saves. Saving a link and obtaining the full article body are separate steps.
 - **Bilingual reading:** ${SEO_SITE_ORIGIN}/bilingual-reading explains original, bilingual and translated modes; ${SEO_SITE_ORIGIN}/zh/bilingual-reading covers the Chinese reading workflow. Generate translations while connected before reading the saved translations offline.
 
+${pages.filter(page => page.path === "/reading-lists" || page.path.startsWith("/reading-lists/")).map(page => `- **${page.title}:** ${SEO_SITE_ORIGIN}${page.path}: ${page.metaDescription}`).join("\n")}
+
 ## 7. Official Links and Contacts
 
 - **Website:** ${SEO_SITE_ORIGIN}
@@ -495,7 +498,7 @@ const HOMEPAGE_CHROME_STYLE = `<style id="readerpod-seo-chrome-style">
 
 const HOMEPAGE_WEB_BAR_HTML = `<div id="readerpod-web-bar" role="region" aria-label="ReaderPod Web App and Guides"><div class="rp-bar-inner"><div class="rp-bar-lead"><span class="rp-bar-prompt">Reading on desktop?</span><a class="rp-bar-cta" href="${WEB_APP_URL}?rp_entry=home">Open Web App &rarr;</a></div><nav class="rp-bar-links" aria-label="Quick links"><a href="/guides">Guides</a><a href="/alternatives/pocket">Compare</a><a href="/zh" lang="zh-Hans">中文</a></nav></div></div>`;
 
-const HOMEPAGE_SEO_DIRECTORY_HTML = `<section id="readerpod-seo-links" aria-label="Guides, comparisons and web app"><div class="rp-seo-inner"><div><h2>Guides</h2><ul><li><a href="/guides">All Guides</a></li><li><a href="/guides/save-articles-iphone">Save Articles to Read Later</a></li><li><a href="/guides/free-read-it-later-app-iphone">Free Read-It-Later Apps</a></li><li><a href="/bilingual-reading">Bilingual Reading</a></li><li><a href="/listen-to-articles">Listen to Articles</a></li><li><a href="/guides/rss-newsletter-reader-iphone">RSS &amp; Newsletters</a></li><li><a href="/guides/ai-reading-assistant-folio">Folio AI Assistant</a></li></ul></div><div><h2>Comparisons</h2><ul><li><a href="/alternatives/pocket">Best Pocket Alternative</a></li><li><a href="/alternatives/omnivore">Best Omnivore Alternative</a></li><li><a href="/compare/readwise-reader">ReaderPod vs Readwise Reader</a></li><li><a href="/compare/matter">ReaderPod vs Matter</a></li></ul></div><div><h2>Apps &amp; 中文</h2><ul><li><a href="${WEB_APP_URL}">Open ReaderPod Web App</a></li><li><a href="${APP_STORE_URL}">Download for iPhone &amp; iPad</a></li><li><a href="/zh" lang="zh-Hans">ReaderPod 中文主页</a></li><li><a href="/zh/save-articles-iphone" lang="zh-Hans">网页文章稍后阅读指南</a></li><li><a href="/zh/rss-newsletter-reader-iphone" lang="zh-Hans">RSS 和电子报订阅指南</a></li><li><a href="/zh/bilingual-reading" lang="zh-Hans">双语对照阅读指南</a></li><li><a href="/zh/listen-to-articles" lang="zh-Hans">AI 听文章指南</a></li><li><a href="/zh/pocket-alternative" lang="zh-Hans">Pocket 替代方案对比</a></li></ul></div></div></section>`;
+const HOMEPAGE_SEO_DIRECTORY_HTML = `<section id="readerpod-seo-links" aria-label="Guides, comparisons and web app"><div class="rp-seo-inner"><div><h2>Guides</h2><ul><li><a href="/guides">All Guides</a></li>${ALL_SEO_PAGES.filter(page => page.path === "/reading-lists" || page.path.startsWith("/reading-lists/")).map(page => `<li><a href="${escapeXml(page.path)}">${escapeXml(page.title)}</a></li>`).join("")}<li><a href="/guides/save-articles-iphone">Save Articles to Read Later</a></li><li><a href="/guides/free-read-it-later-app-iphone">Free Read-It-Later Apps</a></li><li><a href="/bilingual-reading">Bilingual Reading</a></li><li><a href="/listen-to-articles">Listen to Articles</a></li><li><a href="/guides/rss-newsletter-reader-iphone">RSS &amp; Newsletters</a></li><li><a href="/guides/ai-reading-assistant-folio">Folio AI Assistant</a></li></ul></div><div><h2>Comparisons</h2><ul><li><a href="/alternatives/pocket">Best Pocket Alternative</a></li><li><a href="/alternatives/omnivore">Best Omnivore Alternative</a></li><li><a href="/compare/readwise-reader">ReaderPod vs Readwise Reader</a></li><li><a href="/compare/matter">ReaderPod vs Matter</a></li></ul></div><div><h2>Apps &amp; 中文</h2><ul><li><a href="${WEB_APP_URL}">Open ReaderPod Web App</a></li><li><a href="${APP_STORE_URL}">Download for iPhone &amp; iPad</a></li><li><a href="/zh" lang="zh-Hans">ReaderPod 中文主页</a></li><li><a href="/zh/save-articles-iphone" lang="zh-Hans">网页文章稍后阅读指南</a></li><li><a href="/zh/rss-newsletter-reader-iphone" lang="zh-Hans">RSS 和电子报订阅指南</a></li><li><a href="/zh/bilingual-reading" lang="zh-Hans">双语对照阅读指南</a></li><li><a href="/zh/listen-to-articles" lang="zh-Hans">AI 听文章指南</a></li><li><a href="/zh/pocket-alternative" lang="zh-Hans">Pocket 替代方案对比</a></li></ul></div></div></section>`;
 
 export function enrichHomepageHtml(html: string): string {
   const headCloseMatch = /<\/head>/i.exec(html);
@@ -584,7 +587,7 @@ export function handleSeoMetaRoute(
     case "/llms.txt":
       return handleLlmsTxt(pages);
     case "/llms-full.txt":
-      return handleLlmsFullTxt();
+      return handleLlmsFullTxt(pages);
     default:
       return null;
   }

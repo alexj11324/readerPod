@@ -123,6 +123,11 @@ export async function handlePloySiteProxy(
       return toHeadIfNeeded(request.method, seoResponse);
     }
   }
+  // The finite editorial directory is owned by the public Worker, never the Ploy fallback.
+  if (publicRead && incomingUrl.origin === PUBLIC_SITE_ORIGIN &&
+      (normalizedPath === "/reading-lists" || normalizedPath.startsWith("/reading-lists/"))) {
+    return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
+  }
   const ployOrigin = (ployOriginRaw || DEFAULT_PLOY_SITE_ORIGIN).trim().replace(/\/+$/, "");
   const publicOrigin =
     incomingUrl.hostname === "getreaderpod.app" || incomingUrl.hostname === "www.getreaderpod.app"

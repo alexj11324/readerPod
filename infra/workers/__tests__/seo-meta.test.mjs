@@ -13,6 +13,7 @@ import {
   handleSitemapUrls,
 } from "../seo-meta.ts";
 import { APP_STORE_URL, ORGANIZATION_SAME_AS, PRODUCT_HUNT_URL, renderSeoPage } from "../seo-page-layout.ts";
+import { READING_LISTS } from "../seo-reading-lists.ts";
 import { ALL_SEO_PAGES, handleSeoContentRoute } from "../seo-pages.ts";
 
 const VOID_HTML_TAGS = new Set(["meta", "br", "hr", "img", "link", "input"]);
@@ -202,7 +203,7 @@ test("/sitemap-0.xml is valid XML with xhtml hreflang links, deduplication, and 
   ]);
 
   const homeEntry = urls[0];
-  assert.equal(homeEntry.lastmod, "2026-12-23", "Child updates must not change homepage freshness");
+  assert.equal(homeEntry.lastmod, "2026-12-31", "Child updates must not change the actual homepage modification date");
   const homeAlternates = homeEntry["xhtml:link"].map((l) => [l["@_hreflang"], l["@_href"]]);
   assert.deepEqual(homeAlternates, [
     ["en", "https://getreaderpod.app/"],
@@ -476,7 +477,7 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
 });
 
 test("handleSeoContentRoute supports trailing-slash normalization and returns null for unknown paths", async () => {
-  assert.equal(ALL_SEO_PAGES.length, 17);
+  assert.equal(ALL_SEO_PAGES.length, 17 + 1 + READING_LISTS.length);
   const res = handleSeoContentRoute("/bilingual-reading/", SAMPLE_PAGES);
   assert.ok(res instanceof Response);
   assert.equal(res.status, 200);
@@ -485,11 +486,11 @@ test("handleSeoContentRoute supports trailing-slash normalization and returns nu
   assert.equal(handleSeoMetaRoute("/does-not-exist"), null);
 });
 
-test("integrated ALL_SEO_PAGES registry renders all 17 pages cleanly and populates all 21 sitemap URLs", async () => {
+test("integrated ALL_SEO_PAGES registry renders every page and populates each canonical sitemap URL", async () => {
   const paths = ALL_SEO_PAGES.map((p) => p.path);
-  assert.equal(new Set(paths).size, 17, "All 17 SEO pages must have unique paths");
+  assert.equal(new Set(paths).size, ALL_SEO_PAGES.length, "All SEO pages must have unique paths");
 
-  // Sitemap-0 must contain homepage + 3 legal/support + 17 SEO pages = 21 canonical URLs
+  // Sitemap-0 must contain homepage + 3 legal/support + every registered SEO page.
   const sitemapRes = handleSitemapUrls();
   assert.equal(sitemapRes.status, 200);
   const xml = await sitemapRes.text();
@@ -498,11 +499,11 @@ test("integrated ALL_SEO_PAGES registry renders all 17 pages cleanly and populat
   const records = new XMLParser().parse(xml).urlset.url;
   const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio", "/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative", "/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone", "/guides/free-read-it-later-app-iphone"];
   const newPaths = ["/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone", "/guides/free-read-it-later-app-iphone"];
-  assert.equal(records.find(record => record.loc === "https://getreaderpod.app/").lastmod, "2026-12-23");
+  assert.equal(records.find(record => record.loc === "https://getreaderpod.app/").lastmod, "2026-12-31");
   for (const path of ["/privacy", "/terms", "/support"]) {
     assert.equal(records.find(record => record.loc === `https://getreaderpod.app${path}`).lastmod, path === "/privacy" ? "2026-12-22" : "2026-12-31");
   }
-  assert.equal(locs.length, 21, `Expected 21 canonical URLs in sitemap-0.xml, got ${locs.length}`);
+  assert.equal(locs.length, ALL_SEO_PAGES.length + 4, `Expected every canonical URL in sitemap-0.xml, got ${locs.length}`);
   assert.equal(locs[0], "https://getreaderpod.app/");
   for (const path of ["/guides/save-articles-iphone", "/zh/save-articles-iphone"]) {
     const absolute = `https://getreaderpod.app${path}`;
@@ -538,7 +539,9 @@ test("integrated ALL_SEO_PAGES registry renders all 17 pages cleanly and populat
     const parsed = JSON.parse(ldMatch[1]);
     const graph = parsed["@graph"];
     assert.ok(Array.isArray(graph));
-    const expectedLastmod = updatedPaths.includes(entry.path) ? "2026-12-31" : "2026-12-23";
+    const expectedLastmod = entry.path === "/reading-lists" || entry.path.startsWith("/reading-lists/")
+      ? entry.lastModified
+      : updatedPaths.includes(entry.path) ? "2026-12-31" : "2026-12-23";
     const record = records.find(record => record.loc === `https://getreaderpod.app${entry.path}`);
     assert.equal(record.lastmod, expectedLastmod, `${entry.path}: sitemap freshness`);
     const pageNode = graph.find(node => node["@type"] === entry.schemaType);

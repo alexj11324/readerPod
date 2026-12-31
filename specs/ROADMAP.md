@@ -219,3 +219,9 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
   - `RssHubContainer` batching cuts monthly container compute by `>= 90%` (`<= 450` min/mo across 150 unique RSSHub routes regardless of subscriber count) with `0` container wakeups on direct RSS or routine iOS pull-to-refresh.
   - With `feeds_cloud_sync_only == true`, iOS pull-to-refresh across Feeds, Following, and followed Feed Detail makes `0` calls to `POST /v1/feeds/fetch`, completes in `< 150 ms` p95, and guarantees `0` duplicate feed items.
   - All governance, contract, perf-architecture-guard, backend ingestion/sync, Edge/Workflow Vitest, iOS TSan, and independent Simulator visual/accessibility checks pass cleanly.
+
+### `012-curated-reading-lists` — Public editorial reading lists
+
+- **Scope:** Public marketing SEO/GEO only, Issue [#1092](https://github.com/alexj11324/readerPod/issues/1092).
+- **Specification:** [Spec](012-curated-reading-lists/spec.md), [plan](012-curated-reading-lists/plan.md), [contract](012-curated-reading-lists/contracts/public-directory.md), [tasks](012-curated-reading-lists/tasks.md).
+- **Acceptance:** Three verified public reading paths (Hacker News, Paul Graham and Substack), registry-derived hub and machine indexes. No third-party article copies, user data, product catalog, paywall workaround, dynamic requests, or autonomous publishing. Future additions follow the same finite reviewed data workflow and protected release gates.

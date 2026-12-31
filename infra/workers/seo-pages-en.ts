@@ -42,6 +42,9 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     alternates: [],
     bodyHtml: `<p>ReaderPod is a native reading and knowledge library for iPhone and iPad, paired with a companion web app at <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, the iOS Share Sheet, and a Chromium browser extension. These guides explain how ReaderPod compares with other read-it-later apps and how to get the most out of offline reading, paragraph-by-paragraph bilingual translation, AI article narration, RSS feeds, newsletters, and <strong>Folio</strong>.</p>
 
+<h2>Curated Reading Lists</h2>
+<p><a href="/reading-lists">Explore public reading lists</a> with original publisher links and practical saving guidance.</p>
+
 <h2>Migration Guides</h2>
 <p>Switching away from a retired reading app works best when you understand what transfers, what resets, and which daily habits belong in each tab.</p>
 <ul>
