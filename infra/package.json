@@ -22,7 +22,7 @@
     "@resvg/resvg-wasm": "^2.6.2",
     "ai": "^7.1.4",
     "defuddle": "^0.19.13",
-    "fast-xml-parser": "5.12.1",
+    "fast-xml-parser": "5.12.2",
     "feedsmith": "^3.1.0",
     "jose": "6.3.1",
     "linkedom": "^0.18.15",
