@@ -59,6 +59,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <h2>Feature Guides</h2>
 <p>Each walkthrough covers real workflows inside ReaderPod's four primary tabs (<strong>Discover</strong>, <strong>Feeds</strong>, <strong>Queue</strong>, and <strong>Search</strong>) plus <strong>Notebook</strong> and <strong>Archive</strong>.</p>
 <ul>
+  <li><a href="/guides/free-read-it-later-app-iphone"><strong>Free Read-It-Later Apps for iPhone and iPad</strong></a>: Compare free saving, offline reading, notes, feeds, and the points where paid plans matter.</li>
   <li><a href="/guides/save-articles-iphone"><strong>How to Save Articles to Read Later on iPhone and iPad</strong></a>: Save from the iOS Share Sheet or a desktop browser, prepare articles for offline reading, and find them again.</li>
   <li><a href="/bilingual-reading"><strong>Bilingual Reading on iPhone and iPad</strong></a>: Read foreign-language essays paragraph by paragraph with offline persistence, translated audio, and Folio explanations.</li>
   <li><a href="/listen-to-articles"><strong>How to Listen to Web Articles on iPhone and iPad</strong></a>: Turn saved articles and newsletters into read-along AI audio with synced captions, Standard and Frontier voices, and Queue playback.</li>
@@ -1271,6 +1272,8 @@ ${PLAN_LIMITS_NOTE}`,
     bodyHtml: `<p>To save a webpage for later on iPhone, open it in Safari, tap Share, and choose Add to Reading List. Apple’s free <a href="https://support.apple.com/guide/iphone/save-pages-to-a-reading-list-iph1a4721132/27/ios/27">Safari Reading List</a> works for saving individual web pages and can be set to save them for offline reading. Choose ReaderPod if you want a shared reading Queue across different browsers, alongside highlights, bilingual reading, and optional paid AI narration.</p>
 <p>On iPhone and iPad, open an article in Safari, tap Share, and select <strong>Save to ReaderPod</strong>. When the share panel confirms the save, you can close it and carry on browsing. Open ReaderPod and look in <strong>Queue</strong> for the saved item. ReaderPod's Free plan includes saving, offline reading, highlights, and notes. You need an account, but you do not need a paid subscription to start a reading list.</p>
 
+<p>Not sure which app to use? Compare <a href="/guides/free-read-it-later-app-iphone">free read-it-later apps for saving and highlighting</a> before setting up a separate library.</p>
+
 <h2>1. Save an Article from Safari</h2>
 <ol>
   <li>Download ReaderPod on your iPhone or iPad and sign in. Open Safari and go to the article itself rather than the publication's homepage.</li>
@@ -1328,5 +1331,74 @@ ${PLAN_LIMITS_NOTE}`,
       "/guides/rss-newsletter-reader-iphone",
       "/alternatives/pocket",
     ],
+  },
+
+  {
+    path: "/guides/free-read-it-later-app-iphone",
+    lang: "en",
+    title: "Free Read-It-Later Apps for iPhone and iPad",
+    metaDescription: "Compare free read-it-later apps for iPhone and iPad for saving articles, highlighting, offline reading and RSS. See when free plans meet your needs.",
+    eyebrow: "ReaderPod · Choosing a Reading App",
+    h1: "Free Read-It-Later Apps for iPhone and iPad",
+    lead: "You do not necessarily need a subscription to collect articles, read offline, or save notes. Compare the built-in Safari Reading List and dedicated reading apps by the tasks you need to complete before deciding whether to pay.",
+    lastModified: "2026-12-31",
+    ogType: "article",
+    schemaType: "Article",
+    firstPublished: "2026-12-31",
+    breadcrumbs: [
+      { name: "Home", path: "/" },
+      { name: "Guides", path: "/guides" },
+      { name: "Free Read-It-Later Apps", path: "/guides/free-read-it-later-app-iphone" },
+    ],
+    alternates: [],
+    bodyHtml: `<p>If you mainly want to save a few articles from Safari and revisit them later, start with Apple's free Reading List. If you also need a reading library that collects articles from multiple browsers, supports highlighting and notes, or gathers RSS updates, compare dedicated read-it-later apps. The important distinction is not whether an app is free to download, but which parts of your everyday reading routine are available without a paid subscription.</p>
+
+<h2>Free reading apps compared by task</h2>
+<p>These are published plan descriptions, checked on December 31, 2026, not a hands-on benchmark or a claim that unlisted features are unavailable. Check each provider's current terms before choosing.</p>
+<table>
+  <thead><tr><th>App</th><th>What you can start with</th><th>When to consider paying or switching</th></tr></thead>
+  <tbody>
+    <tr><td><a href="https://support.apple.com/guide/iphone/save-pages-to-a-reading-list-iph1a4721132/27/ios/27">Safari Reading List</a></td><td>Built into Safari. Apple Support explains how to download pages for offline reading.</td><td>Consider a dedicated app if you want an article library with inline notes or organized reading across multiple browsers.</td></tr>
+    <tr><td><a href="https://www.instapaper.com/premium">Instapaper</a></td><td>Free saving and synchronization of articles.</td><td>Its Premium comparison describes a limit of 5 notes per month on Free. Premium removes that notes limit and adds features including full-text search and permanent article archives.</td></tr>
+    <tr><td><a href="https://apps.apple.com/us/app/matter-reading-app/id1501592184">Matter</a></td><td>The developer's US App Store listing describes a free reading library without a saving cap, along with tags and full-text search.</td><td>It lists unlimited highlighting and note-taking, RSS, newsletter syncing, and higher-end narration among the Premium benefits.</td></tr>
+    <tr><td><a href="https://readwise.io/read">Readwise Reader</a></td><td>The provider offers a 30-day trial for its reading and highlighting workflow, followed by a paid subscription.</td><td>Consider the subscription if you need its cross-platform reading and highlight-review tools, rather than expecting a permanent free reading plan.</td></tr>
+    <tr><td>ReaderPod</td><td>With a free account, save articles, read downloaded content offline, and keep highlights and notes in your reading library.</td><td>Paid plans add Standard AI narration, newsletter forwarding and higher usage limits; see the plan details below.</td></tr>
+  </tbody>
+</table>
+
+<h2>Decide what you want to keep</h2>
+<p>A saved link is not the same as a personal copy of everything on a website. If the source changes, disappears, or requires a subscription, the amount of text a reading app can retrieve may vary. Saving a public URL does not remove a publisher's access restrictions. When offline access matters, open the saved article while connected and confirm that you have the content you need rather than trusting the existence of a bookmark.</p>
+<p>Annotations deserve a separate check from article saving. Consider a short research task: collect three articles about the same question, highlight one useful passage in each, add a note explaining why you kept it, and find those notes the next day. A bookmark list can be enough when the article is the only thing you need to remember. When you want a record of your reasoning, a note linked to a passage may be more useful. Check how many notes you can create without upgrading and whether you can find your annotations again.</p>
+<p>If your library comes from subscriptions rather than occasional links, examine that workflow separately. RSS follows the updates from a feed. A newsletter usually arrives through email. Some reading apps bring those sources into the same library on a paid tier, while a feed-only workflow may already meet your needs. A large saving allowance does not necessarily mean an app includes RSS, AI narration or every kind of import.</p>
+
+<h2>What ReaderPod Free includes</h2>
+<p>ReaderPod Free ($0) is available without a paid subscription, but you do need to sign in. Queue, the offline reader for downloaded content, highlights and notes, native DRM-free PDF reading, saving from the iOS Share Sheet and supported Chromium browsers, and up to 50 RSS feeds are included. You can request up to 15 distinct translated articles and 30 Folio queries per month, subject to separate daily and monthly AI usage allowances. AI narration and newsletter forwarding are paid features. An eligible new account can try the separate complimentary 7-day trial without a payment card; it ends without an automatic charge.</p>
+<p>Try the free reading workflow using content that you have permission to read. Select a real article rather than the publication's homepage, save it into Queue and wait for the body to load. Open the saved article, select a passage, make a highlight or add a note, then return to Notebook to find the saved annotation. Use the same account on iPhone and iPad so your library can sync. If you plan to read away from a connection, check that the article text has downloaded. See the <a href="/guides/save-articles-iphone">saving guide</a> for the actual Share Sheet steps and for what to do if a save does not finish.</p>
+<p>You can also start with a few RSS feeds from writers you follow. Learn how Feeds works in the <a href="/guides/rss-newsletter-reader-iphone">RSS and newsletter guide</a>. If you read in different languages, test a saved article using <a href="/bilingual-reading">paragraph-by-paragraph translation</a> while connected, then revisit the generated translation. For audio, compare the <a href="/listen-to-articles">listening guide</a> with Safari's native listening feature before choosing a paid voice plan. A free plan can be sufficient for occasional reading even if another tool is better for a particular advanced workflow.</p>
+
+<h2>When to upgrade, or keep using a free option</h2>
+<p>A longer feature list is not a reason to pay on its own. If saving a few English-language articles for the train is all you need, Safari Reading List is an appropriate starting point. If highlights and organized notes matter, try the actual annotation workflow in a dedicated reader before subscribing. If your repeated needs include receiving newsletters, asking many questions about articles, or using AI voices, compare paid plans based on those specific tasks rather than assuming any trial is the same as a free plan.</p>
+<p>ReaderPod's U.S. App Store base prices and the conditions on its optional subscriptions are described in the <a href="/terms">subscription terms</a>; the actual checkout displays your local price. A subscription to a reading app does not automatically include a separate newspaper or magazine subscription. Keep the free option if it already does the job; compare the upgrade only when you know which limit or missing feature you need to change.</p>`,
+    quickAnswers: [
+      {
+        question: "Can I save and highlight articles in ReaderPod without paying?",
+        answer: "Yes. The Free plan includes saving articles, highlights and notes, and offline reading of downloaded article text; sign in to use your library. AI usage has separate limits, and AI narration and newsletter forwarding require an eligible paid plan or trial.",
+      },
+      {
+        question: "Is a free download the same thing as a free read-it-later plan?",
+        answer: "No. Some free downloads offer a continuing free plan, while others let you try a paid service for a limited time. Check which saving, annotation and offline features you can use before paying.",
+      },
+      {
+        question: "Can I read any saved webpage offline?",
+        answer: "Only if the app has successfully downloaded the article body. A saved link is not a guarantee of complete content or publisher access. Check the downloaded article before leaving your connection.",
+      },
+      {
+        question: "Which app should I try first if I only save links from Safari?",
+        answer: "Apple's built-in Safari Reading List is a reasonable first choice. If you want to organize a reading Queue, keep highlights and notes, or collect articles from other supported browsers, compare dedicated reading apps.",
+      },
+    ],
+    ctaHeading: "Try saving and highlighting your first article",
+    ctaBody: "Download ReaderPod for iPhone or iPad, sign in, and try saving, offline reading and highlights with the Free plan.",
+    relatedPaths: ["/guides/save-articles-iphone", "/guides/rss-newsletter-reader-iphone", "/bilingual-reading", "/compare/matter"],
   },
 ];
