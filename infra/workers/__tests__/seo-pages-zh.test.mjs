@@ -107,7 +107,7 @@ test("all 4 Simplified Chinese SEO pages exist with lang zh-Hans and unique titl
 
   for (const page of ZH_SEO_PAGES) {
     assert.equal(page.lang, "zh-Hans", `${page.path}: lang must be zh-Hans`);
-    assert.equal(page.lastModified, page.path === "/zh/pocket-alternative" ? "2026-12-31" : "2026-12-23", `${page.path}: lastModified mismatch`);
+    assert.equal(page.lastModified, "2026-12-31", `${page.path}: lastModified mismatch`);
     assert.equal(page.firstPublished, page.schemaType === "Article" ? "2026-12-23" : undefined);
     assert.ok(page.title.trim().length > 0, `${page.path}: title required`);
     assert.ok(page.metaDescription.trim().length > 0, `${page.path}: metaDescription required`);

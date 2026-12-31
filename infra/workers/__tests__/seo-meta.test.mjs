@@ -494,10 +494,10 @@ test("integrated ALL_SEO_PAGES registry renders all 13 pages cleanly and populat
   assert.equal(XMLValidator.validate(xml), true, "Integrated sitemap-0.xml must be valid XML");
   const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   const records = new XMLParser().parse(xml).urlset.url;
-  const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/zh/pocket-alternative"];
+  const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio", "/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative"];
   assert.equal(records.find(record => record.loc === "https://getreaderpod.app/").lastmod, "2026-12-23");
   for (const path of ["/privacy", "/terms", "/support"]) {
-    assert.equal(records.find(record => record.loc === `https://getreaderpod.app${path}`).lastmod, "2026-12-22");
+    assert.equal(records.find(record => record.loc === `https://getreaderpod.app${path}`).lastmod, path === "/privacy" ? "2026-12-22" : "2026-12-31");
   }
   assert.equal(locs.length, 17, `Expected 17 canonical URLs in sitemap-0.xml, got ${locs.length}`);
   assert.equal(locs[0], "https://getreaderpod.app/");
@@ -544,5 +544,101 @@ test("legal-pages.ts includes Organization sameAs (App Store + Product Hunt, JSO
     assert.doesNotMatch(bodyOnly, /producthunt/i);
     assert.ok(html.includes('<a href="/guides">Guides</a>'));
     assert.ok(html.includes('<a href="/zh">中文</a>'));
+  }
+});
+
+test("public plan and portability facts agree across rendered pages, FAQ, legal terms and llms", async () => {
+  function row(html, label) {
+    const cells = [...html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)]
+      .map(m => [...m[1].matchAll(/<td>([\s\S]*?)<\/td>/g)].map(c => c[1]))
+      .find(c => c[0] === label);
+    assert.ok(cells, label);
+    return cells.slice(1);
+  }
+  const en = await handleSeoContentRoute("/guides").text();
+  assert.deepEqual(row(en, "RSS feeds &amp; Following"), ["Up to 50", "Up to 500", "Up to 2,000"]);
+  assert.deepEqual(row(en, "Bilingual translations (per unique article)"), ["Up to 15/month", "Up to 150/month", "Up to 500/month"]);
+  assert.deepEqual(row(en, "Folio AI reading assistant queries"), ["Up to 30/month", "Up to 200/month", "Up to 600/month"]);
+  assert.deepEqual(row(en, "Newsletter forwarding &amp; Gmail sync"), ["Not included", "Forwarding included; Gmail only where available", "Forwarding included; Gmail only where available"]);
+  assert.equal(row(en, "AI voice narration")[0], "Not included");
+  assert.match(en, /separate daily and monthly AI usage allowances/);
+  assert.match(en, /website checkout where available/);
+
+  const zh = await handleSeoContentRoute("/zh").text();
+  assert.deepEqual(row(zh, "Newsletter 邮箱转发与 Gmail 同步"), ["不含", "含转发；Gmail 同步仅在功能可用时", "含转发；Gmail 同步仅在功能可用时"]);
+  assert.match(zh, /只有主动订阅 Plus 或 Pro 才会收费/);
+  assert.match(zh, /或在支持网页结账的地区通过网站订阅/);
+  assert.match(zh, /另受每日及每月共享 AI 用量限制/);
+  assert.match(zh, /privacy@getreaderpod\.app/);
+  assert.match(zh, /设备端 Markdown 或 JSON 导出仅在功能开启时提供/);
+
+  for (const path of ["/alternatives/pocket", "/zh/pocket-alternative"]) {
+    const page = await handleSeoContentRoute(path).text();
+    assert.ok(page.includes('href="https://support.mozilla.org/en-US/kb/future-of-pocket"'));
+    assert.match(page, /November 12, 2025|2025 年 11 月 12 日/);
+    assert.match(page, /CSV or HTML|CSV 或 HTML/);
+    assert.match(page, /can no longer download one from Pocket|无法再从 Pocket 下载数据/);
+    assert.match(page, /privacy@getreaderpod\.app/);
+    assert.doesNotMatch(page, /随时将个人书库.*导出为 Markdown 或 JSON|or export your library, highlights, and notes in Markdown or JSON/);
+  }
+
+  const rss = await handleSeoContentRoute("/guides/rss-newsletter-reader-iphone").text();
+  const newsletter = row(rss, "ReaderPod Plus");
+  // Selection is by first cell (plan name); the forwarding cell is kept distinct from current RSS limits.
+  assert.match(newsletter[2], /@mail\.getreaderpod\.app.*Gmail sync where available/);
+  assert.match(rss, /Otherwise use your personal forwarding address/);
+  assert.match(rss, /Google sign-in alone does not connect Gmail/);
+
+  const listening = await handleSeoContentRoute("/listen-to-articles").text();
+  assert.ok(listening.includes('href="https://support.apple.com/guide/iphone/listen-to-a-webpage-iph449fc616c/ios"'));
+  assert.match(listening, /without a ReaderPod subscription/);
+  assert.match(listening, /may happen before five hours of Frontier narration/);
+
+  const llms = await handleLlmsFullTxt().text();
+  assert.match(llms, /\| Standard AI voices \(read-along narration\) \| Not included \| Unlimited \| Unlimited \|/);
+  assert.match(llms, /\| Bilingual translations \(per unique article\) \| Up to 15\/month \| Up to 150\/month \| Up to 500\/month \|/);
+  assert.match(llms, /separate daily and monthly shared AI usage limits/);
+  assert.match(llms, /Forwarding included; Gmail sync where available/);
+  assert.match(llms, /library copy at privacy@getreaderpod\.app/);
+  assert.match(llms, /Markdown or JSON export is only available when enabled/);
+
+  const terms = await handlePublicSiteRoute("/terms").text();
+  assert.match(terms, /Standard and Frontier AI voices, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free/);
+  assert.match(terms, /subject to separate daily and monthly AI usage allowances/);
+  assert.match(terms, /website checkout where available/);
+  assert.match(terms, /Gmail sync where available and separately authorized/);
+});
+
+test("each actual CTA and standalone quota table advertises eligibility and ceilings, not unconditional entitlements", async () => {
+  const { ALL_SEO_PAGES } = await import("../seo-pages.ts");
+  for (const entry of ALL_SEO_PAGES) {
+    const html = await handleSeoContentRoute(entry.path).text();
+    const cta = html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1];
+    assert.ok(cta, entry.path);
+    if (entry.lang === "zh-Hans") {
+      if (/7\s*天/.test(cta)) assert.match(cta, /符合条件的新账号/, entry.path);
+    } else {
+      if (/7-day/.test(cta)) assert.match(cta, /eligible new accounts/i, entry.path);
+    }
+  }
+  const readwise = await handleSeoContentRoute("/compare/readwise-reader").text();
+  const matter = await handleSeoContentRoute("/compare/matter").text();
+  for (const html of [readwise, matter]) {
+    const readerpodPlanCell = [...html.matchAll(/<td>(Free \(\$0\)[\s\S]*?)<\/td>/g)]
+      .map(m => m[1]).find(cell => /7-day/.test(cell));
+    assert.match(readerpodPlanCell, /7-day (?:free )?trial for eligible new accounts/);
+  }
+  const faq = readwise.match(/<h3>[^<]*free[^<]*<\/h3>\s*<p>([\s\S]*?)<\/p>/i)?.[1];
+  assert.match(faq, /7-day free trial for eligible new accounts/);
+  for (const [path, amounts] of [
+    ["/bilingual-reading", ["15", "150", "500"]],
+    ["/guides/ai-reading-assistant-folio", ["15", "150", "500"]],
+  ]) {
+    const html = await handleSeoContentRoute(path).text();
+    for (const amount of amounts) {
+      assert.ok(html.includes(`<td>Up to ${amount} unique articles/month</td>`), path + ": " + amount);
+    }
+    assert.match(html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1],
+      /up to (?:15|30).*subject to separate daily and monthly AI usage allowances/);
   }
 });

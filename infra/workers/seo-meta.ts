@@ -76,7 +76,7 @@ const CURATED_EN_LLMS_LINKS: ReadonlyArray<{ path: string; title: string; summar
   {
     path: "/guides/rss-newsletter-reader-iphone",
     title: "RSS and Newsletter Reader for iPhone and iPad",
-    summary: "Follow RSS feeds in Feeds, use a personal forwarding address, or opt into read-only Gmail sync.",
+    summary: "Follow RSS feeds in Feeds, use a personal forwarding address, or opt into read-only Gmail sync where available.",
   },
   {
     path: "/guides/ai-reading-assistant-folio",
@@ -223,7 +223,7 @@ export function handleSitemapUrls(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES
     const loc = `${SEO_SITE_ORIGIN}${legalPath}`;
     byLoc.set(loc, {
       loc,
-      lastmod: LEGAL_LASTMOD,
+      lastmod: legalPath === "/privacy" ? LEGAL_LASTMOD : "2026-12-31",
       alternates: [],
     });
   }
@@ -335,7 +335,7 @@ export function handleLlmsTxt(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES): R
 - [ReaderPod on the App Store](${APP_STORE_URL}): Native iOS and iPadOS app (App Store ID 6844244508).
 - [ReaderPod Web App](${WEB_APP_URL}): Companion web app for saving, reading, and highlighting.
 - [Privacy Policy](${SEO_SITE_ORIGIN}/privacy): Data handling, private library isolation, export, and account deletion.
-- [Terms of Service](${SEO_SITE_ORIGIN}/terms): Plans, quotas, complimentary 7-day trial, and App Store billing terms.
+- [Terms of Service](${SEO_SITE_ORIGIN}/terms): Plans, quotas, complimentary 7-day trial, and App Store or available website billing terms.
 - [Support](${SEO_SITE_ORIGIN}/support): Help with saving links, forwarding newsletters, subscriptions, and connections.
 
 ## English Guides and Comparisons
@@ -389,7 +389,7 @@ export function handleLlmsFullTxt(): Response {
 ReaderPod organizes reading into four primary tabs in order, plus two secondary destinations:
 
 1. **Discover:** Editorial carousels recommending long-form stories based on your interests and reading history.
-2. **Feeds:** RSS subscriptions and newsletters (including your personal \`@mail.getreaderpod.app\` forwarding address and optional read-only Gmail newsletter sync on Plus and Pro).
+2. **Feeds:** RSS subscriptions and newsletters (including your personal \`@mail.getreaderpod.app\` forwarding address on Plus and Pro, and optional read-only Gmail newsletter sync where available).
 3. **Queue:** Saved articles, newsletters, DRM-free PDFs, and podcast or YouTube links ready for offline reading and listening.
 4. **Search:** Full search across the public catalog and your personal library.
 
@@ -402,25 +402,25 @@ Inside the reader:
 - **Bilingual Translation:** Paragraph-by-paragraph side-by-side translation (including English to Simplified Chinese and other language pairs). Re-opening an already-translated article does not double-count against monthly translation allowances.
 - **Read-Along AI Audio:** Natural AI narration for both original and translated text with synchronized highlighted captions, playback speed controls, and sleep timer.
 - **Folio (AI Reading Assistant):** In-reader assistant named \`Folio\` for article summaries and passage-grounded Q&A anchored to the specific paragraphs and highlights you are reading.
-- **Connections & Export:** Readwise highlight sync, OAuth MCP connection so you can connect your library to external AI tools, and portable Markdown or JSON data export.
+- **Connections & Export:** Readwise highlight sync, OAuth MCP connection so you can connect your library to external AI tools, and portable library-copy requests at privacy@getreaderpod.app. On-device Markdown or JSON export is only available when enabled.
 
 ## 4. Plans, Pricing, and Quotas
 
-USD base pricing (regional App Store pricing shown at checkout governs). Eligible new accounts receive a silent **7-day complimentary trial** on sign-in: no payment card is required, and the trial stops automatically after 7 days with no automatic charge.
+U.S. App Store base pricing; the actual storefront or available website checkout shows the price and final total. Eligible new accounts receive a silent **7-day complimentary trial** on sign-in: no payment card is required, and the trial stops automatically after 7 days with no automatic charge. Paid billing begins only if you explicitly subscribe through the App Store or website checkout where available. Translation, Folio and Frontier allowances below are upper limits, subject to separate daily and monthly shared AI usage limits; entitled Standard AI voices remain available.
 
 | Feature | Free ($0) | ReaderPod Plus ($9.99/mo or $83.99/yr) | ReaderPod Pro ($19.99/mo or $143.99/yr) |
 | --- | --- | --- | --- |
 | Queue, offline reader, highlights & notes, native DRM-free PDFs | Included | Included | Included |
 | One-tap saving (iOS Share Sheet & Chromium browser extension) | Included | Included | Included |
 | RSS feeds & Following | Up to 50 | Up to 500 | Up to 2,000 |
-| Bilingual translations (per unique article) | 15/month | 150/month | 500/month |
-| Folio AI assistant queries | 30/month | 200/month | 600/month |
+| Bilingual translations (per unique article) | Up to 15/month | Up to 150/month | Up to 500/month |
+| Folio AI assistant queries | Up to 30/month | Up to 200/month | Up to 600/month |
 | MCP access (OAuth) | 5/day | Unlimited | Unlimited |
 | Standard AI voices (read-along narration) | Not included | Unlimited | Unlimited |
-| Frontier AI voices | Not included | Not included | 5 hours/month (automatic fallback to unlimited Standard AI voices after 5h/mo) |
-| Newsletter forwarding & optional Gmail sync | Not included | Included | Included |
+| Frontier AI voices | Not included | Not included | Up to 5 hours/month, subject to shared AI usage limits (automatic fallback to unlimited Standard AI voices when the Frontier allowance is reached) |
+| Newsletter forwarding & optional Gmail sync | Not included | Forwarding included; Gmail sync where available | Forwarding included; Gmail sync where available |
 | Discover editorial picks | Not included | Included | Included |
-| 7-day complimentary trial | Silent trial on sign-in | 7-day free trial | 7-day free trial |
+| 7-day complimentary trial | Separate trial for eligible new accounts | Separate trial, not a paid plan | Separate trial, not a paid plan |
 
 ## 5. Privacy, Data Isolation, and Publisher Rights
 
@@ -428,7 +428,7 @@ USD base pricing (regional App Store pricing shown at checkout governs). Eligibl
 - **Publisher Rights:** ReaderPod respects publisher rights and never bypasses paywalls or shares credentials.
 - **No Data Sale or Cross-App Tracking:** ReaderPod does not sell personal data and does not track users across third-party apps or websites. Product analytics can be turned off in-app via Settings -> Share Usage Analytics.
 - **Browser Extension Privacy:** Least-privilege, user-initiated capture only. The Chromium extension does not monitor browsing history in the background and complies with Chrome Web Store Limited Use requirements.
-- **Account Deletion & Data Portability:** Users can delete their account directly inside the app via Settings -> Account -> Delete Account (fail-closed deletion that reports honestly if end-to-end deletion cannot be confirmed) and export their library in Markdown or JSON.
+- **Account Deletion & Data Portability:** Users can delete their account directly inside the app via Settings -> Account -> Delete Account (fail-closed deletion that reports honestly if end-to-end deletion cannot be confirmed) and request a portable library copy at privacy@getreaderpod.app. On-device Markdown or JSON export is only available when enabled.
 
 ## 6. Official Links and Contacts
 

@@ -104,7 +104,7 @@ test("all 9 expected English SEO/AEO pages exist with valid metadata, uniqueness
     assert.ok(page, `Missing expected SEO page: ${expected.path}`);
     assert.equal(page.lang, "en", `${expected.path} must have lang "en"`);
     assert.equal(page.schemaType, expected.schemaType, `${expected.path} schemaType mismatch`);
-    const edited = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter"];
+    const edited = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio"];
     assert.equal(page.lastModified, edited.includes(expected.path) ? "2026-12-31" : "2026-12-23", `${expected.path} lastModified mismatch`);
     assert.equal(page.firstPublished, expected.schemaType === "Article" ? "2026-12-23" : undefined);
 
