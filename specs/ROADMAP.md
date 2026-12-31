@@ -223,5 +223,5 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
 ### `012-curated-reading-lists` — Public editorial reading lists
 
 - **Scope:** Public marketing SEO/GEO only, Issue [#1092](https://github.com/alexj11324/readerPod/issues/1092).
-- **Specification:** [Spec](012-curated-reading-lists/spec.md), [plan](012-curated-reading-lists/plan.md), [contract](012-curated-reading-lists/contracts/public-directory.md), [tasks](012-curated-reading-lists/tasks.md).
+- **Specification:** [Spec](012-curated-reading-lists/spec.md), [plan](012-curated-reading-lists/plan.md), [contract](012-curated-reading-lists/contracts/public-directory.md), [tasks](012-curated-reading-lists/tasks.md), [verification](012-curated-reading-lists/verification-plan.md).
 - **Acceptance:** Three verified public reading paths (Hacker News, Paul Graham and Substack), registry-derived hub and machine indexes. No third-party article copies, user data, product catalog, paywall workaround, dynamic requests, or autonomous publishing. Future additions follow the same finite reviewed data workflow and protected release gates.
