@@ -55,7 +55,10 @@ test("curated directory entries are finite, distinct, and publicly linked withou
       assert.ok(pick.note.length >= 50);
     }
     assert.match(html, /does not bypass a publisher/);
-    assert.match(html, /Standard AI narration requires an eligible paid plan/);
+    assert.match(html, /Free plan includes saving, offline reading after content is saved, highlights, and notes/);
+    assert.match(html, /Bilingual translation is subject to your plan or trial and AI usage allowances/);
+    assert.match(html, /Free does not include Standard AI narration; eligible trial and paid accounts may use it according to their entitlement/);
+    assert.doesNotMatch(html, /Standard AI narration requires an eligible paid plan/);
   }
 });
 
