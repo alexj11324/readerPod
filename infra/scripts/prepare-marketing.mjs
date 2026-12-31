@@ -12,7 +12,7 @@ export const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
 export function walk(dir){return fs.readdirSync(dir,{withFileTypes:true}).flatMap(d=>d.isDirectory()?walk(path.join(dir,d.name)):[path.join(dir,d.name)]);}
 // One build identity for every page and byte of content/styles. No platform files or runtime secrets.
 export function marketingBuildId(){
- const files=[path.join(root,'package.json'),path.join(root,'package-lock.json'),path.join(root,'workers/__tests__/ts-loader.mjs'),...walk(path.join(marketing,'src')),...walk(path.join(marketing,'public')),...walk(path.join(marketing,'scripts')),...['vite.config.ts','package.json','bun.lock','bunfig.toml','eslint.config.js','tsconfig.json'].map(x=>path.join(marketing,x)),...['seo-pages.ts','seo-pages-en.ts','seo-pages-zh.ts','seo-reading-lists.ts','seo-types.ts','seo-page-layout.ts','seo-meta.ts','legal-pages.ts'].map(x=>path.join(root,'workers',x)),...['prepare-marketing.mjs','verify-marketing.mjs'].map(x=>path.join(root,'scripts',x))];
+ const files=[path.join(root,'package.json'),path.join(root,'package-lock.json'),path.join(root,'workers/__tests__/ts-loader.mjs'),...walk(path.join(marketing,'src')),...walk(path.join(marketing,'public')),...walk(path.join(marketing,'scripts')),...['vite.config.ts','package.json','bun.lock','bunfig.toml','eslint.config.js','tsconfig.json'].map(x=>path.join(marketing,x)),...['seo-pages.ts','seo-pages-en.ts','seo-pages-zh.ts','seo-home-zh-content.ts','seo-reading-lists.ts','seo-types.ts','seo-page-layout.ts','seo-meta.ts','legal-pages.ts'].map(x=>path.join(root,'workers',x)),...['prepare-marketing.mjs','verify-marketing.mjs'].map(x=>path.join(root,'scripts',x))];
  return sha(files.sort().map(f=>`${path.relative(root,f)}\0${sha(fs.readFileSync(f))}`).join('\n'));
 }
 const tags=new Set('p h2 h3 h4 ul ol li strong em a code table thead tbody tr th td blockquote time br'.split(' '));
@@ -31,7 +31,7 @@ export function marketingData(){
  const pages=ALL_SEO_PAGES.map(page=>{
   if(!/^\/[a-z0-9-]+(?:\/[a-z0-9-]+)*$/.test(page.path)||seen.has(page.path))throw new Error('Invalid/duplicate public editorial route');seen.add(page.path);assertEditorialBody(page.bodyHtml);
   const related=(page.relatedPaths??[]).map(p=>{const x=ALL_SEO_PAGES.find(y=>y.path===p);if(!x)throw new Error(`Unknown related page ${p}`);return {path:x.path,title:x.h1,description:x.metaDescription}});
-  return {...page,route:page.path,kind:'editorial',canonical:toCanonicalSeoUrl(page.path),absoluteTitle:formatDocumentTitle(page.title),description:page.metaDescription,graph:buildSeoPageJsonLd(page),related};
+  return {...page,route:page.path,kind:page.path==='/zh'?'home':'editorial',canonical:toCanonicalSeoUrl(page.path),absoluteTitle:formatDocumentTitle(page.title),description:page.metaDescription,graph:buildSeoPageJsonLd(page),related};
  });
  const legal=[];
  for(const [actual,flags] of [['/privacy',[false]],['/terms',[false,true]],['/support',[false,true]]])for(const listed of flags){

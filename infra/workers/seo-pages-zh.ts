@@ -2,6 +2,7 @@
 // Grounded strictly in .agents/product-marketing.md with zero em-dashes and zero internal jargon.
 
 import type { SeoAlternateLink, SeoPageEntry } from "./seo-types";
+import { ZH_HOME_COPY } from "./seo-home-zh-content";
 export type {
   SeoAlternateLink,
   SeoBreadcrumb,
@@ -24,145 +25,23 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
   {
     path: "/zh",
     lang: "zh-Hans",
-    title: "ReaderPod：iPhone 与 iPad 稍后阅读、双语对照与 AI 听书应用",
-    metaDescription:
-      "ReaderPod 是面向 iPhone 与 iPad 的个人阅读与知识库应用，支持离线稍后阅读、RSS 与 Newsletter 订阅、逐段双语对照翻译、AI 语音听文章与 Folio 阅读助手。",
+    title: ZH_HOME_COPY.meta.title,
+    metaDescription: ZH_HOME_COPY.meta.description,
     eyebrow: "简体中文 · iPhone & iPad",
-    h1: "ReaderPod：iPhone 与 iPad 稍后阅读、双语对照与 AI 听书应用",
-    lead: "ReaderPod 是面向 iPhone 和 iPad 的原生个人阅读与知识库应用，配套 iOS 分享菜单、Chromium 浏览器扩展和网页版（app.getreaderpod.app）。你可以把网页长文、RSS 订阅、Newsletter 和无 DRM 的 PDF 统一收进离线书库，按需开启逐段双语对照或 AI 语音听文章，并在阅读器内直接向 Folio 提问。",
-    lastModified: "2026-12-31",
+    h1: ZH_HOME_COPY.hero.headlineLines.join(" "),
+    lead: ZH_HOME_COPY.hero.subline,
+    lastModified: ZH_HOME_COPY.meta.lastModified,
     ogType: "website",
     schemaType: "WebPage",
     breadcrumbs: [{ name: "首页", path: "/zh" }],
     alternates: buildAlternates("/", "/zh"),
-    bodyHtml: `<p>ReaderPod 专为高频阅读英文与中文长文的工程师、研究者、学生和双语读者设计。应用支持简体中文、繁体中文、英语、法语、日语、西班牙语和韩语共 7 种界面语言，主导航按顺序分为四个标签页：<strong>Discover</strong>（精选推荐）、<strong>Feeds</strong>（RSS 订阅与 Newsletter）、<strong>Queue</strong>（稍后阅读与收听队列）和 <strong>Search</strong>（目录与个人书库搜索），同时提供 <strong>Notebook</strong>（高亮与笔记）与 <strong>Archive</strong>（归档）作为次级入口。</p>
-
-<h2>核心阅读场景</h2>
-<p>刚开始使用 ReaderPod？先阅读<a href="/zh/save-articles-iphone">如何在 iPhone 保存文章稍后阅读</a>，了解分享菜单、电脑保存与离线准备。</p>
-
-<h3>英文长文逐段双语对照</h3>
-<p>阅读英文技术博客、外刊深度报道或 Substack Newsletter 时，你可以在阅读器内直接开启逐段双语对照，或者一键切换到纯译文与纯原文视图。翻译按独立文章计数，同一篇文章翻译完成后会留在你的私有离线书库里，之后反复重读不会重复消耗配额。</p>
-
-<h3>AI 语音听文章与同步字幕</h3>
-<p>通勤、散步或做家务时，你可以把 Queue 里的长文直接切换成 AI 语音连续收听。无论原文还是已生成的译文都可以朗读，屏幕点亮时正文会随语音同步高亮，方便随时停下来划线或做笔记。</p>
-
-<h3>RSS 订阅、Newsletter 与 Discover 分层管理</h3>
-<p>你在 Feeds 中跟踪博客和专栏，避免把日常更新和待精读长文混在一起。Plus 与 Pro 订阅者还可以使用专属的 <code>@mail.getreaderpod.app</code> 邮箱转发来接收 Newsletter（Gmail 只读同步仅在功能可用且另行授权时提供），并通过 Discover 浏览编辑精选内容，挑出值得细读的文章再放入 Queue。</p>
-
-<h3>Folio 阅读助手与原生无 DRM PDF</h3>
-<p><strong>Folio</strong> 是内置在阅读器里的 AI 阅读助手。你不需要切出页面复制粘贴，就能针对当前段落或高亮笔记向 Folio 提问，获取背景解释、概念辨析与全文摘要。ReaderPod 同时支持导入原生无 DRM 的 PDF 文档，并允许通过 MCP（OAuth）将个人阅读库安全连接到外部 AI 工具。</p>
-
-<h2>方案与配额对比</h2>
-<p>ReaderPod 提供免费版与两档付费订阅方案，可通过 App Store 或在网页结账可用的地区通过网站订阅。符合条件的新账号在登录后会自动开启 7 天免费试用，无需绑定支付卡，到期自动停止且不会自动扣费。</p>
-
-<table>
-  <thead>
-    <tr>
-      <th>功能与配额</th>
-      <th>Free（$0）</th>
-      <th>Plus（$9.99/月 或 $83.99/年）</th>
-      <th>Pro（$19.99/月 或 $143.99/年）</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <td>Queue、离线阅读、高亮与笔记、原生无 DRM PDF</td>
-      <td>包含</td>
-      <td>包含</td>
-      <td>包含</td>
-    </tr>
-    <tr>
-      <td>iOS 分享菜单、Chromium 扩展与网页版保存</td>
-      <td>包含</td>
-      <td>包含</td>
-      <td>包含</td>
-    </tr>
-    <tr>
-      <td>RSS 订阅与关注（Feeds）</td>
-      <td>最多 50 个</td>
-      <td>最多 500 个</td>
-      <td>最多 2,000 个</td>
-    </tr>
-    <tr>
-      <td>双语对照翻译（按独立文章计次）</td>
-      <td>每月最多 15 篇</td>
-      <td>每月最多 150 篇</td>
-      <td>每月最多 500 篇</td>
-    </tr>
-    <tr>
-      <td>Folio AI 阅读助手问答</td>
-      <td>每月最多 30 次</td>
-      <td>每月最多 200 次</td>
-      <td>每月最多 600 次</td>
-    </tr>
-    <tr>
-      <td>AI 语音听文章</td>
-      <td>不含</td>
-      <td>无限量 Standard AI 语音</td>
-      <td>每月最多 5 小时 Frontier AI 语音（用完自动切为无限量 Standard AI 语音）</td>
-    </tr>
-    <tr>
-      <td>Newsletter 邮箱转发与 Gmail 同步</td>
-      <td>不含</td>
-      <td>含转发；Gmail 同步仅在功能可用时</td>
-      <td>含转发；Gmail 同步仅在功能可用时</td>
-    </tr>
-    <tr>
-      <td>Discover 精选推荐</td>
-      <td>不含</td>
-      <td>包含</td>
-      <td>包含</td>
-    </tr>
-    <tr>
-      <td>MCP（OAuth）连接</td>
-      <td>每天 5 次</td>
-      <td>无限次</td>
-      <td>无限次</td>
-    </tr>
-  </tbody>
-</table>
-
-<p>你的个人书库、转发邮件、高亮与笔记按账号严格隔离，不会公开进入推荐池，也不会与其他用户共享。ReaderPod 遵守出版方版权，不提供绕过付费墙功能。你可以通过 <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a> 申请个人书库、高亮和笔记的可携带副本；设备端 Markdown 或 JSON 导出仅在功能开启时提供。你也可以在应用设置内删除账号。</p>
-
-<h2>中文专题指南与英文站导航</h2>
-<ul>
-  <li><a href="/zh/bilingual-reading">iPhone 与 iPad 英文文章双语对照阅读指南</a>：外刊与技术博客的逐段精读流程与配额说明。</li>
-  <li><a href="/zh/listen-to-articles">把网页长文与 Newsletter 变成播客：AI 听文章指南</a>：通勤听长文、同步高亮与语音档位对比。</li>
-  <li><a href="/zh/rss-newsletter-reader-iphone">iPhone 与 iPad 如何订阅 RSS 和电子报（Newsletter）</a>：把博客更新和邮件通讯收进订阅列表，再挑出值得细读的文章。</li>
-  <li><a href="/zh/pocket-alternative">Pocket 停服后怎么选？iPhone 与 iPad 稍后阅读替代方案对比（2026）</a>：对比 ReaderPod、Readwise Reader、Matter 与 Instapaper。</li>
-  <li><a href="/">English Home</a> 与 <a href="/guides">English Reading Guides</a>：浏览英文主页与全部英文专题评测。</li>
-</ul>
-${PLAN_LIMITS_NOTE}`,
-    quickAnswers: [
-      {
-        question: "ReaderPod 支持哪些设备和浏览器？",
-        answer:
-          "ReaderPod 提供原生 iPhone 与 iPad 应用，配合 iOS 系统分享菜单、Chromium 浏览器扩展（支持 Chrome、Brave、Edge 和 Arc）以及网页版 app.getreaderpod.app 使用。",
-      },
-      {
-        question: "免费版（Free）和 Plus、Pro 的主要区别是什么？",
-        answer:
-          "Free（$0）包含 Queue、离线阅读、高亮笔记、无 DRM PDF、50 个 RSS 订阅、每月最多 15 篇双语翻译、每月最多 30 次 Folio 问答和每天 5 次 MCP（OAuth）访问。Plus（$9.99/月或 $83.99/年）增加无限量 Standard AI 语音、Newsletter 转发（Gmail 同步仅在功能可用时）、Discover 精选推荐及更高配额。Pro（$19.99/月或 $143.99/年）进一步提高到 2,000 个 RSS、500 篇翻译、最多 600 次 Folio 问答，并包含每月最多 5 小时 Frontier AI 语音。 翻译、Folio 与 Frontier 数量均为上限，另受每日及每月 AI 用量限制。",
-      },
-      {
-        question: "7 天免费试用会自动扣费吗？",
-        answer:
-          "不会。符合条件的新账号登录后自动激活 7 天免费试用，无需绑定银行卡或支付方式，到期后自动结束。只有主动订阅 Plus 或 Pro 才会收费：可通过 App Store，或在支持网页结账的地区通过网站订阅。实际价格以付款页面为准。",
-      },
-      {
-        question: "我的个人书库和高亮数据可以导出吗？",
-        answer:
-          "可以。个人书库、高亮、笔记和转发的 Newsletter 均按账号隔离，可通过 privacy@getreaderpod.app 申请数据副本。设备端 Markdown 或 JSON 导出仅在功能开启时提供；也可以通过 MCP（OAuth）连接外部 AI 工具。",
-      },
-    ],
-    ctaHeading: "在 iPhone 和 iPad 上开始使用 ReaderPod",
-    ctaBody: "下载原生应用，符合条件的新账号登录后可开启 7 天免费试用，无需绑定支付卡，随时在 Queue 里离线阅读、双语对照与向 Folio 提问。",
-    relatedPaths: [
-      "/zh/bilingual-reading",
-      "/zh/listen-to-articles",
-      "/zh/pocket-alternative",
-      "/guides",
-    ],
+    // Same visible HomePage owns /zh. No second editorial body or stale CTA.
+    bodyHtml: "",
+    quickAnswers: ZH_HOME_COPY.faq.items.map(({question,answer}) => ({
+      question,
+      answer: answer.map(part => typeof part === "string" ? part : part.text).join(""),
+    })),
+    relatedPaths: ZH_HOME_COPY.guides.items.map(({href}) => href),
   },
   {
     path: "/zh/bilingual-reading",

@@ -3,7 +3,7 @@ import { Container, Section } from "@/components/ui/layout";
 import { Heading, Text } from "@/components/ui/typography";
 import { SITE_CONFIG } from "@/site-config";
 
-export type ClosingProps = { title?: string; body?: string };
+export type ClosingProps = { title?: string; body?: string; emailLabel?:string };
 
 /**
  * @ployComponent
@@ -16,6 +16,7 @@ export type ClosingProps = { title?: string; body?: string };
 export function Closing({
   title = "Get in touch.",
   body = "Have a question about ReaderPod?",
+  emailLabel = "Email us",
 }: ClosingProps) {
   return (
     <Section spacing="tight" ground="secondary" className="closing text-center">
@@ -29,7 +30,7 @@ export function Closing({
           href={`mailto:${SITE_CONFIG.emails.support}`}
           className="mt-1 inline-flex min-h-11 items-center font-medium underline underline-offset-4"
         >
-          Email us
+          {emailLabel}
         </a>
       </Container>
     </Section>

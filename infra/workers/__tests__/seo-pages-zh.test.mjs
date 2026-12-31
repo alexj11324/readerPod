@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { ZH_SEO_PAGES } from "../seo-pages-zh.ts";
+import { ZH_HOME_COPY } from "../seo-home-zh-content.ts";
 
 const EXPECTED_PATHS = [
   "/zh",
@@ -91,7 +92,7 @@ function collectPageText(page) {
     page.ctaBody ?? "",
     ...(page.quickAnswers ?? []).flatMap((qa) => [qa.question, qa.answer]),
   ];
-  return parts.join("\n");
+  return [...parts, ...(page.path === "/zh" ? [JSON.stringify(ZH_HOME_COPY)] : [])].join("\n");
 }
 
 function assertBalancedHtmlTags(route, html) {
@@ -160,6 +161,14 @@ test("zero em-dashes and zero banned engineering jargon across all Chinese pages
 
 test("every page has substantial Chinese prose (>= 800 CJK chars), balanced HTML, no h1 in bodyHtml, and exact alternates", () => {
   for (const page of ZH_SEO_PAGES) {
+    if(page.path==="/zh"){
+      assert.equal(page.bodyHtml,"","homepage must not retain a second editorial body");
+      assert.ok(countCjkChars(collectPageText(page))>=800);
+      assert.equal(ZH_HOME_COPY.plans.plans.length,3);
+      assert.deepEqual(page.alternates,EXPECTED_ALTERNATES[page.path]);
+      assert.deepEqual(page.quickAnswers,ZH_HOME_COPY.faq.items.map(({question,answer})=>({question,answer:answer.map(part=>typeof part==="string"?part:part.text).join("")})));
+      continue;
+    }
     assertBalancedHtmlTags(page.path, page.bodyHtml);
     assert.doesNotMatch(page.bodyHtml, /<h1\b/i, `${page.path}: bodyHtml must not contain <h1>`);
     assert.match(page.bodyHtml, /<h2>.+<\/h2>/, `${page.path}: bodyHtml must contain <h2> headings`);
@@ -241,7 +250,7 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
       for (const link of ["https://netnewswire.com/", "https://readwise.io/read", "https://readwise.io/pricing", "https://www.getmatter.com/", "https://netnewswire.blog/", "https://netnewswire.blog/feed.xml", "https://www.ruanyifeng.com/blog/weekly/", "/zh/save-articles-iphone", "/zh/bilingual-reading", "/zh/listen-to-articles"]) {
         assert.ok(page.bodyHtml.includes(`href="${link}"`), `Missing verified source or related guide: ${link}`);
       }
-      assert.ok(ZH_SEO_PAGES.find((entry) => entry.path === "/zh").bodyHtml.includes('href="/zh/rss-newsletter-reader-iphone"'));
+      assert.ok(ZH_HOME_COPY.guides.items.some(guide=>guide.href==="/zh/rss-newsletter-reader-iphone"));
     } else {
       for (const pattern of expectedNumbers) {
         assert.match(fullText, pattern, `${page.path}: expected accurate plan/quota fact ${pattern}`);
@@ -257,10 +266,13 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
   }
 
   // Verify Free exclusions (AI voices, Newsletter forwarding/Gmail sync, Discover) are accurately stated
-  const zhHome = ZH_SEO_PAGES.find((p) => p.path === "/zh");
-  assert.match(zhHome.bodyHtml, /<td>AI 语音听文章<\/td>\s*<td>不含<\/td>/);
-  assert.match(zhHome.bodyHtml, /<td>Newsletter 邮箱转发与 Gmail 同步<\/td>\s*<td>不含<\/td>/);
-  assert.match(zhHome.bodyHtml, /<td>Discover 精选推荐<\/td>\s*<td>不含<\/td>/);
+  const [free,plus,pro]=ZH_HOME_COPY.plans.plans;
+  assert.equal(free.name,"Free");assert.equal(plus.name,"Plus");assert.equal(pro.name,"Pro");
+  assert.ok(free.features.includes("不含 AI 语音、电子报转发、Gmail 同步或 Discover 精选"));
+  assert.ok(plus.features.includes("专属电子报转发地址"));
+  assert.ok(plus.features.includes("Gmail 只读同步仅在功能可用且另行授权时提供"));
+  assert.ok(plus.features.includes("无限量 Standard AI 语音"));
+  assert.ok(pro.features.includes("包含 Plus 的功能"));
 
   // Verify Free 5/day MCP (OAuth) is accurately disclosed on /zh, /zh/listen-to-articles, /zh/pocket-alternative
   for (const path of ["/zh", "/zh/listen-to-articles", "/zh/pocket-alternative"]) {

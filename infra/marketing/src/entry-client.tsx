@@ -15,6 +15,6 @@ if(nav){
 const home=document.querySelector<HTMLElement>('[data-marketing-island="HomePage"]');
 if(home){
  void import('@/components/pages/home/page').then(({HomePage})=>{
-  hydrateRoot(home,<Ready name="HomePage"><HomePage/></Ready>);
+  hydrateRoot(home,<Ready name="HomePage"><HomePage lang={document.documentElement.lang==="zh-Hans"?"zh-Hans":"en"}/></Ready>);
  });
 }
