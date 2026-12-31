@@ -1,7 +1,7 @@
 import { Container, Section } from "@/components/ui/layout";
 import { Heading, Text } from "@/components/ui/typography";
 
-type Plan = {
+export type Plan = {
   name: string;
   monthly: string;
   yearly?: string;
@@ -40,7 +40,16 @@ const DEFAULT_PLANS: Plan[] = [
   },
 ];
 
-export function Plans({ title = "Compare plans.", plans = DEFAULT_PLANS }) {
+export function Plans({
+  title = "Compare plans.",
+  plans = DEFAULT_PLANS,
+  trial = "Eligible new accounts get a 7-day trial at sign-in. No card is required. The trial ends automatically without a charge.",
+  monthlySuffix = " / month",
+  yearlyTemplate = "or {price} / year",
+  freeSubtitle = "No subscription required",
+  limits = "US pricing. Local App Store prices apply at checkout. Usage limits apply to Folio, translation and Frontier voices. Monthly translation and Folio figures are plan ceilings; AI request and usage allowances also apply. Paid plans renew automatically until canceled.",
+  termsLink = {href:"/terms",label:"Subscription terms"},
+}: {title?:string;plans?:Plan[];trial?:string;monthlySuffix?:string;yearlyTemplate?:string;freeSubtitle?:string;limits?:string;termsLink?:{href:string;label:string}}) {
   return (
     <Section
       id="plans"
@@ -52,8 +61,7 @@ export function Plans({ title = "Compare plans.", plans = DEFAULT_PLANS }) {
           {title}
         </Heading>
         <Text className="mx-auto mt-5 max-w-2xl text-center">
-          Eligible new accounts get a 7-day trial at sign-in. No card is
-          required. The trial ends automatically without a charge.
+          {trial}
         </Text>
         <div className="mt-10 grid border-b border-ploy-border-primary md:grid-cols-3 md:gap-10">
           {plans.map((plan) => (
@@ -68,12 +76,12 @@ export function Plans({ title = "Compare plans.", plans = DEFAULT_PLANS }) {
                 <strong className="font-heading text-4xl font-semibold tracking-tight">
                   {plan.monthly}
                 </strong>
-                {plan.yearly && " / month"}
+                {plan.yearly && monthlySuffix}
               </p>
               <Text size="sm" className="mt-1">
                 {plan.yearly
-                  ? `or ${plan.yearly} / year`
-                  : "No subscription required"}
+                  ? yearlyTemplate.replace("{price}",plan.yearly)
+                  : freeSubtitle}
               </Text>
               <ul className="mt-6 space-y-2 text-pretty leading-snug">
                 {plan.features.map((item) => (
@@ -84,12 +92,9 @@ export function Plans({ title = "Compare plans.", plans = DEFAULT_PLANS }) {
           ))}
         </div>
         <Text size="xs" className="mt-5 max-w-3xl">
-          US pricing. Local App Store prices apply at checkout. Usage
-          limits apply to Folio, translation and Frontier voices. Monthly
-          translation and Folio figures are plan ceilings; AI request and usage
-          allowances also apply. Paid plans renew automatically until canceled.{" "}
-          <a href="/terms" className="underline underline-offset-4">
-            Subscription terms
+          {limits}{" "}
+          <a href={termsLink.href} className="underline underline-offset-4">
+            {termsLink.label}
           </a>
         </Text>
       </Container>

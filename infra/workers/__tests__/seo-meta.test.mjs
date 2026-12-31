@@ -392,9 +392,18 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
     }
 
     if (entry.quickAnswers && entry.quickAnswers.length > 0) {
-      assert.ok(parseHTML(html).document.querySelector("section.quick-answers"));
-      for (const qa of entry.quickAnswers) {
-        assert.ok([...parseHTML(html).document.querySelectorAll(".quick-answers h3")].some(h=>h.textContent===qa.question));
+      const d=parseHTML(html).document;
+      if(entry.path==="/zh"){
+        const details=[...d.querySelectorAll("#faq details")];
+        assert.equal(details.length,entry.quickAnswers.length);
+        for(const qa of entry.quickAnswers){
+          const item=details.find(x=>x.querySelector("summary")?.textContent===qa.question);
+          assert.ok(item,qa.question);
+          assert.equal(item.querySelector("p").textContent,qa.answer);
+        }
+      }else{
+        assert.ok(d.querySelector("section.quick-answers"));
+        for(const qa of entry.quickAnswers)assert.ok([...d.querySelectorAll(".quick-answers h3")].some(h=>h.textContent===qa.question));
       }
     }
   }
@@ -515,7 +524,12 @@ test("public plan and portability facts agree across rendered pages, FAQ, legal 
   assert.match(en, /website checkout where available/);
 
   const zh = await handleSeoContentRoute("/zh").text();
-  assert.deepEqual(row(zh, "Newsletter 邮箱转发与 Gmail 同步"), ["不含", "含转发；Gmail 同步仅在功能可用时", "含转发；Gmail 同步仅在功能可用时"]);
+  const zhPlans=[...parseHTML(zh).document.querySelectorAll("#plans section")].map(p=>p.textContent);
+  assert.equal(zhPlans.length,3);
+  assert.match(zhPlans[0],/不含 AI 语音、电子报转发、Gmail 同步或 Discover 精选/);
+  assert.match(zhPlans[1],/专属电子报转发地址/);
+  assert.match(zhPlans[1],/Gmail 只读同步仅在功能可用且另行授权时提供/);
+  assert.match(zhPlans[2],/包含 Plus 的功能/);
   assert.match(zh, /只有主动订阅 Plus 或 Pro 才会收费/);
   assert.match(zh, /或在支持网页结账的地区通过网站订阅/);
   assert.match(zh, /另受每日及每月共享 AI 用量限制/);
@@ -563,7 +577,7 @@ test("each actual CTA and standalone quota table advertises eligibility and ceil
   const { ALL_SEO_PAGES } = await import("../seo-pages.ts");
   for (const entry of ALL_SEO_PAGES) {
     const html = await handleSeoContentRoute(entry.path).text();
-    const cta = parseHTML(html).document.querySelector(".cta-box p")?.textContent;
+    const cta = parseHTML(html).document.querySelector(entry.path==="/zh"?"#plans > div > p":".cta-box p")?.textContent;
     assert.ok(cta, entry.path);
     if (entry.lang === "zh-Hans") {
       if (/7\s*天/.test(cta)) assert.match(cta, /符合条件的新账号/, entry.path);

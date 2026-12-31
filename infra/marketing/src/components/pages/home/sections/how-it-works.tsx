@@ -64,7 +64,14 @@ const DEFAULT_TOOLS: Feature[] = [
 export function HowItWorks({
   title = "A beautiful place to read.",
   tools = DEFAULT_TOOLS,
-}) {
+  introTemplate = ["Read ", ", paragraph by paragraph. On Plus and Pro, you can also ", ". There’s more in the ", "."],
+  introLinks = [
+    { href: GUIDES.bilingual, label: "a translation alongside the original" },
+    { href: GUIDES.listen, label: "listen to articles with read-along AI narration" },
+    { href: GUIDES.index, label: "ReaderPod guides" },
+  ],
+  groupLabel = "Reader tools",
+}: {title?:string;tools?:Feature[];introTemplate?:[string,string,string,string];introLinks?:[{href:string;label:string},{href:string;label:string},{href:string;label:string}];groupLabel?:string}) {
   const [index, setIndex] = useState(0);
   const tool = tools[index];
   return (
@@ -80,23 +87,17 @@ export function HowItWorks({
         {title}
       </Heading>
       <p className="mx-auto mt-4 max-w-prose text-center text-ploy-text-secondary">
-        Read{" "}
-        <a href={GUIDES.bilingual} className="underline underline-offset-4">
-          a translation alongside the original
-        </a>
-        , paragraph by paragraph. On Plus and Pro, you can also{" "}
-        <a href={GUIDES.listen} className="underline underline-offset-4">
-          listen to articles with read-along AI narration
-        </a>
-        . There’s more in the{" "}
-        <a href={GUIDES.index} className="underline underline-offset-4">
-          ReaderPod guides
-        </a>
-        .
+        {introTemplate[0]}
+        {introLinks.map((link,i)=>(
+          <span key={link.href}>
+            <a href={link.href} className="underline underline-offset-4">{link.label}</a>
+            {introTemplate[i+1]}
+          </span>
+        ))}
       </p>
       <div
         role="group"
-        aria-label="Reader tools"
+        aria-label={groupLabel}
         className="mx-auto mt-7 grid w-fit grid-cols-3 gap-1 rounded-3xl bg-ploy-background-secondary p-1 sm:mt-9 sm:flex sm:rounded-full"
       >
         {tools.map(({ label, screen }, i) => (

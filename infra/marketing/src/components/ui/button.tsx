@@ -73,7 +73,7 @@ export function Button({
 }
 
 /** Official English black App Store badge, shown once per marketing page. */
-export function AppStoreButton({ className }: { className?: string }) {
+export function AppStoreButton({ className, alt = "Download on the App Store" }: { className?: string; alt?: string }) {
   return (
     <a
       href={SITE_CONFIG.appStoreUrl}
@@ -83,7 +83,7 @@ export function AppStoreButton({ className }: { className?: string }) {
         src="/download-on-the-app-store.svg"
         width="144"
         height="48"
-        alt="Download on the App Store"
+        alt={alt}
         className="block h-12 w-auto"
       />
     </a>

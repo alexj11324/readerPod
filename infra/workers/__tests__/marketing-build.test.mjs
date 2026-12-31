@@ -19,3 +19,59 @@ test('every actual public marketing route serves the same shell and preserves ex
  }
  for(const [route,listed] of [['/terms',false],['/terms',true],['/support',false],['/support',true]]){const res=await handlePloySiteProxy(new Request(origin+route),undefined,noFetch,undefined,listed);const {document:d}=parseHTML(await res.text());assert.equal(!!d.querySelector('a[href="/membership"]'),listed);assert.equal(d.querySelector('link[rel="canonical"]').getAttribute('href'),origin+route);}
 });
+
+test('Chinese homepage is a real localized home island, not an unrelated editorial shell', async()=>{
+ const read=async route=>{const response=await handlePloySiteProxy(new Request(origin+route),undefined,noFetch);assert.equal(response.status,200,route);return parseHTML(await response.text()).document;};
+ const en=await read('/'),zh=await read('/zh');
+ for(const [d,lang] of [[en,'en'],[zh,'zh-Hans']]){
+  assert.equal(d.documentElement.getAttribute('lang'),lang);
+  assert.equal(d.documentElement.getAttribute('data-marketing-home'),'true');
+  assert.equal(d.querySelectorAll('[data-marketing-island="HomePage"]').length,1);
+  assert.equal(d.querySelectorAll('main.home').length,1);
+  assert.equal(d.querySelectorAll('main.guide').length,0);
+  assert.equal(d.querySelectorAll('main img[src="/download-on-the-app-store.svg"]').length,1);
+  for(const id of ['features','how-it-works','plans','faq'])assert.ok(d.querySelector('#'+id),lang+' '+id);
+  assert.equal(d.querySelectorAll('#features h3').length,4);
+  assert.equal(d.querySelectorAll('#how-it-works button[aria-pressed]').length,6);
+  assert.equal(d.querySelectorAll('#plans h3').length,3);
+  assert.equal(d.querySelectorAll('#faq details').length,7);
+  assert.ok(d.querySelector('.closing a[href="mailto:support@getreaderpod.app"]'));
+  const peers=[...d.querySelectorAll('link[rel="alternate"]')].map(x=>[x.getAttribute('hreflang')??x.getAttribute('hrefLang'),x.getAttribute('href')]);
+  assert.deepEqual(peers,[['en',origin+'/'],['zh-Hans',origin+'/zh'],['x-default',origin+'/']]);
+ }
+ assert.match(en.querySelector('h1').textContent,/Your read-it-later library/);
+ assert.match(en.querySelector('#faq').textContent,/Questions\? Answers\./);
+ assert.match(en.querySelector('#plans').textContent,/\$9\.99/);
+ const content=zh.querySelector('main').textContent;
+ assert.match(zh.querySelector('h1').textContent,/iPhone 与 iPad 的\s*稍后阅读书库/);
+ assert.equal(zh.querySelectorAll('h1 br').length,1);assert.equal(en.querySelectorAll('h1 br').length,0);
+ assert.match(content,/登录 ReaderPod 账号/);
+ assert.match(content,/在 Discover 内的阅读、收藏和反馈/);
+ assert.match(content,/联网生成译文并下载正文和译文后，可离线阅读/);
+ assert.match(content,/联网时可在当前文章中向 Folio/);
+ assert.match(content,/按账号隔离，不进入公开 Discover 推荐/);
+ assert.match(content,/符合条件的试用及付费方案可使用 AI 语音朗读/);
+ assert.match(content,/无需绑定支付卡，到期自动结束，不会自动扣费/);
+ assert.match(content,/不含 AI 语音、电子报转发、Gmail 同步或 Discover 精选/);
+ const plans=[...zh.querySelectorAll('#plans section')].map(x=>x.textContent);
+ assert.equal(plans.length,3);
+ for(const [text,terms] of [[plans[0],['$0','50 个','15 篇','30 次','每天 5 次']], [plans[1],['$9.99','$83.99','500 个','150 篇','200 次','无限量 Standard','不限次 MCP']], [plans[2],['$19.99','$143.99','2,000 个','500 篇','600 次','5 小时 Frontier','自动切换为无限量 Standard']]])for(const term of terms)assert.ok(text.includes(term),term);
+ assert.match(content,/每日及每月共享 AI 用量限制/);
+ assert.match(content,/Standard AI 语音不消耗该共享额度/);
+ assert.match(zh.querySelector('main img[src="/download-on-the-app-store.svg"]').getAttribute('alt'),/英文官方徽标/);
+ assert.match(content,/英文界面与示例书库截图/);
+ for(const im of zh.querySelectorAll('main img[src^="/screens/"]'))assert.match(im.getAttribute('alt'),/英文/);
+ const guidePaths=['/zh/save-articles-iphone','/zh/bilingual-reading','/zh/listen-to-articles','/zh/rss-newsletter-reader-iphone','/zh/pocket-alternative'];
+ assert.deepEqual([...zh.querySelectorAll('#guides a')].map(a=>a.getAttribute('href')),guidePaths);
+ for(const href of ['/privacy','/terms','/support'])assert.match(zh.querySelector('main a[href="'+href+'"]').textContent,/英文/);
+ assert.match(zh.querySelector('meta[property="og:image:alt"]').getAttribute('content'),/英文示例界面/);
+ const graph=JSON.parse(zh.querySelector('script[type="application/ld+json"]').textContent)['@graph'];
+ assert.ok(graph.some(n=>n['@type']==='WebPage'&&n.url===origin+'/zh'&&n.inLanguage==='zh-Hans'));
+ assert.ok(graph.some(n=>n['@type']==='SoftwareApplication'));
+ assert.ok(graph.every(n=>n['@type']!=='FAQPage'),'no hidden FAQ schema');
+ assert.equal([...zh.querySelectorAll('script')].some(s=>s.textContent.includes('__ployAnalyticsInstalled')),false);
+ const slash=await handlePloySiteProxy(new Request(origin+'/zh/'),undefined,noFetch);
+ assert.equal(slash.status,308);assert.equal(slash.headers.get('location'),origin+'/zh');
+ const query=await read('/zh?ref=example');
+ assert.equal(query.querySelector('link[rel="canonical"]').getAttribute('href'),origin+'/zh');
+});

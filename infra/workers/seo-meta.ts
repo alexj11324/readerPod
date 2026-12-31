@@ -400,7 +400,7 @@ export function handleLlmsFullTxt(pages: readonly SeoPageEntry[] = ALL_SEO_PAGES
 
 ReaderPod organizes reading into four primary tabs in order, plus two secondary destinations:
 
-1. **Discover:** Editorial carousels recommending long-form stories based on your interests and reading history.
+1. **Discover:** Editorial carousels recommending long-form stories based on your interests and the stories you read and save in Discover.
 2. **Feeds:** RSS subscriptions and newsletters (including your personal \`@mail.getreaderpod.app\` forwarding address on Plus and Pro, and optional read-only Gmail newsletter sync where available).
 3. **Queue:** Saved articles, newsletters, DRM-free PDFs, and podcast or YouTube links, with offline reading where content is downloaded and optional listening where available.
 4. **Search:** Full search across the public catalog and your personal library.
