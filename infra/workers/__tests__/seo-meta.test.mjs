@@ -476,7 +476,7 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
 });
 
 test("handleSeoContentRoute supports trailing-slash normalization and returns null for unknown paths", async () => {
-  assert.equal(ALL_SEO_PAGES.length, 16);
+  assert.equal(ALL_SEO_PAGES.length, 17);
   const res = handleSeoContentRoute("/bilingual-reading/", SAMPLE_PAGES);
   assert.ok(res instanceof Response);
   assert.equal(res.status, 200);
@@ -485,24 +485,24 @@ test("handleSeoContentRoute supports trailing-slash normalization and returns nu
   assert.equal(handleSeoMetaRoute("/does-not-exist"), null);
 });
 
-test("integrated ALL_SEO_PAGES registry renders all 16 pages cleanly and populates all 20 sitemap URLs", async () => {
+test("integrated ALL_SEO_PAGES registry renders all 17 pages cleanly and populates all 21 sitemap URLs", async () => {
   const paths = ALL_SEO_PAGES.map((p) => p.path);
-  assert.equal(new Set(paths).size, 16, "All 16 SEO pages must have unique paths");
+  assert.equal(new Set(paths).size, 17, "All 17 SEO pages must have unique paths");
 
-  // Sitemap-0 must contain homepage + 3 legal/support + 16 SEO pages = 20 canonical URLs
+  // Sitemap-0 must contain homepage + 3 legal/support + 17 SEO pages = 21 canonical URLs
   const sitemapRes = handleSitemapUrls();
   assert.equal(sitemapRes.status, 200);
   const xml = await sitemapRes.text();
   assert.equal(XMLValidator.validate(xml), true, "Integrated sitemap-0.xml must be valid XML");
   const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   const records = new XMLParser().parse(xml).urlset.url;
-  const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio", "/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative", "/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone"];
-  const newPaths = ["/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone"];
+  const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio", "/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative", "/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone", "/guides/free-read-it-later-app-iphone"];
+  const newPaths = ["/guides/save-articles-iphone", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone", "/guides/free-read-it-later-app-iphone"];
   assert.equal(records.find(record => record.loc === "https://getreaderpod.app/").lastmod, "2026-12-23");
   for (const path of ["/privacy", "/terms", "/support"]) {
     assert.equal(records.find(record => record.loc === `https://getreaderpod.app${path}`).lastmod, path === "/privacy" ? "2026-12-22" : "2026-12-31");
   }
-  assert.equal(locs.length, 20, `Expected 20 canonical URLs in sitemap-0.xml, got ${locs.length}`);
+  assert.equal(locs.length, 21, `Expected 21 canonical URLs in sitemap-0.xml, got ${locs.length}`);
   assert.equal(locs[0], "https://getreaderpod.app/");
   for (const path of ["/guides/save-articles-iphone", "/zh/save-articles-iphone"]) {
     const absolute = `https://getreaderpod.app${path}`;
@@ -759,4 +759,50 @@ test("actual English and Chinese routes share the free app install offer without
   for (const content of [await handleLlmsFullTxt().text(), await handlePublicSiteRoute("/terms").text()]) {
     for (const price of ["$9.99", "$83.99", "$19.99", "$143.99"]) assert.ok(content.includes(price), price);
   }
+});
+
+test("free read-it-later selection guide answers the free annotation decision with verified alternatives and navigable markup", async () => {
+  const path = "/guides/free-read-it-later-app-iphone";
+  const response = handleSeoContentRoute(path);
+  assert.ok(response, "the existing guide registry must serve the selection guide");
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${path}" />`));
+  assert.match(html, /<h1>Free Read-It-Later Apps for iPhone and iPad<\/h1>/);
+  assert.doesNotMatch(html, /<link rel="alternate" hreflang=/, "no untranslated alternate for this English-only guide");
+  const rows = [...html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(match => match[1]);
+  for (const [name, source, evidence] of [
+    ["Safari Reading List", "https://support.apple.com/guide/iphone/save-pages-to-a-reading-list-iph1a4721132/27/ios/27", /Apple Support.*download|Apple Support.*offline/i],
+    ["Instapaper", "https://www.instapaper.com/premium", /5 notes per month/],
+    ["Matter", "https://apps.apple.com/us/app/matter-reading-app/id1501592184", /unlimited highlighting and note-taking/],
+    ["Readwise Reader", "https://readwise.io/read", /30-day trial.*paid subscription/],
+  ]) {
+    const row = rows.find(row => row.includes(`>${name}</a>`));
+    assert.ok(row, name);
+    assert.ok(row.includes(`<a href="${source}">${name}</a>`), name + ": canonical official source missing");
+    assert.match(row, evidence, name);
+  }
+  assert.match(rows.find(row => row.startsWith("<td>ReaderPod</td>")), /account.*highlights.*notes/);
+  const freeFaq = html.match(/<h3>Can I save and highlight articles in ReaderPod without paying\?<\/h3>\s*<p>([\s\S]*?)<\/p>/)?.[1];
+  assert.match(freeFaq, /Free plan.*highlights and notes.*sign in/);
+  assert.match(freeFaq, /downloaded article text/);
+  const freeLimits = html.match(/<h2>What ReaderPod Free includes<\/h2>([\s\S]*?)<h2>/)?.[1];
+  assert.match(freeLimits, /up to 50 RSS feeds/);
+  assert.match(freeLimits, /up to 15 distinct translated articles and 30 Folio queries per month/);
+  assert.match(freeLimits, /separate daily and monthly AI usage allowances/);
+  assert.match(freeLimits, /AI narration and newsletter forwarding.*paid/);
+  const cta = html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1];
+  assert.match(cta, /Free plan/);
+  assert.doesNotMatch(cta, /trial/);
+  const hub = await handleSeoContentRoute("/guides").text();
+  assert.ok(hub.includes(`href="${path}"`));
+  const homepage = enrichHomepageHtml("<html><head></head><body></body></html>");
+  assert.ok(homepage.includes(`href="${path}"`));
+  const sitemap = await handleSitemapUrls().text();
+  const sitemapRow = [...sitemap.matchAll(/<url>[\s\S]*?<\/url>/g)].map(match => match[0]).find(row => row.includes(`<loc>https://getreaderpod.app${path}</loc>`));
+  assert.ok(sitemapRow);
+  assert.doesNotMatch(sitemapRow, /hreflang=/);
+
+  const llms = await handleLlmsTxt().text();
+  assert.equal(llms.split("\n").filter(line => line.includes(`https://getreaderpod.app${path})`)).length, 1);
 });

@@ -3,6 +3,7 @@ import test from "node:test";
 import { EN_SEO_PAGES } from "../seo-pages-en.ts";
 
 const EXPECTED_PAGES = [
+  { path: "/guides/free-read-it-later-app-iphone", schemaType: "Article" },
   { path: "/guides/save-articles-iphone", schemaType: "Article" },
   { path: "/guides", schemaType: "CollectionPage" },
   { path: "/alternatives/pocket", schemaType: "Article" },
@@ -102,7 +103,7 @@ function assertBalancedHtmlTags(route, html) {
   assert.deepEqual(stack, [], `${route}: unclosed HTML tags: ${stack.join(", ")}`);
 }
 
-test("all 10 expected English SEO/AEO pages exist with valid metadata, uniqueness, and SEO length bounds", () => {
+test("all 11 expected English SEO/AEO pages exist with valid metadata, uniqueness, and SEO length bounds", () => {
   assert.equal(EN_SEO_PAGES.length, EXPECTED_PAGES.length);
 
   const byPath = new Map(EN_SEO_PAGES.map((p) => [p.path, p]));
@@ -116,7 +117,7 @@ test("all 10 expected English SEO/AEO pages exist with valid metadata, uniquenes
     assert.ok(page, `Missing expected SEO page: ${expected.path}`);
     assert.equal(page.lang, "en", `${expected.path} must have lang "en"`);
     assert.equal(page.schemaType, expected.schemaType, `${expected.path} schemaType mismatch`);
-    const expectedPublished = expected.path === "/guides/save-articles-iphone" ? "2026-12-31" : "2026-12-23";
+    const expectedPublished = ["/guides/save-articles-iphone", "/guides/free-read-it-later-app-iphone"].includes(expected.path) ? "2026-12-31" : "2026-12-23";
     assert.equal(page.lastModified, "2026-12-31", `${expected.path} lastModified mismatch`);
     assert.equal(page.firstPublished, expected.schemaType === "Article" ? expectedPublished : undefined);
 
@@ -147,7 +148,7 @@ test("all 10 expected English SEO/AEO pages exist with valid metadata, uniquenes
     assert.ok((page.quickAnswers?.length ?? 0) >= 3, `${expected.path} must include at least 3 quickAnswers`);
   }
 
-  // /guides hub must link to all 9 English articles and the /zh hub
+  // /guides hub must link to all 10 English articles and the /zh hub
   const hub = byPath.get("/guides");
   for (const expected of EXPECTED_PAGES) {
     if (expected.path === "/guides") continue;
@@ -330,6 +331,14 @@ test("pricing, quotas, and product naming strictly match .agents/product-marketi
       assert.ok(failedOffline, "Couldn't Save Offline must have its own recovery step");
       assert.match(failedOffline, /Retry Offline Save/);
       assert.match(failedOffline, /Read Now & Save/);
+      continue;
+    }
+    if (page.path === "/guides/free-read-it-later-app-iphone") {
+      assert.match(allText, /Free \(\$0\)/);
+      assert.match(allText, /up to 15 distinct translated articles and 30 Folio queries per month/);
+      assert.match(allText, /separate daily and monthly AI usage allowances/);
+      assert.match(allText, /eligible new account.*7-day trial/);
+      assert.match(page.bodyHtml, /href="\/terms"/);
       continue;
     }
     assert.match(allText, /\bFolio\b/, `${page.path} must reference canonical Folio naming`);
