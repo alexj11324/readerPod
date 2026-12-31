@@ -151,7 +151,7 @@ test("/ and /terms disclose exact owner-approved Free, Plus & Pro plan matrix, 7
   assert.match(html, /15 unique articles\/month/);
   assert.match(html, /30 <strong>Folio<\/strong> AI queries\/month/);
   assert.match(html, /MCP \(OAuth\) access up to 5 requests\/day/);
-  assert.match(html, /AI voice narration, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free/);
+  assert.match(html, /Standard and Frontier AI voices, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free/);
 
   // ReaderPod Plus tier
   assert.match(html, /ReaderPod Plus/);
@@ -175,7 +175,7 @@ test("/ and /terms disclose exact owner-approved Free, Plus & Pro plan matrix, 7
   assert.match(html, /500 unique articles\/month/);
   assert.match(html, /600 <strong>Folio<\/strong> AI queries\/month/);
   assert.match(html, /5 hours\/month \(300 minutes\) of <strong>Frontier AI voices<\/strong>/i);
-  assert.match(html, /falling back to unlimited Standard AI voices/i);
+  assert.match(html, /falling back to unlimited Standard AI voices when the Frontier allowance is reached/i);
 
   // Silent 7-day complimentary trial
   assert.match(html, /7-day complimentary trial/i);

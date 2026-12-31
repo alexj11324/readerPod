@@ -10,7 +10,7 @@ export type {
 } from "./seo-types";
 
 const SITE_ORIGIN = "https://getreaderpod.app";
-const LAST_MODIFIED = "2026-12-23";
+const PLAN_LIMITS_NOTE = `<p>Plan prices shown are U.S. App Store base prices. Actual checkout prices and website checkout availability may vary. Translation, Folio and Frontier voice amounts are upper limits, subject to separate daily and monthly AI usage allowances; entitled Standard AI voices remain available.</p>`;
 
 function bilingualAlternates(enPath: string, zhPath: string): readonly SeoAlternateLink[] {
   return [
@@ -62,12 +62,12 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
   <li><a href="/guides/save-articles-iphone"><strong>How to Save Articles to Read Later on iPhone and iPad</strong></a>: Save from the iOS Share Sheet or a desktop browser, prepare articles for offline reading, and find them again.</li>
   <li><a href="/bilingual-reading"><strong>Bilingual Reading on iPhone and iPad</strong></a>: Read foreign-language essays paragraph by paragraph with offline persistence, translated audio, and Folio explanations.</li>
   <li><a href="/listen-to-articles"><strong>How to Listen to Web Articles on iPhone and iPad</strong></a>: Turn saved articles and newsletters into read-along AI audio with synced captions, Standard and Frontier voices, and Queue playback.</li>
-  <li><a href="/guides/rss-newsletter-reader-iphone"><strong>RSS and Newsletter Reader for iPhone and iPad</strong></a>: Follow writers in Feeds, collect newsletters through your personal <code>@mail.getreaderpod.app</code> address or opt-in Gmail sync, and keep Queue focused.</li>
+  <li><a href="/guides/rss-newsletter-reader-iphone"><strong>RSS and Newsletter Reader for iPhone and iPad</strong></a>: Follow writers in Feeds, collect newsletters through your personal <code>@mail.getreaderpod.app</code> address or optional Gmail sync if available, and keep Queue focused.</li>
   <li><a href="/guides/ai-reading-assistant-folio"><strong>Folio: Paragraph-Grounded AI Reading Assistant</strong></a>: Summarize long articles, ask passage-grounded questions, review highlights, and connect your library to external AI tools via OAuth MCP.</li>
 </ul>
 
 <h2>Plans at a Glance</h2>
-<p>Every eligible new account starts with a complimentary 7-day free trial with no payment card required, followed by a permanent Free tier or optional upgrades to Plus or Pro.</p>
+<p>Every eligible new account starts with a complimentary 7-day free trial with no payment card required, followed by the Free tier or optional upgrades to Plus or Pro.</p>
 <table>
   <thead>
     <tr>
@@ -93,8 +93,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Newsletter forwarding &amp; Gmail sync</td>
       <td>Not included</td>
-      <td>Included</td>
-      <td>Included</td>
+      <td>Forwarding included; Gmail only where available</td>
+      <td>Forwarding included; Gmail only where available</td>
     </tr>
     <tr>
       <td>Discover editorial picks</td>
@@ -104,21 +104,21 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>Bilingual translations (per unique article)</td>
-      <td>15/month</td>
-      <td>150/month</td>
-      <td>500/month</td>
+      <td>Up to 15/month</td>
+      <td>Up to 150/month</td>
+      <td>Up to 500/month</td>
     </tr>
     <tr>
       <td>Folio AI reading assistant queries</td>
-      <td>30/month</td>
-      <td>200/month</td>
-      <td>600/month</td>
+      <td>Up to 30/month</td>
+      <td>Up to 200/month</td>
+      <td>Up to 600/month</td>
     </tr>
     <tr>
       <td>AI voice narration</td>
       <td>Not included</td>
       <td>Unlimited Standard AI voices</td>
-      <td>5h/month Frontier AI voices, then unlimited Standard</td>
+      <td>Up to 5h/month Frontier AI voices, then unlimited Standard</td>
     </tr>
     <tr>
       <td>MCP (OAuth) library access</td>
@@ -130,7 +130,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 </table>
 
 <h2>Reading in Simplified Chinese</h2>
-<p>ReaderPod supports seven interface languages: English, Simplified Chinese, Traditional Chinese, French, Japanese, Spanish, and Korean. Visit our <a href="/zh">Simplified Chinese hub</a> for Chinese guides on bilingual reading, listening to articles, and replacing Pocket.</p>`,
+<p>ReaderPod supports seven interface languages: English, Simplified Chinese, Traditional Chinese, French, Japanese, Spanish, and Korean. Visit our <a href="/zh">Simplified Chinese hub</a> for Chinese guides on bilingual reading, listening to articles, and replacing Pocket.</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "Which platforms does ReaderPod support?",
@@ -140,17 +141,17 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "Does ReaderPod require a credit card to try Plus or Pro features?",
         answer:
-          "No. Eligible new accounts receive a 7-day free trial on sign-in with no payment card required. The trial ends with no automatic charge unless you choose to subscribe through the Apple App Store.",
+          "No. Eligible new accounts receive a 7-day free trial on sign-in with no payment card required. The trial ends automatically without a charge. Billing starts only if you explicitly subscribe through the App Store or website checkout where available.",
       },
       {
         question: "Can I read saved articles offline on the Free plan?",
         answer:
-          "Yes. The Free ($0) plan includes Queue, the offline reader, highlights and notes, native DRM-free PDFs, up to 50 RSS feeds, 15 bilingual translations per month, 30 Folio queries per month, and 5 MCP OAuth requests per day.",
+          "Yes. The Free ($0) plan includes Queue, the offline reader, highlights and notes, native DRM-free PDFs, up to 50 RSS feeds, up to 15 bilingual translations per month, up to 30 Folio queries per month, and 5 MCP OAuth requests per day. Translation, Folio and Frontier amounts are upper limits and subject to separate daily and monthly AI usage allowances.",
       },
     ],
     ctaHeading: "Build a calmer reading library on iPhone and iPad",
     ctaBody:
-      "Download ReaderPod on the App Store to try offline reading, bilingual translation, AI narration, and Folio with a 7-day free trial.",
+      "Download ReaderPod on the App Store to try offline reading, bilingual translation, AI narration, and Folio during the 7-day free trial for eligible new accounts.",
     relatedPaths: [
       "/alternatives/pocket",
       "/compare/readwise-reader",
@@ -215,7 +216,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>RSS feeds &amp; newsletters</td>
-      <td>Up to 50 RSS on Free; 500 on Plus + forwarding &amp; Gmail sync; 2,000 on Pro</td>
+      <td>Up to 50 RSS on Free; 500 on Plus + forwarding; 2,000 on Pro; Gmail sync where available</td>
       <td>Built-in RSS and email newsletters</td>
       <td>Built-in newsletters and RSS support</td>
       <td>Limited; focused on saved links</td>
@@ -229,7 +230,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>AI voice narration</td>
-      <td>Unlimited Standard AI voices on Plus; 5h/mo Frontier AI voices on Pro</td>
+      <td>Unlimited Standard AI voices on Plus; up to 5h/mo Frontier AI voices on Pro</td>
       <td>Built-in text-to-speech narration</td>
       <td>Built-in audio narration</td>
       <td>Basic voice playback</td>
@@ -256,17 +257,17 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <ul>
   <li><strong>One-tap saving everywhere you browse:</strong> Save any web page from Safari or another iOS app through the native iOS Share Sheet, save from Chrome, Brave, Edge, or Arc with the Chromium browser extension, or paste links into the companion web app at <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>.</li>
   <li><strong>Offline-first reading in Queue:</strong> Saved articles and native DRM-free PDFs sit in <strong>Queue</strong> ready for airplane mode, with custom typefaces, spacing, and page colors. ReaderPod respects publisher rights and never bypasses paywalls.</li>
-  <li><strong>Natural read-along audio:</strong> Pocket's voice playback helped commuters finish essays hands-free. On ReaderPod Plus ($9.99/month or $83.99/year), you get unlimited Standard AI voices with synchronized captions; on Pro ($19.99/month or $143.99/year), you also receive 5 hours per month of Frontier AI voices that fall back to unlimited Standard voices once used.</li>
+  <li><strong>Natural read-along audio:</strong> Pocket's voice playback helped commuters finish essays hands-free. On ReaderPod Plus ($9.99/month or $83.99/year), you get unlimited Standard AI voices with synchronized captions; on Pro ($19.99/month or $143.99/year), you also receive up to 5 hours per month of Frontier AI voices that fall back to unlimited Standard voices when that allowance is reached.</li>
   <li><strong>Bilingual reading and Folio:</strong> Switch on <a href="/bilingual-reading">paragraph-by-paragraph bilingual translation</a> for foreign-language pieces, or open <a href="/guides/ai-reading-assistant-folio">Folio</a> to ask a question grounded in a specific paragraph without leaving the page.</li>
 </ul>
 
 <h2>A Practical Workflow for Migrating From Pocket</h2>
-<p>Most long-time Pocket users exported an HTML or CSV archive before the shutdown containing thousands of links saved over a decade. Importing five thousand forgotten links into a new app turns your fresh Queue into a guilt pile on day one.</p>
+<p><a href="https://support.mozilla.org/en-US/kb/future-of-pocket">Mozilla shut Pocket down on July 8, 2025 and closed data export on November 12, 2025.</a> Readers who kept an archive can use their saved CSV or HTML file; readers who did not can no longer download one from Pocket. An archive is useful for choosing the links you still want, not a promise of bulk import.</p>
 <ol>
-  <li><strong>Keep your Pocket export as a cold archive:</strong> Store the exported CSV or HTML file in iCloud Drive or local folders so you never lose a historical link.</li>
-  <li><strong>Curate your active reading list:</strong> Pick the twenty to fifty essays you want to read this month and save them into ReaderPod's <strong>Queue</strong> via <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, the Chromium browser extension, or the iOS Share Sheet.</li>
-  <li><strong>Subscribe to writers you saved often:</strong> Check which domains appeared most often in your Pocket export and add their RSS feeds in <strong>Feeds</strong> (up to 50 on Free, 500 on Plus, or 2,000 on Pro).</li>
-  <li><strong>Route newsletters out of your inbox:</strong> On Plus or Pro, use your personal <code>@mail.getreaderpod.app</code> forwarding address or opt-in read-only Gmail sync so weekly newsletters land in <strong>Feeds</strong> alongside your RSS subscriptions.</li>
+  <li><strong>If you kept a Pocket export:</strong> Keep the exported CSV or HTML file in iCloud Drive or a local folder as a reference; individual saved links may no longer work.</li>
+  <li><strong>Curate your active reading list:</strong> From an existing archive or new discoveries, pick the twenty to fifty essays you want to read this month and save them into ReaderPod's <strong>Queue</strong> via <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, the Chromium browser extension, or the iOS Share Sheet.</li>
+  <li><strong>Subscribe to writers you saved often:</strong> If you have an archive, check which domains appeared most often; otherwise start with writers you follow today and add their RSS feeds in <strong>Feeds</strong> (up to 50 on Free, 500 on Plus, or 2,000 on Pro).</li>
+  <li><strong>Route newsletters out of your inbox:</strong> On Plus or Pro, use your personal <code>@mail.getreaderpod.app</code> forwarding address or, where available, opt-in read-only Gmail sync so weekly newsletters land in <strong>Feeds</strong> alongside your RSS subscriptions.</li>
 </ol>
 
 <h2>When Another Pocket Alternative Fits Better</h2>
@@ -278,7 +279,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 </ul>
 
 <h2>ReaderPod Plans and 7-Day Free Trial</h2>
-<p>Every eligible new ReaderPod account receives a 7-day free trial on sign-in with no payment card required, ending with no automatic charge. The <strong>Free ($0)</strong> tier covers Queue, the offline reader, highlights and notes, native DRM-free PDFs, up to 50 RSS feeds, 15 bilingual translations per month, 30 Folio queries per month, and 5 MCP OAuth requests per day. <strong>Plus ($9.99/month or $83.99/year)</strong> adds unlimited Standard AI voices, Discover editorial picks, newsletter forwarding and Gmail sync, 500 RSS feeds, 150 monthly translations, 200 Folio queries, and unlimited MCP access. <strong>Pro ($19.99/month or $143.99/year)</strong> expands limits to 2,000 RSS feeds, 500 monthly translations, 600 Folio queries, and 5 hours per month of Frontier AI voices.</p>`,
+<p>Every eligible new ReaderPod account receives a 7-day free trial on sign-in with no payment card required, ending with no automatic charge. The <strong>Free ($0)</strong> tier covers Queue, the offline reader, highlights and notes, native DRM-free PDFs, up to 50 RSS feeds, up to 15 bilingual translations per month, up to 30 Folio queries per month, and 5 MCP OAuth requests per day. <strong>Plus ($9.99/month or $83.99/year)</strong> adds unlimited Standard AI voices, Discover editorial picks, newsletter forwarding and Gmail sync where available, 500 RSS feeds, up to 150 monthly translations, up to 200 Folio queries, and unlimited MCP access. <strong>Pro ($19.99/month or $143.99/year)</strong> expands limits to 2,000 RSS feeds, up to 500 monthly translations, up to 600 Folio queries, and up to 5 hours per month of Frontier AI voices.</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "What is the best Pocket alternative for iPhone and iPad in 2026?",
@@ -288,12 +290,12 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "Can I use ReaderPod as a free Pocket replacement?",
         answer:
-          "Yes. ReaderPod's Free ($0) tier includes Queue, offline article reading, highlights and notes, native DRM-free PDFs, the iOS Share Sheet and Chromium extension, up to 50 RSS feeds, 15 bilingual translations per month, and 30 Folio queries per month. AI voice narration, newsletter forwarding, Gmail sync, and Discover require Plus or Pro.",
+          "Yes. ReaderPod's Free ($0) tier includes Queue, offline article reading, highlights and notes, native DRM-free PDFs, the iOS Share Sheet and Chromium extension, up to 50 RSS feeds, up to 15 bilingual translations per month, and up to 30 Folio queries per month. AI voice narration, newsletter forwarding, Gmail sync, and Discover require Plus or Pro. Translation, Folio and Frontier amounts are upper limits and subject to separate daily and monthly AI usage allowances.",
       },
       {
         question: "Does ReaderPod let me export my saved articles and highlights later?",
         answer:
-          "Yes. You can sync highlights with Readwise, connect external AI tools via OAuth MCP, or export your library, highlights, and notes in Markdown or JSON so your reading archive stays portable.",
+          "Yes. You can sync highlights with Readwise, connect external AI tools via OAuth MCP, and request a portable copy of your library, highlights, and notes at privacy@getreaderpod.app. On-device export is only available when enabled.",
       },
       {
         question: "Does ReaderPod bypass paywalls on saved articles?",
@@ -303,7 +305,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     ],
     ctaHeading: "Start fresh after Pocket on iPhone and iPad",
     ctaBody:
-      "Install ReaderPod from the App Store and save your first articles with a 7-day free trial, no card required.",
+      "Install ReaderPod from the App Store and save your first articles on Free; eligible new accounts receive a 7-day free trial, no card required.",
     relatedPaths: [
       "/alternatives/omnivore",
       "/compare/readwise-reader",
@@ -333,7 +335,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       { name: "Omnivore Alternative", path: "/alternatives/omnivore" },
     ],
     alternates: [],
-    bodyHtml: `<p>When Omnivore shut down its hosted service in late 2024, iPhone and iPad readers lost a rare combination of RSS feeds, newsletter forwarding, offline PDFs, and portable highlights. <strong>ReaderPod</strong> replaces that workflow with a native iOS library built around <strong>Feeds</strong>, <strong>Queue</strong>, <strong>Notebook</strong>, Readwise highlight sync, Markdown and JSON export, and OAuth MCP access for AI tools.</p>
+    bodyHtml: `<p>When Omnivore shut down its hosted service in late 2024, iPhone and iPad readers lost a rare combination of RSS feeds, newsletter forwarding, offline PDFs, and portable highlights. <strong>ReaderPod</strong> replaces that workflow with a native iOS library built around <strong>Feeds</strong>, <strong>Queue</strong>, <strong>Notebook</strong>, Readwise highlight sync, library-copy requests, and OAuth MCP access for AI tools.</p>
 
 <h2>Why Omnivore Left a Specific Gap</h2>
 <p>Omnivore attracted serious readers because it bridged two worlds. On one side, it collected web articles, RSS feeds, email newsletters, and PDFs in a single inbox. On the other side, it treated highlights and notes as portable data rather than locking them inside a closed silo.</p>
@@ -368,7 +370,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>Newsletter forwarding &amp; Gmail sync</td>
-      <td>Personal <code>@mail.getreaderpod.app</code> &amp; opt-in Gmail sync (Plus/Pro)</td>
+      <td>Personal <code>@mail.getreaderpod.app</code> forwarding (Plus/Pro); opt-in Gmail sync only where available</td>
       <td>Custom forwarding address</td>
       <td>Newsletter address &amp; Gmail sync</td>
       <td>Requires manual mail setup</td>
@@ -382,7 +384,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>Highlights &amp; portable exports</td>
-      <td>Notebook, Readwise sync, Markdown/JSON export</td>
+      <td>Notebook, Readwise sync, library-copy request</td>
       <td>Native Readwise &amp; Obsidian/Notion plugins</td>
       <td>Readwise and note exports</td>
       <td>Full database ownership</td>
@@ -407,40 +409,41 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <h2>Replacing Your Omnivore Workflow in ReaderPod</h2>
 <p>ReaderPod splits discovery, subscriptions, and committed reading so incoming newsletters and RSS posts never drown out the long articles you saved on purpose.</p>
 <h3>1. RSS Feeds and Newsletters in Feeds</h3>
-<p>Add your RSS subscriptions and followed writers inside the <strong>Feeds</strong> tab. The Free ($0) plan supports up to 50 RSS feeds and Following sources. ReaderPod Plus ($9.99/month or $83.99/year) raises that limit to 500 feeds and unlocks both your personal <code>@mail.getreaderpod.app</code> forwarding address and opt-in read-only Gmail newsletter sync. ReaderPod Pro ($19.99/month or $143.99/year) expands the feed ceiling to 2,000 sources.</p>
-<p>Connecting Gmail is optional and read-only: ReaderPod scans only for newsletters you choose to bring into Feeds and never sends, modifies, or deletes email. You can skip Gmail and subscribe with your <code>@mail.getreaderpod.app</code> address instead.</p>
+<p>Add your RSS subscriptions and followed writers inside the <strong>Feeds</strong> tab. The Free ($0) plan supports up to 50 RSS feeds and Following sources. ReaderPod Plus ($9.99/month or $83.99/year) raises that limit to 500 feeds and unlocks your personal <code>@mail.getreaderpod.app</code> forwarding address. Opt-in read-only Gmail newsletter sync is optional where available. ReaderPod Pro ($19.99/month or $143.99/year) expands the feed ceiling to 2,000 sources.</p>
+<p>Where available, connecting Gmail is optional and read-only: ReaderPod scans only for newsletters you choose to bring into Feeds and never sends, modifies, or deletes email. You can skip Gmail and subscribe with your <code>@mail.getreaderpod.app</code> address instead.</p>
 
 <h3>2. Offline Articles and Native DRM-Free PDFs in Queue</h3>
 <p>When a post in <strong>Feeds</strong> deserves focused time, send it to <strong>Queue</strong>. Save web pages from Safari via the iOS Share Sheet, from Chrome, Brave, Edge, or Arc via the Chromium browser extension, or from <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>. Native DRM-free PDFs live alongside your web articles in Queue so research papers and long essays stay readable offline.</p>
 
 <h3>3. Highlights, Readwise Sync, and OAuth MCP</h3>
-<p>Every passage you highlight and annotate gathers in <strong>Notebook</strong>, searchable from the <strong>Search</strong> tab. Under <strong>Settings &rarr; Connections</strong>, you can sync highlights with Readwise or connect external AI tools to your library using OAuth MCP (5 requests per day on Free, unlimited on Plus and Pro). You can also export your library, highlights, and notes in Markdown or JSON so you keep a portable copy.</p>
+<p>Every passage you highlight and annotate gathers in <strong>Notebook</strong>, searchable from the <strong>Search</strong> tab. Under <strong>Settings &rarr; Connections</strong>, you can sync highlights with Readwise or connect external AI tools to your library using OAuth MCP (5 requests per day on Free, unlimited on Plus and Pro). You can request a portable copy of your library, highlights, and notes at <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>. On-device Markdown or JSON export is only available when enabled.</p>
 
 <h3>4. Bilingual Reading, AI Narration, and Folio</h3>
-<p>ReaderPod adds three reading tools Omnivore never shipped together: <a href="/bilingual-reading">paragraph-by-paragraph bilingual translation</a> (15 articles/month on Free, 150 on Plus, 500 on Pro), <a href="/listen-to-articles">read-along AI voice narration</a> (unlimited Standard voices on Plus; 5 hours/month of Frontier voices on Pro), and <a href="/guides/ai-reading-assistant-folio">Folio</a>, an in-reader AI assistant grounded in your current article and highlights (30 queries/month on Free, 200 on Plus, 600 on Pro).</p>
+<p>ReaderPod adds three reading tools Omnivore never shipped together: <a href="/bilingual-reading">paragraph-by-paragraph bilingual translation</a> (up to 15 articles/month on Free, 150 on Plus, 500 on Pro), <a href="/listen-to-articles">read-along AI voice narration</a> (unlimited Standard voices on Plus; up to 5 hours/month of Frontier voices on Pro), and <a href="/guides/ai-reading-assistant-folio">Folio</a>, an in-reader AI assistant grounded in your current article and highlights (up to 30 queries/month on Free, 200 on Plus, 600 on Pro).</p>
 
 <h2>Honest Tradeoffs to Weigh Before Switching</h2>
 <p>Omnivore appealed to open-source enthusiasts and multi-platform power users, so check these boundaries before moving your library:</p>
 <ul>
   <li><strong>No Android app or self-hosting:</strong> ReaderPod is a hosted service built for iPhone and iPad, with a companion web app and Chromium extension. If you require Android or want to run your own server, look at Readwise Reader or a self-hosted option.</li>
-  <li><strong>Newsletter forwarding requires Plus or Pro:</strong> Free ($0) covers Queue, offline reading, DRM-free PDFs, highlights, 50 RSS feeds, 15 monthly translations, 30 Folio queries, and 5 daily MCP requests. Newsletter forwarding, Gmail sync, Discover editorial picks, and AI voices sit on Plus and Pro.</li>
+  <li><strong>Newsletter forwarding requires Plus or Pro:</strong> Free ($0) covers Queue, offline reading, DRM-free PDFs, highlights, 50 RSS feeds, up to 15 monthly translations, up to 30 Folio queries, and 5 daily MCP requests. Newsletter forwarding, Discover editorial picks, and Standard AI voices sit on Plus and Pro; Gmail sync is conditional on availability.</li>
   <li><strong>Private library isolation:</strong> Your saved articles, newsletters, highlights, and notes stay private to your account and never appear in public discovery feeds.</li>
-</ul>`,
+</ul>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "Does ReaderPod replace Omnivore's newsletter inbox and RSS reader?",
         answer:
-          "Yes. ReaderPod's Feeds tab combines RSS subscriptions (up to 50 on Free, 500 on Plus, and 2,000 on Pro) with newsletter forwarding via a personal @mail.getreaderpod.app address and optional read-only Gmail sync on Plus and Pro.",
+          "Yes. ReaderPod's Feeds tab combines RSS subscriptions (up to 50 on Free, 500 on Plus, and 2,000 on Pro) with newsletter forwarding via a personal @mail.getreaderpod.app address on Plus and Pro, with optional read-only Gmail sync only where available.",
       },
       {
         question: "Can I connect ReaderPod highlights to my note-taking or AI workflow?",
         answer:
-          "Yes. ReaderPod supports Readwise highlight sync, Markdown and JSON data export, and OAuth MCP connections (5 requests/day on Free, unlimited on Plus and Pro) so your AI tools can reference your personal library with your permission.",
+          "Yes. ReaderPod supports Readwise highlight sync, portable library-copy requests via privacy@getreaderpod.app, and OAuth MCP connections (5 requests/day on Free, unlimited on Plus and Pro) so your AI tools can reference your personal library with your permission.",
       },
       {
         question: "How does ReaderPod's free plan compare to paid tiers?",
         answer:
-          "Free ($0) gives you Queue, offline reading, highlights and notes, native DRM-free PDFs, 50 RSS feeds, 15 bilingual translations per month, 30 Folio queries per month, and 5 daily MCP requests. Plus ($9.99/mo or $83.99/yr) and Pro ($19.99/mo or $143.99/yr) expand quotas and add AI voices, newsletters, and Discover.",
+          "Free ($0) gives you Queue, offline reading, highlights and notes, native DRM-free PDFs, 50 RSS feeds, up to 15 bilingual translations per month, up to 30 Folio queries per month, and 5 daily MCP requests. Plus ($9.99/mo or $83.99/yr) and Pro ($19.99/mo or $143.99/yr) expand quotas and add AI voices, newsletters, and Discover. Translation, Folio and Frontier amounts are upper limits and subject to separate daily and monthly AI usage allowances.",
       },
       {
         question: "Is there a trial before paying for Plus or Pro?",
@@ -450,7 +453,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     ],
     ctaHeading: "Give your RSS feeds and highlights a calm iOS home",
     ctaBody:
-      "Try ReaderPod on iPhone and iPad with a 7-day free trial, or start on the Free plan with 50 RSS feeds and offline reading.",
+      "Try ReaderPod on iPhone and iPad on Free with up to 50 RSS feeds and offline reading; eligible new accounts receive a 7-day free trial.",
     relatedPaths: [
       "/alternatives/pocket",
       "/guides/rss-newsletter-reader-iphone",
@@ -510,7 +513,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>AI voice narration</td>
-      <td>Unlimited Standard AI voices on Plus; 5h/mo Frontier AI voices on Pro, with synced captions</td>
+      <td>Unlimited Standard AI voices on Plus; up to 5h/mo Frontier AI voices on Pro, with synced captions</td>
       <td>Built-in text-to-speech playback</td>
     </tr>
     <tr>
@@ -520,7 +523,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>RSS &amp; newsletters</td>
-      <td>50 Free / 500 Plus / 2,000 Pro RSS; personal <code>@mail.getreaderpod.app</code> &amp; Gmail sync on Plus/Pro</td>
+      <td>50 Free / 500 Plus / 2,000 Pro RSS; personal <code>@mail.getreaderpod.app</code> forwarding on Plus/Pro; Gmail sync where available</td>
       <td>RSS feeds and custom newsletter forwarding address</td>
     </tr>
     <tr>
@@ -530,12 +533,12 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>Highlight ecosystem</td>
-      <td>Notebook + Readwise sync + Markdown/JSON export + OAuth MCP</td>
+      <td>Notebook + Readwise sync + library-copy request + OAuth MCP</td>
       <td>Native Readwise sync, spaced repetition, note-app exports and <a href="https://docs.readwise.io/tools/mcp">Readwise MCP</a> for highlights and Reader documents</td>
     </tr>
     <tr>
       <td>Pricing &amp; free tier</td>
-      <td>Free ($0), Plus ($9.99/mo or $83.99/yr), Pro ($19.99/mo or $143.99/yr); 7-day free trial</td>
+      <td>Free ($0), Plus ($9.99/mo or $83.99/yr), Pro ($19.99/mo or $143.99/yr); 7-day free trial for eligible new accounts</td>
       <td>Paid subscription required after free trial</td>
     </tr>
   </tbody>
@@ -554,8 +557,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <p>Both apps support external AI workflows. The <a href="https://docs.readwise.io/tools/mcp">Readwise MCP server</a> connects compatible assistants to highlights and Reader documents. ReaderPod supports <strong>OAuth MCP</strong> (5 requests/day on Free, unlimited on Plus and Pro), allowing you to connect external AI assistants to your reading library under your own authorization.</p>
 
 <h2>Native PDFs, Browser Capture, and Plan Structure</h2>
-<p>Both apps handle long-form PDFs and browser saving, yet their entry points differ. Readwise Reader requires a paid subscription once its trial ends. ReaderPod gives you a permanent <strong>Free ($0)</strong> tier covering Queue, offline reading, native DRM-free PDFs, highlights and notes, the iOS Share Sheet, the Chromium browser extension (Chrome, Brave, Edge, and Arc), the companion web app at <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, up to 50 RSS feeds, 15 bilingual translations per month, 30 Folio queries per month, and 5 MCP OAuth requests per day.</p>
-<p>Upgrading to <strong>ReaderPod Plus ($9.99/month or $83.99/year)</strong> unlocks unlimited Standard AI voices, Discover editorial picks, newsletter forwarding (<code>@mail.getreaderpod.app</code>) and opt-in read-only Gmail sync, 500 RSS feeds, 150 monthly translations, 200 Folio queries, and unlimited MCP access. <strong>ReaderPod Pro ($19.99/month or $143.99/year)</strong> raises limits to 2,000 RSS feeds, 500 monthly translations, 600 Folio queries, and 5 hours per month of Frontier AI voices with fallback to unlimited Standard voices.</p>
+<p>Both apps handle long-form PDFs and browser saving, yet their entry points differ. Readwise Reader requires a paid subscription once its trial ends. ReaderPod gives you a <strong>Free ($0)</strong> tier covering Queue, offline reading, native DRM-free PDFs, highlights and notes, the iOS Share Sheet, the Chromium browser extension (Chrome, Brave, Edge, and Arc), the companion web app at <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, up to 50 RSS feeds, up to 15 bilingual translations per month, up to 30 Folio queries per month, and 5 MCP OAuth requests per day.</p>
+<p>Upgrading to <strong>ReaderPod Plus ($9.99/month or $83.99/year)</strong> unlocks unlimited Standard AI voices, Discover editorial picks, newsletter forwarding (<code>@mail.getreaderpod.app</code>) and opt-in read-only Gmail sync where available, 500 RSS feeds, up to 150 monthly translations, up to 200 Folio queries, and unlimited MCP access. <strong>ReaderPod Pro ($19.99/month or $143.99/year)</strong> raises limits to 2,000 RSS feeds, up to 500 monthly translations, up to 600 Folio queries, and up to 5 hours per month of Frontier AI voices with fallback to unlimited Standard voices.</p>
 
 <h2>You Do Not Have to Abandon Readwise Highlights</h2>
 <p>Many readers already keep years of Kindle and web highlights inside Readwise. ReaderPod includes Readwise highlight sync under <strong>Settings &rarr; Connections</strong>, so you can read, translate, and listen in ReaderPod on iPhone and iPad while sending your highlights back to Readwise.</p>
@@ -563,8 +566,9 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <h2>Who Should Choose Readwise Reader vs ReaderPod</h2>
 <ul>
   <li><strong>Pick Readwise Reader if</strong> you need an Android app, rely on desktop keyboard shortcuts and custom filtered views, want EPUB reading today, or prefer Readwise's all-in-one spaced-repetition review suite.</li>
-  <li><strong>Pick ReaderPod if</strong> your serious reading happens on iPhone and iPad, you read across languages and want native side-by-side bilingual translation, you listen to articles with Standard or Frontier AI voices, you want a permanent Free ($0) tier, or you prefer a quieter editorial layout with Folio.</li>
-</ul>`,
+  <li><strong>Pick ReaderPod if</strong> your serious reading happens on iPhone and iPad, you read across languages and want native side-by-side bilingual translation, you listen to articles with Standard or Frontier AI voices, you want a Free ($0) tier, or you prefer a quieter editorial layout with Folio.</li>
+</ul>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "What is the main difference between ReaderPod and Readwise Reader?",
@@ -579,7 +583,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "Does ReaderPod offer a free tier unlike Readwise Reader?",
         answer:
-          "Yes. ReaderPod offers a permanent Free ($0) tier covering Queue, offline reading, highlights and notes, native DRM-free PDFs, 50 RSS feeds, 15 bilingual translations per month, 30 Folio queries per month, and 5 MCP OAuth requests per day, plus a 7-day free trial on new accounts.",
+          "Yes. ReaderPod offers a Free ($0) tier covering Queue, offline reading, highlights and notes, native DRM-free PDFs, 50 RSS feeds, up to 15 bilingual translations per month, up to 30 Folio queries per month, and 5 MCP OAuth requests per day, plus a 7-day free trial for eligible new accounts. Translation, Folio and Frontier amounts are upper limits and subject to separate daily and monthly AI usage allowances.",
       },
       {
         question: "Which app is better for bilingual reading?",
@@ -589,7 +593,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     ],
     ctaHeading: "Experience a calmer iOS reader with bilingual tools",
     ctaBody:
-      "Download ReaderPod for iPhone and iPad and explore offline reading, bilingual translation, AI voices, and Folio with a 7-day free trial.",
+      "Download ReaderPod for iPhone and iPad and explore offline reading, bilingual translation, AI voices, and Folio during the 7-day free trial for eligible new accounts.",
     relatedPaths: [
       "/compare/matter",
       "/bilingual-reading",
@@ -649,7 +653,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>Newsletter capture</td>
-      <td>Personal <code>@mail.getreaderpod.app</code> address &amp; opt-in read-only Gmail sync (Plus &amp; Pro)</td>
+      <td>Personal <code>@mail.getreaderpod.app</code> forwarding address (Plus &amp; Pro); opt-in read-only Gmail sync where available</td>
       <td>Newsletter forwarding address and Gmail integration</td>
     </tr>
     <tr>
@@ -664,17 +668,17 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>AI voice narration</td>
-      <td>Unlimited Standard AI voices on Plus; 5h/mo Frontier AI voices on Pro, with synced captions</td>
+      <td>Unlimited Standard AI voices on Plus; up to 5h/mo Frontier AI voices on Pro, with synced captions</td>
       <td>Built-in audio narration and queue</td>
     </tr>
     <tr>
       <td>External AI &amp; highlight workflows</td>
-      <td>Readwise sync, Markdown/JSON export, OAuth MCP (5/day Free, unlimited Plus/Pro)</td>
+      <td>Readwise sync, library-copy request, OAuth MCP (5/day Free, unlimited Plus/Pro)</td>
       <td>Readwise, Obsidian and note integrations; <a href="https://docs.getmatter.com/api/authentication">Pro library API</a> and <a href="https://github.com/getmatterapp/matter-cli">official command-line client</a> for external tools</td>
     </tr>
     <tr>
       <td>Pricing</td>
-      <td>Free ($0), Plus ($9.99/mo or $83.99/yr), Pro ($19.99/mo or $143.99/yr); 7-day trial</td>
+      <td>Free ($0), Plus ($9.99/mo or $83.99/yr), Pro ($19.99/mo or $143.99/yr); 7-day trial for eligible new accounts</td>
       <td>Freemium with paid subscription tier</td>
     </tr>
   </tbody>
@@ -688,18 +692,19 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <p>Readers who read across English, Chinese, Japanese, French, Spanish, or Korean often hit a wall in monolingual read-it-later apps. ReaderPod includes seven app locales and native <a href="/bilingual-reading">side-by-side bilingual translation</a> inside the reader. You can inspect original wording alongside the translation, save the translated copy offline, and even listen to the translated text read aloud with synced captions.</p>
 
 <h2>Audio Listening and Folio Comprehension</h2>
-<p>Both apps let you turn saved essays into spoken audio during commutes or walks. ReaderPod Plus ($9.99/month or $83.99/year) includes unlimited Standard AI voices with highlighted read-along captions, while Pro ($19.99/month or $143.99/year) adds 5 hours per month of Frontier AI voices with fallback to unlimited Standard voices.</p>
+<p>Both apps let you turn saved essays into spoken audio during commutes or walks. ReaderPod Plus ($9.99/month or $83.99/year) includes unlimited Standard AI voices with highlighted read-along captions, while Pro ($19.99/month or $143.99/year) adds up to 5 hours per month of Frontier AI voices with fallback to unlimited Standard voices.</p>
 <p>Both apps offer in-reader Q&amp;A: Matter provides Co-Reader and ReaderPod offers <strong>Folio</strong>, which answers questions anchored to the passage in front of you. When an essay cites an unfamiliar economic concept or historical reference, you ask Folio without copying text into a separate chat app. You can also connect external AI tools to your personal library through OAuth MCP. Matter documents a Pro library API with an account-scoped personal token for reading and writing library data, as well as its official command-line client.</p>
 
 <h2>RSS Scale, Native PDFs, and Transparent Tiers</h2>
-<p>ReaderPod gives subscriptions their own dedicated <strong>Feeds</strong> tab so daily posts never clutter the articles you placed in <strong>Queue</strong>. Free ($0) accounts follow up to 50 RSS sources and include Queue, offline reading, native DRM-free PDFs, highlights and notes in <strong>Notebook</strong>, the iOS Share Sheet, the Chromium extension, <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, 15 monthly bilingual translations, 30 Folio queries, and 5 daily MCP OAuth requests. Note that AI voices, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free.</p>
-<p>ReaderPod Plus ($9.99/month or $83.99/year) raises the ceiling to 500 RSS sources and adds unlimited Standard AI voices, Discover editorial picks, newsletter forwarding (<code>@mail.getreaderpod.app</code>), opt-in read-only Gmail sync, 150 monthly translations, 200 Folio queries, and unlimited MCP access. Pro ($19.99/month or $143.99/year) expands limits to 2,000 feeds, 500 monthly translations, 600 Folio queries, and 5 hours per month of Frontier AI voices.</p>
+<p>ReaderPod gives subscriptions their own dedicated <strong>Feeds</strong> tab so daily posts never clutter the articles you placed in <strong>Queue</strong>. Free ($0) accounts follow up to 50 RSS sources and include Queue, offline reading, native DRM-free PDFs, highlights and notes in <strong>Notebook</strong>, the iOS Share Sheet, the Chromium extension, <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, up to 15 monthly bilingual translations, up to 30 Folio queries, and 5 daily MCP OAuth requests. Note that AI voices, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free.</p>
+<p>ReaderPod Plus ($9.99/month or $83.99/year) raises the ceiling to 500 RSS sources and adds unlimited Standard AI voices, Discover editorial picks, newsletter forwarding (<code>@mail.getreaderpod.app</code>), opt-in read-only Gmail sync where available, up to 150 monthly translations, up to 200 Folio queries, and unlimited MCP access. Pro ($19.99/month or $143.99/year) expands limits to 2,000 feeds, up to 500 monthly translations, up to 600 Folio queries, and up to 5 hours per month of Frontier AI voices.</p>
 
 <h2>Who Should Choose Matter vs ReaderPod</h2>
 <ul>
   <li><strong>Choose Matter</strong> if you prefer Matter's curated recommendations, Co-Reader, audio and highlighting, or want to try its Mac beta.</li>
   <li><strong>Choose ReaderPod</strong> if you prefer a personal reading library, need native side-by-side bilingual translation and translated audio, want Folio passage-grounded Q&amp;A and OAuth MCP access, or maintain a large RSS and newsletter list up to 2,000 sources.</li>
-</ul>`,
+</ul>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "How is ReaderPod different from Matter?",
@@ -709,22 +714,22 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "Does ReaderPod support Gmail newsletter sync like Matter?",
         answer:
-          "Yes. ReaderPod Plus ($9.99/mo or $83.99/yr) and Pro ($19.99/mo or $143.99/yr) include both a personal @mail.getreaderpod.app forwarding address and optional read-only Gmail newsletter sync that never sends, modifies, or deletes email.",
+          "ReaderPod Plus ($9.99/mo or $83.99/yr) and Pro ($19.99/mo or $143.99/yr) include a personal @mail.getreaderpod.app forwarding address. Direct Gmail sync is optional and read-only where available; it requires separate consent.",
       },
       {
         question: "Which app has better tools for reading foreign-language articles?",
         answer:
-          "ReaderPod includes built-in paragraph-by-paragraph bilingual translation (15 articles/mo on Free, 150 on Plus, 500 on Pro), offline translation persistence, translated AI audio narration, and seven interface languages.",
+          "ReaderPod includes built-in paragraph-by-paragraph bilingual translation (up to 15 articles/mo on Free, 150 on Plus, 500 on Pro), offline translation persistence, translated AI audio narration, and seven interface languages. Translation, Folio and Frontier amounts are upper limits and subject to separate daily and monthly AI usage allowances.",
       },
       {
         question: "Can I try ReaderPod without entering payment details?",
         answer:
-          "Yes. Eligible new accounts receive a 7-day free trial on sign-in with no payment card required, plus a permanent Free ($0) tier.",
+          "Yes. Eligible new accounts receive a 7-day free trial on sign-in with no payment card required, plus a Free ($0) tier.",
       },
     ],
     ctaHeading: "Try a private, bilingual-ready iOS reading library",
     ctaBody:
-      "Install ReaderPod on iPhone and iPad for offline reading, Feeds, AI narration, and Folio with a complimentary 7-day trial.",
+      "Install ReaderPod on iPhone and iPad for offline reading, Feeds, AI narration, and Folio during the complimentary 7-day trial for eligible new accounts.",
     relatedPaths: [
       "/compare/readwise-reader",
       "/alternatives/pocket",
@@ -825,36 +830,37 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Free</td>
       <td>$0</td>
-      <td>15 unique articles/month</td>
+      <td>Up to 15 unique articles/month</td>
       <td>Not included</td>
-      <td>30/month</td>
+      <td>Up to 30/month</td>
     </tr>
     <tr>
       <td>ReaderPod Plus</td>
       <td>$9.99/mo or $83.99/yr</td>
-      <td>150 unique articles/month</td>
+      <td>Up to 150 unique articles/month</td>
       <td>Unlimited Standard AI voices</td>
-      <td>200/month</td>
+      <td>Up to 200/month</td>
     </tr>
     <tr>
       <td>ReaderPod Pro</td>
       <td>$19.99/mo or $143.99/yr</td>
-      <td>500 unique articles/month</td>
-      <td>5h/mo Frontier AI voices, then unlimited Standard</td>
-      <td>600/month</td>
+      <td>Up to 500 unique articles/month</td>
+      <td>Up to 5h/mo Frontier AI voices, then unlimited Standard</td>
+      <td>Up to 600/month</td>
     </tr>
   </tbody>
 </table>
 
 <h2>Building a Sustainable Cross-Language Reading Habit</h2>
 <p>Readers who try to translate every single word burn out within a week. A steadier approach uses ReaderPod's tabs together: follow international writers and engineering blogs in <strong>Feeds</strong>, send one long essay a day to <strong>Queue</strong>, read with bilingual paragraphs enabled while highlighting useful expressions in <strong>Notebook</strong>, and listen to the original or translated audio later to reinforce comprehension.</p>
-<p>Because ReaderPod preserves headings, code blocks, pull quotes, and article images alongside the bilingual text, technical essays and Substack newsletters stay readable rather than collapsing into plain unformatted walls of text. Highlights you mark while reading in bilingual mode stay attached to the article in <strong>Notebook</strong> and sync with Readwise or export to Markdown and JSON when you want to review vocabulary or research notes later.</p>
-<p>Eligible new accounts start with a 7-day free trial (no payment card required), giving you room to test bilingual reading, translated narration, and Folio on your real reading list before choosing Free, Plus, or Pro.</p>`,
+<p>Because ReaderPod preserves headings, code blocks, pull quotes, and article images alongside the bilingual text, technical essays and Substack newsletters stay readable rather than collapsing into plain unformatted walls of text. Highlights you mark while reading in bilingual mode stay attached to the article in <strong>Notebook</strong> and can sync with Readwise when you want to review vocabulary or research notes later. You can request a portable library copy at <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</p>
+<p>Eligible new accounts start with a 7-day free trial (no payment card required), giving you room to test bilingual reading, translated narration, and Folio on your real reading list before choosing Free, Plus, or Pro.</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "How does ReaderPod count monthly bilingual translations?",
         answer:
-          "ReaderPod counts bilingual translations per unique article each month (15 on Free, 150 on Plus, and 500 on Pro). Reopening an already-translated article in your library never counts a second time.",
+          "ReaderPod counts bilingual translations per unique article each month (15 on Free, 150 on Plus, and 500 on Pro). Reopening an already-translated article in your library never counts a second time. Translation, Folio and Frontier amounts are upper limits and subject to separate daily and monthly AI usage allowances.",
       },
       {
         question: "Do bilingual translations work offline on iPhone and iPad?",
@@ -874,7 +880,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     ],
     ctaHeading: "Read across languages without leaving the page",
     ctaBody:
-      "Download ReaderPod for iPhone and iPad and start with 15 free bilingual translations a month plus a 7-day trial of Plus and Pro features.",
+      "Download ReaderPod for iPhone and iPad and start with up to 15 free bilingual article translations a month, subject to separate daily and monthly AI usage allowances. Eligible new accounts receive a complimentary 7-day trial.",
     relatedPaths: [
       "/listen-to-articles",
       "/guides/ai-reading-assistant-folio",
@@ -906,8 +912,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     alternates: bilingualAlternates("/listen-to-articles", "/zh/listen-to-articles"),
     bodyHtml: `<p>To listen to web articles on iPhone and iPad without robotic voices reading navigation menus aloud, save them into an article-first audio reader. <strong>ReaderPod</strong> converts articles, newsletters, and RSS posts in your <strong>Queue</strong> into natural AI narration with synced read-along captions, variable speed, sleep timers, and support for both original and translated audio on Plus and Pro.</p>
 
-<h2>Why Dedicated Article Audio Beats Built-In Screen Readers</h2>
-<p>iOS includes Speak Screen in Accessibility settings, and browsers offer basic page readers. Both options work in a pinch, yet they stumble on real web pages: they read cookie banners, sidebar links, author bio boxes, and newsletter footers aloud, and they lose your place the moment you switch apps or lock your phone.</p>
+<h2>Safari Listening and Dedicated Article Audio</h2>
+<p>For a supported webpage, Safari offers <a href="https://support.apple.com/guide/iphone/listen-to-a-webpage-iph449fc616c/ios">Listen to Page</a> without a ReaderPod subscription. Safari Reader can also simplify supported pages for reading. ReaderPod is useful if you want a personal saved-article queue, synced captions, or original and translated AI narration on an eligible plan.</p>
 <p>An article-first reading app extracts the clean story first and pairs audio playback with the exact paragraph on screen. You hear the essay itself, jump back thirty seconds when a sentence catches your attention, highlight a quote with one tap, and resume silent reading at the exact line when you sit down.</p>
 
 <h2>How to Turn Saved Articles Into Spoken Audio in ReaderPod</h2>
@@ -921,7 +927,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 </ol>
 
 <h2>Standard AI Voices vs Frontier AI Voices</h2>
-<p>ReaderPod offers two AI voice tiers on paid plans so daily listeners never hit a surprise wall while heavy long-form listeners can step up to lifelike Frontier narration.</p>
+<p>ReaderPod offers two AI voice tiers on paid plans with unlimited entitled Standard voices and bounded Frontier narration.</p>
 <table>
   <thead>
     <tr>
@@ -935,7 +941,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Free</td>
       <td>$0</td>
-      <td>Not included (visual reading, offline Queue, PDFs, 15 translations/mo, 30 Folio queries/mo)</td>
+      <td>Not included (visual reading, offline Queue, PDFs, up to 15 translations/mo, up to 30 Folio queries/mo)</td>
       <td>Upgrade to Plus or Pro for AI narration</td>
     </tr>
     <tr>
@@ -947,8 +953,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>ReaderPod Pro</td>
       <td>$19.99/mo or $143.99/yr</td>
-      <td>5 hours/month of Frontier AI voices + unlimited Standard AI voices</td>
-      <td>Falls back to unlimited Standard AI voices after 5 hours/month</td>
+      <td>Up to 5 hours/month of Frontier AI voices + unlimited Standard AI voices</td>
+      <td>Falls back to unlimited Standard AI voices when the Frontier allowance is reached</td>
     </tr>
   </tbody>
 </table>
@@ -957,21 +963,22 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <p>Standard AI voices on ReaderPod Plus handle everyday commutes, morning newsletter catch-up, industry news, and fast 1.5x listening without worrying about remaining minutes. Because Standard voices are unlimited on Plus and Pro, you can play through your entire Queue all week.</p>
 
 <h3>When Frontier AI Voices Shine</h3>
-<p>Frontier AI voices on ReaderPod Pro deliver warmer pacing, nuanced inflection, and natural pauses on 4,000-word essays, investigative profiles, and narrative journalism. With 5 hours (300 minutes) included every month and fallback to unlimited Standard voices once used, playback never cuts off mid-article.</p>
+<p>Frontier AI voices on ReaderPod Pro deliver warmer pacing, nuanced inflection, and natural pauses on 4,000-word essays, investigative profiles, and narrative journalism. Pro offers up to 5 hours (300 minutes) each month, subject to shared AI usage limits which can restrict Frontier narration earlier; when the Frontier allowance is reached, Standard voices remain available.</p>
 
 <h2>Building a Commute-Ready Reading Queue</h2>
 <p>Listening works best when you separate discovery from playback. Skim new issues in <strong>Feeds</strong> or editorial picks in <strong>Discover</strong> (Plus and Pro) over morning coffee, send three or four pieces into <strong>Queue</strong>, and press play when you walk out the door. Lock your iPhone to control playback from the Lock Screen or headphones, then pick up the same essay on your iPad at home with your reading position and highlights intact.</p>
-<p>This workflow also turns long email newsletters and multi-part RSS essays into an on-demand audio stream without filling up your podcast app. Articles you finish move into <strong>Archive</strong>, while passages you highlight stay searchable inside <strong>Notebook</strong> and <strong>Search</strong>. Every eligible new account receives a 7-day free trial on sign-in with no payment card required, so you can test synced captions, Standard voices, and Queue listening on your own commute before subscribing.</p>`,
+<p>This workflow also turns long email newsletters and multi-part RSS essays into an on-demand audio stream without filling up your podcast app. Articles you finish move into <strong>Archive</strong>, while passages you highlight stay searchable inside <strong>Notebook</strong> and <strong>Search</strong>. Every eligible new account receives a 7-day free trial on sign-in with no payment card required, so you can test synced captions, Standard voices, and Queue listening on your own commute before subscribing.</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "Can I listen to web articles with AI voices on ReaderPod's Free plan?",
         answer:
-          "No. AI voice narration is not included on the Free ($0) plan. Unlimited Standard AI voices are included on ReaderPod Plus ($9.99/mo or $83.99/yr), and 5 hours/month of Frontier AI voices plus unlimited Standard voices are included on ReaderPod Pro ($19.99/mo or $143.99/yr).",
+          "No. AI voice narration is not included on the Free ($0) plan. Unlimited Standard AI voices are included on ReaderPod Plus ($9.99/mo or $83.99/yr), and up to 5 hours/month of Frontier AI voices, subject to shared AI usage limits, plus unlimited Standard voices are included on ReaderPod Pro ($19.99/mo or $143.99/yr).",
       },
       {
         question: "What happens if I use all 5 hours of Frontier AI voices on ReaderPod Pro?",
         answer:
-          "Playback never stops mid-sentence or locks you out of audio. Once you use your 5 hours/month of Frontier AI voices, ReaderPod falls back to unlimited Standard AI voices until your next billing cycle.",
+          "When your Frontier voice allowance or shared AI usage limit is reached, ReaderPod falls back to unlimited Standard AI voices. This may happen before five hours of Frontier narration.",
       },
       {
         question: "Does ReaderPod highlight text as it reads aloud?",
@@ -986,7 +993,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     ],
     ctaHeading: "Turn your saved Queue into a calm audio stream",
     ctaBody:
-      "Try ReaderPod on iPhone and iPad with a 7-day free trial to hear your saved articles and newsletters with synced read-along captions.",
+      "Try ReaderPod on iPhone and iPad to hear saved articles and newsletters with synced read-along captions on eligible paid plans or during the 7-day free trial for eligible new accounts.",
     relatedPaths: [
       "/bilingual-reading",
       "/guides/rss-newsletter-reader-iphone",
@@ -1001,7 +1008,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     lang: "en",
     title: "RSS and Newsletter Reader for iPhone and iPad",
     metaDescription:
-      "Read RSS feeds and email newsletters together on iPhone and iPad. Compare forwarding addresses, opt-in Gmail sync, feed limits, and Feeds vs Queue triage.",
+      "Read RSS and newsletters on iPhone and iPad. Compare forwarding addresses, optional Gmail sync where available, feed limits, and Feeds vs Queue triage.",
     eyebrow: "Feeds & Newsletters",
     h1: "RSS and Newsletter Reader for iPhone and iPad Without Inbox Clutter",
     lead:
@@ -1016,7 +1023,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       { name: "RSS & Newsletter Reader", path: "/guides/rss-newsletter-reader-iphone" },
     ],
     alternates: [],
-    bodyHtml: `<p>Combining RSS feeds and email newsletters inside a dedicated iOS reading app keeps thoughtful writing out of your work inbox. <strong>ReaderPod</strong> gathers your RSS subscriptions, followed writers, personal <code>@mail.getreaderpod.app</code> newsletter forwards, and optional read-only Gmail newsletter sync inside the <strong>Feeds</strong> tab, separate from your saved reading <strong>Queue</strong> and <strong>Discover</strong> editorial picks.</p>
+    bodyHtml: `<p>Combining RSS feeds and email newsletters inside a dedicated iOS reading app keeps thoughtful writing out of your work inbox. <strong>ReaderPod</strong> gathers your RSS subscriptions, followed writers, personal <code>@mail.getreaderpod.app</code> newsletter forwards, and optional read-only Gmail newsletter sync where available inside the <strong>Feeds</strong> tab, separate from your saved reading <strong>Queue</strong> and <strong>Discover</strong> editorial picks.</p>
 
 <h2>Why Email Inboxes Break Long-Form Reading</h2>
 <p>Email mixes urgent tasks with leisure reading. A 3,000-word weekly essay arrives sandwiched between a calendar change, a bank receipt, and a Slack digest. You either archive the essay unread to reach inbox zero or leave it flagged until fifty unread newsletters turn email into a source of stress.</p>
@@ -1032,12 +1039,12 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 </ul>
 
 <h2>Two Ways to Bring Newsletters Into Feeds</h2>
-<p>On ReaderPod Plus ($9.99/month or $83.99/year) and Pro ($19.99/month or $143.99/year), you choose how newsletters arrive in <strong>Feeds</strong>:</p>
+<p>On ReaderPod Plus ($9.99/month or $83.99/year) and Pro ($19.99/month or $143.99/year), use forwarding or, where available, Gmail sync to bring newsletters in <strong>Feeds</strong>:</p>
 <h3>1. Personal <code>@mail.getreaderpod.app</code> Forwarding Address</h3>
 <p>Open <strong>Settings &rarr; Connections</strong> (or <strong>Add Sources</strong>) to copy your personal <code>@mail.getreaderpod.app</code> address. Use it when subscribing to new Substack, Beehiiv, Ghost, or independent newsletters, or set up a simple forwarding rule from your existing email provider. Every new issue lands in <strong>Feeds</strong> as a clean article, isolated to your private account.</p>
 
-<h3>2. Opt-In Read-Only Gmail Sync</h3>
-<p>If you already subscribe to dozens of newsletters in Gmail and do not want to update every subscription by hand, ReaderPod offers optional read-only Gmail newsletter sync. Signing in with Google never grants Gmail access on its own; connecting Gmail is a separate opt-in that reads only newsletter messages you choose to sync and never sends, modifies, or deletes email. You can disconnect Gmail anytime in app settings or your Google Account security settings.</p>
+<h3>2. Optional Read-Only Gmail Sync Where Available</h3>
+<p>If you already subscribe to dozens of newsletters in Gmail and do not want to update every subscription by hand, ReaderPod offers optional read-only Gmail newsletter sync where the feature is available. Otherwise use your personal forwarding address. Signing in with Google never grants Gmail access on its own; connecting Gmail is a separate opt-in that reads only newsletter messages you choose to sync and never sends, modifies, or deletes email. You can disconnect Gmail anytime in app settings or your Google Account security settings.</p>
 
 <h2>RSS, OPML Subscriptions, and Tier Limits</h2>
 <p>Whether you follow ten independent engineering blogs or maintain a curated OPML subscription list of hundreds of publications, ReaderPod scales across three transparent tiers.</p>
@@ -1063,14 +1070,14 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       <td>ReaderPod Plus</td>
       <td>$9.99/mo or $83.99/yr</td>
       <td>Up to 500 feeds</td>
-      <td>Included (<code>@mail.getreaderpod.app</code> + opt-in Gmail sync)</td>
+      <td>Included (<code>@mail.getreaderpod.app</code>; opt-in Gmail sync where available)</td>
       <td>Included</td>
     </tr>
     <tr>
       <td>ReaderPod Pro</td>
       <td>$19.99/mo or $143.99/yr</td>
       <td>Up to 2,000 feeds</td>
-      <td>Included (<code>@mail.getreaderpod.app</code> + opt-in Gmail sync)</td>
+      <td>Included (<code>@mail.getreaderpod.app</code>; opt-in Gmail sync where available)</td>
       <td>Included</td>
     </tr>
   </tbody>
@@ -1084,7 +1091,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
   <li><strong>Promote keepers to Queue:</strong> Send long essays, research posts, and deep newsletters to <strong>Queue</strong> so they wait for quiet evening reading or <a href="/listen-to-articles">commute AI audio</a>.</li>
   <li><strong>Translate or query without switching apps:</strong> Turn on <a href="/bilingual-reading">bilingual reading</a> for foreign-language newsletters or ask <a href="/guides/ai-reading-assistant-folio">Folio</a> to summarize a dense industry brief before committing twenty minutes.</li>
 </ol>
-<p>Your forwarded newsletters and private subscriptions remain isolated to your ReaderPod account and never appear in public <strong>Discover</strong> carousels. You can also save standalone essays from Safari via the iOS Share Sheet, from Chrome, Brave, Edge, or Arc using the Chromium browser extension, or from <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>. Eligible new accounts receive a 7-day free trial with no payment card required, letting you test newsletter forwarding, Gmail sync, and higher RSS limits alongside your Free tier options.</p>`,
+<p>Your forwarded newsletters and private subscriptions remain isolated to your ReaderPod account and never appear in public <strong>Discover</strong> carousels. You can also save standalone essays from Safari via the iOS Share Sheet, from Chrome, Brave, Edge, or Arc using the Chromium browser extension, or from <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>. Eligible new accounts receive a 7-day free trial with no payment card required, letting you test newsletter forwarding and higher RSS limits alongside your Free tier options.</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "How many RSS feeds can I follow in ReaderPod?",
@@ -1094,12 +1102,12 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "Do I have to connect Gmail to read newsletters in ReaderPod?",
         answer:
-          "No. On Plus and Pro, you can use your personal @mail.getreaderpod.app forwarding address without ever connecting Gmail. Gmail sync is an optional read-only connection that you can enable or revoke anytime.",
+          "No. On Plus and Pro, you can use your personal @mail.getreaderpod.app forwarding address without ever connecting Gmail. Gmail sync is an optional read-only connection where available; if shown, it requires separate consent and can be revoked. Google sign-in alone does not connect Gmail.",
       },
       {
         question: "Are newsletter forwarding and Gmail sync available on the Free plan?",
         answer:
-          "No. The Free ($0) plan includes up to 50 RSS feeds, Queue, offline reading, highlights, native DRM-free PDFs, 15 monthly bilingual translations, and 30 monthly Folio queries. Newsletter forwarding, Gmail sync, and Discover editorial picks are included on Plus and Pro.",
+          "No. The Free ($0) plan includes up to 50 RSS feeds, Queue, offline reading, highlights, native DRM-free PDFs, up to 15 monthly bilingual translations, and up to 30 monthly Folio queries. Newsletter forwarding and Discover editorial picks are included on Plus and Pro. Gmail sync is optional where available. Translation, Folio and Frontier amounts are upper limits and subject to separate daily and monthly AI usage allowances.",
       },
       {
         question: "What is the difference between Feeds and Queue in ReaderPod?",
@@ -1109,7 +1117,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     ],
     ctaHeading: "Move newsletters out of your inbox and into Feeds",
     ctaBody:
-      "Download ReaderPod on iPhone and iPad to start with 50 free RSS feeds or try newsletter forwarding and Gmail sync during your 7-day free trial.",
+      "Download ReaderPod on iPhone and iPad to start with up to 50 free RSS feeds; eligible new accounts can try newsletter forwarding during a 7-day free trial.",
     relatedPaths: [
       "/alternatives/omnivore",
       "/listen-to-articles",
@@ -1129,7 +1137,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     h1: "Folio: A Paragraph-Grounded AI Reading Assistant Inside Your Reader",
     lead:
       "Ask questions anchored to specific paragraphs and highlights inside the article you are reading, then connect your private library to external AI tools via OAuth MCP.",
-    lastModified: LAST_MODIFIED,
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
     firstPublished: "2026-12-23",
@@ -1162,7 +1170,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 
 <h2>Connect Your Reading Library to External AI Tools With OAuth MCP</h2>
 <p>Many readers also work with external AI tools on their laptop or desktop when writing memos, coding, or researching. Under <strong>Settings &rarr; Connections</strong>, ReaderPod supports <strong>MCP (OAuth)</strong> so compatible AI clients can query your saved articles, highlights, and notes with scoped, revocable OAuth authorization rather than copying raw credentials or juggling brittle exports.</p>
-<p>You stay in control of which external tools connect to your account and can revoke access anytime. Pair MCP with Readwise highlight sync and Markdown or JSON export to keep your knowledge library portable across your entire study stack.</p>
+<p>You stay in control of which external tools connect to your account and can revoke access anytime. Pair MCP with Readwise highlight sync. For a portable copy of your library, highlights, and notes, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</p>
 
 <h2>Folio and MCP Allowances Across Plans</h2>
 <p>Every ReaderPod tier includes both Folio inside the app and OAuth MCP access, scaled to your monthly reading volume.</p>
@@ -1180,23 +1188,23 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>Free</td>
       <td>$0</td>
-      <td>30 queries/month</td>
+      <td>Up to 30 queries/month</td>
       <td>5 requests/day</td>
-      <td>15 unique articles/month</td>
+      <td>Up to 15 unique articles/month</td>
     </tr>
     <tr>
       <td>ReaderPod Plus</td>
       <td>$9.99/mo or $83.99/yr</td>
-      <td>200 queries/month</td>
+      <td>Up to 200 queries/month</td>
       <td>Unlimited</td>
-      <td>150 unique articles/month</td>
+      <td>Up to 150 unique articles/month</td>
     </tr>
     <tr>
       <td>ReaderPod Pro</td>
       <td>$19.99/mo or $143.99/yr</td>
-      <td>600 queries/month</td>
+      <td>Up to 600 queries/month</td>
       <td>Unlimited</td>
-      <td>500 unique articles/month</td>
+      <td>Up to 500 unique articles/month</td>
     </tr>
   </tbody>
 </table>
@@ -1208,7 +1216,8 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
   <li><strong>Plain-language bridge:</strong> "Explain this paragraph for a software engineer who does not have a finance background."</li>
   <li><strong>Counterargument test:</strong> "What assumptions does this essay leave unstated based on the paragraphs above?"</li>
 </ol>
-<p>Eligible new accounts receive a 7-day free trial with no payment card required, giving you immediate access to test Folio, bilingual translation, audio narration, and MCP on your real articles.</p>`,
+<p>Eligible new accounts receive a 7-day free trial with no payment card required, giving you immediate access to test Folio, bilingual translation, audio narration, and MCP on your real articles.</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "What is Folio in ReaderPod?",
@@ -1218,7 +1227,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "How many Folio queries are included on Free, Plus, and Pro?",
         answer:
-          "ReaderPod includes 30 Folio AI queries per month on Free ($0), 200 queries per month on Plus ($9.99/mo or $83.99/yr), and 600 queries per month on Pro ($19.99/mo or $143.99/yr).",
+          "ReaderPod includes 30 Folio AI queries per month on Free ($0), 200 queries per month on Plus ($9.99/mo or $83.99/yr), and 600 queries per month on Pro ($19.99/mo or $143.99/yr). Translation, Folio and Frontier amounts are upper limits and subject to separate daily and monthly AI usage allowances.",
       },
       {
         question: "How does ReaderPod connect to external AI tools?",
@@ -1233,7 +1242,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
     ],
     ctaHeading: "Read alongside Folio on iPhone and iPad",
     ctaBody:
-      "Install ReaderPod on the App Store and start with 30 free Folio queries a month plus a complimentary 7-day trial.",
+      "Install ReaderPod on the App Store and start with up to 30 free Folio queries a month, subject to separate daily and monthly AI usage allowances. Eligible new accounts receive a complimentary 7-day trial.",
     relatedPaths: [
       "/bilingual-reading",
       "/compare/readwise-reader",
@@ -1295,7 +1304,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <h2>4. Keep Your Reading List Useful</h2>
 <p>Queue is for the things you intend to read or listen to, rather than every link you happen to encounter. Add a tag when it will help you find a story again, or leave a short note about why you saved it. For incoming newsletters or RSS updates, use Feeds and move the pieces you intend to finish into Queue. See our <a href="/guides/rss-newsletter-reader-iphone">RSS and newsletter guide</a> for that workflow.</p>
 <p>When you open an article, you can highlight a passage, leave the reader and return to saved reading progress later. Search helps you find something you cannot recall by title. Finished articles can move into Archive; highlights and notes remain useful in Notebook.</p>
-<p>You can also <a href="/bilingual-reading">read the original and translation together</a> or <a href="/listen-to-articles">listen to an article</a>. These are optional reading modes, not requirements for saving a link. Translation use is limited by plan, and AI narration is a paid feature.</p>
+<p>You can also <a href="/bilingual-reading">read the original and translation together</a> or <a href="/listen-to-articles">listen to an article</a>. These are optional reading modes, not requirements for saving a link. Translation is subject to plan limits and separate daily and monthly AI usage allowances. AI narration is available with an eligible paid plan or trial.</p>
 
 <h2>What to Do if an Article Does Not Appear</h2>
 <ul>
