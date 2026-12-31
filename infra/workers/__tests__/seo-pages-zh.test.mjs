@@ -7,9 +7,16 @@ const EXPECTED_PATHS = [
   "/zh/bilingual-reading",
   "/zh/listen-to-articles",
   "/zh/pocket-alternative",
+  "/zh/save-articles-iphone",
 ];
 
 const EXPECTED_ALTERNATES = {
+  "/zh/save-articles-iphone": [
+    { hreflang: "en", href: "https://getreaderpod.app/guides/save-articles-iphone" },
+    { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh/save-articles-iphone" },
+    { hreflang: "x-default", href: "https://getreaderpod.app/guides/save-articles-iphone" },
+  ],
+
   "/zh": [
     { hreflang: "en", href: "https://getreaderpod.app/" },
     { hreflang: "zh-Hans", href: "https://getreaderpod.app/zh" },
@@ -96,7 +103,7 @@ function assertBalancedHtmlTags(route, html) {
   assert.deepEqual(stack, [], `${route}: unclosed HTML tags: ${stack.join(", ")}`);
 }
 
-test("all 4 Simplified Chinese SEO pages exist with lang zh-Hans and unique titles/descriptions", () => {
+test("all 5 Simplified Chinese SEO pages exist with lang zh-Hans and unique titles/descriptions", () => {
   assert.deepEqual(
     ZH_SEO_PAGES.map((p) => p.path),
     EXPECTED_PATHS
@@ -107,8 +114,10 @@ test("all 4 Simplified Chinese SEO pages exist with lang zh-Hans and unique titl
 
   for (const page of ZH_SEO_PAGES) {
     assert.equal(page.lang, "zh-Hans", `${page.path}: lang must be zh-Hans`);
-    assert.equal(page.lastModified, page.path === "/zh/pocket-alternative" ? "2026-12-31" : "2026-12-23", `${page.path}: lastModified mismatch`);
-    assert.equal(page.firstPublished, page.schemaType === "Article" ? "2026-12-23" : undefined);
+    const updatedPaths = ["/zh", "/zh/pocket-alternative", "/zh/save-articles-iphone"];
+    const expectedPublished = page.path === "/zh/save-articles-iphone" ? "2026-12-31" : "2026-12-23";
+    assert.equal(page.lastModified, updatedPaths.includes(page.path) ? "2026-12-31" : "2026-12-23", `${page.path}: lastModified mismatch`);
+    assert.equal(page.firstPublished, page.schemaType === "Article" ? expectedPublished : undefined);
     assert.ok(page.title.trim().length > 0, `${page.path}: title required`);
     assert.ok(page.metaDescription.trim().length > 0, `${page.path}: metaDescription required`);
     assert.ok(page.h1.trim().length > 0, `${page.path}: h1 required`);
@@ -186,8 +195,29 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
 
   for (const page of ZH_SEO_PAGES) {
     const fullText = collectPageText(page);
-    for (const pattern of expectedNumbers) {
-      assert.match(fullText, pattern, `${page.path}: expected accurate plan/quota fact ${pattern}`);
+    if (page.path === "/zh/save-articles-iphone") {
+      assert.match(fullText, /Safari 自带的免费阅读列表/);
+      assert.match(page.bodyHtml, /https:\/\/support.apple.com\/guide\/iphone\/save-pages-to-a-reading-list-iph1a4721132\/27\/ios\/27/);
+      assert.match(fullText, /保存到 ReaderPod/);
+      assert.match(fullText, /免费版包含文章保存、离线阅读/);
+      assert.match(fullText, /使用书库需要登录账号/);
+      assert.match(fullText, /AI 语音朗读属于付费功能/);
+      assert.match(fullText, /保存链接与正文下载完成不是一回事/);
+      assert.match(fullText, /保存链接不代表取得出版方订阅权限/);
+      assert.match(fullText, /立即阅读并保存/);
+      const saveHelpItems = [...page.bodyHtml.matchAll(/<li>([\s\S]*?)<\/li>/g)].map((match) => stripHtml(match[1]));
+      const needsHandoff = saveHelpItems.find((item) => item.startsWith("如果分享窗口提示「尚未保存」"));
+      const failedOffline = saveHelpItems.find((item) => item.startsWith("如果分享窗口提示「无法离线保存」"));
+      assert.ok(needsHandoff, "尚未保存 must have its own recovery step");
+      assert.match(needsHandoff, /立即阅读并保存/);
+      assert.doesNotMatch(needsHandoff, /重试离线保存/);
+      assert.ok(failedOffline, "无法离线保存 must have its own recovery step");
+      assert.match(failedOffline, /重试离线保存/);
+      assert.match(failedOffline, /立即阅读并保存/);
+    } else {
+      for (const pattern of expectedNumbers) {
+        assert.match(fullText, pattern, `${page.path}: expected accurate plan/quota fact ${pattern}`);
+      }
     }
     assert.doesNotMatch(
       fullText,
