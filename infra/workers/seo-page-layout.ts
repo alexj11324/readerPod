@@ -259,8 +259,8 @@ function renderCtaHtml(entry: SeoPageEntry): string {
   const body =
     entry.ctaBody ||
     (isZh
-      ? "收集长文、RSS 订阅、Newsletter 与无 DRM PDF，离线阅读、双语对照、AI 语音听文章，并与 Folio 一起精读。免费起步，新账号自带 7 天无扣费试用。"
-      : "Collect articles, RSS feeds, newsletters, and DRM-free PDFs to read offline, translate side-by-side, listen with AI voices, and ask Folio questions. Start free with a complimentary 7-day trial.");
+      ? "收集长文、RSS 订阅、Newsletter 与无 DRM PDF，离线阅读、双语对照、AI 语音听文章，并与 Folio 一起精读。免费起步，符合条件的新账号可享 7 天无扣费试用。"
+      : "Collect articles, RSS feeds, newsletters, and DRM-free PDFs to read offline, translate side-by-side, listen with AI voices, and ask Folio questions. Start free; eligible new accounts receive a complimentary 7-day trial.");
   const appStoreLabel = isZh ? "在 App Store 下载" : "Download on the App Store";
   const webAppLabel = isZh ? "打开网页版" : "Open Web App";
 

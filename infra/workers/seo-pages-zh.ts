@@ -10,6 +10,7 @@ export type {
 } from "./seo-types";
 
 const SITE_ORIGIN = "https://getreaderpod.app";
+const PLAN_LIMITS_NOTE = `<p>所列价格为美国 App Store 基准价，实际价格及网页结账可用性以付款页面为准。翻译、Folio 与 Frontier AI 语音数量为上限，另受每日及每月共享 AI 用量限制；符合资格的 Standard AI 语音不消耗该共享额度。</p>`;
 
 function buildAlternates(enPath: string, zhPath: string): readonly SeoAlternateLink[] {
   return [
@@ -46,13 +47,13 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
 <p>通勤、散步或做家务时，你可以把 Queue 里的长文直接切换成 AI 语音连续收听。无论原文还是已生成的译文都可以朗读，屏幕点亮时正文会随语音同步高亮，方便随时停下来划线或做笔记。</p>
 
 <h3>RSS 订阅、Newsletter 与 Discover 分层管理</h3>
-<p>你在 Feeds 中跟踪博客和专栏，避免把日常更新和待精读长文混在一起。Plus 与 Pro 订阅者还可以使用专属的 <code>@mail.getreaderpod.app</code> 邮箱转发或可选的 Gmail 只读同步来接收 Newsletter，并通过 Discover 浏览编辑精选内容，挑出值得细读的文章再放入 Queue。</p>
+<p>你在 Feeds 中跟踪博客和专栏，避免把日常更新和待精读长文混在一起。Plus 与 Pro 订阅者还可以使用专属的 <code>@mail.getreaderpod.app</code> 邮箱转发来接收 Newsletter（Gmail 只读同步仅在功能可用且另行授权时提供），并通过 Discover 浏览编辑精选内容，挑出值得细读的文章再放入 Queue。</p>
 
 <h3>Folio 阅读助手与原生无 DRM PDF</h3>
 <p><strong>Folio</strong> 是内置在阅读器里的 AI 阅读助手。你不需要切出页面复制粘贴，就能针对当前段落或高亮笔记向 Folio 提问，获取背景解释、概念辨析与全文摘要。ReaderPod 同时支持导入原生无 DRM 的 PDF 文档，并允许通过 MCP（OAuth）将个人阅读库安全连接到外部 AI 工具。</p>
 
 <h2>方案与配额对比</h2>
-<p>ReaderPod 提供免费版与两档 App Store 订阅方案。符合条件的新账号在登录后会自动开启 7 天免费试用，无需绑定支付卡，到期自动停止且不会自动扣费。</p>
+<p>ReaderPod 提供免费版与两档付费订阅方案，可通过 App Store 或在网页结账可用的地区通过网站订阅。符合条件的新账号在登录后会自动开启 7 天免费试用，无需绑定支付卡，到期自动停止且不会自动扣费。</p>
 
 <table>
   <thead>
@@ -84,27 +85,27 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>双语对照翻译（按独立文章计次）</td>
-      <td>每月 15 篇</td>
-      <td>每月 150 篇</td>
-      <td>每月 500 篇</td>
+      <td>每月最多 15 篇</td>
+      <td>每月最多 150 篇</td>
+      <td>每月最多 500 篇</td>
     </tr>
     <tr>
       <td>Folio AI 阅读助手问答</td>
-      <td>每月 30 次</td>
-      <td>每月 200 次</td>
-      <td>每月 600 次</td>
+      <td>每月最多 30 次</td>
+      <td>每月最多 200 次</td>
+      <td>每月最多 600 次</td>
     </tr>
     <tr>
       <td>AI 语音听文章</td>
       <td>不含</td>
       <td>无限量 Standard AI 语音</td>
-      <td>每月 5 小时 Frontier AI 语音（用完自动切为无限量 Standard AI 语音）</td>
+      <td>每月最多 5 小时 Frontier AI 语音（用完自动切为无限量 Standard AI 语音）</td>
     </tr>
     <tr>
       <td>Newsletter 邮箱转发与 Gmail 同步</td>
       <td>不含</td>
-      <td>包含</td>
-      <td>包含</td>
+      <td>含转发；Gmail 同步仅在功能可用时</td>
+      <td>含转发；Gmail 同步仅在功能可用时</td>
     </tr>
     <tr>
       <td>Discover 精选推荐</td>
@@ -121,7 +122,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
   </tbody>
 </table>
 
-<p>你的个人书库、转发邮件、高亮与笔记按账号严格隔离，不会公开进入推荐池，也不会与其他用户共享。ReaderPod 遵守出版方版权，不提供绕过付费墙功能。你可以随时将阅读记录导出为 Markdown 或 JSON，也可以在应用设置内直接删除账号。</p>
+<p>你的个人书库、转发邮件、高亮与笔记按账号严格隔离，不会公开进入推荐池，也不会与其他用户共享。ReaderPod 遵守出版方版权，不提供绕过付费墙功能。你可以通过 <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a> 申请个人书库、高亮和笔记的可携带副本；设备端 Markdown 或 JSON 导出仅在功能开启时提供。你也可以在应用设置内删除账号。</p>
 
 <h2>中文专题指南与英文站导航</h2>
 <ul>
@@ -129,7 +130,8 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
   <li><a href="/zh/listen-to-articles">把网页长文与 Newsletter 变成播客：AI 听文章指南</a>：通勤听长文、同步高亮与语音档位对比。</li>
   <li><a href="/zh/pocket-alternative">Pocket 停服后怎么选？iPhone 与 iPad 稍后阅读替代方案对比（2026）</a>：对比 ReaderPod、Readwise Reader、Matter 与 Instapaper。</li>
   <li><a href="/">English Home</a> 与 <a href="/guides">English Reading Guides</a>：浏览英文主页与全部英文专题评测。</li>
-</ul>`,
+</ul>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "ReaderPod 支持哪些设备和浏览器？",
@@ -139,21 +141,21 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "免费版（Free）和 Plus、Pro 的主要区别是什么？",
         answer:
-          "Free（$0）包含 Queue、离线阅读、高亮笔记、无 DRM PDF、50 个 RSS 订阅、每月 15 篇双语翻译、每月 30 次 Folio 问答和每天 5 次 MCP（OAuth）访问。Plus（$9.99/月或 $83.99/年）增加无限量 Standard AI 语音、Newsletter 转发与 Gmail 同步、Discover 精选推荐及更高配额。Pro（$19.99/月或 $143.99/年）进一步提高到 2,000 个 RSS、500 篇翻译、600 次 Folio 问答，并包含每月 5 小时 Frontier AI 语音。",
+          "Free（$0）包含 Queue、离线阅读、高亮笔记、无 DRM PDF、50 个 RSS 订阅、每月最多 15 篇双语翻译、每月最多 30 次 Folio 问答和每天 5 次 MCP（OAuth）访问。Plus（$9.99/月或 $83.99/年）增加无限量 Standard AI 语音、Newsletter 转发（Gmail 同步仅在功能可用时）、Discover 精选推荐及更高配额。Pro（$19.99/月或 $143.99/年）进一步提高到 2,000 个 RSS、500 篇翻译、最多 600 次 Folio 问答，并包含每月最多 5 小时 Frontier AI 语音。 翻译、Folio 与 Frontier 数量均为上限，另受每日及每月 AI 用量限制。",
       },
       {
         question: "7 天免费试用会自动扣费吗？",
         answer:
-          "不会。符合条件的新账号登录后自动激活 7 天免费试用，无需绑定银行卡或支付方式，到期后自动结束。只有在你主动通过 App Store 订阅 Plus 或 Pro 后才会开始计费。",
+          "不会。符合条件的新账号登录后自动激活 7 天免费试用，无需绑定银行卡或支付方式，到期后自动结束。只有主动订阅 Plus 或 Pro 才会收费：可通过 App Store，或在支持网页结账的地区通过网站订阅。实际价格以付款页面为准。",
       },
       {
         question: "我的个人书库和高亮数据可以导出吗？",
         answer:
-          "可以。个人书库、高亮、笔记和转发的 Newsletter 均按账号隔离，支持导出为 Markdown 或 JSON，也可以通过 MCP（OAuth）连接到你常用的外部 AI 工具。",
+          "可以。个人书库、高亮、笔记和转发的 Newsletter 均按账号隔离，可通过 privacy@getreaderpod.app 申请数据副本。设备端 Markdown 或 JSON 导出仅在功能开启时提供；也可以通过 MCP（OAuth）连接外部 AI 工具。",
       },
     ],
     ctaHeading: "在 iPhone 和 iPad 上开始使用 ReaderPod",
-    ctaBody: "下载原生应用并登录即可开启 7 天免费试用，无需绑定支付卡，随时在 Queue 里离线阅读、双语对照与向 Folio 提问。",
+    ctaBody: "下载原生应用，符合条件的新账号登录后可开启 7 天免费试用，无需绑定支付卡，随时在 Queue 里离线阅读、双语对照与向 Folio 提问。",
     relatedPaths: [
       "/zh/bilingual-reading",
       "/zh/listen-to-articles",
@@ -170,7 +172,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     eyebrow: "双语阅读指南",
     h1: "iPhone 与 iPad 英文文章双语对照阅读指南",
     lead: "在 iPhone 和 iPad 上阅读英文技术博客、外刊长文或 Substack Newsletter 时，逐段双语对照让你保留原文表达与专业术语，同时快速跨越长难句障碍。使用 ReaderPod，你把文章保存到 Queue 后即可离线打开，一键切换逐段对照或纯译文视图，遇到陌生概念可以直接让 Folio 结合上下文解释。",
-    lastModified: "2026-12-23",
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
     firstPublished: "2026-12-23",
@@ -212,33 +214,34 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
   <tbody>
     <tr>
       <td>双语对照翻译（独立文章）</td>
-      <td>每月 15 篇</td>
-      <td>每月 150 篇</td>
-      <td>每月 500 篇</td>
+      <td>每月最多 15 篇</td>
+      <td>每月最多 150 篇</td>
+      <td>每月最多 500 篇</td>
     </tr>
     <tr>
       <td>Folio AI 上下文问答</td>
-      <td>每月 30 次</td>
-      <td>每月 200 次</td>
-      <td>每月 600 次</td>
+      <td>每月最多 30 次</td>
+      <td>每月最多 200 次</td>
+      <td>每月最多 600 次</td>
     </tr>
     <tr>
       <td>原文与译文 AI 朗读</td>
       <td>不含</td>
       <td>无限量 Standard AI 语音</td>
-      <td>每月 5 小时 Frontier AI 语音（用完自动切为无限量 Standard AI 语音）</td>
+      <td>每月最多 5 小时 Frontier AI 语音（用完自动切为无限量 Standard AI 语音）</td>
     </tr>
     <tr>
       <td>RSS 订阅与 Newsletter</td>
       <td>最多 50 个 RSS（不含 Newsletter 转发与 Gmail 同步）</td>
-      <td>最多 500 个 RSS + Newsletter 转发与 Gmail 同步</td>
-      <td>最多 2,000 个 RSS + Newsletter 转发与 Gmail 同步</td>
+      <td>最多 500 个 RSS + Newsletter 转发（Gmail 同步仅在功能可用时）</td>
+      <td>最多 2,000 个 RSS + Newsletter 转发（Gmail 同步仅在功能可用时）</td>
     </tr>
   </tbody>
 </table>
 
 <h2>延伸阅读</h2>
-<p>如果你希望把双语精读和通勤听书结合起来，可以继续阅读<a href="/zh/listen-to-articles">把网页长文与 Newsletter 变成播客：AI 听文章指南</a>；如果你正在为原 Pocket 书库寻找替代工具，可查看<a href="/zh/pocket-alternative">Pocket 停服后怎么选？稍后阅读替代方案对比</a>，或返回 <a href="/zh">ReaderPod 中文首页</a> 与 <a href="/bilingual-reading">English Bilingual Reading Guide</a>。</p>`,
+<p>如果你希望把双语精读和通勤听书结合起来，可以继续阅读<a href="/zh/listen-to-articles">把网页长文与 Newsletter 变成播客：AI 听文章指南</a>；如果你正在为原 Pocket 书库寻找替代工具，可查看<a href="/zh/pocket-alternative">Pocket 停服后怎么选？稍后阅读替代方案对比</a>，或返回 <a href="/zh">ReaderPod 中文首页</a> 与 <a href="/bilingual-reading">English Bilingual Reading Guide</a>。</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "同一篇英文文章重复打开会重复扣除每月双语翻译篇数吗？",
@@ -258,11 +261,11 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "每周只精读三四篇英文长文，Free 免费版够用吗？",
         answer:
-          "通常足够起步。Free（$0）每月包含 15 篇独立文章双语翻译、30 次 Folio 问答以及离线阅读和高亮功能。如果你的阅读量上升到每天多篇，或者需要听译文语音与接收 Newsletter，再升级 Plus 或 Pro 即可。",
+          "通常足够起步。Free（$0）每月最多 15 篇独立文章双语翻译、最多 30 次 Folio 问答以及离线阅读和高亮功能。如果你的阅读量上升到每天多篇，或者需要听译文语音与接收 Newsletter，再升级 Plus 或 Pro 即可。 翻译、Folio 与 Frontier 数量均为上限，另受每日及每月 AI 用量限制。",
       },
     ],
     ctaHeading: "用更低阻力精读下一篇英文长文",
-    ctaBody: "在 iPhone 或 iPad 上安装 ReaderPod，免费版每月即可翻译 15 篇独立文章，新账号登录还自带 7 天免费试用。",
+    ctaBody: "在 iPhone 或 iPad 上安装 ReaderPod，免费版每月最多翻译 15 篇独立文章（另受 AI 用量限制），符合条件的新账号登录后可享 7 天免费试用。",
     relatedPaths: [
       "/zh",
       "/zh/listen-to-articles",
@@ -279,7 +282,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     eyebrow: "AI 听文章指南",
     h1: "把网页长文与 Newsletter 变成播客：iPhone/iPad AI 听文章指南",
     lead: "把网页长文、技术博客和 Substack Newsletter 变成随身播客，关键在于把收集、排队和朗读串成一条顺手的路径。在 iPhone 和 iPad 上使用 ReaderPod，你可以将保存的文章与订阅整理到 Queue 队列，用自然 AI 语音连续收听原文或译文，并支持同步字幕高亮、倍速调节与定时睡眠。",
-    lastModified: "2026-12-23",
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
     firstPublished: "2026-12-23",
@@ -294,12 +297,12 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
 <p>听文章最怕每次播完一篇就要掏出手机重新找链接。在 ReaderPod 里，<strong>Feeds</strong> 负责接收日常订阅源，<strong>Queue</strong> 负责存放你决定要读或要听的清单，两者分工清楚：</p>
 <ol>
   <li><strong>随手收集网页长文</strong>：在手机上通过 iOS 分享菜单一键存入 Queue，在电脑浏览器里使用 Chromium 扩展（Chrome、Brave、Edge、Arc）或网页版（<code>app.getreaderpod.app</code>）保存文章。</li>
-  <li><strong>自动汇总订阅与 Newsletter</strong>：把常看的博客和专栏加入 Feeds。Plus 与 Pro 订阅者还可以用专属的 <code>@mail.getreaderpod.app</code> 转发邮箱，或开启可选的 Gmail 只读同步，把 Substack、行业周报与研究通讯直接收进 Feeds，早上花两分钟把想听的几篇加入 Queue。</li>
+  <li><strong>自动汇总订阅与 Newsletter</strong>：把常看的博客和专栏加入 Feeds。Plus 与 Pro 订阅者还可以用专属的 <code>@mail.getreaderpod.app</code> 转发邮箱，或在功能可用时另行授权 Gmail 只读同步，把 Substack、行业周报与研究通讯直接收进 Feeds，早上花两分钟把想听的几篇加入 Queue。</li>
   <li><strong>连续播放整个 Queue</strong>：戴上耳机点开第一篇，系统会自动按队列顺序接续播放下一篇。锁屏界面可以直接暂停、快进或切篇，适合地铁换乘、跑步和做家务场景。</li>
 </ol>
 
 <h2>原文朗读、译文朗读与同步字幕跟读</h2>
-<p>传统系统自带的机械朗读听五分钟就容易走神，尤其是面对夹杂着术语和长从句的英文长文。ReaderPod 的 AI 语音针对长文阅读节奏做了清晰处理，并把音频和排版正文紧密绑定在一起：</p>
+<p>在支持的网页上可选择 Safari 朗读。若希望管理收藏文章的播放队列、跟随字幕或收听译文，可考虑符合套餐条件的 ReaderPod AI 语音：</p>
 <ul>
   <li><strong>原文与译文自由切换</strong>：英文文章既可以直接听原声，也可以先生成双语翻译再听简体中文译文朗读，让你在下班通勤时顺畅消化英文深度报道和技术分析。</li>
   <li><strong>同步字幕高亮</strong>：点亮屏幕时，正文会随朗读进度逐句高亮。听到关键数据、代码示例或值得复用的表述，你可以立刻在对应段落上划线、写批注，或者直接问 <strong>Folio</strong> 补充背景说明。</li>
@@ -307,7 +310,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
 </ul>
 
 <h2>Standard 与 Frontier AI 语音档位对比</h2>
-<p>ReaderPod 的 AI 语音功能包含在 Plus 与 Pro 订阅方案中，Free（$0）专注于离线阅读、Queue、高亮笔记、双语翻译和 Folio 体验，不含 AI 语音朗读。符合条件的新账号登录后会自动开启 7 天免费试用，无需绑定支付卡。</p>
+<p>对于 Safari 支持的网页，可直接使用 <a href="https://support.apple.com/guide/iphone/listen-to-a-webpage-iph449fc616c/ios">Safari 的朗读网页功能</a>，不必订阅 ReaderPod。ReaderPod 的 AI 语音功能包含在 Plus 与 Pro 订阅方案中，Free（$0）专注于离线阅读、Queue、高亮笔记、双语翻译和 Folio 体验，不含 AI 语音朗读。符合条件的新账号登录后会自动开启 7 天免费试用，无需绑定支付卡。</p>
 
 <table>
   <thead>
@@ -323,25 +326,26 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       <td>Free</td>
       <td>$0</td>
       <td>不含 AI 语音朗读</td>
-      <td>50 个 RSS、每月 15 篇双语翻译、每月 30 次 Folio 问答、每天 5 次 MCP（OAuth）</td>
+      <td>50 个 RSS、每月最多 15 篇双语翻译、每月最多 30 次 Folio 问答、每天 5 次 MCP（OAuth）</td>
     </tr>
     <tr>
       <td>Plus</td>
       <td>$9.99/月 或 $83.99/年</td>
       <td>无限量 Standard AI 语音，适合每日高频听新闻、技术博客与 Newsletter</td>
-      <td>500 个 RSS、Newsletter 转发与 Gmail 同步、Discover 精选、每月 150 篇双语翻译、200 次 Folio、无限次 MCP（OAuth）</td>
+      <td>500 个 RSS、Newsletter 转发（Gmail 同步仅在功能可用时）、Discover 精选、每月最多 150 篇双语翻译、最多 200 次 Folio、无限次 MCP（OAuth）</td>
     </tr>
     <tr>
       <td>Pro</td>
       <td>$19.99/月 或 $143.99/年</td>
-      <td>每月 5 小时（300 分钟）Frontier AI 语音，语调更自然；用完后自动切换为无限量 Standard AI 语音</td>
-      <td>2,000 个 RSS、Newsletter 转发与 Gmail 同步、Discover 精选、每月 500 篇双语翻译、600 次 Folio、无限次 MCP（OAuth）</td>
+      <td>每月最多 5 小时（300 分钟）Frontier AI 语音，语调更自然；用完后自动切换为无限量 Standard AI 语音</td>
+      <td>2,000 个 RSS、Newsletter 转发（Gmail 同步仅在功能可用时）、Discover 精选、每月最多 500 篇双语翻译、最多 600 次 Folio、无限次 MCP（OAuth）</td>
     </tr>
   </tbody>
 </table>
 
 <h2>配合双语阅读与知识沉淀</h2>
-<p>听完文章后，你在同步字幕中划下的重点会自动汇总到 Notebook，之后随时可以通过 Search 检索，也可以通过 MCP（OAuth）接入常用 AI 工具做进一步整理。想了解如何搭配逐段译文精读英文长文，请查看<a href="/zh/bilingual-reading">iPhone 与 iPad 英文文章双语对照阅读指南</a>，或查看<a href="/zh/pocket-alternative">Pocket 停服后稍后阅读替代方案对比</a>、<a href="/zh">ReaderPod 中文首页</a>以及 <a href="/listen-to-articles">English Article Listening Guide</a>。</p>`,
+<p>听完文章后，你在同步字幕中划下的重点会自动汇总到 Notebook，之后随时可以通过 Search 检索，也可以通过 MCP（OAuth）接入常用 AI 工具做进一步整理。想了解如何搭配逐段译文精读英文长文，请查看<a href="/zh/bilingual-reading">iPhone 与 iPad 英文文章双语对照阅读指南</a>，或查看<a href="/zh/pocket-alternative">Pocket 停服后稍后阅读替代方案对比</a>、<a href="/zh">ReaderPod 中文首页</a>以及 <a href="/listen-to-articles">English Article Listening Guide</a>。</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "Free 免费版可以使用 AI 语音听文章吗？",
@@ -351,7 +355,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "Pro 方案每月 5 小时的 Frontier AI 语音用完后会中断吗？",
         answer:
-          "不会中断。每月 5 小时（300 分钟）Frontier AI 语音配额用完后，系统会自动切换为无限量 Standard AI 语音，你的收听队列可以继续照常播放。",
+          "Frontier AI 语音配额或共享 AI 用量上限达到时，系统会切换为无限量 Standard AI 语音。共享用量限制可能使 Frontier 在 5 小时前达到上限。 翻译、Folio 与 Frontier 数量均为上限，另受每日及每月 AI 用量限制。",
       },
       {
         question: "收听英文文章时可以听中文译文吗？",
@@ -361,11 +365,11 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "如何让日常订阅的 Newsletter 自动进入收听工作流？",
         answer:
-          "Plus 与 Pro 用户可以使用个人专属的 @mail.getreaderpod.app 转发地址，或者在设置中开启可选的 Gmail 只读同步。新收到的 Newsletter 会统一进入 Feeds，你挑出想听的几篇加入 Queue 即可连续播放。",
+          "Plus 与 Pro 用户可以使用个人专属的 @mail.getreaderpod.app 转发地址，或者在功能可用时另行授权 Gmail 只读同步。Google 登录不等于授权邮箱，若该选项不可用仍可用转发地址。新收到的 Newsletter 会统一进入 Feeds，你挑出想听的几篇加入 Queue 即可连续播放。",
       },
     ],
     ctaHeading: "把积压的稍后阅读清单变成每日通勤播客",
-    ctaBody: "在 iPhone 和 iPad 上下载 ReaderPod，用 Queue 串起网页长文与 Newsletter，新账号登录即可体验 7 天免费试用。",
+    ctaBody: "在 iPhone 和 iPad 上下载 ReaderPod，用 Queue 串起网页长文与 Newsletter，符合条件的新账号登录后可体验 7 天免费试用。",
     relatedPaths: [
       "/zh",
       "/zh/bilingual-reading",
@@ -391,7 +395,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       { name: "Pocket 替代方案对比", path: "/zh/pocket-alternative" },
     ],
     alternates: buildAlternates("/alternatives/pocket", "/zh/pocket-alternative"),
-    bodyHtml: `<p>Pocket 停服提醒了所有重度阅读者两件事：一要选仍在持续迭代、定位清晰的客户端，二要关注数据是否支持清晰导出。下面从 iPhone 与 iPad 读者的日常场景出发，客观对比当前四款主流替代方案的核心能力与适用边界。</p>
+    bodyHtml: `<p><a href="https://support.mozilla.org/en-US/kb/future-of-pocket">Mozilla 已于 2025 年 7 月 8 日关闭 Pocket，并于 2025 年 11 月 12 日停止数据导出。</a> 如有旧 CSV 或 HTML 备份，可以保留并重新收藏想读的链接；没有备份则无法再从 Pocket 下载数据。停服提醒了所有重度阅读者两件事：一要选仍在持续迭代、定位清晰的客户端，二要关注数据是否支持清晰导出。下面从 iPhone 与 iPad 读者的日常场景出发，客观对比当前四款主流替代方案的核心能力与适用边界。</p>
 
 <h2>四款 Pocket 替代方案核心能力对比</h2>
 <table>
@@ -421,21 +425,21 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>RSS 与 Newsletter</td>
-      <td>Feeds 支持 50 / 500 / 2,000 个 RSS；Plus 与 Pro 含邮箱转发与 Gmail 同步</td>
+      <td>Feeds 支持 50 / 500 / 2,000 个 RSS；Plus 与 Pro 含邮箱转发；Gmail 同步仅在功能可用时</td>
       <td>支持 RSS 订阅、Newsletter 邮箱转发与多源汇总</td>
       <td>支持 Newsletter 邮箱与部分订阅源整理</td>
       <td>以手动保存网页链接为主，不主打 RSS 聚合</td>
     </tr>
     <tr>
       <td>逐段双语对照翻译</td>
-      <td>原生内置逐段双语对照与纯译文切换（每月 15 / 150 / 500 篇）</td>
+      <td>原生内置逐段双语对照与纯译文切换（每月最多 15 / 150 / 500 篇）</td>
       <td>手机端 <a href="https://docs.readwise.io/reader/guides/ghostreader/quick-lookup">Quick Lookup</a> 可翻译选中的 1–3 个词，Ghostreader 也支持翻译提示词</td>
       <td>提供 Co-Reader 和朗读；上述官方资料未确认等效的全文逐段双语对照模式</td>
       <td>无原生双语对照翻译</td>
     </tr>
     <tr>
       <td>AI 语音听文章</td>
-      <td>Plus 含无限量 Standard AI 语音；Pro 含每月 5 小时 Frontier 语音（支持译文朗读）</td>
+      <td>Plus 含无限量 Standard AI 语音；Pro 含每月最多 5 小时 Frontier 语音（支持译文朗读）</td>
       <td>提供网页与移动端朗读功能</td>
       <td>内置高质量英文语音朗读与音频队列</td>
       <td>提供基础文字转语音朗读</td>
@@ -449,7 +453,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     </tr>
     <tr>
       <td>定价与起步门槛</td>
-      <td>Free（$0）；Plus（$9.99/月或 $83.99/年）；Pro（$19.99/月或 $143.99/年），新账号含 7 天免费试用</td>
+      <td>Free（$0）；Plus（$9.99/月或 $83.99/年）；Pro（$19.99/月或 $143.99/年），符合条件的新账号可享 7 天免费试用</td>
       <td>归入 Readwise 付费订阅体系（提供试用期）</td>
       <td>提供免费基础功能与付费会员订阅</td>
       <td>提供免费版与付费高级版订阅</td>
@@ -460,7 +464,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
 <h2>哪类读者更适合哪一款</h2>
 
 <h3>适合选 ReaderPod 的读者</h3>
-<p>你的主力阅读设备是 iPhone 和 iPad，日常阅读混杂着英文技术博客、外刊长文、Substack Newsletter 和无 DRM PDF，并且希望在同一个应用里完成稍后阅读（Queue）、订阅收件（Feeds）、精选发现（Discover）、逐段双语对照、通勤听文章和 <strong>Folio</strong> 伴读。ReaderPod 的 Free（$0）免费版直接覆盖 50 个 RSS、每月 15 篇双语翻译、每月 30 次 Folio 问答与每天 5 次 MCP（OAuth）访问，适合先用免费档迁移，需要无限量 Standard AI 语音、Newsletter 转发与 Gmail 同步时再升级 Plus（$9.99/月或 $83.99/年），重度阅读与 Frontier 语音需求则对应 Pro（$19.99/月或 $143.99/年）。</p>
+<p>你的主力阅读设备是 iPhone 和 iPad，日常阅读混杂着英文技术博客、外刊长文、Substack Newsletter 和无 DRM PDF，并且希望在同一个应用里完成稍后阅读（Queue）、订阅收件（Feeds）、精选发现（Discover）、逐段双语对照、通勤听文章和 <strong>Folio</strong> 伴读。ReaderPod 的 Free（$0）免费版直接覆盖 50 个 RSS、每月最多 15 篇双语翻译、每月最多 30 次 Folio 问答与每天 5 次 MCP（OAuth）访问，适合先用免费档迁移，需要无限量 Standard AI 语音、Newsletter 转发时再升级 Plus（$9.99/月或 $83.99/年），重度阅读与 Frontier 语音需求则对应 Pro（$19.99/月或 $143.99/年）。</p>
 
 <h3>适合选 Readwise Reader 的读者</h3>
 <p>你经常在 Windows、macOS、Android 和网页端之间高频切换，手里有大量 EPUB 电子书和研究文档，并且已经深度依赖 Readwise 的高亮同步与间隔重复卡片复习。Readwise Reader 的跨平台工作流和快捷键体系在桌面端很成熟，更适合以电脑为核心知识中枢的用户。</p>
@@ -473,19 +477,20 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
 
 <h2>从 Pocket 迁移到 ReaderPod 的实用步骤</h2>
 <ol>
-  <li><strong>先筛选再导入</strong>：很多老用户的 Pocket 列表里积压了上千条几年前的旧链接。趁着迁移，挑出近半年内仍值得精读的文章，通过网页版（<code>app.getreaderpod.app</code>）或 Chromium 浏览器扩展分批加入 Queue，让新书库从第一天就保持可控。</li>
+  <li><strong>有旧备份则先筛选</strong>：若之前保存了 CSV 或 HTML 备份，可保留原备份并挑出仍值得精读的文章；若没有备份，Pocket 已不能再下载数据，可从新链接、常看作者和 RSS 开始，通过网页版（<code>app.getreaderpod.app</code>）或 Chromium 浏览器扩展分批加入 Queue，让新书库从第一天就保持可控。</li>
   <li><strong>接管日常保存入口</strong>：在 iPhone 和 iPad 上开启 ReaderPod 的 iOS 分享菜单，在桌面端的 Chrome、Brave、Edge 或 Arc 安装 Chromium 浏览器扩展，保持和过去一样的一键收藏习惯。</li>
-  <li><strong>把高频来源迁进 Feeds</strong>：过去你可能习惯把常看作者的每一篇文章手动存进 Pocket。现在可以直接在 Feeds 里订阅他们的 RSS，Plus 与 Pro 用户还可以启用 <code>@mail.getreaderpod.app</code> 转发邮箱或可选 Gmail 只读同步，把 Newsletter 自动归位，只将精选长文移入 Queue。</li>
-  <li><strong>保留数据导出与外部连接</strong>：为了避免以后再次遇到平台关停风险，ReaderPod 支持将书库与高亮导出为 Markdown 或 JSON，并提供 MCP（OAuth）接口连接外部 AI 工具。所有个人书库、高亮和笔记均按账号严格隔离，并可在应用内随时删除账号。</li>
+  <li><strong>把高频来源迁进 Feeds</strong>：过去你可能习惯把常看作者的每一篇文章手动存进 Pocket。现在可以直接在 Feeds 里订阅他们的 RSS，Plus 与 Pro 用户还可以启用 <code>@mail.getreaderpod.app</code> 转发邮箱或在功能可用时另行授权 Gmail 只读同步，把 Newsletter 自动归位，只将精选长文移入 Queue。</li>
+  <li><strong>保留数据导出与外部连接</strong>：为了避免以后再次遇到平台关停风险，可通过 <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a> 申请书库、高亮、笔记的数据副本。设备端 Markdown 或 JSON 导出仅在功能开启时提供；MCP（OAuth）可连接外部 AI 工具，不等于全库导出。所有个人书库、高亮和笔记均按账号严格隔离，并可在应用内随时删除账号。</li>
 </ol>
 
 <h2>继续了解 ReaderPod</h2>
-<p>你可以前往 <a href="/zh">ReaderPod 中文首页</a>查看完整功能与配额，或者深入了解<a href="/zh/bilingual-reading">英文文章双语对照阅读指南</a>与<a href="/zh/listen-to-articles">AI 听文章指南</a>；如需阅读英文对比版本，可访问 <a href="/alternatives/pocket">Best Pocket Alternative for iPhone and iPad</a>。</p>`,
+<p>你可以前往 <a href="/zh">ReaderPod 中文首页</a>查看完整功能与配额，或者深入了解<a href="/zh/bilingual-reading">英文文章双语对照阅读指南</a>与<a href="/zh/listen-to-articles">AI 听文章指南</a>；如需阅读英文对比版本，可访问 <a href="/alternatives/pocket">Best Pocket Alternative for iPhone and iPad</a>。</p>
+${PLAN_LIMITS_NOTE}`,
     quickAnswers: [
       {
         question: "只用 ReaderPod Free 免费版能替代 Pocket 吗？",
         answer:
-          "可以覆盖 Pocket 的核心稍后阅读需求。Free（$0）提供 Queue 队列、离线阅读、高亮与笔记、原生无 DRM PDF、iOS 分享菜单与 Chromium 扩展保存、最多 50 个 RSS 订阅，以及每月 15 篇双语翻译与 30 次 Folio 问答。",
+          "可以覆盖 Pocket 的核心稍后阅读需求。Free（$0）提供 Queue 队列、离线阅读、高亮与笔记、原生无 DRM PDF、iOS 分享菜单与 Chromium 扩展保存、最多 50 个 RSS 订阅，以及每月最多 15 篇双语翻译与 30 次 Folio 问答。 翻译、Folio 与 Frontier 数量均为上限，另受每日及每月 AI 用量限制。",
       },
       {
         question: "我在电脑上看到长文，怎么快速同步到 iPhone 和 iPad 上看？",
@@ -495,7 +500,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       {
         question: "ReaderPod 支持把阅读笔记和高亮导出吗？",
         answer:
-          "支持。你可以随时将个人书库、高亮与笔记导出为 Markdown 或 JSON 格式，也可以通过 Readwise 同步或 MCP（OAuth）连接外部 AI 工具，数据归你自己掌控。",
+          "可通过 privacy@getreaderpod.app 申请个人书库、高亮与笔记的数据副本。设备端 Markdown 或 JSON 导出仅在功能开启时提供；Readwise 高亮同步和 MCP（OAuth）连接不等于全库导出。",
       },
       {
         question: "ReaderPod 会绕过媒体网站的付费墙吗？",
@@ -504,7 +509,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       },
     ],
     ctaHeading: "为你的 iPhone 与 iPad 搭建新的离线阅读书库",
-    ctaBody: "从 Free（$0）起步即可离线收藏、划线笔记与双语阅读，新账号登录自动附带 7 天免费试用，无需绑定支付卡。",
+    ctaBody: "从 Free（$0）起步即可离线收藏、划线笔记与双语阅读，符合条件的新账号登录后可享 7 天免费试用，无需绑定支付卡。",
     relatedPaths: [
       "/zh",
       "/zh/bilingual-reading",
@@ -557,7 +562,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
 
 <h2>四、保存后如何整理才不会越积越多</h2>
 <p>不妨把 Queue 当作近期准备读完的文章列表：看到一篇想读的技术博客或长篇报道，再放入其中。工作与私人阅读可以加不同标签；暂时想不起文章的标题时，也可以使用 Search 搜索书库。读到一半退出以后，下次可以回到保存的阅读进度，重要段落的高亮和笔记可以在 Notebook 中查找，读完的文章可以归档。</p>
-<p>如果你关注许多独立作者或订阅 RSS，可在 Feeds 中浏览更新，把确实想细读的内容移到 Queue。需要跨语言阅读时，可以参阅<a href="/zh/bilingual-reading">双语对照阅读指南</a>；希望通勤时把保存的长文变成语音，可参阅<a href="/zh/listen-to-articles">听文章指南</a>。这些阅读功能可以按需使用；翻译有套餐配额，AI 语音朗读属于付费功能，不影响免费保存文章。</p>
+<p>如果你关注许多独立作者或订阅 RSS，可在 Feeds 中浏览更新，把确实想细读的内容移到 Queue。需要跨语言阅读时，可以参阅<a href="/zh/bilingual-reading">双语对照阅读指南</a>；希望通勤时把保存的长文变成语音，可参阅<a href="/zh/listen-to-articles">听文章指南</a>。这些阅读功能可以按需使用；翻译受套餐上限及每日、每月独立 AI 用量限制，AI 语音朗读需符合条件的付费套餐或试用资格，不影响免费保存文章。</p>
 
 <h2>五、为什么保存后没有在书库里看到文章</h2>
 <ul>

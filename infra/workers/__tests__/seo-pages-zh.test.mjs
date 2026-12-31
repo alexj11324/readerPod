@@ -114,9 +114,8 @@ test("all 5 Simplified Chinese SEO pages exist with lang zh-Hans and unique titl
 
   for (const page of ZH_SEO_PAGES) {
     assert.equal(page.lang, "zh-Hans", `${page.path}: lang must be zh-Hans`);
-    const updatedPaths = ["/zh", "/zh/pocket-alternative", "/zh/save-articles-iphone"];
     const expectedPublished = page.path === "/zh/save-articles-iphone" ? "2026-12-31" : "2026-12-23";
-    assert.equal(page.lastModified, updatedPaths.includes(page.path) ? "2026-12-31" : "2026-12-23", `${page.path}: lastModified mismatch`);
+    assert.equal(page.lastModified, "2026-12-31", `${page.path}: lastModified mismatch`);
     assert.equal(page.firstPublished, page.schemaType === "Article" ? expectedPublished : undefined);
     assert.ok(page.title.trim().length > 0, `${page.path}: title required`);
     assert.ok(page.metaDescription.trim().length > 0, `${page.path}: metaDescription required`);
@@ -201,7 +200,7 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
       assert.match(fullText, /保存到 ReaderPod/);
       assert.match(fullText, /免费版包含文章保存、离线阅读/);
       assert.match(fullText, /使用书库需要登录账号/);
-      assert.match(fullText, /AI 语音朗读属于付费功能/);
+      assert.match(fullText, /AI 语音朗读需符合条件的付费套餐或试用资格/);
       assert.match(fullText, /保存链接与正文下载完成不是一回事/);
       assert.match(fullText, /保存链接不代表取得出版方订阅权限/);
       assert.match(fullText, /立即阅读并保存/);
