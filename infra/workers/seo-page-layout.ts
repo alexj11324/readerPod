@@ -297,10 +297,11 @@ function renderFooterNavHtml(lang: SeoPageEntry["lang"]): string {
     ? [
         ["/", "English Home"],
         ["/guides", "英文指南"],
-        ["/bilingual-reading", "Bilingual Reading"],
-        ["/listen-to-articles", "Listen to Articles"],
-        ["/alternatives/pocket", "Pocket Alternative"],
         ["/zh", "中文首页"],
+        ["/zh/save-articles-iphone", "网页文章稍后阅读"],
+        ["/zh/bilingual-reading", "双语对照阅读"],
+        ["/zh/listen-to-articles", "AI 听文章"],
+        ["/zh/pocket-alternative", "Pocket 替代方案"],
         ["/privacy", "隐私政策"],
         ["/terms", "服务条款"],
         ["/support", "支持中心"],
@@ -308,6 +309,8 @@ function renderFooterNavHtml(lang: SeoPageEntry["lang"]): string {
     : [
         ["/", "Home"],
         ["/guides", "Guides"],
+        ["/guides/save-articles-iphone", "Save Articles"],
+        ["/guides/rss-newsletter-reader-iphone", "RSS & Newsletters"],
         ["/bilingual-reading", "Bilingual Reading"],
         ["/listen-to-articles", "Listen to Articles"],
         ["/alternatives/pocket", "Pocket Alternative"],
