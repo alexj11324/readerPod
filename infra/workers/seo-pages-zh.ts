@@ -172,6 +172,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     lastModified: "2026-12-23",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "首页", path: "/zh" },
       { name: "双语对照阅读指南", path: "/zh/bilingual-reading" },
@@ -280,6 +281,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     lastModified: "2026-12-23",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "首页", path: "/zh" },
       { name: "AI 听文章指南", path: "/zh/listen-to-articles" },
@@ -378,10 +380,11 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       "Mozilla 关停 Pocket 后，iPhone 与 iPad 读者该迁往哪里？客观对比 ReaderPod、Readwise Reader、Matter 与 Instapaper 的核心能力、适用人群与迁移步骤。",
     eyebrow: "稍后阅读对比",
     h1: "Pocket 停服后怎么选？iPhone 与 iPad 稍后阅读替代方案对比（2026）",
-    lead: "Mozilla 在 2025 年关停 Pocket 后，iPhone 和 iPad 读者最常评估的四款稍后阅读替代方案是 ReaderPod、Readwise Reader、Matter 和 Instapaper。四款产品取向各不相同：以苹果移动设备为主、需要英文双语对照和 AI 听文章的读者适合 ReaderPod；重度桌面与多端知识管理用户适合 Readwise Reader；偏爱 iOS 社交推荐流适合 Matter；只想极简存文章离线读完则适合 Instapaper。",
-    lastModified: "2026-12-23",
+    lead: "Mozilla 在 2025 年关停 Pocket 后，iPhone 和 iPad 读者最常评估的四款稍后阅读替代方案是 ReaderPod、Readwise Reader、Matter 和 Instapaper。四款产品取向各不相同：以苹果移动设备为主、需要英文双语对照和 AI 听文章的读者适合 ReaderPod；重度桌面与多端知识管理用户适合 Readwise Reader；看重精选推荐与文章朗读的读者可考虑 Matter；只想极简存文章离线读完则适合 Instapaper。",
+    lastModified: "2026-12-31",
     ogType: "article",
     schemaType: "Article",
+    firstPublished: "2026-12-23",
     breadcrumbs: [
       { name: "首页", path: "/zh" },
       { name: "Pocket 替代方案对比", path: "/zh/pocket-alternative" },
@@ -405,7 +408,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
       <td>主力平台</td>
       <td>iPhone、iPad 原生应用 + 网页版 + Chromium 扩展</td>
       <td>iOS、iPadOS、Android、Web、桌面端全平台</td>
-      <td>iPhone、iPad 原生应用与网页端为主</td>
+      <td>iPhone、iPad、网页端及 <a href="https://github.com/getmatterapp/matter-mac">Mac 测试版</a></td>
       <td>iOS、iPadOS、Android、Web</td>
     </tr>
     <tr>
@@ -425,8 +428,8 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>逐段双语对照翻译</td>
       <td>原生内置逐段双语对照与纯译文切换（每月 15 / 150 / 500 篇）</td>
-      <td>无原生逐段双语对照模式，需借助外部工具或自定义提示词</td>
-      <td>无原生逐段双语对照模式</td>
+      <td>手机端 <a href="https://docs.readwise.io/reader/guides/ghostreader/quick-lookup">Quick Lookup</a> 可翻译选中的 1–3 个词，Ghostreader 也支持翻译提示词</td>
+      <td>提供 Co-Reader 和朗读；上述官方资料未确认等效的全文逐段双语对照模式</td>
       <td>无原生双语对照翻译</td>
     </tr>
     <tr>
@@ -439,8 +442,8 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
     <tr>
       <td>文章内 AI 伴读</td>
       <td>内置 Folio，围绕当前段落与高亮问答（每月 30 / 200 / 600 次）</td>
-      <td>内置 Ghostreader 辅助摘要与问答</td>
-      <td>主打阅读、高亮与推荐流，不以对话式伴读为核心</td>
+      <td>内置 Ghostreader 文档问答；<a href="https://docs.readwise.io/tools/mcp">Readwise MCP</a> 可连接外部 AI 工具</td>
+      <td><a href="https://www.getmatter.com/">Co-Reader</a> 支持文章内问答，由 Perplexity 提供支持</td>
       <td>不主打 AI 阅读助手</td>
     </tr>
     <tr>
@@ -462,7 +465,7 @@ export const ZH_SEO_PAGES: readonly SeoPageEntry[] = [
 <p>你经常在 Windows、macOS、Android 和网页端之间高频切换，手里有大量 EPUB 电子书和研究文档，并且已经深度依赖 Readwise 的高亮同步与间隔重复卡片复习。Readwise Reader 的跨平台工作流和快捷键体系在桌面端很成熟，更适合以电脑为核心知识中枢的用户。</p>
 
 <h3>适合选 Matter 的读者</h3>
-<p>你主要在 iPhone 上读英文原版文章，不太需要中英双语对照，同时很看重好友推荐动态、作者关注流和清爽的英文排版与播客式朗读体验。Matter 在英文内容社区发现和 iOS 视觉打磨上有鲜明特色。</p>
+<p>你主要在 iPhone 上读英文原版文章，不太需要中英双语对照，同时很看重精选推荐、Co-Reader 文章问答和清爽的英文排版与朗读体验。Matter 还提供 Mac 测试版及 <a href="https://docs.getmatter.com/api/authentication">Pro 书库接口</a>和<a href="https://github.com/getmatterapp/matter-cli">官方命令行客户端</a>。</p>
 
 <h3>适合选 Instapaper 的读者</h3>
 <p>你怀念 Pocket 早期最克制的形态：只需要把网页存下来、清掉弹窗和侧边栏、在离线状态下安静读完，不需要 RSS 聚合、Newsletter 收件箱、双语对照或 AI 助手。Instapaper 多年保持轻量稳定的设计，打开即读，不需要额外设置。</p>
