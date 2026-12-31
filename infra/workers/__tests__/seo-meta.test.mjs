@@ -474,7 +474,7 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
 });
 
 test("handleSeoContentRoute supports trailing-slash normalization and returns null for unknown paths", async () => {
-  assert.equal(ALL_SEO_PAGES.length, 13);
+  assert.equal(ALL_SEO_PAGES.length, 15);
   const res = handleSeoContentRoute("/bilingual-reading/", SAMPLE_PAGES);
   assert.ok(res instanceof Response);
   assert.equal(res.status, 200);
@@ -483,24 +483,35 @@ test("handleSeoContentRoute supports trailing-slash normalization and returns nu
   assert.equal(handleSeoMetaRoute("/does-not-exist"), null);
 });
 
-test("integrated ALL_SEO_PAGES registry renders all 13 pages cleanly and populates all 17 sitemap URLs", async () => {
+test("integrated ALL_SEO_PAGES registry renders all 15 pages cleanly and populates all 19 sitemap URLs", async () => {
   const paths = ALL_SEO_PAGES.map((p) => p.path);
-  assert.equal(new Set(paths).size, 13, "All 13 SEO pages must have unique paths");
+  assert.equal(new Set(paths).size, 15, "All 15 SEO pages must have unique paths");
 
-  // Sitemap-0 must contain homepage + 3 legal/support + 13 SEO pages = 17 canonical URLs
+  // Sitemap-0 must contain homepage + 3 legal/support + 15 SEO pages = 19 canonical URLs
   const sitemapRes = handleSitemapUrls();
   assert.equal(sitemapRes.status, 200);
   const xml = await sitemapRes.text();
   assert.equal(XMLValidator.validate(xml), true, "Integrated sitemap-0.xml must be valid XML");
   const locs = [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   const records = new XMLParser().parse(xml).urlset.url;
-  const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio", "/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative"];
+  const updatedPaths = ["/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter", "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/ai-reading-assistant-folio", "/zh", "/zh/bilingual-reading", "/zh/listen-to-articles", "/zh/pocket-alternative", "/guides/save-articles-iphone", "/zh/save-articles-iphone"];
+  const newPaths = ["/guides/save-articles-iphone", "/zh/save-articles-iphone"];
   assert.equal(records.find(record => record.loc === "https://getreaderpod.app/").lastmod, "2026-12-23");
   for (const path of ["/privacy", "/terms", "/support"]) {
     assert.equal(records.find(record => record.loc === `https://getreaderpod.app${path}`).lastmod, path === "/privacy" ? "2026-12-22" : "2026-12-31");
   }
-  assert.equal(locs.length, 17, `Expected 17 canonical URLs in sitemap-0.xml, got ${locs.length}`);
+  assert.equal(locs.length, 19, `Expected 19 canonical URLs in sitemap-0.xml, got ${locs.length}`);
   assert.equal(locs[0], "https://getreaderpod.app/");
+  for (const path of ["/guides/save-articles-iphone", "/zh/save-articles-iphone"]) {
+    const absolute = `https://getreaderpod.app${path}`;
+    const row = [...xml.matchAll(/<url>[\s\S]*?<\/url>/g)].map((m) => m[0])
+      .find((item) => item.includes(`<loc>${absolute}</loc>`));
+    assert.ok(row, `missing new save guide ${path}`);
+    assert.match(row, /<lastmod>2026-12-31<\/lastmod>/);
+    assert.match(row, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
+    assert.match(row, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/save-articles-iphone"/);
+    assert.match(row, /hreflang="x-default" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
+  }
 
   for (const entry of ALL_SEO_PAGES) {
     assert.ok(locs.includes(`https://getreaderpod.app${entry.path}`), `sitemap-0.xml missing ${entry.path}`);
@@ -520,7 +531,7 @@ test("integrated ALL_SEO_PAGES registry renders all 13 pages cleanly and populat
     assert.equal(record.lastmod, expectedLastmod, `${entry.path}: sitemap freshness`);
     const pageNode = graph.find(node => node["@type"] === entry.schemaType);
     assert.equal(pageNode.dateModified, expectedLastmod, `${entry.path}: structured modification date`);
-    assert.equal(pageNode.datePublished, entry.schemaType === "Article" ? "2026-12-23" : undefined);
+    assert.equal(pageNode.datePublished, entry.schemaType === "Article" ? (newPaths.includes(entry.path) ? "2026-12-31" : "2026-12-23") : undefined);
     assert.ok(html.includes(`<time datetime="${expectedLastmod}">${expectedLastmod}</time>`), `${entry.path}: visible modification date`);
     const org = graph.find((n) => n["@type"] === "Organization");
     assert.deepEqual(org.sameAs, [APP_STORE_URL, PRODUCT_HUNT_URL]);
@@ -640,5 +651,21 @@ test("each actual CTA and standalone quota table advertises eligibility and ceil
     }
     assert.match(html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1],
       /up to (?:15|30).*subject to separate daily and monthly AI usage allowances/);
+  }
+});
+
+test("saving guides preserve free saving and disclose optional reading plan limits in the actual feature paragraph", async () => {
+  for (const [path, limit, voice] of [
+    ["/guides/save-articles-iphone", /Translation is subject to plan limits and separate daily and monthly AI usage allowances/, /AI narration is available with an eligible paid plan or trial/],
+    ["/zh/save-articles-iphone", /翻译受套餐上限及每日、每月独立 AI 用量限制/, /AI 语音朗读需符合条件的付费套餐或试用资格，不影响免费保存文章/],
+  ]) {
+    const html = await handleSeoContentRoute(path).text();
+    const feature = [...html.matchAll(/<p>([\s\S]*?)<\/p>/g)].map(m => m[1])
+      .find(p => p.includes('/bilingual-reading"') && p.includes('/listen-to-articles"'));
+    assert.match(feature, limit, path);
+    assert.match(feature, voice, path);
+    const cta = html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1];
+    assert.match(cta, /Free plan|免费的稍后阅读队列/, path);
+    assert.doesNotMatch(cta, /trial|试用/, path);
   }
 });

@@ -413,3 +413,31 @@ test("handlePloySiteProxy strips upstream X-Robots-Tag so Ploy origin noindex ne
   assert.match(body, /href="https:\/\/app\.getreaderpod\.app"/);
   assert.match(body, /id="readerpod-seo-links"/);
 });
+
+test("save-articles guide routes are first-party in both languages without fetching Ploy", async () => {
+  const noFetch = () => { throw new Error("Save guides must not fetch Ploy"); };
+  for (const [route, lang, title] of [
+    ["/guides/save-articles-iphone", "en", "How to Save Articles to Read Later on iPhone and iPad"],
+    ["/zh/save-articles-iphone", "zh-Hans", "iPhone 与 iPad 怎么保存网页文章稍后阅读"],
+  ]) {
+    for (const method of ["GET", "HEAD"]) {
+      const response = await handlePloySiteProxy(
+        new Request(`https://getreaderpod.app${route}`, { method }),
+        DEFAULT_PLOY_SITE_ORIGIN,
+        noFetch
+      );
+      assert.equal(response.status, 200);
+      assert.match(response.headers.get("content-type") || "", /text\/html/);
+      const html = await response.text();
+      if (method === "HEAD") {
+        assert.equal(html, "");
+      } else {
+        assert.ok(html.includes(`<html lang="${lang}">`));
+        assert.ok(html.includes(`<h1>${title}</h1>`));
+        assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${route}" />`));
+        assert.match(html, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
+        assert.match(html, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/save-articles-iphone"/);
+      }
+    }
+  }
+});

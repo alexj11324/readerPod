@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://getreaderpod.app/">Website</a> ·
-  <a href="https://getreaderpod.app/#waitlist">Join the waitlist</a> ·
+  <a href="https://apps.apple.com/us/app/readerpod/id6844244508">Download on the App Store</a> ·
   <a href="README.md">简体中文</a> ·
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg" alt="LINUX DO" align="middle"></a>
 </p>
@@ -21,17 +21,17 @@ ReaderPod recommends articles based on what you read and save. Keep articles, ne
 
 ## What you can do
 
-- **Find your next read.** Tell Discover which stories you want more of and which ones to skip. Your RSS subscriptions and newsletters have their own space in Feeds.
+- **Find your next read.** On eligible plans, tell Discover which stories you want more of and which ones to skip. RSS subscriptions have their own space in Feeds, and paid plans add newsletter forwarding.
 - **Get comfortable.** Choose your font, line spacing, and margins. Switch to dark mode at night. Read a translation on its own or compare it with the original, paragraph by paragraph.
 - **Return to a passage.** Notebook keeps your highlights and notes together. You can also search the full text. In the screenshot above, searching for `Artemis` finds a story about a solar eclipse even though the word never appears in the headline.
 
-Listen to an article or its translation on the go. If you come across an unfamiliar idea, ask **Folio**, the built-in reading assistant, without leaving the article.
+On an eligible plan, listen to an article or its translation on the go. If you come across an unfamiliar idea, ask **Folio**, the built-in reading assistant, without leaving the article.
 
 ## Get ReaderPod
 
-ReaderPod is coming to the App Store. [Join the waitlist](https://getreaderpod.app/#waitlist) for a single email with the download link when it launches.
+ReaderPod is available on the App Store. [Download for iPhone and iPad](https://apps.apple.com/us/app/readerpod/id6844244508), subject to availability in your storefront.
 
-The free plan includes saving, tags, offline reading, standard voices, and limited access to translation and Folio. Personalized recommendations and Feeds are available on Plus and Pro. [Compare plans](https://getreaderpod.app/#plans).
+The free plan includes saving, tags, offline reading, and up to 50 RSS feeds and Following sources. It allows up to 15 distinct article translations and 30 Folio queries per month, subject to separate daily and monthly AI usage limits. Standard AI voices, newsletter forwarding and personalized recommendations are available on Plus and Pro; Pro adds limited Frontier AI narration. Direct Gmail sync is available only where the feature is enabled. [See plans and terms](https://getreaderpod.app/terms).
 
 ## Contribute
 

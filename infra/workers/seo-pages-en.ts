@@ -59,6 +59,7 @@ export const EN_SEO_PAGES: readonly SeoPageEntry[] = [
 <h2>Feature Guides</h2>
 <p>Each walkthrough covers real workflows inside ReaderPod's four primary tabs (<strong>Discover</strong>, <strong>Feeds</strong>, <strong>Queue</strong>, and <strong>Search</strong>) plus <strong>Notebook</strong> and <strong>Archive</strong>.</p>
 <ul>
+  <li><a href="/guides/save-articles-iphone"><strong>How to Save Articles to Read Later on iPhone and iPad</strong></a>: Save from the iOS Share Sheet or a desktop browser, prepare articles for offline reading, and find them again.</li>
   <li><a href="/bilingual-reading"><strong>Bilingual Reading on iPhone and iPad</strong></a>: Read foreign-language essays paragraph by paragraph with offline persistence, translated audio, and Folio explanations.</li>
   <li><a href="/listen-to-articles"><strong>How to Listen to Web Articles on iPhone and iPad</strong></a>: Turn saved articles and newsletters into read-along AI audio with synced captions, Standard and Frontier voices, and Queue playback.</li>
   <li><a href="/guides/rss-newsletter-reader-iphone"><strong>RSS and Newsletter Reader for iPhone and iPad</strong></a>: Follow writers in Feeds, collect newsletters through your personal <code>@mail.getreaderpod.app</code> address or optional Gmail sync if available, and keep Queue focused.</li>
@@ -804,6 +805,7 @@ ${PLAN_LIMITS_NOTE}`,
 </table>
 
 <h2>How Bilingual Reading Works Step by Step</h2>
+<p>If the piece is still in your browser, follow our <a href="/guides/save-articles-iphone">guide to saving an article in Queue</a> before turning on translation.</p>
 <ol>
   <li><strong>Save any web article, newsletter, or feed post:</strong> Send a link from Safari using the iOS Share Sheet, save from Chrome, Brave, Edge, or Arc with the Chromium browser extension, paste a URL into <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, or open a story from <strong>Feeds</strong> or <strong>Discover</strong>.</li>
   <li><strong>Toggle bilingual translation inside the reader:</strong> Tap the translation control to generate paragraph-by-paragraph translation (supporting English to Simplified Chinese and language-independent reading workflows across ReaderPod's seven app locales: English, Simplified Chinese, Traditional Chinese, French, Japanese, Spanish, and Korean).</li>
@@ -915,6 +917,7 @@ ${PLAN_LIMITS_NOTE}`,
 <p>An article-first reading app extracts the clean story first and pairs audio playback with the exact paragraph on screen. You hear the essay itself, jump back thirty seconds when a sentence catches your attention, highlight a quote with one tap, and resume silent reading at the exact line when you sit down.</p>
 
 <h2>How to Turn Saved Articles Into Spoken Audio in ReaderPod</h2>
+<p>Start with the <a href="/guides/save-articles-iphone">guide to collecting web articles in Queue</a> if you have not yet saved the pieces you want to hear.</p>
 <ol>
   <li><strong>Collect articles into Queue:</strong> Save essays from Safari via the iOS Share Sheet, save from Chrome, Brave, Edge, or Arc using the Chromium browser extension, paste URLs into <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>, or move favorite issues from <strong>Feeds</strong> into <strong>Queue</strong>.</li>
   <li><strong>Start read-along AI playback:</strong> Open any saved article and tap the audio control to begin narration. As the voice speaks, ReaderPod highlights the active text in sync so you can follow along on screen or lock your iPhone and listen through headphones.</li>
@@ -1081,6 +1084,7 @@ ${PLAN_LIMITS_NOTE}`,
 </table>
 
 <h2>A Calm Five-Minute Morning Triage Routine</h2>
+<p>Feeds handles incoming subscriptions; if you discover a single story outside those subscriptions, <a href="/guides/save-articles-iphone">save its web link directly for later</a>.</p>
 <p>Treating <strong>Feeds</strong> like a river and <strong>Queue</strong> like a bookshelf keeps reading sustainable even with hundreds of subscriptions:</p>
 <ol>
   <li><strong>Skim Feeds once or twice a day:</strong> Open <strong>Feeds</strong> on iPhone or iPad, read short updates in place, and skip headlines that do not earn your time today.</li>
@@ -1244,6 +1248,85 @@ ${PLAN_LIMITS_NOTE}`,
       "/compare/readwise-reader",
       "/guides/rss-newsletter-reader-iphone",
       "/alternatives/omnivore",
+    ],
+  },
+  {
+    path: "/guides/save-articles-iphone",
+    lang: "en",
+    title: "How to Save Articles to Read Later on iPhone and iPad",
+    metaDescription: "Save web articles from Safari or your desktop browser into ReaderPod. Learn how to prepare offline reading, find saved links, and resume reading later.",
+    eyebrow: "ReaderPod · Save and Read Later",
+    h1: "How to Save Articles to Read Later on iPhone and iPad",
+    lead: "Save a web article when you find it, then open it in Queue when you have time. Learn how to save from the iOS Share Sheet, move a desktop link to your phone, and prepare articles for offline reading.",
+    lastModified: "2026-12-31",
+    ogType: "article",
+    schemaType: "Article",
+    firstPublished: "2026-12-31",
+    breadcrumbs: [
+      { name: "Home", path: "/" },
+      { name: "Guides", path: "/guides" },
+      { name: "Save Articles", path: "/guides/save-articles-iphone" },
+    ],
+    alternates: bilingualAlternates("/guides/save-articles-iphone", "/zh/save-articles-iphone"),
+    bodyHtml: `<p>To save a webpage for later on iPhone, open it in Safari, tap Share, and choose Add to Reading List. Apple’s free <a href="https://support.apple.com/guide/iphone/save-pages-to-a-reading-list-iph1a4721132/27/ios/27">Safari Reading List</a> works for saving individual web pages and can be set to save them for offline reading. Choose ReaderPod if you want a shared reading Queue across different browsers, alongside highlights, bilingual reading, and optional paid AI narration.</p>
+<p>On iPhone and iPad, open an article in Safari, tap Share, and select <strong>Save to ReaderPod</strong>. When the share panel confirms the save, you can close it and carry on browsing. Open ReaderPod and look in <strong>Queue</strong> for the saved item. ReaderPod's Free plan includes saving, offline reading, highlights, and notes. You need an account, but you do not need a paid subscription to start a reading list.</p>
+
+<h2>1. Save an Article from Safari</h2>
+<ol>
+  <li>Download ReaderPod on your iPhone or iPad and sign in. Open Safari and go to the article itself rather than the publication's homepage.</li>
+  <li>Tap the Share button in Safari. Find <strong>Save to ReaderPod</strong> in the iOS Share Sheet. If it is not visible, look in the additional sharing actions.</li>
+  <li>Choose that action. ReaderPod starts saving the web link when the share panel opens. Wait until the panel says <strong>Saved to ReaderPod</strong> or <strong>Already in ReaderPod</strong>.</li>
+  <li>Optionally add a tag or a note before dismissing the panel. Leave Archive unselected if you want the article in your active Queue.</li>
+  <li>Open ReaderPod and select Queue when you are ready to read. If the save has not finished importing, allow it time to complete while connected to the internet.</li>
+</ol>
+<p>You can use the same sharing action from another app that shares a valid web link, such as a social post that links to an essay. If the sharing app sends only an image or text without a web link, ReaderPod cannot save it as an article through this action. Open the original article or copy its link instead.</p>
+
+<h2>2. Save a Link from Your Desktop Browser</h2>
+<p>When you find a long article on your computer, you can put it in the same reading library that you use on your iPhone or iPad. Choose one of these two routes.</p>
+<ul>
+  <li><strong>Desktop browser extension:</strong> In a supported Chromium browser such as Chrome, install the ReaderPod extension and sign in with your ReaderPod account. Open an article and click the extension. It saves the eligible current web page and shows Saved to Queue or Already in Queue.</li>
+  <li><strong>Paste a link:</strong> Sign in at <a href="https://app.getreaderpod.app">app.getreaderpod.app</a>. Open the save-link dialog, paste the article URL, add tags or a note if useful, and select Save to Queue. Use the same account on your iPhone or iPad to find the item in your library once it has synced.</li>
+</ul>
+<table>
+  <thead><tr><th>Where you find the article</th><th>How to save it</th></tr></thead>
+  <tbody>
+    <tr><td>Safari on iPhone or iPad</td><td>Share, then Save to ReaderPod</td></tr>
+    <tr><td>Supported desktop Chromium browser</td><td>Click the signed-in ReaderPod extension</td></tr>
+    <tr><td>A copied web link</td><td>Paste it into the signed-in companion web app</td></tr>
+  </tbody>
+</table>
+<p>The browser extension saves while you browse on your computer. The iOS Share Sheet is the route for sending a web article from Safari on your phone or tablet. ReaderPod also has a companion web app for desktop reading.</p>
+
+<h2>3. Prepare an Article for Offline Reading</h2>
+<p>Saving a link and having the entire article available offline are separate steps. The Share Sheet can queue a link even when you have no connection, but ReaderPod still needs to retrieve the article body if it has not been imported. Before a flight or a trip with poor reception, open the app while online, let the saved articles finish loading, and check that the ones you plan to read are available offline.</p>
+<p>Start with a publicly accessible web article to learn the workflow. For example, Apple's <a href="https://support.apple.com/guide/iphone/listen-to-a-webpage-iph449fc616c/ios">guide to listening to a webpage in Safari</a> is a public link you can try saving. If a publisher requires a subscription, saving its URL does not grant you access to its articles. Some pages may not provide a complete article body; use the original website when necessary.</p>
+
+<h2>4. Keep Your Reading List Useful</h2>
+<p>Queue is for the things you intend to read or listen to, rather than every link you happen to encounter. Add a tag when it will help you find a story again, or leave a short note about why you saved it. For incoming newsletters or RSS updates, use Feeds and move the pieces you intend to finish into Queue. See our <a href="/guides/rss-newsletter-reader-iphone">RSS and newsletter guide</a> for that workflow.</p>
+<p>When you open an article, you can highlight a passage, leave the reader and return to saved reading progress later. Search helps you find something you cannot recall by title. Finished articles can move into Archive; highlights and notes remain useful in Notebook.</p>
+<p>You can also <a href="/bilingual-reading">read the original and translation together</a> or <a href="/listen-to-articles">listen to an article</a>. These are optional reading modes, not requirements for saving a link. Translation is subject to plan limits and separate daily and monthly AI usage allowances. AI narration is available with an eligible paid plan or trial.</p>
+
+<h2>What to Do if an Article Does Not Appear</h2>
+<ul>
+  <li>Check that you are signed in to the same ReaderPod account on both devices.</li>
+  <li>If the Share Sheet says Not Saved Yet, choose Read Now &amp; Save to open ReaderPod and save the link.</li>
+  <li>If the Share Sheet says Couldn't Save Offline, select Retry Offline Save to try again, or choose Read Now &amp; Save.</li>
+  <li>If a link is already saved, look in your library or Archive before saving it again. If a newly saved article has incomplete content, reconnect and give it time to load.</li>
+</ul>`,
+    quickAnswers: [
+      { question: "Can I save articles for free on iPhone?", answer: "Yes. ReaderPod Free includes Queue, offline reading, highlights and notes, saving through the iOS Share Sheet and the Chromium browser extension. Sign in to use your library." },
+      { question: "Can I save an article without an internet connection?", answer: "The iOS Share Sheet can queue a web link locally. It needs a connection to retrieve any missing article body. Check that the content has downloaded before relying on it offline." },
+      { question: "Where do my saved articles go?", answer: "Open Queue in ReaderPod. If you selected Archive while saving, look there instead. Use Search when you cannot remember the title." },
+      { question: "Can I save from Chrome on my computer and read on my iPhone?", answer: "Yes. Use the ReaderPod extension in a supported Chromium browser or paste the article link into the signed-in companion web app. Use the same ReaderPod account and allow the library to sync." },
+      { question: "Does saving a link remove a publisher’s paywall?", answer: "No. ReaderPod respects publisher access requirements. A saved link does not grant a subscription or guarantee that a full article can be imported." },
+    ],
+    ctaHeading: "Save your first article",
+    ctaBody: "Download ReaderPod for iPhone and iPad, sign in, and start a reading Queue with the Free plan.",
+    relatedPaths: [
+      "/bilingual-reading",
+      "/listen-to-articles",
+      "/guides/rss-newsletter-reader-iphone",
+      "/alternatives/pocket",
     ],
   },
 ];
