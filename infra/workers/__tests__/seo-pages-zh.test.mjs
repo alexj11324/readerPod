@@ -107,7 +107,8 @@ test("all 4 Simplified Chinese SEO pages exist with lang zh-Hans and unique titl
 
   for (const page of ZH_SEO_PAGES) {
     assert.equal(page.lang, "zh-Hans", `${page.path}: lang must be zh-Hans`);
-    assert.equal(page.lastModified, "2026-12-23", `${page.path}: lastModified must be 2026-12-23`);
+    assert.equal(page.lastModified, page.path === "/zh/pocket-alternative" ? "2026-12-31" : "2026-12-23", `${page.path}: lastModified mismatch`);
+    assert.equal(page.firstPublished, page.schemaType === "Article" ? "2026-12-23" : undefined);
     assert.ok(page.title.trim().length > 0, `${page.path}: title required`);
     assert.ok(page.metaDescription.trim().length > 0, `${page.path}: metaDescription required`);
     assert.ok(page.h1.trim().length > 0, `${page.path}: h1 required`);
@@ -133,7 +134,11 @@ test("zero em-dashes and zero banned engineering jargon across all Chinese pages
     assert.ok(!page.bodyHtml.includes("—"), `${page.path}: bodyHtml must contain zero em-dashes (—)`);
 
     for (const pattern of BANNED_ENGINEERING_JARGON) {
-      assert.doesNotMatch(fullText, pattern, `${page.path}: matched banned term ${pattern}`);
+      // The official competitor feature name is permitted on its comparison page.
+      const text = page.path === "/zh/pocket-alternative" && pattern.source === /co[-\s]?reader/i.source
+        ? fullText.replaceAll("Co-Reader", "")
+        : fullText;
+      assert.doesNotMatch(text, pattern, `${page.path}: matched banned term ${pattern}`);
     }
   }
 });

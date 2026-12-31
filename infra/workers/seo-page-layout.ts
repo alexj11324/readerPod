@@ -140,7 +140,7 @@ export function buildSeoPageJsonLd(entry: SeoPageEntry): Record<string, unknown>
           name: fullTitle,
           description: entry.metaDescription,
           url: canonicalUrl,
-          datePublished: entry.lastModified,
+          datePublished: entry.firstPublished,
           dateModified: entry.lastModified,
           inLanguage: entry.lang,
           author: { "@id": ORGANIZATION_ID },
