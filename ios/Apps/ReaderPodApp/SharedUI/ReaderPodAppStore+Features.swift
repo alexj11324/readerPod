@@ -346,6 +346,22 @@ public extension ReaderPodAppStore {
         return resolved
     }
 
+    private static func resolveDiscoverCardCompleteness(_ card: DiscoverCardItem) -> BodyCompleteness {
+        if card.bodyCompleteness != .unknown {
+            return card.bodyCompleteness
+        }
+        guard !card.blocks.isEmpty else {
+            return .empty
+        }
+        return BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: .unknown,
+            accessState: .publicFull,
+            importStatus: "ready",
+            blocks: card.blocks,
+            savedVia: card.id.hasPrefix("feed-") ? SavedVia.rss.rawValue : SavedVia.manual.rawValue
+        )
+    }
+
     func makePreviewItem(from card: DiscoverCardItem) -> LibraryItemViewModel {
         if card.primaryAuthorID != nil || card.authorAvatarURL != nil {
             AuthorDirectory.hydrateFrameZeroAuthor(
@@ -363,7 +379,8 @@ public extension ReaderPodAppStore {
             existing.discoveryCoverURL = coverURL
             return existing
         }
-        let isVerifiedFullCard = card.bodyCompleteness == .full && !card.blocks.isEmpty
+        let effectiveCompleteness = Self.resolveDiscoverCardCompleteness(card)
+        let isVerifiedFullCard = effectiveCompleteness == .full && !card.blocks.isEmpty
         return LibraryItemViewModel(
             id: "preview-\(card.id)",
             articleID: card.articleID,
@@ -393,7 +410,7 @@ public extension ReaderPodAppStore {
             authorID: card.primaryAuthorID,
             authorAvatarURL: card.authorAvatarURL,
             savedVia: card.id.hasPrefix("feed-") ? .rss : .manual,
-            bodyCompleteness: card.bodyCompleteness,
+            bodyCompleteness: isVerifiedFullCard ? .full : effectiveCompleteness,
             contentVersion: card.contentVersion,
             discoveryCoverURL: coverURL
         )
@@ -491,6 +508,13 @@ public extension ReaderPodAppStore {
             return self.item(for: existing.id) ?? existing
         }
 
+        let resolvedCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: item.bodyCompleteness,
+            accessState: item.accessState,
+            importStatus: item.importStatus,
+            blocks: item.blocks,
+            savedVia: item.savedVia.rawValue
+        )
         let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
         var newItem = LibraryItemViewModel(
             id: UUID().uuidString,
@@ -521,11 +545,13 @@ public extension ReaderPodAppStore {
             authorID: item.authorID,
             authorAvatarURL: item.authorAvatarURL,
             savedVia: item.savedVia,
-            bodyCompleteness: item.bodyCompleteness,
+            bodyCompleteness: resolvedCompleteness,
             contentVersion: item.contentVersion
         )
+        let newID = newItem.id
         reconcileItemIdentity(from: item, to: &newItem)
         items.insert(newItem, at: 0)
+        markProvisionalLocalItem(newID)
         persist(newItem, includeContent: !newItem.blocks.isEmpty)
         if !suppressBanner {
             bannerMessage = String(localized: "Saved \"\(newItem.title)\" to Queue.")
@@ -548,10 +574,18 @@ public extension ReaderPodAppStore {
 
         let proseCount = item.blocks.filter {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.hasPrefix("Queued for extraction")
         }.count
+        let effectiveBodyCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: item.bodyCompleteness,
+            accessState: item.accessState,
+            importStatus: item.importStatus,
+            blocks: item.blocks,
+            savedVia: item.savedVia.rawValue
+        )
         let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
             accessState: item.accessState,
-            bodyCompleteness: item.bodyCompleteness,
+            bodyCompleteness: effectiveBodyCompleteness,
             importStatus: item.importStatus,
             proseBlockCount: proseCount,
             isTranscriptOrMedia: item.isTranscriptItem,
@@ -633,13 +667,27 @@ public extension ReaderPodAppStore {
             }
             return incomingProseBlocks.isEmpty ? .empty : .partial
         }()
+        let effectiveCurrentCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: updated.bodyCompleteness,
+            accessState: updated.accessState,
+            importStatus: updated.importStatus,
+            blocks: updated.blocks,
+            savedVia: updated.savedVia.rawValue
+        )
         let currentChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
+        let hasEquivalentFullBody = effectiveCurrentCompleteness == .full
+            && !updated.blocks.isEmpty
+            && !isPaywall
+            && extracted.accessState != .fetchFailed
+            && extracted.accessState != .partialExtraction
+            && incomingCompleteness == .full
+            && Self.areContentBlocksEquivalent(updated.blocks, extracted.blocks)
         let decision = BodyCompletenessPolicy.evaluateUpdate(
-            currentCompleteness: updated.bodyCompleteness,
+            currentCompleteness: effectiveCurrentCompleteness,
             currentBlockCount: updated.blocks.count,
             currentCharCount: currentChars,
             currentContentVersion: updated.contentVersion,
-            hasRenderedNonPlaceholderBody: updated.bodyCompleteness == .full && existingHasSubstantialProse,
+            hasRenderedNonPlaceholderBody: effectiveCurrentCompleteness == .full && existingHasSubstantialProse,
             incomingCompleteness: incomingCompleteness,
             incomingBlockCount: extracted.blocks.count,
             incomingCharCount: incomingChars,
@@ -649,6 +697,9 @@ public extension ReaderPodAppStore {
             return updated
         }
         if extracted.accessState == .fetchFailed {
+            if effectiveCurrentCompleteness == .full && existingHasSubstantialProse {
+                return updated
+            }
             updated.blocks = []
             updated.accessState = .fetchFailed
             updated.fallbackReason = extracted.fallbackReason ?? "fetch_failed"
@@ -705,28 +756,37 @@ public extension ReaderPodAppStore {
                 mergedBlocks.append(contentsOf: existingCleanPreview)
             }
             updated.blocks = mergedBlocks
-        } else {
+            updated.bodyCompleteness = decision.nextCompleteness
+            updated.contentVersion = decision.nextContentVersion
+        } else if hasEquivalentFullBody {
+            // Self-heal / preview extraction returned an equivalent full body:
+            // preserve existing rendered blocks, locators, and contentVersion untouched
+            // so ArticleReaderView does not emit false `reader_unexpected_content_replace`.
+            updated.bodyCompleteness = .full
+        } else if !extracted.blocks.isEmpty && decision.shouldPublish {
             updated.blocks = extracted.blocks
+            ArticleDocumentProjectionCache.shared.cacheExtracted(
+                articleID: updated.articleID,
+                blocks: updated.blocks,
+                markdownBody: extracted.markdownBody,
+                contentSha256: extracted.contentSha256,
+                tables: extracted.projectedTables,
+                codeLanguages: extracted.projectedCodeLanguages,
+                locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
+            )
+            persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
+            updated.bodyCompleteness = decision.nextCompleteness
+            updated.contentVersion = decision.nextContentVersion
         }
-        ArticleDocumentProjectionCache.shared.cacheExtracted(
-            articleID: updated.articleID,
-            blocks: updated.blocks,
-            markdownBody: extracted.markdownBody,
-            contentSha256: extracted.contentSha256,
-            tables: extracted.projectedTables,
-            codeLanguages: extracted.projectedCodeLanguages,
-            locatorAliases: extracted.sidecar?.locatorAliases ?? [:]
-        )
-        persistExtractedMarkdownDocument(articleID: updated.articleID, extracted: extracted)
-        updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
-        updated.fallbackReason = (updated.accessState == .publicFull || updated.accessState == .authorizedFull)
-            ? nil
-            : (extracted.fallbackReason ?? extracted.paywallPolicy)
-        updated.bodyCompleteness = decision.nextCompleteness
-        updated.contentVersion = decision.nextContentVersion
-        updated.importStatus = updated.accessState == .fetchFailed
-            ? "failed"
-            : (isPaywall || updated.accessState == .partialExtraction ? "fallback" : "ready")
+        if isPaywall || hasEquivalentFullBody || (!extracted.blocks.isEmpty && decision.shouldPublish) {
+            updated.accessState = isPaywall ? .paywallPreview : extracted.accessState
+            updated.fallbackReason = (updated.accessState == .publicFull || updated.accessState == .authorizedFull)
+                ? nil
+                : (extracted.fallbackReason ?? extracted.paywallPolicy)
+            updated.importStatus = updated.accessState == .fetchFailed
+                ? "failed"
+                : (isPaywall || updated.accessState == .partialExtraction ? "fallback" : "ready")
+        }
         updated.estimatedMinutes = max(0, extracted.estimatedReadingMinutes)
         if let publishedAt = extracted.publishedAt {
             updated.publishedAt = publishedAt
@@ -772,6 +832,8 @@ public extension ReaderPodAppStore {
         }
 
         let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
+        let discoverImportStatus = card.blocks.isEmpty ? "queued" : "ready"
+        let resolvedDiscoverCompleteness = Self.resolveDiscoverCardCompleteness(card)
         var newItem = LibraryItemViewModel(
             id: UUID().uuidString,
             articleID: card.articleID,
@@ -789,7 +851,7 @@ public extension ReaderPodAppStore {
             note: "",
             accessState: .publicFull,
             fallbackReason: nil,
-            importStatus: card.blocks.isEmpty ? "queued" : "ready",
+            importStatus: discoverImportStatus,
             estimatedMinutes: card.readingTimeMinutes,
             publishedAt: card.publishedAt == .distantPast ? nil : card.publishedAt,
             savedAt: Date(),
@@ -799,11 +861,14 @@ public extension ReaderPodAppStore {
             transcriptMetadata: nil,
             transcriptSegments: [],
             authorID: card.primaryAuthorID,
-            authorAvatarURL: card.authorAvatarURL
+            authorAvatarURL: card.authorAvatarURL,
+            bodyCompleteness: resolvedDiscoverCompleteness
         )
         let previewSeed = makePreviewItem(from: card)
+        let discoveredLocalID = newItem.id
         reconcileItemIdentity(from: previewSeed, to: &newItem)
         items.insert(newItem, at: 0)
+        markProvisionalLocalItem(discoveredLocalID)
         if card.primaryAuthorID != nil || card.authorAvatarURL != nil {
             AuthorDirectory.hydrateFrameZeroAuthor(
                 authorID: card.primaryAuthorID,
@@ -1496,7 +1561,7 @@ public extension ReaderPodAppStore {
         let newArticleID = reconciled.articleID
 
         if !oldID.isEmpty, !newID.isEmpty, oldID != newID {
-            provisionalLocalItemIDs.remove(oldID)
+            unmarkProvisionalLocalItem(oldID)
             let canonicalNew = canonicalItemID(for: newID)
             let canonicalOld = canonicalItemID(for: oldID)
             if canonicalOld != canonicalNew {
@@ -1834,6 +1899,7 @@ public extension ReaderPodAppStore {
         for source in reconciliationSources {
             reconcileItemIdentity(from: source, to: &synced)
         }
+        unmarkProvisionalLocalItem(synced.id)
         if preserveExistingBody {
             // Keep projection cache and SQLite `article_documents` aligned with preserved client blocks;
             // NEVER write discarded server markdown_v1 payloads over preserved content.
@@ -2426,6 +2492,7 @@ public extension ReaderPodAppStore {
             transcriptSegments: []
         )
         items.insert(newItem, at: 0)
+        markProvisionalLocalItem(newItem.id)
         bannerMessage = String(localized: "Imported \(kind.rawValue) \"\(cleanTitle)\" to Queue.")
         return newItem
     }

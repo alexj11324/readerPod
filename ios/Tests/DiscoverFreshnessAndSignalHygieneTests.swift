@@ -2996,4 +2996,478 @@ struct DiscoverFreshnessAndSignalHygieneTests {
             "Rejected anonymous extraction over Zone C .authorizedFull must never pollute AuthorDirectory"
         )
     }
+
+    @Test("Readable preview items with unknown stored completeness never refetch or bump contentVersion")
+    func extractPreviewItemAndApplyPreviewPreserveEquivalentFullBodyWithoutUnexpectedReplace() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        let fullBlocks = (0..<49).map { idx in
+            ContentBlock(
+                locatorID: "blk_x_\(idx)",
+                position: idx,
+                blockType: "paragraph",
+                plainText: "X article paragraph \(idx) with substantial narrative detail for readability checks."
+            )
+        }
+        let previewURL = "https://x.com/examplewriter/article/2127067108588618169"
+        let previewXItem = LibraryItemViewModel(
+            id: "preview-x-49",
+            articleID: "art-x-49",
+            sourceType: .xArticle,
+            canonicalURL: previewURL,
+            sourceDomain: "x.com",
+            title: "Long-Form X Essay",
+            authors: ["Example Writer"],
+            summary: "Full preview body already hydrated.",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 8,
+            publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: fullBlocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .unknown,
+            contentVersion: 1
+        )
+
+        // 1. extractPreviewItem must resolve effective completeness -> .renderCachedFull without refetching.
+        let extractedPreview = await store.extractPreviewItem(previewXItem)
+        #expect(extractedPreview.accessState == .publicFull)
+        #expect(extractedPreview.importStatus == "ready")
+        #expect(extractedPreview.blocks.count == 49)
+        #expect(extractedPreview.contentVersion == 1)
+
+        // 2. applyPreviewExtractionResult with equivalent full blocks must preserve locators & contentVersion.
+        let equivalentExtraction = ExtractedWebArticle(
+            title: "Long-Form X Essay",
+            authors: ["Example Writer"],
+            summary: "Full preview body already hydrated.",
+            heroImageURL: nil,
+            blocks: fullBlocks,
+            estimatedReadingMinutes: 8,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .publicFull,
+            paywallPolicy: "open_web"
+        )
+        let applied = store.applyPreviewExtractionResult(equivalentExtraction, to: previewXItem)
+        #expect(applied.contentVersion == 1, "Equivalent full preview extraction must not bump contentVersion")
+        #expect(applied.bodyCompleteness == .full)
+        #expect(applied.blocks.map(\.locatorID) == fullBlocks.map(\.locatorID))
+
+        // 3. makePreviewItem, savePreviewItemToQueue, and saveDiscoverCard infer .full for ready full-block items.
+        let discoverCard = DiscoverCardItem(
+            id: "disc-x-49",
+            articleID: "art-disc-x-49",
+            canonicalURL: previewURL,
+            sourceName: "x.com",
+            sourceDomain: "x.com",
+            authors: ["Example Writer"],
+            title: "Long-Form X Essay",
+            summary: "Full preview body already hydrated.",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: 8,
+            coverImageURL: nil,
+            editorialTone: .deepInk,
+            topics: ["ai"],
+            reasonKind: .editorialPick,
+            reasonLabel: "Top Pick",
+            publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            blocks: fullBlocks,
+            bodyCompleteness: .unknown
+        )
+        let generatedPreview = store.makePreviewItem(from: discoverCard)
+        #expect(generatedPreview.bodyCompleteness == .full)
+        #expect(generatedPreview.accessState == .publicFull)
+        #expect(generatedPreview.importStatus == "ready")
+        #expect(generatedPreview.blocks.count == 49)
+
+        let queuedFromUnknownPreview = store.savePreviewItemToQueue(previewXItem, suppressBanner: true)
+        #expect(queuedFromUnknownPreview.bodyCompleteness == .full)
+        #expect(store.provisionalLocalItemIDs.contains(queuedFromUnknownPreview.id))
+        store.deleteItem(queuedFromUnknownPreview.id)
+
+        let savedCardItem = store.saveDiscoverCard(discoverCard, recordSaveSignal: false, suppressBanner: true)
+        #expect(savedCardItem.bodyCompleteness == .full)
+        #expect(store.provisionalLocalItemIDs.contains(savedCardItem.id))
+
+        // 4. applyPreviewExtractionResult must refuse empty-block or .fetchFailed overwrites on full items.
+        let emptyExtraction = ExtractedWebArticle(
+            title: "Empty Response",
+            authors: [],
+            summary: "",
+            heroImageURL: nil,
+            blocks: [],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .publicFull,
+            paywallPolicy: "open_web"
+        )
+        let preservedOnEmpty = store.applyPreviewExtractionResult(emptyExtraction, to: previewXItem)
+        #expect(preservedOnEmpty.blocks.count == 49)
+        #expect(preservedOnEmpty.contentVersion == 1)
+
+        let shortFullBlocks = (0..<3).map { idx in
+            ContentBlock(locatorID: "short_\(idx)", position: idx, blockType: "paragraph", plainText: "Short full \(idx).")
+        }
+        let shortFullPreview = LibraryItemViewModel(
+            id: "preview-short-full",
+            articleID: "art-short-full",
+            sourceType: .web,
+            canonicalURL: "https://example.com/short-full",
+            sourceDomain: "example.com",
+            title: "Short Full",
+            authors: ["Author"],
+            summary: "Summary",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 1,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: shortFullBlocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .full,
+            contentVersion: 1
+        )
+        let failedExtraction = ExtractedWebArticle(
+            title: "Failed",
+            authors: [],
+            summary: "",
+            heroImageURL: nil,
+            blocks: [],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .fetchFailed,
+            paywallPolicy: "open_web",
+            fallbackReason: "http_502"
+        )
+        let preservedShortFull = store.applyPreviewExtractionResult(failedExtraction, to: shortFullPreview)
+        #expect(preservedShortFull.blocks.count == 3)
+        #expect(preservedShortFull.accessState == .publicFull)
+    }
+
+    @Test("Provisional local UUID items suppress doomed cloud PATCH/DELETE 404 mutations across undo, bulk actions, imports, and cold restart")
+    func provisionalLocalUUIDItemsSuppressCloudMutationsAndDeletesWhileSyncedCloudItemsSync() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbPath = tempDir.appendingPathComponent("provisional-sync.sqlite").path
+        let persistentDB = try ReaderPodDatabase.atPath(dbPath)
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = ReaderPodAppStore(
+            database: persistentDB,
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true,
+            discoverService: service
+        )
+        store.cloudLibraryAPIClientOverride = ReaderPodAPIClient(
+            baseURL: URL(string: "https://api.example.com/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "tok-cloud-test"),
+            transport: transport
+        )
+
+        let blocks = (0..<4).map { idx in
+            ContentBlock(
+                locatorID: "blk_prov_\(idx)",
+                position: idx,
+                blockType: "paragraph",
+                plainText: "Provisional local item paragraph \(idx) with enough narrative text to pass completeness checks."
+            )
+        }
+        let sharedURL = "https://example.com/provisional-local-article"
+        let previewA = LibraryItemViewModel(
+            id: "preview-prov-a",
+            articleID: "art-prov-a",
+            sourceType: .web,
+            canonicalURL: sharedURL,
+            sourceDomain: "example.com",
+            title: "Provisional Test Article",
+            authors: ["Author A"],
+            summary: "Summary A",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 4,
+            publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .full
+        )
+
+        // 1. Exercise savePreviewItemToQueue, saveDiscoverCard, move/pin/favorite/tag/readStatus/reorder/bulk, delete -> undo -> delete.
+        let savedFirst = store.savePreviewItemToQueue(previewA, suppressBanner: true)
+        let discoverDup = DiscoverCardItem(
+            id: "disc-dup-b",
+            articleID: "art-prov-b",
+            canonicalURL: "https://example.com/second-provisional-article",
+            sourceName: "example.com",
+            sourceDomain: "example.com",
+            authors: ["Author A"],
+            title: "Provisional Duplicate Card",
+            summary: "Second provisional article",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: 4,
+            coverImageURL: nil,
+            editorialTone: .deepInk,
+            topics: ["reading"],
+            reasonKind: .editorialPick,
+            reasonLabel: "Top Pick",
+            publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            blocks: blocks
+        )
+        let savedSecond = store.saveDiscoverCard(discoverDup, recordSaveSignal: false, suppressBanner: true)
+
+        #expect(store.provisionalLocalItemIDs.contains(savedFirst.id))
+        #expect(store.provisionalLocalItemIDs.contains(savedSecond.id))
+        #expect(!store.isSyncedCloudLibraryItemID(savedFirst.id))
+        #expect(!store.isSyncedCloudLibraryItemID(savedSecond.id))
+
+        store.moveItem(savedFirst.id, to: .archive)
+        store.togglePin(savedFirst.id)
+        store.toggleFavorite(savedFirst.id)
+        store.setTags(["swift"], for: savedFirst.id)
+        store.setReadStatus(itemID: savedFirst.id, isRead: true)
+        store.updateReadingProgress(itemID: savedFirst.id, locatorID: "blk_prov_2", ratio: 1.0)
+        store.reorderQueueItems(visibleIDs: [savedSecond.id], from: IndexSet(integer: 0), to: 0)
+        store.bulkArchive([savedSecond.id])
+        store.bulkAddTag("queued", to: [savedSecond.id])
+
+        // Dedup of provisional duplicate UUID must not fire DELETE.
+        let duplicateUUID = UUID().uuidString
+        let duplicateRow = LibraryItemViewModel(
+            id: duplicateUUID,
+            articleID: "art-prov-dup",
+            sourceType: .web,
+            canonicalURL: sharedURL,
+            sourceDomain: "example.com",
+            title: "Provisional Test Article",
+            authors: ["Author A"],
+            summary: "Summary A",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 4,
+            publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .full
+        )
+        store.markProvisionalLocalItem(duplicateUUID)
+        store.items.append(duplicateRow)
+        store.deduplicateLibraryItems(trigger: "article_save")
+
+        // deleteItem -> performUndo must restore provisional membership and suppress re-delete / post-undo mutations.
+        store.deleteItem(savedFirst.id)
+        #expect(!store.provisionalLocalItemIDs.contains(savedFirst.id))
+        store.performUndo()
+        #expect(store.provisionalLocalItemIDs.contains(savedFirst.id))
+        #expect(!store.isSyncedCloudLibraryItemID(savedFirst.id))
+        store.toggleFavorite(savedFirst.id)
+        store.deleteItem(savedFirst.id)
+
+        // bulkDelete cleans up provisionalLocalItemIDs after suppression.
+        store.bulkDelete([savedSecond.id])
+        #expect(!store.provisionalLocalItemIDs.contains(savedSecond.id))
+
+        // 2. Cold restart durability + importParsedEntries + mergeCloudInboxItems reconciliation.
+        let coldCard = DiscoverCardItem(
+            id: "disc-cold-persist",
+            articleID: "art-cold-persist",
+            canonicalURL: "https://example.com/cold-restart-provisional",
+            sourceName: "example.com",
+            sourceDomain: "example.com",
+            authors: ["Author Cold"],
+            title: "Cold Restart Essay",
+            summary: "Persisted across launch",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: 4,
+            coverImageURL: nil,
+            editorialTone: .deepInk,
+            topics: ["swift"],
+            reasonKind: .editorialPick,
+            reasonLabel: "Pick",
+            publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            blocks: blocks
+        )
+        let savedForColdRestart = store.saveDiscoverCard(coldCard, recordSaveSignal: false, suppressBanner: true)
+        let localArchiveEntry = ImportedLibraryEntry(
+            title: "Omnivore Local Entry",
+            author: "Local Author",
+            domain: "example.com",
+            sourceURL: "https://example.com/omnivore-local-entry",
+            tags: ["export"],
+            note: "",
+            blocks: blocks,
+            highlights: [],
+            publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            isArchived: false,
+            isStarred: false
+        )
+        store.importParsedEntries([localArchiveEntry])
+        let importedEntryItem = try #require(store.items.first(where: { $0.canonicalURL == "https://example.com/omnivore-local-entry" }))
+        #expect(store.provisionalLocalItemIDs.contains(importedEntryItem.id))
+
+        let relaunchedDB = try ReaderPodDatabase.atPath(dbPath)
+        let relaunchedStore = ReaderPodAppStore(
+            database: relaunchedDB,
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true,
+            discoverService: service
+        )
+        relaunchedStore.cloudLibraryAPIClientOverride = ReaderPodAPIClient(
+            baseURL: URL(string: "https://api.example.com/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "tok-cloud-test"),
+            transport: transport
+        )
+        #expect(relaunchedStore.provisionalLocalItemIDs.contains(savedForColdRestart.id))
+        #expect(relaunchedStore.provisionalLocalItemIDs.contains(importedEntryItem.id))
+        relaunchedStore.moveItem(savedForColdRestart.id, to: .archive)
+        relaunchedStore.deleteItem(importedEntryItem.id)
+
+        // When mergeCloudInboxItems reconciles a local provisional row against a cloud DTO,
+        // the promoted server ID becomes synced and old provisional ID is cleared.
+        let serverPromotedID = UUID().uuidString
+        let cloudInboxDTO = LibraryItemDTO(
+            id: serverPromotedID,
+            articleID: "srv-art-cold-1",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            progressLocatorID: nil,
+            progressRatio: 0,
+            savedVia: .manual,
+            importStatus: .ready,
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            article: ArticleSummaryDTO(
+                id: "srv-art-cold-1",
+                sourceType: .web,
+                canonicalURL: "https://example.com/cold-restart-provisional",
+                sourceDomain: "example.com",
+                title: "Cold Restart Essay",
+                authors: ["Author Cold"],
+                publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+                detectedLanguage: "en",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                wordCount: 300,
+                durationSeconds: nil,
+                contentVersion: 1
+            )
+        )
+        _ = relaunchedStore.mergeCloudInboxItems([cloudInboxDTO])
+        #expect(!relaunchedStore.provisionalLocalItemIDs.contains(savedForColdRestart.id))
+        #expect(!relaunchedStore.provisionalLocalItemIDs.contains(serverPromotedID))
+        #expect(relaunchedStore.isSyncedCloudLibraryItemID(serverPromotedID))
+
+        await Task.yield()
+        try await Task.sleep(for: .milliseconds(50))
+
+        let mutationRequests = transport.allRequests().filter { $0.url.path.contains("/library/items") }
+        #expect(mutationRequests.isEmpty, "Provisional local UUIDs must never emit cloud PATCH/DELETE/bulk 404 requests")
+
+        // Positive control: a synced cloud UUID item (not provisional) must emit DELETE when deleted.
+        let syncedUUID = UUID().uuidString
+        let syncedItem = LibraryItemViewModel(
+            id: syncedUUID,
+            articleID: "art-synced-1",
+            sourceType: .web,
+            canonicalURL: "https://example.com/synced-cloud-article",
+            sourceDomain: "example.com",
+            title: "Synced Test Article",
+            authors: ["Author B"],
+            summary: "Summary B",
+            state: .queue,
+            queueOrder: 1,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 4,
+            publishedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            savedAt: Date(timeIntervalSince1970: 1_770_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .full
+        )
+        relaunchedStore.items.append(syncedItem)
+        #expect(relaunchedStore.isSyncedCloudLibraryItemID(syncedUUID))
+        relaunchedStore.deleteItem(syncedUUID)
+
+        for _ in 0..<20 {
+            if transport.allRequests().contains(where: { $0.method == "DELETE" && $0.url.path.hasSuffix("/library/items/\(syncedUUID)") }) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(
+            transport.allRequests().contains(where: { $0.method == "DELETE" && $0.url.path.hasSuffix("/library/items/\(syncedUUID)") }),
+            "Synced cloud library item must still emit DELETE /library/items/<uuid>"
+        )
+    }
 }

@@ -282,7 +282,15 @@ struct DatabaseMigrationAndStressTests {
         #expect(fetchedDoc.markdownBody?.contains("**Curiosity**") == true)
         #expect(fetchedDoc.decodedSidecar()?.locatorAliases?["blk_v1_0000_old"] == "blk_v1_0000_legacy01")
 
-        // 8. Verify wipeAllTables() clears local_article_documents and local_feed_subscriptions alongside all legacy tables.
+        // 8. Verify v12_provisional_local_items and wipeAllTables() clears all tables cleanly.
+        try upgraded.markProvisionalLocalItemID("prov-uuid-1")
+        try upgraded.markProvisionalLocalItemID("prov-uuid-2")
+        #expect(try upgraded.fetchProvisionalLocalItemIDs() == Set(["prov-uuid-1", "prov-uuid-2"]))
+        try upgraded.clearProvisionalLocalItemID("prov-uuid-1")
+        #expect(try upgraded.fetchProvisionalLocalItemIDs() == Set(["prov-uuid-2"]))
+        try upgraded.replaceProvisionalLocalItemIDs(["prov-uuid-3"])
+        #expect(try upgraded.fetchProvisionalLocalItemIDs() == Set(["prov-uuid-3"]))
+
         try upgraded.upsertFeedSubscription(
             FeedSubscriptionRecord(
                 id: "sub-legacy-1",
@@ -304,6 +312,7 @@ struct DatabaseMigrationAndStressTests {
         #expect(try upgraded.fetchContentBlocks(articleID: "legacy-art-1").isEmpty)
         #expect(try upgraded.fetchArticleDocument(articleID: "legacy-art-1") == nil)
         #expect(try upgraded.fetchFeedSubscriptions().isEmpty)
+        #expect(try upgraded.fetchProvisionalLocalItemIDs().isEmpty)
     }
 
     @Test("Upgrades populated pre-v11 local_feed_subscriptions table cleanly with Spec 011 cloud-sync columns and zero data loss")

@@ -594,7 +594,9 @@ public extension ReaderPodAppStore {
 
             if existing.id != updated.id {
                 localIDsToDeleteFromDB.append(existing.id)
+                unmarkProvisionalLocalItem(existing.id)
             }
+            unmarkProvisionalLocalItem(updated.id)
             merged[update.localIndex] = updated
             recordsToPersist.append(updated)
             didMutate = true
