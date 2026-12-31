@@ -116,12 +116,8 @@ test("all 10 expected English SEO/AEO pages exist with valid metadata, uniquenes
     assert.ok(page, `Missing expected SEO page: ${expected.path}`);
     assert.equal(page.lang, "en", `${expected.path} must have lang "en"`);
     assert.equal(page.schemaType, expected.schemaType, `${expected.path} schemaType mismatch`);
-    const updatedPaths = [
-      "/guides", "/alternatives/pocket", "/alternatives/omnivore", "/compare/readwise-reader", "/compare/matter",
-      "/bilingual-reading", "/listen-to-articles", "/guides/rss-newsletter-reader-iphone", "/guides/save-articles-iphone",
-    ];
     const expectedPublished = expected.path === "/guides/save-articles-iphone" ? "2026-12-31" : "2026-12-23";
-    assert.equal(page.lastModified, updatedPaths.includes(expected.path) ? "2026-12-31" : "2026-12-23", `${expected.path} lastModified mismatch`);
+    assert.equal(page.lastModified, "2026-12-31", `${expected.path} lastModified mismatch`);
     assert.equal(page.firstPublished, expected.schemaType === "Article" ? expectedPublished : undefined);
 
     assert.ok(
@@ -319,7 +315,7 @@ test("pricing, quotas, and product naming strictly match .agents/product-marketi
       assert.match(allText, /free Safari Reading List/);
       assert.match(page.bodyHtml, /https:\/\/support.apple.com\/guide\/iphone\/save-pages-to-a-reading-list-iph1a4721132\/27\/ios\/27/);
       assert.match(allText, /Free plan includes saving, offline reading/);
-      assert.match(allText, /AI narration is a paid feature/);
+      assert.match(allText, /AI narration is available with an eligible paid plan or trial/);
       assert.match(allText, /You need an account/);
       assert.match(allText, /saving its URL does not grant you access/);
       assert.match(allText, /Saving a link and having the entire article available offline are separate steps/);

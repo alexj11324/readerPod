@@ -121,9 +121,8 @@ test("all 6 Simplified Chinese SEO pages exist with lang zh-Hans and unique titl
 
   for (const page of ZH_SEO_PAGES) {
     assert.equal(page.lang, "zh-Hans", `${page.path}: lang must be zh-Hans`);
-    const updatedPaths = ["/zh", "/zh/pocket-alternative", "/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone"];
     const expectedPublished = ["/zh/save-articles-iphone", "/zh/rss-newsletter-reader-iphone"].includes(page.path) ? "2026-12-31" : "2026-12-23";
-    assert.equal(page.lastModified, updatedPaths.includes(page.path) ? "2026-12-31" : "2026-12-23", `${page.path}: lastModified mismatch`);
+    assert.equal(page.lastModified, "2026-12-31", `${page.path}: lastModified mismatch`);
     assert.equal(page.firstPublished, page.schemaType === "Article" ? expectedPublished : undefined);
     assert.ok(page.title.trim().length > 0, `${page.path}: title required`);
     assert.ok(page.metaDescription.trim().length > 0, `${page.path}: metaDescription required`);
@@ -208,7 +207,7 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
       assert.match(fullText, /保存到 ReaderPod/);
       assert.match(fullText, /免费版包含文章保存、离线阅读/);
       assert.match(fullText, /使用书库需要登录账号/);
-      assert.match(fullText, /AI 语音朗读属于付费功能/);
+      assert.match(fullText, /AI 语音朗读需符合条件的付费套餐或试用资格/);
       assert.match(fullText, /保存链接与正文下载完成不是一回事/);
       assert.match(fullText, /保存链接不代表取得出版方订阅权限/);
       assert.match(fullText, /立即阅读并保存/);
@@ -229,6 +228,11 @@ test("pricing and quota facts match .agents/product-marketing.md accurately", ()
       assert.match(fullText, /Google 登录不代表 Gmail 已授权/);
       assert.match(fullText, /每日与每月共享 AI 用量限制/);
       assert.match(fullText, /Standard AI 语音是 Plus 和 Pro 的付费权益/);
+      assert.match(fullText, /符合资格的 Standard AI 语音不消耗该共享额度/);
+      assert.match(fullText, /符合条件的新账号登录后可享 7 天免费试用/);
+      assert.match(fullText, /试用有独立的权益和用量上限/);
+      assert.match(fullText, /不会自动扣费/);
+      assert.match(fullText, /具体邮件接收和朗读权益以账户实际显示为准/);
       assert.match(fullText, /订阅或保存不能绕过出版方的访问要求/);
       assert.match(fullText, /刷新来源和接收新内容需要联网/);
       assert.match(fullText, /添加订阅源/);
