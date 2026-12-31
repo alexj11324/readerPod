@@ -2877,6 +2877,7 @@ public extension ReaderPodAppStore {
                 transcriptSegments: []
             )
             items.insert(created, at: 0)
+            markProvisionalLocalItem(created.id)
             persistImportedItem(created, includeContent: true)
             itemsAdded += 1
             highlightsAdded += attachImportedHighlights(entry.highlights, to: created)

@@ -319,6 +319,7 @@ public final class ReaderPodAppStore {
     public var lastFeedsCloudSyncedAt: Date? = nil
     public var undoSnapshot: LibraryUndoSnapshot?
     private var undoPreviousAnnotations: [ReaderAnnotation]?
+    @ObservationIgnored private var undoPreviousProvisionalLocalItemIDs: Set<String>?
     private var undoAutoDismissTask: Task<Void, Never>?
     public var bannerMessage: String?
 
@@ -504,12 +505,14 @@ public final class ReaderPodAppStore {
     private let libraryStore: LibraryStore?
     private let apiBaseURL: URL?
     private let authTokenProvider: (any AuthTokenProvider)?
-    private let apiClient: ReaderPodAPIClient?
+    private let baseAPIClient: ReaderPodAPIClient?
     private let interactiveAPIClient: ReaderPodAPIClient?
     private let syncEngine: OfflineImportSyncEngine?
     internal var cloudFeedDatabase: ReaderPodDatabase? { database }
     internal var cloudFeedLibraryStore: LibraryStore? { libraryStore }
-    internal var cloudFeedDefaultAPIClient: ReaderPodAPIClient? { interactiveAPIClient ?? apiClient }
+    internal var cloudFeedDefaultAPIClient: ReaderPodAPIClient? { interactiveAPIClient ?? baseAPIClient }
+    @ObservationIgnored internal var cloudLibraryAPIClientOverride: ReaderPodAPIClient? = nil
+    private var apiClient: ReaderPodAPIClient? { cloudLibraryAPIClientOverride ?? baseAPIClient }
     @ObservationIgnored internal var cloudFeedAPIClientOverride: ReaderPodAPIClient? = nil
     @ObservationIgnored internal var cloudFeedSessionAdmissionOverride: (@MainActor () async -> CloudFeedSessionAdmission?)? = nil
     @ObservationIgnored internal var discoverAdmissionOverride: (@MainActor () async -> Bool)? = nil
@@ -567,11 +570,11 @@ public final class ReaderPodAppStore {
                 transport: ResilientHTTPClient.interactive,
                 requireAuthToken: true
             )
-            self.apiClient = client
+            self.baseAPIClient = client
             self.interactiveAPIClient = interactiveClient
             self.syncEngine = resolvedDatabase.map { OfflineImportSyncEngine(database: $0, apiClient: client) }
         } else {
-            self.apiClient = nil
+            self.baseAPIClient = nil
             self.interactiveAPIClient = nil
             self.syncEngine = nil
         }
@@ -877,7 +880,7 @@ public final class ReaderPodAppStore {
         reconciledItemIDAliases.removeAll()
         reconciledArticleIDAliases.removeAll()
         inFlightSaveURLKeys.removeAll()
-        provisionalLocalItemIDs.removeAll()
+        clearAllProvisionalLocalItems()
         openReaderSessionsByLease.removeAll()
         userKindleEmail = ""
 
@@ -959,7 +962,7 @@ public final class ReaderPodAppStore {
         reconciledItemIDAliases.removeAll()
         reconciledArticleIDAliases.removeAll()
         inFlightSaveURLKeys.removeAll()
-        provisionalLocalItemIDs.removeAll()
+        clearAllProvisionalLocalItems()
         openReaderSessionsByLease.removeAll()
         appearance = ReaderAppearanceSettings()
         var resetLangPrefs = LanguageAudioPreferences()
@@ -1416,8 +1419,7 @@ public final class ReaderPodAppStore {
                     if updated.blocks.isEmpty,
                        existing.id != updated.id,
                        (isArticleCurrentlyOpen(id: existing.id, articleID: existing.articleID, canonicalURL: existing.canonicalURL)
-                           || provisionalLocalItemIDs.contains(existing.id)
-                           || !Self.isCloudLibraryItemID(existing.id)),
+                           || !isSyncedCloudLibraryItemID(existing.id)),
                         !Self.isProtectedPrivateOrAuthorizedItem(existing),
                         !Self.isProtectedPrivateOrAuthorizedItem(updated),
                         Self.canMatchProtectedBoundary(
@@ -1482,6 +1484,7 @@ public final class ReaderPodAppStore {
                         continue
                     }
                 }
+                unmarkProvisionalLocalItem(updated.id)
                 if existing.id != updated.id || existing.articleID != updated.articleID || existing.canonicalURL != updated.canonicalURL {
                     reconcileItemIdentity(from: existing, to: &updated)
                     if existing.id != updated.id {
@@ -2439,7 +2442,7 @@ public final class ReaderPodAppStore {
         persist(newItem, includeContent: true)
         growthCoordinator.recordArticleSaved()
         let localID = newItem.id
-        provisionalLocalItemIDs.insert(localID)
+        markProvisionalLocalItem(localID)
         activeSaveCount += 1
         if !normalizedURLKey.isEmpty {
             inFlightSaveURLKeys.insert(normalizedURLKey)
@@ -2613,8 +2616,15 @@ public final class ReaderPodAppStore {
         guard items.count > 1 else { return }
 
         func richnessScore(_ item: LibraryItemViewModel) -> (Int, Int, Int, Int, Int, TimeInterval) {
+            let effectiveCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+                stored: item.bodyCompleteness,
+                accessState: item.accessState,
+                importStatus: item.importStatus,
+                blocks: item.blocks,
+                savedVia: item.savedVia.rawValue
+            )
             let bodyTier: Int = {
-                if item.bodyCompleteness == .full && !item.blocks.isEmpty {
+                if effectiveCompleteness == .full && !item.blocks.isEmpty {
                     return item.blocks.count > 3 ? 3 : 2
                 }
                 return item.blocks.count > 3 ? 1 : 0
@@ -2636,6 +2646,7 @@ public final class ReaderPodAppStore {
         var urlIndex: [String: Int] = [:]
         var titleIndices: [String: [Int]] = [:]
         var deletedIDs: [String] = []
+        var syncedDeletedIDs: Set<String> = []
         var modifiedWinnerIDs: Set<String> = []
 
         for candidate in items {
@@ -2703,6 +2714,9 @@ public final class ReaderPodAppStore {
                 if let art = ArticleEditorialMetadata.heroImageURL(for: loser) {
                     PodcastArtworkCache.store(url: art, itemID: merged.id, canonicalURL: merged.canonicalURL, title: merged.title)
                 }
+                if isSyncedCloudLibraryItemID(loser.id) {
+                    syncedDeletedIDs.insert(loser.id)
+                }
                 reconcileItemIdentity(from: loser, to: &merged)
                 kept[idx] = merged
                 modifiedWinnerIDs.insert(merged.id)
@@ -2743,9 +2757,10 @@ public final class ReaderPodAppStore {
         items = kept
         for id in deletedIDs {
             try? libraryStore?.deleteItem(id: id)
-            if let apiClient, Self.isCloudLibraryItemID(id) {
+            if let apiClient, syncedDeletedIDs.contains(id) {
                 Task { try? await apiClient.deleteLibraryItem(itemID: id) }
             }
+            unmarkProvisionalLocalItem(id)
         }
         if !loserSpotlightIDs.isEmpty {
             scheduleSpotlightDelete(canonicalIDs: loserSpotlightIDs)
@@ -3850,6 +3865,38 @@ public final class ReaderPodAppStore {
         UUID(uuidString: id) != nil
     }
 
+    internal func isSyncedCloudLibraryItemID(_ id: String) -> Bool {
+        Self.isCloudLibraryItemID(id) && !provisionalLocalItemIDs.contains(id)
+    }
+
+    internal func markProvisionalLocalItem(_ id: String) {
+        guard !id.isEmpty else { return }
+        provisionalLocalItemIDs.insert(id)
+        try? database?.markProvisionalLocalItemID(id)
+    }
+
+    internal func unmarkProvisionalLocalItem(_ id: String) {
+        guard !id.isEmpty else { return }
+        provisionalLocalItemIDs.remove(id)
+        try? database?.clearProvisionalLocalItemID(id)
+    }
+
+    private func clearAllProvisionalLocalItems() {
+        provisionalLocalItemIDs.removeAll()
+        try? database?.clearAllProvisionalLocalItemIDs()
+    }
+
+    private func hydrateProvisionalLocalItemsFromDatabase() {
+        guard let database, let persistedIDs = try? database.fetchProvisionalLocalItemIDs() else { return }
+        let liveIDs = Set(items.map(\.id))
+        let surviving = persistedIDs.intersection(liveIDs)
+        provisionalLocalItemIDs.formUnion(surviving)
+        let syncedSet = provisionalLocalItemIDs.intersection(liveIDs)
+        if persistedIDs != syncedSet {
+            try? database.replaceProvisionalLocalItemIDs(syncedSet)
+        }
+    }
+
     private nonisolated static func sanitizedCloudLocatorID(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3877,7 +3924,7 @@ public final class ReaderPodAppStore {
     }
 
     private func syncLibraryItemPatch(_ patch: UpdateLibraryItemPatch, for itemID: String) {
-        guard let apiClient, Self.isCloudLibraryItemID(itemID) else { return }
+        guard let apiClient, isSyncedCloudLibraryItemID(itemID) else { return }
         Task {
             _ = try? await apiClient.updateLibraryItem(itemID: itemID, patch: patch)
         }
@@ -3885,7 +3932,7 @@ public final class ReaderPodAppStore {
 
     private func syncBulkLibraryAction(_ action: BulkActionKind, itemIDs: Set<String>, tags: [String]? = nil) {
         guard let apiClient else { return }
-        let cloudIDs = itemIDs.filter { Self.isCloudLibraryItemID($0) }.sorted()
+        let cloudIDs = itemIDs.filter { isSyncedCloudLibraryItemID($0) }.sorted()
         guard !cloudIDs.isEmpty else { return }
         let batchSize = Self.maxBulkActionBatchSize
         Task {
@@ -3909,7 +3956,7 @@ public final class ReaderPodAppStore {
         immediate: Bool
     ) {
         pendingProgressSyncTasks.removeValue(forKey: itemID)?.cancel()
-        guard let apiClient, Self.isCloudLibraryItemID(itemID) else { return }
+        guard let apiClient, isSyncedCloudLibraryItemID(itemID) else { return }
         let clampedRatio = min(max(ratio, 0.0), 1.0)
         let validLocator = clearProgressLocator ? nil : Self.sanitizedCloudLocatorID(locatorID)
         let patch = UpdateLibraryItemPatch(
@@ -3933,7 +3980,7 @@ public final class ReaderPodAppStore {
 
     private func scheduleNoteCloudSync(itemID: String, note: String) {
         pendingNoteSyncTasks.removeValue(forKey: itemID)?.cancel()
-        guard let apiClient, Self.isCloudLibraryItemID(itemID) else { return }
+        guard let apiClient, isSyncedCloudLibraryItemID(itemID) else { return }
         let patch = UpdateLibraryItemPatch(note: Self.sanitizedCloudNote(note))
         pendingNoteSyncTasks[itemID] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
@@ -4021,15 +4068,16 @@ public final class ReaderPodAppStore {
         }
         scheduleSpotlightDelete(canonicalIDs: targetItemIDs + [removedArticleID].compactMap { $0 })
         if let apiClient {
-            let cloudIDs = targetItemIDs.filter { Self.isCloudLibraryItemID($0) }
-            let serverDeleteID = Self.isCloudLibraryItemID(resolvedID) && !provisionalLocalItemIDs.contains(resolvedID)
-                ? resolvedID
-                : cloudIDs.first(where: { !provisionalLocalItemIDs.contains($0) }) ?? cloudIDs.first
+            let cloudIDs = targetItemIDs.filter { isSyncedCloudLibraryItemID($0) }
+            let serverDeleteID = isSyncedCloudLibraryItemID(resolvedID) ? resolvedID : cloudIDs.first
             if let serverDeleteID {
                 Task {
                     try? await apiClient.deleteLibraryItem(itemID: serverDeleteID)
                 }
             }
+        }
+        for targetID in targetItemIDs {
+            unmarkProvisionalLocalItem(targetID)
         }
     }
 
@@ -4044,7 +4092,7 @@ public final class ReaderPodAppStore {
                 if items[idx].queueOrder != newOrder {
                     items[idx].queueOrder = newOrder
                     persist(items[idx])
-                    if Self.isCloudLibraryItemID(id) {
+                    if isSyncedCloudLibraryItemID(id) {
                         changedCloudOrders.append((id, newOrder))
                     }
                 }
@@ -4439,6 +4487,9 @@ public final class ReaderPodAppStore {
         _ = try? libraryStore?.performBulkAction(.delete, itemIDs: Array(allTargetIDs))
         scheduleSpotlightDelete(canonicalIDs: Array(allTargetIDs) + Array(removedArticleIDs))
         syncBulkLibraryAction(.delete, itemIDs: resolvedIDs.isEmpty ? ids : resolvedIDs)
+        for targetID in allTargetIDs {
+            unmarkProvisionalLocalItem(targetID)
+        }
     }
 
     public func performUndo() {
@@ -4458,14 +4509,20 @@ public final class ReaderPodAppStore {
         if let previousAnnotations = undoPreviousAnnotations {
             annotations = previousAnnotations
         }
+        if let previousProvisionalIDs = undoPreviousProvisionalLocalItemIDs {
+            provisionalLocalItemIDs.subtract(idsToDelete)
+            provisionalLocalItemIDs.formUnion(previousProvisionalIDs.intersection(restoredIDs))
+            try? database?.replaceProvisionalLocalItemIDs(provisionalLocalItemIDs)
+        }
         undoAutoDismissTask?.cancel()
         undoAutoDismissTask = nil
         undoSnapshot = nil
         undoPreviousAnnotations = nil
+        undoPreviousProvisionalLocalItemIDs = nil
         persistAllToLocalDatabase(includeContent: true)
 
         for restored in snapshot.previousItems {
-            guard Self.isCloudLibraryItemID(restored.id),
+            guard isSyncedCloudLibraryItemID(restored.id),
                   let current = currentByID[restored.id] else { continue }
             let stateChanged = restored.state != current.state
             let orderChanged = restored.queueOrder != current.queueOrder
@@ -4508,6 +4565,7 @@ public final class ReaderPodAppStore {
         undoAutoDismissTask = nil
         undoSnapshot = nil
         undoPreviousAnnotations = nil
+        undoPreviousProvisionalLocalItemIDs = nil
     }
 
     // MARK: - RSS Subscriptions & Live Feed Fetching
@@ -5334,6 +5392,7 @@ public final class ReaderPodAppStore {
                 self.items = hydratedPersisted
             }
         }
+        hydrateProvisionalLocalItemsFromDatabase()
     }
 
     public func reloadFromDatabase() {
@@ -5397,6 +5456,7 @@ public final class ReaderPodAppStore {
         }
         _ = reconciledAnyBody
         self.items = reloaded
+        hydrateProvisionalLocalItemsFromDatabase()
         normalizePersistedAuthors()
         deduplicateLibraryItems(trigger: "database_reload")
     }
@@ -5525,6 +5585,7 @@ public final class ReaderPodAppStore {
         undoAutoDismissTask?.cancel()
         undoSnapshot = LibraryUndoSnapshot(actionLabel: actionLabel, previousItems: items)
         undoPreviousAnnotations = annotations
+        undoPreviousProvisionalLocalItemIDs = provisionalLocalItemIDs
         undoAutoDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }

@@ -922,6 +922,11 @@ public final class ReaderPodDatabase: Sendable {
                 columns: ["feedSourceID"]
             )
         }
+        migrator.registerMigration("v12_provisional_local_items") { db in
+            try db.create(table: "provisional_local_item_ids", ifNotExists: true) { t in
+                t.primaryKey("itemID", .text)
+            }
+        }
         return migrator
     }
 
@@ -1493,10 +1498,59 @@ public final class ReaderPodDatabase: Sendable {
                 "local_article_reading_state",
                 "local_feed_subscriptions",
                 "local_sync_cursor",
-                "pending_import_queue"
+                "pending_import_queue",
+                "provisional_local_item_ids"
             ]
             for table in tables {
                 try db.execute(sql: "DELETE FROM \(table)")
+            }
+        }
+    }
+
+    public func fetchProvisionalLocalItemIDs() throws -> Set<String> {
+        try dbWriter.read { db in
+            let ids = try String.fetchAll(
+                db,
+                sql: "SELECT itemID FROM provisional_local_item_ids"
+            )
+            return Set(ids)
+        }
+    }
+
+    public func markProvisionalLocalItemID(_ itemID: String) throws {
+        guard !itemID.isEmpty else { return }
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "INSERT OR IGNORE INTO provisional_local_item_ids (itemID) VALUES (?)",
+                arguments: [itemID]
+            )
+        }
+    }
+
+    public func clearProvisionalLocalItemID(_ itemID: String) throws {
+        guard !itemID.isEmpty else { return }
+        try dbWriter.write { db in
+            try db.execute(
+                sql: "DELETE FROM provisional_local_item_ids WHERE itemID = ?",
+                arguments: [itemID]
+            )
+        }
+    }
+
+    public func clearAllProvisionalLocalItemIDs() throws {
+        try dbWriter.write { db in
+            try db.execute(sql: "DELETE FROM provisional_local_item_ids")
+        }
+    }
+
+    public func replaceProvisionalLocalItemIDs(_ itemIDs: Set<String>) throws {
+        try dbWriter.write { db in
+            try db.execute(sql: "DELETE FROM provisional_local_item_ids")
+            for itemID in itemIDs where !itemID.isEmpty {
+                try db.execute(
+                    sql: "INSERT OR IGNORE INTO provisional_local_item_ids (itemID) VALUES (?)",
+                    arguments: [itemID]
+                )
             }
         }
     }
