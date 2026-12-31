@@ -7,7 +7,9 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "node --import ./workers/__tests__/ts-loader.mjs --test workers/__tests__/*.test.mjs",
     "deploy": "node -e 'if (process.env.CI !== \"true\") { console.error(\"BLOCKED: Production deploys MUST run via GitHub Actions (.github/workflows/backend-ci.yml), never directly from a local workstation.\"); process.exit(1); }' && wrangler deploy",
-    "validate:discover-sources": "node --import ./workers/__tests__/ts-loader.mjs ./scripts/validate-discover-sources.mjs"
+    "validate:discover-sources": "node --import ./workers/__tests__/ts-loader.mjs ./scripts/validate-discover-sources.mjs",
+    "build:marketing": "node --import ./workers/__tests__/ts-loader.mjs scripts/prepare-marketing.mjs && npm --prefix marketing run verify && node --import ./workers/__tests__/ts-loader.mjs scripts/verify-marketing.mjs --write && npm run check:marketing",
+    "check:marketing": "node --import ./workers/__tests__/ts-loader.mjs scripts/verify-marketing.mjs"
   },
   "keywords": [],
   "author": "",

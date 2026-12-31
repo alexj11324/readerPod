@@ -102,16 +102,29 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm install --no-save --no-audit --no-fund typescript
+      - name: Build and verify the single public marketing artifact
+        working-directory: infra
+        run: |
+          npm exec --yes --package=bun@1.3.8 --call 'cd marketing && bun install --frozen-lockfile'
+          npm exec --yes --package=bun@1.3.8 --call 'cd marketing && bun audit --audit-level=high'
+          bash ../scripts/supply-chain-and-release-guard.sh
+          npm run build:marketing
+          node --import ./workers/__tests__/ts-loader.mjs scripts/check-marketing-mixed-build.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: marketing-${{ github.sha }}
+          path: |
+            infra/marketing/dist
+            infra/marketing/manifest.json
+          if-no-files-found: error
+          include-hidden-files: true
       - name: TypeScript strict check (tsc --noEmit)
         working-directory: infra
         run: npx tsc --noEmit -p tsconfig.json
       - name: Worker security & observability guard
         run: |
           set -euo pipefail
-          if grep -rnE '(sk_live_|sk_test_|pk_live_|AIza[0-9A-Za-z_-]{35}|AKIA[A-Z0-9]{16})' infra/; then
-            echo "ERROR: Hardcoded secret detected in infra/"
-            exit 1
-          fi
+          bash scripts/worker-hardcoded-secret-guard.sh
           if grep -rnE '(Math\.random\(|passThroughOnException\(|as unknown as|:\s*any\b)' infra/workers/ infra/workflows/; then
             echo "ERROR: Worker anti-pattern detected in infra/workers/ or infra/workflows/"
             exit 1
@@ -126,6 +139,10 @@ jobs:
       - name: Full Cloudflare Edge Worker Test Suite
         working-directory: infra
         run: node --import ./workers/__tests__/ts-loader.mjs --test workers/__tests__/*.test.mjs
+      - name: Native Workerd marketing asset binding proof
+        timeout-minutes: 3
+        run: npm exec --yes --package=wrangler@4.173.1 --call 'node infra/scripts/check-marketing-native-binding.mjs "$(command -v wrangler)"'
+
       - name: Native Workerd R2 Related parity and bounded proof
         timeout-minutes: 3
         run: |
@@ -181,6 +198,11 @@ jobs:
         working-directory: infra
         run: npm ci --no-audit --no-fund
 
+      - name: Build public marketing artifact for API contract checks
+        working-directory: infra
+        run: |
+          npm exec --yes --package=bun@1.3.8 --call 'cd marketing && bun install --frozen-lockfile'
+          npm run build:marketing
       - name: Protected ReaderPod Worker-only resume offline gate
         working-directory: .
         run: python -B scripts/readerpod-resume-worker-smoke.py
@@ -292,6 +314,13 @@ jobs:
         run: |
           npm ci
           npm install --prefix "$RUNNER_TEMP/readerpod-wrangler" --no-audit --no-fund wrangler@4.173.1
+      - uses: actions/download-artifact@v7
+        with:
+          name: marketing-${{ github.sha }}
+          path: infra/marketing
+      - name: Verify exact public marketing build before publishing
+        working-directory: infra
+        run: npm run check:marketing
       - name: Skip an already superseded backend
         id: current
         env:

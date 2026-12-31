@@ -280,7 +280,8 @@ def trial(fault=None,override=None,*,race=False,cold=False,fleet_case=None):
                 raise RuntimeError("not exact schedules")
             if fault == "after_activate_schedule_drift" and state["worker"] == w1 and "typed-proof" in calls:
                 raise RuntimeError("not exact schedules")
-        def bindings(_gate, worker):
+        def bindings(_gate, worker, *, assets_declared):
+            assert assets_declared == ("assets" in config)
             return {"binding": worker if fault == "binding_drift" else "unchanged"}
         for name, val in dict(schedules_unchanged=schedules, binding_inventory=bindings).items():
             stack.enter_context(patch.object(current,name,val))

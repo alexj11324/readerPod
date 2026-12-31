@@ -1,14 +1,12 @@
 // First-party Edge Technical SEO & AEO endpoints for https://getreaderpod.app:
 // /robots.txt, /sitemap.xml, /sitemap-index.xml, /sitemap-0.xml, /llms.txt, /llms-full.txt,
-// and idempotent homepage HTML structured-data + hreflang enrichment.
+// Homepage layout and SEO head are generated in the shared marketing build.
 
 import type { SeoAlternateLink, SeoPageEntry } from "./seo-types";
 import {
   APP_STORE_URL,
   SEO_SITE_ORIGIN,
   WEB_APP_URL,
-  buildOrganizationSchema,
-  buildSoftwareApplicationSchema,
   toCanonicalSeoUrl,
 } from "./seo-page-layout";
 import { ALL_SEO_PAGES, normalizeSeoPath } from "./seo-pages";
@@ -32,7 +30,7 @@ const ALLOWED_CRAWLERS = [
   "facebookexternalhit",
 ] as const;
 
-const HOMEPAGE_ALTERNATES: readonly SeoAlternateLink[] = [
+export const HOMEPAGE_ALTERNATES: readonly SeoAlternateLink[] = [
   { hreflang: "en", href: `${SEO_SITE_ORIGIN}/` },
   { hreflang: "zh-Hans", href: `${SEO_SITE_ORIGIN}/zh` },
   { hreflang: "x-default", href: `${SEO_SITE_ORIGIN}/` },
@@ -142,9 +140,7 @@ function escapeXml(value: string): string {
     .replaceAll("'", "&apos;");
 }
 
-function escapeJsonLd(value: unknown): string {
-  return JSON.stringify(value).replaceAll("<", "\\u003c");
-}
+
 
 export function isSeoMetaRoute(pathname: string): boolean {
   return SEO_META_ROUTES.has(normalizeSeoPath(pathname));
@@ -474,100 +470,6 @@ ${pages.filter(page => page.path === "/reading-lists" || page.path.startsWith("/
       "Cache-Control": "public, max-age=300",
     },
   });
-}
-
-const HOMEPAGE_CHROME_STYLE = `<style id="readerpod-seo-chrome-style">
-#readerpod-web-bar{background:var(--ploy-background-secondary,#f6f6f7);border-bottom:1px solid var(--ploy-border-primary,#e5e5e8);color:var(--ploy-text-secondary,#64646c);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;font-size:13px;line-height:1.4}
-#readerpod-web-bar .rp-bar-inner{max-width:65rem;margin:0 auto;padding:8px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-#readerpod-web-bar .rp-bar-lead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-#readerpod-web-bar .rp-bar-cta{display:inline-flex;align-items:center;gap:5px;padding:4px 11px;border-radius:9999px;background:var(--ploy-button-primary-background,#18181b);color:var(--ploy-button-primary-text,#ffffff);font-size:12.5px;font-weight:600;text-decoration:none;transition:opacity 160ms ease}
-#readerpod-web-bar .rp-bar-cta:hover{opacity:.86}
-#readerpod-web-bar .rp-bar-links{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-#readerpod-web-bar .rp-bar-links a{color:var(--ploy-text-secondary,#64646c);text-decoration:none;font-weight:500;transition:color 160ms ease}
-#readerpod-web-bar .rp-bar-links a:hover{color:var(--ploy-text-primary,#18181b);text-decoration:underline;text-underline-offset:4px}
-#readerpod-seo-links{background:var(--ploy-background-secondary,#f6f6f7);color:var(--ploy-text-secondary,#64646c);font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Inter",system-ui,sans-serif;padding:0 0 40px}
-#readerpod-seo-links .rp-seo-inner{max-width:65rem;margin:0 auto;padding:28px 20px 0;border-top:1px solid var(--ploy-border-primary,#e5e5e8);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px}
-#readerpod-seo-links h2{margin:0 0 10px;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ploy-text-primary,#18181b)}
-#readerpod-seo-links ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
-#readerpod-seo-links a{color:var(--ploy-text-secondary,#64646c);font-size:13.5px;line-height:1.45;text-decoration:none;transition:color 160ms ease}
-#readerpod-seo-links a:hover{color:var(--ploy-text-primary,#18181b);text-decoration:underline;text-underline-offset:4px}
-@media (min-width:640px){#readerpod-web-bar .rp-bar-inner,#readerpod-seo-links .rp-seo-inner{padding-left:32px;padding-right:32px}}
-@media (max-width:639px){#readerpod-web-bar .rp-bar-prompt{display:none}}
-@media (max-width:767px){#readerpod-seo-links .rp-seo-inner{grid-template-columns:1fr;gap:20px}}
-</style>`;
-
-const HOMEPAGE_WEB_BAR_HTML = `<div id="readerpod-web-bar" role="region" aria-label="ReaderPod Web App and Guides"><div class="rp-bar-inner"><div class="rp-bar-lead"><span class="rp-bar-prompt">Reading on desktop?</span><a class="rp-bar-cta" href="${WEB_APP_URL}?rp_entry=home">Open Web App &rarr;</a></div><nav class="rp-bar-links" aria-label="Quick links"><a href="/guides">Guides</a><a href="/alternatives/pocket">Compare</a><a href="/zh" lang="zh-Hans">中文</a></nav></div></div>`;
-
-const HOMEPAGE_SEO_DIRECTORY_HTML = `<section id="readerpod-seo-links" aria-label="Guides, comparisons and web app"><div class="rp-seo-inner"><div><h2>Guides</h2><ul><li><a href="/guides">All Guides</a></li>${ALL_SEO_PAGES.filter(page => page.path === "/reading-lists" || page.path.startsWith("/reading-lists/")).map(page => `<li><a href="${escapeXml(page.path)}">${escapeXml(page.title)}</a></li>`).join("")}<li><a href="/guides/save-articles-iphone">Save Articles to Read Later</a></li><li><a href="/guides/free-read-it-later-app-iphone">Free Read-It-Later Apps</a></li><li><a href="/bilingual-reading">Bilingual Reading</a></li><li><a href="/listen-to-articles">Listen to Articles</a></li><li><a href="/guides/rss-newsletter-reader-iphone">RSS &amp; Newsletters</a></li><li><a href="/guides/ai-reading-assistant-folio">Folio AI Assistant</a></li></ul></div><div><h2>Comparisons</h2><ul><li><a href="/alternatives/pocket">Best Pocket Alternative</a></li><li><a href="/alternatives/omnivore">Best Omnivore Alternative</a></li><li><a href="/compare/readwise-reader">ReaderPod vs Readwise Reader</a></li><li><a href="/compare/matter">ReaderPod vs Matter</a></li></ul></div><div><h2>Apps &amp; 中文</h2><ul><li><a href="${WEB_APP_URL}">Open ReaderPod Web App</a></li><li><a href="${APP_STORE_URL}">Download for iPhone &amp; iPad</a></li><li><a href="/zh" lang="zh-Hans">ReaderPod 中文主页</a></li><li><a href="/zh/save-articles-iphone" lang="zh-Hans">网页文章稍后阅读指南</a></li><li><a href="/zh/rss-newsletter-reader-iphone" lang="zh-Hans">RSS 和电子报订阅指南</a></li><li><a href="/zh/bilingual-reading" lang="zh-Hans">双语对照阅读指南</a></li><li><a href="/zh/listen-to-articles" lang="zh-Hans">AI 听文章指南</a></li><li><a href="/zh/pocket-alternative" lang="zh-Hans">Pocket 替代方案对比</a></li></ul></div></div></section>`;
-
-export function enrichHomepageHtml(html: string): string {
-  const headCloseMatch = /<\/head>/i.exec(html);
-  if (!headCloseMatch || headCloseMatch.index === undefined) {
-    return html;
-  }
-
-  const headInjections: string[] = [];
-
-  // Inject missing bidirectional hreflang links idempotently.
-  for (const alt of HOMEPAGE_ALTERNATES) {
-    const escapedLang = alt.hreflang.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const hasHreflang = new RegExp(
-      `<link\\b[^>]*\\brel=["']alternate["'][^>]*\\bhreflang=["']${escapedLang}["']|<link\\b[^>]*\\bhreflang=["']${escapedLang}["'][^>]*\\brel=["']alternate["']`,
-      "i"
-    ).test(html);
-    if (!hasHreflang) {
-      headInjections.push(`<link rel="alternate" hreflang="${alt.hreflang}" href="${alt.href}" />`);
-    }
-  }
-
-  // Inject authoritative SoftwareApplication + Organization JSON-LD idempotently.
-  const hasEnrichedJsonLd =
-    html.includes('id="readerpod-seo-jsonld"') ||
-    (html.includes('"@type":"SoftwareApplication"') && html.includes(APP_STORE_URL));
-  if (!hasEnrichedJsonLd) {
-    const graph = {
-      "@context": "https://schema.org",
-      "@graph": [buildOrganizationSchema(), buildSoftwareApplicationSchema()],
-    };
-    headInjections.push(
-      `<script id="readerpod-seo-jsonld" type="application/ld+json">${escapeJsonLd(graph)}</script>`
-    );
-  }
-
-  const bodyOpenMatch = /<body\b[^>]*>/i.exec(html);
-  const bodyCloseMatch = /<\/body>/i.exec(html);
-  const needsWebBar = Boolean(bodyOpenMatch) && !html.includes('id="readerpod-web-bar"');
-  const needsSeoDirectory = Boolean(bodyCloseMatch) && !html.includes('id="readerpod-seo-links"');
-
-  if ((needsWebBar || needsSeoDirectory) && !html.includes('id="readerpod-seo-chrome-style"')) {
-    headInjections.push(HOMEPAGE_CHROME_STYLE);
-  }
-
-  let result = html;
-  if (headInjections.length > 0) {
-    const insertAt = headCloseMatch.index;
-    result = `${result.slice(0, insertAt)}${headInjections.join("\n")}\n${result.slice(insertAt)}`;
-  }
-
-  // Inject outside Astro/React <astro-island> boundaries (directly inside <body>)
-  // so client hydration never encounters mismatched DOM nodes.
-  if (needsWebBar) {
-    const freshBodyOpen = /<body\b[^>]*>/i.exec(result);
-    if (freshBodyOpen && freshBodyOpen.index !== undefined) {
-      const insertAt = freshBodyOpen.index + freshBodyOpen[0].length;
-      result = `${result.slice(0, insertAt)}\n${HOMEPAGE_WEB_BAR_HTML}\n${result.slice(insertAt)}`;
-    }
-  }
-
-  if (needsSeoDirectory) {
-    const freshBodyClose = /<\/body>/i.exec(result);
-    if (freshBodyClose && freshBodyClose.index !== undefined) {
-      const insertAt = freshBodyClose.index;
-      result = `${result.slice(0, insertAt)}\n${HOMEPAGE_SEO_DIRECTORY_HTML}\n${result.slice(insertAt)}`;
-    }
-  }
-
-  return result;
 }
 
 export function handleSeoMetaRoute(

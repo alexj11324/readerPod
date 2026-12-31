@@ -46,6 +46,8 @@ echo "==> [3/5] Django Discover V2, Extraction & Provider Governance Suite"
 echo "==> [4/5] Cloudflare Edge Worker Discover V2, Prewarm Tombstone & FxTwitter Tests"
 (
   cd "${REPO_ROOT}/infra"
+  # Requires the existing locked infra and marketing dependencies; no implicit install.
+  npm run build:marketing
   node --import ./workers/__tests__/ts-loader.mjs --test \
     workers/__tests__/discover.test.mjs \
     workers/__tests__/discover-prewarm.test.mjs \

@@ -511,7 +511,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
         require_incumbent_clerk_pair(base)
         stage = Stage.INCUMBENT
         custody.check_live(gate, baseline, current_capability)
-        incumbent_bindings = current_capability.binding_inventory(gate, old)
+        incumbent_bindings = current_capability.binding_inventory(gate, old, assets_declared="assets" in base_config)
         stage = Stage.SIGNER
         with ReleaseSigner(gate.OPERATOR_HOST,plan["source"],plan["artifact_id"],timeout_seconds=1200) as signer:
             stage = Stage.RENDER
@@ -522,7 +522,7 @@ def run_prelaunch_direct(plan, change, incumbent_infra, w1_infra):
             w1 = upload(w1_infra,candidate,gate)
             stage = Stage.PRE_CONTAINER
             incumbent_revision = custody.check_live(gate, baseline, current_capability)
-            need(current_capability.binding_inventory(gate, w1) == incumbent_bindings,
+            need(current_capability.binding_inventory(gate, w1, assets_declared="assets" in cut_config) == incumbent_bindings,
                  "rendered Worker binding inventory changed")
             known_rollout = None
             owned_revision = None

@@ -1,0 +1,5 @@
+# Public marketing contract
+
+- GET/HEAD registered public routes produce static HTML with original canonical, titles, locale alternates, schemas, editorial dates, and source links. `/privacy`, `/terms`, `/support` preserve existing content and runtime `WEB_MEMBERSHIP_LISTED` gate; internal variant assets cannot be requested by public route. `/membership` unchanged. Unknown paths return real 404. No SPA fallback. Canonical redirect semantics unchanged.
+- `/robots.txt`, `/sitemap.xml`, `/sitemap-index.xml`, `/sitemap-0.xml`, `/llms.txt`, `/llms-full.txt` continue using the existing registry owner. Homepage links derive from that registry. No private/user content or unregistered path in output.
+- `MARKETING_ASSETS` is a local static asset binding (no arbitrary fetch). Only manifest-registered page and public asset keys are served. Private/internal source files, environment files, server modules and stale mismatching outputs are rejected. Existing reserved API/admin/health/well-known and app/OAuth auth path ownership unchanged.

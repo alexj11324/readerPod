@@ -1,0 +1,7 @@
+# Single production marketing template (#1094)
+
+- As a site visitor I see the same official ReaderPod visual shell, navigation, typography, footer and token system on homepage, all SEO and public legal/support pages, on mobile and desktop. Existing text, native download and app links remain accurate, metadata and locale contracts remain intact.
+- As an editor I change content/SEO records without authoring another HTML document, global palette, nav/footer or CSS system. A single build pulls no live origin data and renders all registered routes on one source revision; stale/mixed artifacts fail the gate. Ploy design previews are not public production deploys.
+- As an operator I release through one protected gateway deployment without changing backend routes, auth, membership, pricing, Ploy analytics scope, DNS or user data. Unknown/private/internal asset paths never fall back to an old shell. Legal membership variants preserve current policy and canonical paths. Existing public official metadata, sitemap/llms and privacy/support contract unchanged.
+
+Success: exact source-provenance verification, static manifest/hash/version parity; actual all registered routes and four reading-list pages on both breakpoints; correct H1/canonical/schema/hreflang/HEAD/404; no additional external fetch/DB/R2 for marketing HTML; no alternate layout/CSS owner; scoped asset/resource bounds; runtime flag variants and old reserved routes verified, complete local suite and fresh independent review. No deployment outside protected CI.

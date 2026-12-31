@@ -684,6 +684,22 @@ runCase("gate-c:gpl-package-in-package-lock", "GPLv3 npm package & AGPL/unapprov
   });
 });
 
+// Marketing lock is independently frozen and its installed licenses really audited.
+runCase("gate-c:marketing-bun-license", "Missing frozen dependencies and prohibited marketing license fail; permissive license passes", () => {
+  withFixture((root) => {
+    writeRel(root, "infra/marketing/bun.lock", "{}");
+    assert.match(runGuard(SUPPLY_GUARD, root).output, /\[SUPPLY_CHAIN_LOCKFILES_VALID\]/);
+    const pkg="infra/marketing/node_modules/synthetic/package.json";
+    writeRel(root, pkg, JSON.stringify({name:"synthetic",version:"1.0.0",license:"GPL-3.0-only"}));
+    const rejected=runGuard(SUPPLY_GUARD, root);
+    assert.notEqual(rejected.status,0);
+    assert.match(rejected.output,/\[SUPPLY_CHAIN_NO_PROHIBITED_COPYLEFT\]/);
+    writeRel(root,pkg,JSON.stringify({name:"synthetic",version:"1.0.0",license:"MIT"}));
+    const allowed=runGuard(SUPPLY_GUARD,root);
+    assert.equal(allowed.status,0,allowed.output);
+  });
+});
+
 // 11. pk_test_ / preview.workers.dev in Release.xcconfig
 runCase("gate-c:pk-test-in-release-xcconfig", "pk_test_ and preview.workers.dev in Release.xcconfig fail both iOS & supply-chain guards", () => {
   withFixture((root) => {

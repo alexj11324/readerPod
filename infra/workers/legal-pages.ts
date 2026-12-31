@@ -1,143 +1,14 @@
-// Static editorial HTML pages served directly at https://getreaderpod.app
-// (Landing, Privacy Policy, Terms of Service, Support) so App Store Review & Paywall links always load cleanly.
-
-function renderPage(
-  path: "/" | "/privacy" | "/terms" | "/support",
-  title: string,
-  eyebrow: string,
-  heading: string,
-  bodyHtml: string,
-  description?: string
-): Response {
-  const origin = "https://getreaderpod.app";
-  const canonical = origin + path;
-  const label = title + " — ReaderPod";
-  const escapeAttr = (value: string) => value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
-  const descriptionMeta = description
-    ? `
-  <meta name="description" content="${escapeAttr(description)}" />
-  <meta property="og:description" content="${escapeAttr(description)}" />`
-    : "";
-  // Keep canonical and shared-link identity stable across tracking queries and trailing slashes.
-  const pageSchema = JSON.stringify({
-    "@context": "https://schema.org",
-    "@type": path === "/support" ? "ContactPage" : "WebPage",
-    url: canonical, name: label, description, inLanguage: "en",
-    publisher: {
-      "@type": "Organization",
-      name: "ReaderPod",
-      url: origin + "/",
-      sameAs: [
-        "https://apps.apple.com/us/app/readerpod/id6844244508",
-        "https://www.producthunt.com/products/readerpod",
-      ],
-    },
-    isPartOf: { "@type": "WebSite", name: "ReaderPod", url: origin + "/" },
-  }).replaceAll("<", "\\u003c");
-  const html = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${escapeAttr(label)}</title>${descriptionMeta}
-  <link rel="canonical" href="${canonical}" />
-  <meta property="og:type" content="website" />
-  <meta property="og:title" content="${escapeAttr(label)}" />
-  <meta property="og:url" content="${canonical}" />
-  <meta property="og:site_name" content="ReaderPod" />
-  <meta property="og:image" content="${origin}/readerpod-share.jpg" />
-  <meta name="twitter:card" content="summary_large_image" />
-  <script type="application/ld+json">${pageSchema}</script>
-  <style>
-    :root { color-scheme: light dark; }
-    body {
-      margin: 0; padding: 48px 20px 80px;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
-      background: #f5f5f7; color: #111113; line-height: 1.65;
-    }
-    @media (prefers-color-scheme: dark) {
-      body { background: #0b0b0d; color: #f5f5f7; }
-      main { background: #161619 !important; border-color: #2c2c30 !important; }
-      .muted { color: #98989f !important; }
-      a { color: #f5f5f7 !important; }
-    }
-    main {
-      max-width: 680px; margin: 0 auto; background: #ffffff;
-      border: 1px solid #e5e5ea; border-radius: 24px; padding: 40px 36px;
-    }
-    .eyebrow { font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #6e6e73; }
-    h1 { font-size: 30px; line-height: 1.2; margin: 8px 0 20px; }
-    h2 { font-size: 18px; margin: 26px 0 8px; }
-    p, li { font-size: 15px; }
-    ul { padding-left: 20px; }
-    li { margin-bottom: 6px; }
-    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.92em; }
-    .muted { color: #6e6e73; font-size: 13px; }
-    nav { margin-top: 32px; padding-top: 20px; border-top: 1px solid rgba(128,128,128,0.2); font-size: 13px; display: flex; gap: 18px; flex-wrap: wrap; }
-    a { color: #111113; }
-  </style>
-</head>
-<body>
-  <main>
-    <div class="eyebrow">ReaderPod · ${eyebrow}</div>
-    <h1>${heading}</h1>
-    ${bodyHtml}
-    <nav>
-      <a href="/">Home</a>
-      <a href="https://app.getreaderpod.app">Web App</a>
-      <a href="/guides">Guides</a>
-      <a href="/zh">中文</a>
-      <a href="/privacy">Privacy Policy</a>
-      <a href="/terms">Terms of Service</a>
-      <a href="/support">Support</a>
-      <a href="mailto:founder@getreaderpod.app">founder@getreaderpod.app</a>
-    </nav>
-  </main>
-</body>
-</html>`;
-  return new Response(html, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "public, max-age=300",
-    },
-  });
-}
-
-export function handlePublicSiteRoute(pathname: string, webCheckoutListed = false): Response | null {
+// Versioned legal copy and metadata only. Shared marketing layout renders it at build time.
+export interface LegalContent { path: "/privacy" | "/terms" | "/support"; title: string; eyebrow: string; heading: string; bodyHtml: string; description?: string }
+function legalContent(path: LegalContent["path"],title:string,eyebrow:string,heading:string,bodyHtml:string,description?:string): LegalContent { return {path,title,eyebrow,heading,bodyHtml,description}; }
+export function getLegalPage(pathname: string, webCheckoutListed = false): LegalContent | null {
   const webMembershipLink = webCheckoutListed
     ? '<p><a href="/membership">See website plans in your ReaderPod account</a></p>'
     : '';
   const normalizedPath = pathname.length > 1 ? pathname.replace(/\/+$/, "") : pathname;
 
-  if (normalizedPath === "/" || normalizedPath === "") {
-    return renderPage(
-      "/",
-      "Read-it-later app and reading library for iPhone and iPad",
-      "iOS & iPadOS",
-      "Read later on iPhone and iPad",
-      `<p>ReaderPod is a personal reading library for iPhone and iPad. Discover recommends stories based on your interests and what you read and save. Follow writers and newsletters in Feeds. Keep articles, PDFs and podcasts in Queue. Use Search to find a passage you remember.</p>
-       <p>Choose your typeface, spacing and page color. Highlight a passage, ask <strong>Folio</strong> a question, listen or read in another language.</p>
-       <h2>Plans</h2>
-       <ul>
-         <li><strong>Free ($0):</strong> Queue, offline reader, highlights &amp; tags, up to 50 RSS feeds &amp; Following (6h/12h cloud sync), up to 15 translated articles/month, up to 30 <strong>Folio</strong> AI queries/month, and MCP (OAuth) access (5 requests/day).</li>
-         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited Standard AI voices, Discover editorial picks, up to 500 RSS feeds &amp; Following (1h/2h cloud sync), newsletter forwarding (Gmail sync where available and separately authorized), up to 150 translated articles/month, up to 200 <strong>Folio</strong> AI queries/month, unlimited MCP (OAuth) access, and podcast &amp; YouTube transcripts.</li>
-         <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in Plus, plus up to 2,000 RSS feeds &amp; Following (1h/2h cloud sync), up to 500 translated articles/month, up to 600 <strong>Folio</strong> AI queries/month, and up to 5 hours/month of <strong>Frontier AI voices</strong> (falling back to unlimited Standard AI voices when the Frontier allowance is reached).</li>
-       </ul>
-       <p class="muted">Eligible new accounts receive a silent 7-day complimentary trial on sign-in — no payment card required, and it stops automatically with no charge.</p>
-       <p>Translation, Folio and Frontier AI voice amounts are upper limits, subject to separate daily and monthly AI usage allowances. Free does not include Standard or Frontier AI voices. Prices are U.S. App Store base prices; actual checkout prices and website checkout availability may vary.</p>
-       <h2>Contact</h2>
-       <ul>
-         <li>General &amp; Founder: <a href="mailto:founder@getreaderpod.app">founder@getreaderpod.app</a></li>
-         <li>Support: <a href="mailto:support@getreaderpod.app">support@getreaderpod.app</a></li>
-         <li>Legal &amp; Privacy: <a href="mailto:legal@getreaderpod.app">legal@getreaderpod.app</a> · <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a></li>
-       </ul>`,
-      "A read-it-later app for iPhone and iPad. Save articles, read downloaded content offline, use bilingual translation and Folio, and explore eligible AI narration."
-    );
-  }
-
   if (normalizedPath === "/privacy") {
-    return renderPage(
+    return legalContent(
       "/privacy",
       "Privacy Policy",
       "Legal",
@@ -184,7 +55,7 @@ export function handlePublicSiteRoute(pathname: string, webCheckoutListed = fals
   }
 
   if (normalizedPath === "/terms") {
-    return renderPage(
+    return legalContent(
       "/terms",
       "Terms of Service",
       "Legal",
@@ -222,7 +93,7 @@ export function handlePublicSiteRoute(pathname: string, webCheckoutListed = fals
   }
 
   if (normalizedPath === "/support") {
-    return renderPage(
+    return legalContent(
       "/support",
       "Support",
       "Help Center",

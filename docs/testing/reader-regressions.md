@@ -20,6 +20,8 @@ Some Worker tests also read files in the iOS tree. Even an iOS-only PR runs thos
 
 ```sh
 npm --prefix infra ci --ignore-scripts --no-audit --no-fund
+(cd infra && npm exec --yes --package=bun@1.3.8 --call 'cd marketing && bun install --frozen-lockfile && bun audit --audit-level=high')
+npm --prefix infra run build:marketing
 python3 scripts/reader-test-impact.py --service-tests
 ```
 

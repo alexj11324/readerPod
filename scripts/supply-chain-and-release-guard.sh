@@ -241,6 +241,45 @@ if infra_lock_data and isinstance(infra_lock_data.get("packages"), dict):
                 f"Prohibited copyleft production dependency '{pkg_path}' has license '{lic_label}' (GPL/AGPL/LGPL forbidden in Edge Workers).",
             )
 
+# 2a-marketing. The static marketing build has a separately frozen Bun tree.
+# Inspect installed package metadata after the pinned frozen install; do not
+# infer licenses from the package name or give build tooling a new exemption.
+marketing_dir = os.path.join(root_dir, "infra", "marketing")
+marketing_lock = os.path.join(marketing_dir, "bun.lock")
+if os.path.isdir(marketing_dir):
+    if not os.path.isfile(marketing_lock):
+        fail("SUPPLY_CHAIN_LOCKFILES_VALID", "infra/marketing/bun.lock", "Missing marketing Bun lockfile")
+    modules = os.path.join(marketing_dir, "node_modules")
+    if not os.path.isdir(modules):
+        fail("SUPPLY_CHAIN_LOCKFILES_VALID", "infra/marketing/bun.lock", "Run the pinned Bun frozen install before auditing marketing dependency licenses")
+    else:
+        audited = set()
+        for package_dir, dirs, entries in os.walk(modules, followlinks=False):
+            # npm/Bun package roots, including nested dependencies and scopes.
+            parent = os.path.dirname(package_dir)
+            is_package = os.path.basename(parent) == "node_modules" or (
+                os.path.basename(parent).startswith("@") and
+                os.path.basename(os.path.dirname(parent)) == "node_modules"
+            )
+            if not is_package or "package.json" not in entries:
+                continue
+            try:
+                with open(os.path.join(package_dir, "package.json"), encoding="utf-8") as f:
+                    package = json.load(f)
+                identity = (str(package.get("name")), str(package.get("version")), str(package.get("license")))
+                if identity in audited:
+                    continue
+                audited.add(identity)
+                bad, lic_label = is_prohibited_spdx_copyleft(package.get("license"), allow_lgpl=False)
+                if bad:
+                    fail("SUPPLY_CHAIN_NO_PROHIBITED_COPYLEFT", "infra/marketing/bun.lock",
+                         f"Prohibited marketing dependency '{package.get('name')}' has license '{lic_label}'.")
+            except (OSError, ValueError) as exc:
+                fail("SUPPLY_CHAIN_LOCKFILES_VALID", "infra/marketing/bun.lock", f"Could not audit package metadata: {type(exc).__name__}")
+        if not audited:
+            fail("SUPPLY_CHAIN_LOCKFILES_VALID", "infra/marketing/bun.lock", "No installed marketing package metadata found")
+        print(f"Marketing installed dependency license audit: {len(audited)} package/version/license records")
+
 # 2a-ext. Optional Web App & Chromium Extension npm production dependencies (zero GPL/AGPL/LGPL permitted)
 for opt_rel, opt_label in (
     ("web/package-lock.json", "ReaderPod Web App"),

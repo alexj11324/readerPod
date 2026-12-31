@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
+import { artifactBinding } from "./marketing-artifact.mjs";
 
 const owner = "fixture.synthetic.owner", held = "fixture.synthetic.held";
 const proof = "/v1/internal/accounts/product-session";
@@ -120,7 +121,19 @@ test("product routes stop before all cache/provider/origin work; only a fresh pa
 
   assert.equal((await send("GET","/health")).status,200);
   assert.equal((await send("GET","/v1/health")).status,200);
-  assert.equal((await send("GET","/privacy")).status,200);
+  // Public marketing admission remains unauthenticated, provider-free, and
+  // confined to the actual canonical public host and verified asset binding.
+  const beforePublic = [logs.length, cache.length, providers.length];
+  const privacy = bindings => worker.fetch(new Request("https://getreaderpod.app/privacy"), bindings, {waitUntil(){}});
+  const publicPrivacy = await privacy({...env, MARKETING_ASSETS:artifactBinding});
+  assert.equal(publicPrivacy.status,200);
+  assert.equal(publicPrivacy.headers.get("X-ReaderPod-Site-Origin"),"marketing");
+  assert.match(await publicPrivacy.text(),/Privacy Policy/);
+  assert.equal((await send("GET","/privacy",null,{bindings:{...env,MARKETING_ASSETS:artifactBinding}})).status,404);
+  assert.equal((await privacy(env)).status,503);
+  const corrupt = {async fetch(){return new Response("<html>corrupt fixture</html>",{headers:{"Content-Type":"text/html"}});}};
+  assert.equal((await privacy({...env,MARKETING_ASSETS:corrupt})).status,503);
+  assert.deepEqual([logs.length,cache.length,providers.length],beforePublic);
   assert.notEqual((await send("GET","/v1/integrations/gmail/callback")).status,401);
   assert.equal((await send("GET","/v1/users/session/initialize")).status,401);
   assert.equal((await send("POST","/v1/email/send-template")).status,401);

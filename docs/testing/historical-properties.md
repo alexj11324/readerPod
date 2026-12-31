@@ -60,7 +60,8 @@ Use the repository's pinned dependencies. Set `DATABASE_URL` to a local PostgreS
 ```sh
 export READERPOD_MANUAL_LOOPBACK_GUARD="$PWD/infra/workers/__tests__/paired-loopback.mjs"
 (cd backend && python -m pytest -o addopts='' -q -rs)
-(cd infra && npm run typecheck && npm test)
+(cd infra && npm exec --yes --package=bun@1.3.8 --call 'cd marketing && bun install --frozen-lockfile && bun audit --audit-level=high')
+(cd infra && npm run build:marketing && npm run typecheck && npm test)
 node scripts/test-gate-c-guards.mjs
 for suite in current-capability manual-discover-producer prelaunch-direct release-custody resume-worker
 do

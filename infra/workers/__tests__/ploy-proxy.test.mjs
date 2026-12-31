@@ -2,10 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULT_PLOY_SITE_ORIGIN,
-  handlePloySiteProxy,
   isBackendReservedPath,
   rewritePloyOriginText,
 } from "../ploy-proxy.ts";
+import { handlePloySiteProxy, readHome } from "./marketing-artifact.mjs";
+import { parseHTML } from "linkedom";
 
 test("isBackendReservedPath isolates API/admin/health/well-known from Ploy site routes", () => {
   assert.equal(isBackendReservedPath("/health"), true);
@@ -28,11 +29,11 @@ test("isBackendReservedPath isolates API/admin/health/well-known from Ploy site 
 });
 
 test("rewritePloyOriginText rewrites canonical, og:url, and sitemap hosts to getreaderpod.app", () => {
-  const html = `<link rel="canonical" href="https://my-site-267c9698.ploy.build/privacy" /><meta property="og:url" content="https://my-site-267c9698.ploy.build/" />`;
+  const html = `<link rel="canonical" href="https://my-site-267c9698.ploy.build/privacy"/><meta property="og:url" content="https://my-site-267c9698.ploy.build/"/>`;
   const rewritten = rewritePloyOriginText(html, DEFAULT_PLOY_SITE_ORIGIN, "https://getreaderpod.app");
   assert.equal(
     rewritten,
-    `<link rel="canonical" href="https://getreaderpod.app/privacy" /><meta property="og:url" content="https://getreaderpod.app/" />`
+    `<link rel="canonical" href="https://getreaderpod.app/privacy"/><meta property="og:url" content="https://getreaderpod.app/"/>`
   );
 });
 
@@ -63,55 +64,15 @@ test("legal slash aliases are one hop to the canonical HTTPS GET/HEAD, including
   }
 });
 
-test("handlePloySiteProxy forwards Ploy analytics/forms paths, rewrites HTML & Location, and strips ploy.build cookies", async () => {
-  let capturedUrl = "";
-  let capturedInit = null;
-  const mockFetch = async (url, init) => {
-    capturedUrl = String(url);
-    capturedInit = init;
-    return new Response(
-      `<html><head><link rel="canonical" href="https://my-site-267c9698.ploy.build/" /></head><body>ReaderPod</body></html>`,
-      {
-        status: 200,
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "set-cookie": "__cf_bm=abc; Path=/; Domain=ploy.build",
-        },
-      }
-    );
-  };
-
-  const req = new Request("https://getreaderpod.app/?utm_source=x", {
-    method: "GET",
-    headers: {
-      "CF-Connecting-IP": "203.0.113.10",
-      "User-Agent": "Mozilla/5.0",
-      Origin: "https://getreaderpod.app",
-    },
-  });
-  const res = await handlePloySiteProxy(req, DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
-  assert.equal(res.status, 200);
-  assert.equal(capturedUrl, "https://my-site-267c9698.ploy.build/?utm_source=x");
-  assert.equal(capturedInit.headers.get("X-Forwarded-For"), "203.0.113.10");
-  assert.equal(capturedInit.headers.get("X-Forwarded-Host"), "getreaderpod.app");
-  assert.equal(capturedInit.headers.get("origin"), null);
-  assert.equal(res.headers.get("set-cookie"), null);
-  assert.equal(res.headers.get("X-ReaderPod-Site-Origin"), "ploy");
-  const body = await res.text();
-  assert.match(body, /href="https:\/\/getreaderpod\.app\/"/);
-  assert.match(body, /<link rel="alternate" hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh" \/>/);
-  assert.match(body, /id="readerpod-seo-jsonld"/);
+test("exact legacy Ploy analytics path preserves proxy headers, cookies and location without serving HTML",async()=>{
+ let captured; const mockFetch=async(url,init)=>{captured={url:String(url),init};return new Response('ok',{status:200,headers:{'content-type':'text/plain','set-cookie':'__cf_bm=abc; Path=/; Domain=ploy.build','location':'https://my-site-267c9698.ploy.build/','x-robots-tag':'noindex'}})};
+ const req=new Request('https://getreaderpod.app/_ploy/ingest?utm_source=x',{method:'POST',body:'{}',headers:{'CF-Connecting-IP':'203.0.113.10','User-Agent':'Mozilla/5.0','Origin':'https://getreaderpod.app'}});
+ const res=await handlePloySiteProxy(req,DEFAULT_PLOY_SITE_ORIGIN,mockFetch);assert.equal(res.status,200);assert.equal(captured.url,'https://my-site-267c9698.ploy.build/_ploy/ingest?utm_source=x');assert.equal(captured.init.headers.get('X-Forwarded-For'),'203.0.113.10');assert.equal(captured.init.headers.get('X-Forwarded-Host'),'getreaderpod.app');assert.equal(captured.init.headers.get('origin'),null);assert.equal(res.headers.get('set-cookie'),null);assert.equal(res.headers.get('X-ReaderPod-Site-Origin'),'ploy');assert.equal(res.headers.get('location'),'https://getreaderpod.app/');assert.equal(res.headers.get('x-robots-tag'),null);
 });
-
-test("handlePloySiteProxy falls back to built-in home page when Ploy upstream returns 502", async () => {
-  const mockFetch = async () => new Response("Bad Gateway", { status: 502 });
-  const req = new Request("https://getreaderpod.app/", { method: "GET" });
-  const res = await handlePloySiteProxy(req, DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
-  assert.equal(res.status, 200);
-  const body = await res.text();
-  assert.match(body, /ReaderPod/);
-  assert.match(body, /<title>[^<]*reading library/i);
-  assert.match(body, /\bDiscover\b.*\bFeeds\b.*\bQueue\b.*\bSearch\b/s);
+test("homepage is the same local artifact even when Ploy origin fails; missing artifact fails closed",async()=>{
+ let calls=0;const mock=async()=>{calls++;return new Response('Bad Gateway',{status:502});};const q=new Request('https://getreaderpod.app/');const r=await handlePloySiteProxy(q,DEFAULT_PLOY_SITE_ORIGIN,mock);assert.equal(r.status,200);assert.equal(calls,0);assert.equal(await r.text(),readHome());
+ const fail=await handlePloySiteProxy(q,DEFAULT_PLOY_SITE_ORIGIN,mock,undefined,false,{fetch:async()=>new Response(null,{status:404})});assert.equal(fail.status,503);assert.equal(calls,0);
+ const wrong=await handlePloySiteProxy(q,DEFAULT_PLOY_SITE_ORIGIN,mock,undefined,false,{fetch:async()=>new Response('<html>old</html>',{headers:{'content-type':'text/html'}})});assert.equal(wrong.status,503);assert.equal(calls,0);
 });
 
 test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclosures directly for GET and HEAD even when origin is healthy", async () => {
@@ -211,7 +172,7 @@ test("public page variants resolve in at most one hop with matching metadata eve
         response = await handlePloySiteProxy(new Request(expected + query, { method }), DEFAULT_PLOY_SITE_ORIGIN, origin);
       }
       assert.equal(response.status, 200);
-      assert.equal(calls, route === "/" ? 1 : 0);
+      assert.equal(calls, 0);
       const html = await response.text();
       if (method === "HEAD") {
         assert.equal(html, "");
@@ -355,63 +316,17 @@ test("handlePloySiteProxy serves registered first-party SEO content pages and no
     if (method === "HEAD") {
       assert.equal(body, "");
     } else {
-      assert.match(body, /<h1>ReaderPod Reading Guides<\/h1>/);
-      assert.match(body, /<link rel="canonical" href="https:\/\/getreaderpod\.app\/guides" \/>/);
+      assert.equal(parseHTML(body).document.querySelector("h1").textContent,"ReaderPod Guides and Comparisons");
+      assert.match(body, /<link rel="canonical" href="https:\/\/getreaderpod\.app\/guides"\s*\/>/);
     }
   }
 });
 
-test("handlePloySiteProxy only enriches 200 text/html homepage responses and leaves subpaths untouched", async () => {
-  const mockFetch = async (url) => {
-    const u = new URL(String(url));
-    if (u.pathname === "/") {
-      return new Response("<html><head><title>ReaderPod</title></head><body>Home</body></html>", {
-        status: 200,
-        headers: { "content-type": "text/html; charset=utf-8" },
-      });
-    }
-    return new Response("<html><head><title>Other</title></head><body>Other</body></html>", {
-      status: 200,
-      headers: { "content-type": "text/html; charset=utf-8" },
-    });
-  };
-
-  const homeRes = await handlePloySiteProxy(new Request("https://getreaderpod.app/"), DEFAULT_PLOY_SITE_ORIGIN, mockFetch);
-  const homeHtml = await homeRes.text();
-  assert.match(homeHtml, /id="readerpod-seo-jsonld"/);
-  assert.match(homeHtml, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh"/);
-
-  const otherRes = await handlePloySiteProxy(
-    new Request("https://getreaderpod.app/blog/launch"),
-    DEFAULT_PLOY_SITE_ORIGIN,
-    mockFetch
-  );
-  const otherHtml = await otherRes.text();
-  assert.doesNotMatch(otherHtml, /id="readerpod-seo-jsonld"/);
-  assert.doesNotMatch(otherHtml, /hreflang="zh-Hans"/);
-});
-
-test("handlePloySiteProxy strips upstream X-Robots-Tag so Ploy origin noindex never leaks onto getreaderpod.app", async () => {
-  const mockFetch = async () =>
-    new Response("<html><head><title>ReaderPod</title></head><body><main>Home</main></body></html>", {
-      status: 200,
-      headers: {
-        "content-type": "text/html; charset=utf-8",
-        "x-robots-tag": "noindex, nofollow",
-      },
-    });
-
-  const res = await handlePloySiteProxy(
-    new Request("https://getreaderpod.app/"),
-    DEFAULT_PLOY_SITE_ORIGIN,
-    mockFetch
-  );
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("x-robots-tag"), null);
-  const body = await res.text();
-  assert.match(body, /id="readerpod-web-bar"/);
-  assert.match(body, /href="https:\/\/app\.getreaderpod\.app"/);
-  assert.match(body, /id="readerpod-seo-links"/);
+test("all root and unknown routes use the standard artifact without an upstream HTML fallback",async()=>{
+ const noFetch=()=>{throw Error('must not fetch legacy origin');};
+ const home=await handlePloySiteProxy(new Request('https://getreaderpod.app/'),DEFAULT_PLOY_SITE_ORIGIN,noFetch);assert.equal(home.status,200);const {document:d}=parseHTML(await home.text());assert.equal(d.querySelectorAll('header.site-nav').length,1);assert.equal(d.querySelectorAll('footer.site-footer').length,1);assert.equal(d.querySelector('meta[name="robots"]').getAttribute('content'),'index, follow');assert.ok(d.querySelector('a[href="https://app.getreaderpod.app"]'));
+ for(const path of ['/blog/launch','/private/preview','/_marketing_internal/terms-on/index.html','/reading-lists/missing']){const response=await handlePloySiteProxy(new Request('https://getreaderpod.app'+path),DEFAULT_PLOY_SITE_ORIGIN,noFetch);assert.equal(response.status,404);const {document:missing}=parseHTML(await response.text());assert.equal(missing.querySelector('h1').textContent,'Page not found');assert.equal(missing.querySelector('meta[name="robots"]').getAttribute('content'),'noindex, nofollow');}
+ const legacy=await handlePloySiteProxy(new Request('https://getreaderpod.app/_p/v1.js'),DEFAULT_PLOY_SITE_ORIGIN,async()=>new Response('<html>old</html>',{headers:{'content-type':'text/html'}}));assert.equal(legacy.status,502);
 });
 
 test("save-articles guide routes are first-party in both languages without fetching Ploy", async () => {
@@ -432,11 +347,11 @@ test("save-articles guide routes are first-party in both languages without fetch
       if (method === "HEAD") {
         assert.equal(html, "");
       } else {
-        assert.ok(html.includes(`<html lang="${lang}">`));
-        assert.ok(html.includes(`<h1>${title}</h1>`));
-        assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${route}" />`));
-        assert.match(html, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
-        assert.match(html, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/save-articles-iphone"/);
+        assert.ok(parseHTML(html).document.documentElement.getAttribute("lang") === lang);
+        assert.equal(parseHTML(html).document.querySelector("h1").textContent,title);
+        assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${route}"/>`));
+        assert.match(html, /hrefLang="en" href="https:\/\/getreaderpod\.app\/guides\/save-articles-iphone"/);
+        assert.match(html, /hrefLang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/save-articles-iphone"/);
       }
     }
   }
@@ -460,10 +375,10 @@ test("RSS guide is first-party in English and Simplified Chinese without fetchin
       if (method === "HEAD") {
         assert.equal(html, "");
       } else {
-        assert.ok(html.includes(`<html lang="${lang}">`));
-        assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${route}" />`));
-        assert.match(html, /hreflang="en" href="https:\/\/getreaderpod\.app\/guides\/rss-newsletter-reader-iphone"/);
-        assert.match(html, /hreflang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/rss-newsletter-reader-iphone"/);
+        assert.ok(parseHTML(html).document.documentElement.getAttribute("lang") === lang);
+        assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${route}"/>`));
+        assert.match(html, /hrefLang="en" href="https:\/\/getreaderpod\.app\/guides\/rss-newsletter-reader-iphone"/);
+        assert.match(html, /hrefLang="zh-Hans" href="https:\/\/getreaderpod\.app\/zh\/rss-newsletter-reader-iphone"/);
         if (lang === "zh-Hans") {
           assert.match(html, /Gmail 同步暂不可用/);
           assert.ok(html.includes('<a href="https://netnewswire.blog/feed.xml">https://netnewswire.blog/feed.xml</a>'));
