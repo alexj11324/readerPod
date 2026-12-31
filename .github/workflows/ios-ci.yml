@@ -95,6 +95,9 @@ jobs:
       - name: Run Worker tests that read iOS files before the simulator build
         run: |
           npm --prefix infra ci --ignore-scripts --no-audit --no-fund
+          # These service tests import the Worker and its generated, verified marketing manifest.
+          (cd infra && npm exec --yes --package=bun@1.3.8 --call 'cd marketing && bun install --frozen-lockfile && bun audit --audit-level=high')
+          npm --prefix infra run build:marketing
           python3 scripts/reader-test-impact.py --service-tests
       - name: Run iOS Architecture & Native-First AST Guard (69 Rules)
         run: bash scripts/ios-architecture-guard.sh
