@@ -314,7 +314,7 @@ jobs:
         run: |
           npm ci
           npm install --prefix "$RUNNER_TEMP/readerpod-wrangler" --no-audit --no-fund wrangler@4.173.1
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: marketing-${{ github.sha }}
           path: infra/marketing
