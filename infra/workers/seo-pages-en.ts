@@ -1022,7 +1022,7 @@ ${PLAN_LIMITS_NOTE}`,
       { name: "Guides", path: "/guides" },
       { name: "RSS & Newsletter Reader", path: "/guides/rss-newsletter-reader-iphone" },
     ],
-    alternates: [],
+    alternates: bilingualAlternates("/guides/rss-newsletter-reader-iphone", "/zh/rss-newsletter-reader-iphone"),
     bodyHtml: `<p>Combining RSS feeds and email newsletters inside a dedicated iOS reading app keeps thoughtful writing out of your work inbox. <strong>ReaderPod</strong> gathers your RSS subscriptions, followed writers, personal <code>@mail.getreaderpod.app</code> newsletter forwards, and optional read-only Gmail newsletter sync where available inside the <strong>Feeds</strong> tab, separate from your saved reading <strong>Queue</strong> and <strong>Discover</strong> editorial picks.</p>
 
 <h2>Why Email Inboxes Break Long-Form Reading</h2>
