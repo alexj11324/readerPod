@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://getreaderpod.app/">官网</a> ·
-  <a href="https://getreaderpod.app/#waitlist">上架提醒</a> ·
+  <a href="https://apps.apple.com/us/app/readerpod/id6844244508">App Store 下载</a> ·
   <a href="README.en.md">English</a> ·
   <a href="https://linux.do/"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg" alt="LINUX DO" align="middle"></a>
 </p>
@@ -21,17 +21,17 @@ ReaderPod 会根据你读过和收藏的内容推荐新文章。把网页、邮�
 
 ## 从发现到重读
 
-- **找到下一篇想读的文章。** 在 Discover 里，你可以告诉 ReaderPod 哪些内容想多看，哪些不感兴趣。订阅的 RSS 和邮件简报会汇集在 Feeds 里。
+- **找到下一篇想读的文章。** 符合套餐条件时，你可以在 Discover 告诉 ReaderPod 哪些内容想多看，哪些不感兴趣。RSS 订阅会汇集在 Feeds 里，付费套餐另支持邮件简报转发。
 - **按自己的习惯阅读。** 调整字体、行距和页边距，晚上切换到深色模式。遇到外语文章，可以看全文翻译，也可以让译文跟在每段原文下面。
 - **回到读过的那一段。** 划线和笔记都收在笔记本里。即使当时没划线，也能搜全文。比如上图中那篇从月球背面看日食的报道，标题里没有 `Artemis`，用这个词照样能找到。
 
-通勤时可以听原文或译文。读到不熟悉的概念，也可以直接在文章里问阅读助手 **Folio**。
+符合套餐条件时，通勤可以听原文或译文。读到不熟悉的概念，也可以直接在文章里问阅读助手 **Folio**。
 
-## 上架时间与订阅
+## 下载与订阅
 
-ReaderPod 尚未在 App Store 上架。[加入候补名单](https://getreaderpod.app/#waitlist)，上架时会收到一封带下载链接的邮件。
+ReaderPod 已在 App Store 上架。[下载 iPhone 和 iPad 版本](https://apps.apple.com/us/app/readerpod/id6844244508)（以当地商店可用性为准）。
 
-免费版支持保存文章、添加标签、离线阅读和标准语音，翻译与 Folio 有使用额度。个性化推荐和订阅功能从 Plus 开始提供。详见[套餐说明](https://getreaderpod.app/#plans)。
+免费版支持保存文章、添加标签、离线阅读和最多 50 个 RSS 订阅与关注。每月最多翻译 15 篇不同文章、使用 30 次 Folio 问答，另受每日与每月 AI 用量限制。Standard AI 语音、邮件简报转发与个性化推荐从 Plus 开始提供，Pro 另含有限的 Frontier AI 语音；Gmail 直接同步仅在功能可用时提供。详见[套餐及条款](https://getreaderpod.app/terms)。
 
 ## 参与项目
 

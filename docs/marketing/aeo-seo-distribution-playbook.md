@@ -2,19 +2,29 @@
 
 - 文档版本：`v1.0`
 - 适用日期：2026 年 12 月 23 日
-- 唯一事实真相源：`.agents/product-marketing.md`
+- 公开文案参考：`.agents/product-marketing.md`（以现行产品合同、官方资料和实际可用性为准）
 - 适用范围：`getreaderpod.app`（官网）、`app.getreaderpod.app`（网页版）、iPhone/iPad 应用（App Store ID `6844244508`）、Chromium 浏览器扩展的发版后冷启动分发、索引运维与 AI 搜索引擎可见度建设。
+
+---
+
+## 执行边界与状态记录
+
+这是一份执行计划，不是站外工作完成清单。提交前应确认渠道当时的规则、产品能力、链接、语言及可发布材料；实际发帖、评论、投稿、目录提交、对外邮件、福利发放或任何付费推广，均需要当次明确授权。仅准备文案或建立链接清单不等于已发布；不以奖励换取评价、投票或反链。不要未经验证就以账号身份宣布新功能或替用户预约推广。
+
+按渠道记录「计划 / 草稿 / 已授权 / 已提交待审 / 已发布（核公开具体 URL） / 被拒或无法核实」，另记录日期和证据。区分 App Store 上架、第三方收录、Google/Bing 发现及索引、AI 引用；一项状态不能证明另一项。历史 PH 和搜索数据是当时记录，不是当前状态；目录与社区的进度需要逐一核实。没有新收据时标未核实，不补造状态。
+
+每篇内容引用最新公开套餐及条款，免费档含最多 50 个 RSS、但不含 Standard/Frontier AI 语音与 Newsletter 转发；翻译和 Folio 数量为上限，仍受每日/月度 AI 用量限制。Gmail 直接同步和全书库自助导出不作为无条件承诺。美国 App Store 基准价不等于全球或网页结账价。
 
 ---
 
 ## 1. 现状复盘与预期管理
 
-### 1.1 为什么当前数据完全正常
+### 1.1 历史观察与待核实基线
 
 截至 2026 年 12 月下旬，ReaderPod 已上线 App Store（`id6844244508`）、配套网页版（`app.getreaderpod.app`）、Chromium 扩展与官网（`getreaderpod.app`）。目前两项早期信号：
 
-- **Product Hunt 首日 27 个赞**：在没有提前积累社区名单、邮件订阅或社交粉丝的前提下，独立产品在 PH 拿到 20 至 40 个赞属于常态。PH 的流量高度集中在发布当天 24 小时内，且评论页本身极少形成长期的 Google 排名权重或大模型推荐共识。
-- **Google Search Console（12 月 17 日至 21 日）收录 7 页、获得 1 次点击**：域名上线初期，官网仅包含首页、3 个法务支持页和少量单薄页面，缺少围绕真实搜索意图的深度内容、完整站点地图、结构化数据与站外高权重反链。Google 对新站通常需要 2 至 6 周建立抓取频率，第 1 周只有个位数页面收录和 1 次点击，说明抓取通道已经打通，尚未进入关键词排名阶段。
+- **Product Hunt 首日记录（2026 年 12 月）**：历史手册记载 27 个赞。这不是当前核验结果；实际流量、点赞、有效访问和转化需分别查收据。
+- **Google Search Console 历史记录（12 月 17 日至 21 日）**：此前手册记录 7 页和 1 次点击；当前收录、曝光、点击必须以实时报表及对应时间窗为准，不能当作增长预测。
 
 ### 1.2 传统 SEO 与 AEO 的底层差异
 
@@ -23,7 +33,7 @@
 | 阶梯 | 含义 | 决定因素 | ReaderPod 当前对应工作 |
 |---|---|---|---|
 | **1. Retrieved（被检索）** | 引擎抓取并读懂你的页面，但未署名 | 索引覆盖、爬虫放行、静态 HTML 可解析 | 技术基建（`robots.txt`、`sitemap-index.xml`、规范跳转） |
-| **2. Cited（被引用）** | AI 在回答中附上你的页面链接作为资料来源 | 页面信息密度、清晰对比表、明确数字与时效性 | 即将上线的 13 个中英文高意图页、`llms.txt`、`llms-full.txt`、JSON-LD |
+| **2. Cited（被引用）** | AI 在回答中附上你的页面链接作为资料来源 | 页面信息密度、清晰对比表、明确数字与时效性 | 已在主站上线的首批 13 个中英文高意图页、`llms.txt`、`llms-full.txt`、JSON-LD |
 | **3. Mentioned（被提及）** | AI 在正文里写出 `ReaderPod` 品牌名 | 跨站实体识别与品牌语境关联 | 官网、App Store、目录站与社区的统一实体描述 |
 | **4. Recommended（被推荐）** | AI 把 ReaderPod 放进用户选型短名单 | 全网第三方共识（目录榜单、社区讨论、独立评测、真实用户口碑） | 本手册第 3 节的 4 周站外分发计划 |
 
@@ -31,15 +41,15 @@
 
 核心原则有三条：
 
-1. **站内页面决定“能不能被引用”，站外共现决定“会不会被主动推荐”。** 即将合并上线的 13 个中英文页面解决第 1 级和第 2 级；第 3 级和第 4 级必须靠第三方页面反复以一致的方式提到 ReaderPod。
-2. **新兴品牌不要只写自夸型排行榜。** Amsive 在 2026 年春季针对 100 个“best [category] software”查询的调研显示，自荐型清单在 Google AI Overviews 获得引用时，有 69% 的回答最终推荐了头部竞品，而不是发布文章的新品牌。把精力分配到第三方目录、真实社区讨论与独立评测，比继续堆砌站内“Top 10”文章回报高得多。
-3. **不要只看网站统计里的 AI 引荐流量。** SimilarWeb 的用户路径统计显示，在 ChatGPT 推荐某个品牌后的 7 天内，只有约 9% 的访问带有显性 AI 来源引荐，其余超过九成表现为品牌词自然搜索或直接输入网址。发版后应把 **GSC 品牌词搜索量**、**App Store 品牌搜索量** 和 **新用户自报来源（“你从哪里听说 ReaderPod？”）** 纳入核心指标。
+1. **站内页面决定“能不能被引用”，站外共现决定“会不会被主动推荐”。** 主站首批 13 个中英文页面为第 1 级和第 2 级提供内容基础，实际检索和引用需另行验证；第 3 级和第 4 级必须靠第三方页面反复以一致的方式提到 ReaderPod。
+2. **新兴品牌不要只写自夸型排行榜。** 在目标提示词上分别记录被引用的网址和被推荐的品牌，验证站内比较页与独立评测的实际作用，不从是否被引用推断是否被推荐。
+3. **不要只看网站统计里的 AI 引荐流量。** 引荐可能不完整。将 GSC 品牌词搜索、App Store 品牌搜索和自愿填写的获知渠道与引荐分别测量，不据此假定归因比例。
 
 ### 1.3 务实的 30 / 60 / 90 天里程碑
 
 | 阶段 | 时间窗口 | 核心目标 | 可验证信号 |
 |---|---|---|---|
-| **冷启动建基** | 第 1 至 30 天 | 全量收录、打通 Bing 与 Google、完成首批高信号第三方实体铺底 | GSC 与 Bing 收录全部 17 个规范 URL；完成 5+ 目录入驻及 HN/Reddit/少数派/V2EX 首批发布 |
+| **冷启动建基** | 第 1 至 30 天 | 全量收录、打通 Bing 与 Google、完成首批高信号第三方实体铺底 | 按实际站点地图核查 GSC 与 Bing 的重要规范 URL 收录（初始 17 个为发现清单，不等于已收录）；完成 5+ 目录入驻及 HN/Reddit/少数派/V2EX 首批发布 |
 | **长尾曝光** | 第 31 至 60 天 | 非品牌长尾词（Pocket 替代、双语阅读、文章听书）产生持续曝光；AI 开始引用官网页面 | GSC 非品牌曝光周环比增长；20 条监测词中，Perplexity 或 ChatGPT 出现首批引用或提及 |
 | **口碑与推荐** | 第 61 至 90 天 | 形成第三方共现，在细分意图（iPhone 双语精读、Pocket iOS 迁移）进入 AI 推荐短名单 | 至少 3 至 5 条核心提示词进入 Mentioned/Recommended；品牌词自然搜索量抬升 |
 
@@ -206,99 +216,98 @@ curl -sS -X POST "https://api.indexnow.org/indexnow" \
 |---|---|---|
 | **第 1 周** | 实体铺底与高信号目录入驻 | 补齐 AlternativeTo、AppRaven、SaaSHub、ToolFinder、GitHub、Product Hunt 档案统一口径；修复官网与 App Store 事实一致 |
 | **第 2 周** | 英文高信号社区与开发者口碑 | 发布 Hacker News（`Show HN`）；在 `r/iosapps`、`r/rss` 发布克制真诚的实测帖；启动第一批 iOS 通讯外联 |
-| **第 3 周** | 中文高转化蓝海突破 | 发布 V2EX `/go/share` 自荐帖；投递少数派深度工作流长文；即刻与小红书启动场景化图文 |
+| **第 3 周** | 中文渠道验证 | 发布 V2EX `/go/create` 自荐帖；投递少数派深度工作流长文；即刻与小红书启动场景化图文 |
 | **第 4 周** | 深化垂直社区与首轮 AEO 复盘 | 在 `r/languagelearning`、`r/productivity` 输出方法论；跟进独立评测媒体；跑完第 1 轮 20 条 AEO 提示词基线监测 |
 
 ---
 
 ### 3.2 英文高信号渠道
 
-英文社区对营销腔高度敏感，所有文案必须遵守两点：直说解决了什么具体问题，同时坦诚交代产品边界（仅原生 iPhone/iPad + 网页版和 Chromium 扩展，无 Android，macOS 原生版在后续计划中，绝不绕过付费墙）。
+英文社区对营销腔高度敏感，所有文案必须遵守两点：直说解决了什么具体问题，同时坦诚交代产品边界（仅原生 iPhone/iPad + 网页版和 Chromium 扩展，无独立原生 Android 或 macOS 版，绝不绕过付费墙）。
 
-#### 1. Hacker News（`Show HN`）
+#### 1. Hacker News（Show HN）
 
-- **真实切入视角**：工程师与重度长文读者的个人工具需求。讲清 Pocket 停服后现有方案的割裂（RSS 阅读器、稍后阅读、离线 PDF、双语对照、自然朗读往往分散在三四个应用里），展示 ReaderPod 如何把 `Discover`、`Feeds`、`Queue`、`Search` 分层组织，并通过 OAuth MCP 把个人书库与高亮接入外部 AI 工具。
-- **标题草稿（二选一）**：
-  - `Show HN: ReaderPod, an offline iOS reader with bilingual view, synced audio, and Folio`
-  - `Show HN: ReaderPod (iPhone/iPad reading library for RSS, newsletters, PDFs, audio, and MCP)`
-- **首楼评论（作者置顶）结构**：
-  1. 触发背景：我自己长期用 iPhone 和 iPad 读英文长文、Substack Newsletter 和无 DRM PDF，Pocket 退场后一直没找到把离线阅读、逐段双语、同步高亮听文章和段落问答合在一起的原生应用，于是和团队做了 ReaderPod。
-  2. 产品边界与透明度：明确写出 4 个主标签页、免费版能用多少（50 个 RSS、15 篇/月双语、30 次/月 Folio、5 次/天 OAuth MCP），以及 Plus（$9.99/月）和 Pro（$19.99/月）的差异；说明新账号有 7 天无卡自动停的免费试用，不绑卡、不自动扣费；说明不绕过付费墙，私密书库按账号隔离。
-  3. 开放式提问：欢迎批评阅读排版、翻译准确度或同步逻辑，尤其想听大家对 RSS + Newsletter 混合收件流和 MCP 接入方式的看法。
-- **发布与避坑**：选择美东工作日 09:00 至 11:00 发布；严禁任何形式的拉票或转发求赞（HN 算法会直接降权）；发布后 4 小时内保持在线，逐条直率回复评论。
+[HN 官方社区规则](https://news.ycombinator.com/newsguidelines.html)禁止生成文本投稿、自动投稿及生成或 AI 编辑的评论；[Show HN 官方规则](https://news.ycombinator.com/showhn.html)要求亲自做过且可试用的项目，由作者在场交流，不适用于纯宣传落地页。
+
+仅为作者整理可自行核对的事实和规则入口，不提供可直接发布的标题、正文、评论，不代作者写作或操作投稿：
+
+- 作者本人判断是否有真实个人动机、亲身体验及可交流的技术内容。
+- 核对产品真实可试用入口、平台、实际功能、当前限制和登录要求。需要订阅或试用资格的演示需注明适用档位，不能将付费功能说成免费。
+- 定价与权限直接引用第 5 节和公开条款，作者自行决定如何表述。
+- 如决定参与，由本人按规则撰写、投稿并回复。不拉票、不征集评论、不重复发帖。
 
 #### 2. Reddit 垂直板块打法
 
-Reddit 仍是 Google 与 Perplexity 高频抓取的社区来源（尽管 ChatGPT 在 2026 年 8 月后降低了对 Reddit 单一来源的依赖，它依然是建立第三方口碑的关键一环）。
+Reddit 是待验证的社区来源。记录每次实际检索或引用，遵守各板块当前规则，不假定任何引擎优先引用。
 
 | 板块 | 真实价值切入点 | 标题草稿 | 避坑与防删帖要点 |
 |---|---|---|---|
-| `r/iosapps` | 原生 iPhone/iPad 体验、免费版可用配额、7 天无卡免费试用；用少量 Apple Offer Code 换深度反馈 | `I built ReaderPod, a native iPhone/iPad read-it-later app with offline PDFs, bilingual reading, and synced AI audio` | 严格使用 `Developer` / `Self-Promotion` Flair；正文前 3 行先交代价格（Free / Plus $9.99 / Pro $19.99）和无卡 7 天试用；发放 5 至 10 个 Offer Code 给愿意写具体反馈的用户 |
-| `r/rss` | 把高频 RSS/Newsletter 放在 `Feeds`，挑出值得精读的放进 `Queue`，避免未读数焦虑；支持 OPML 与 `@mail.getreaderpod.app` 转发 | `How we separated Feeds from Queue in an iOS RSS and newsletter reader (plus OPML import and offline reading)` | 该板块反感堆砌 AI 卖点；重点讲清 RSS 刷新、50/500/2,000 订阅上限和离线阅读质量，把 `Folio` 当作可选辅助功能一笔带过 |
+| `r/iosapps` | 原生 iPhone/iPad 体验、免费版上限及另受 AI 用量限制、符合条件的新账号 7 天无卡免费试用；如已获准，可提供 Apple Offer Code 供自愿试用 | `I built ReaderPod, a native iPhone/iPad read-it-later app with offline PDFs, bilingual reading, and synced AI audio` | 允许自荐时按当时版规选择相应 Flair；按第 5 节和最新公开条款交代价格、限制及试用资格；如单独获批且确有有效 Offer Code，可提供给愿意试用的用户；不以好评为条件 |
+| `r/rss` | 把高频 RSS/Newsletter 放在 `Feeds`，挑出值得精读的放进 `Queue`，避免未读数焦虑；支持 RSS 与付费档位的 `@mail.getreaderpod.app` 转发 | `How we separated Feeds from Queue in an iOS RSS and newsletter reader (with newsletter forwarding and offline reading)` | 该板块反感堆砌 AI 卖点；重点讲清 RSS 刷新、50/500/2,000 订阅上限和离线阅读质量，把 `Folio` 当作可选辅助功能一笔带过 |
 | `r/productivity` | 把“收藏吃灰”变成通勤听完和精读完的实际流程（保存网页与 Newsletter -> Queue 连续 AI 朗读） | `Turning a 200-article backlog into a daily commute routine on iPhone (without fighting tabs)` | 先写完整工作流方法论，只在工具清单中自然列出 ReaderPod 并明确声明 `Disclosure: I built ReaderPod`，不发纯广告贴 |
-| `r/languagelearning` | 用英文原版长文、外刊和技术博客做沉浸式精读：逐段双语切换、听原文或译文配同步高亮、用 Folio 解释上下文习语 | `Reading long-form English articles side by side on iPhone without breaking flow for dictionary lookups` | 严禁直接推销付费订阅；先分享 3 条实测有效的原版精读技巧，再披露开发者身份并说明免费版每月包含 15 篇双语翻译与 30 次 Folio 问答 |
+| `r/languagelearning` | 用英文原版长文、外刊和技术博客做沉浸式精读：逐段双语切换、听原文或译文配同步高亮、用 Folio 解释上下文习语 | `Reading long-form English articles side by side on iPhone without breaking flow for dictionary lookups` | 严禁直接推销付费订阅；先分享 3 条实测有效的原版精读技巧，再披露开发者身份并按第 5 节说明免费版的数量上限及每日/月度 AI 用量限制 |
 
-> **特别避坑：`r/readwise` 等竞品官方板块**。不要在 `r/readwise` 主动发推广新帖，极大概率被版主秒删并封号。正确做法是仅在普通用户明确发帖询问“是否有适合 iOS 的替代品或支持双语阅读的工具”时，以真实开发者身份坦诚回复差异点（例如说明 Readwise Reader 在桌面端和 Android 生态更成熟，ReaderPod 更偏重原生 iPhone/iPad、段内双语对照和内置朗读）。
+> **特别避坑：`r/readwise` 等竞品官方板块**。不要在 `r/readwise` 主动发推广新帖，是否允许自荐以当前版规和管理方明确规则为准。正确做法是仅在普通用户明确发帖询问“是否有适合 iOS 的替代品或支持双语阅读的工具”时，以真实开发者身份坦诚回复差异点（例如说明 Readwise Reader 在桌面端和 Android 生态更成熟，ReaderPod 更偏重原生 iPhone/iPad、段内双语对照和内置朗读）。
 
 #### 3. 替代品目录、独立评测与 iOS 生态通讯
 
-大模型回答“Pocket alternative”“Omnivore alternative”时，高频检索结构化替代品目录与权威独立科技通讯。
+面向“Pocket alternative”“Omnivore alternative”等问题，将结构化替代品目录和独立科技通讯作为待验证的第三方渠道。用实际引用和推荐记录衡量价值。
 
-- **必交高权重目录（第 1 周完成）**：
+- **候选目录（第 1 周核实资格与真实状态）**：
   - **AlternativeTo**：创建完整产品档案，将 ReaderPod 标记为 **Pocket**、**Omnivore**、**Instapaper**、**Readwise Reader**、**Matter** 的替代品；平台标签勾选 `iPhone`、`iPad`、`Web`、`Chrome Extension`；商业模式标注 `Freemium`。
   - **AppRaven**：面向深度 iOS 用户的应用社区，补充完整 App Store 链接（`id6844244508`）与核心功能标签，便于自然进入用户自建的“Read-it-later”“RSS Readers”合集。
   - **SaaSHub** 与 **ToolFinder**：提交完整介绍与定价，与官网 `/alternatives/pocket`、`/compare/readwise-reader` 形成双向实体共现。
-  - **GitHub 与 MCP 生态目录**：若维护公开文档、示例或 MCP 接入说明，在仓库 README 顶部统一写清 `ReaderPod` 定位、官网 `https://getreaderpod.app` 与 OAuth MCP 能力，并提交到主流公开 MCP 目录清单（Copilot 与 Claude 对 GitHub 域名的引用偏好显著高于普通博客）。
+  - **GitHub 与 MCP 生态目录**：若维护公开文档、示例或 MCP 接入说明，在仓库 README 顶部统一写清 `ReaderPod` 定位、官网 `https://getreaderpod.app` 与 OAuth MCP 能力，并提交到主流公开 MCP 目录清单（不假定引擎引用偏好，按实际提示词验证）。
 - **iOS 独立媒体与通讯外联（第 2 至 4 周）**：
   - 优先目标：**MacStories**（Federico Viticci 与编辑团队长期关注深度 iOS 阅读、自动化与信息流工具）、**iOS Dev Weekly**（适合从独立开发者与阅读体验角度提交）、**512 Pixels**、**The Sweet Setup**（曾长期评测稍后阅读工具，Pocket 停服后存在榜单更新需求）。
   - **冷邮件投递模板（控制在 120 英文词以内）**：
     - 主题：`Tip: ReaderPod, a native iOS/iPadOS Pocket alternative with bilingual reading and synced audio`
-    - 正文三段：第一段说明为什么值得关注（Pocket 退场后，把离线阅读、RSS/Newsletter、无 DRM PDF、段内双语对照、同步字幕 AI 朗读和段落问答 `Folio` 做进同一款原生 iPhone/iPad 应用）；第二段附 3 个直达链接（App Store `id6844244508`、官网 `/alternatives/pocket`、1 张高清产品截图或 30 秒无声演示动图）；第三段附 1 个可直接兑换的 Plus/Pro Apple Offer Code，不催促回复。
+    - 正文三段：第一段说明为什么值得关注（Pocket 退场后，把离线阅读、RSS/Newsletter、无 DRM PDF、段内双语对照、同步字幕 AI 朗读和段落问答 `Folio` 做进同一款原生 iPhone/iPad 应用）；第二段附 3 个直达链接（App Store `id6844244508`、官网 `/alternatives/pocket`、1 张高清产品截图或 30 秒无声演示动图）；第三段如已获授权并确认有有效 Offer Code，可附兑换方式；不催促回复。
 
 ---
 
-### 3.3 中文高转化蓝海渠道
+### 3.3 中文渠道验证
 
-中文互联网对“英文长文双语精读 + 通勤 AI 听文章 + Pocket 停服迁移”有极强刚需，且同类高质量原生 iOS 竞品的中文深度内容供给偏少，是比英文红海更容易起量的突破口。
+围绕英文长文双语精读、通勤 AI 听文章与 Pocket 停服迁移测试真实中文需求、竞品内容与分发结果，不预设哪个渠道更容易起量。
 
 #### 1. 少数派（sspai.com）深度长文投稿框架
 
-少数派文章长期稳居中文 Google 搜索首页，也是 Perplexity 与大模型回答中文效率工具问题时的核心第三方信源。
+少数派是候选独立发布渠道，需核实当前投稿要求和实际搜索引用表现。
 
 - **推荐选题（优先写第 1 篇，间隔 3 周写第 2 篇）**：
   1. 《Pocket 停服之后，我如何用 iPhone 重建「英文精读 + 通勤听文章」的个人知识库》
   2. 《把 Substack、技术博客和 PDF 放进一个阅读器：iPad 英文长文双语精读工作流》
-- **高通过率文章结构（约 2,500 至 3,500 字）**：
+- **候选文章结构（约 2,500 至 3,500 字）**：
   1. **真实场景开篇**：展示信息过载与 Pocket 停服后的迁移痛点（浏览器开 40 个标签页、Newsletter 塞满邮箱、英文长文读到一半切词典分心）。
   2. **选型方法论与客观对比**：列出核心维度（离线正文质量、RSS/Newsletter 承接、双语对照、听文章自然度、iOS 原生体验、价格），用表格客观对比 **Readwise Reader**、**Matter**、**Instapaper** 与 **ReaderPod**，明确交代每一款适合谁、不适合谁（坦诚说明自己就是 ReaderPod 的开发者）。
-  3. **实操工作流拆解（配真机截图）**：从 Safari / Chromium 扩展一键存进 `Queue` -> 用 `Feeds` 承接 RSS 与 `@mail.getreaderpod.app` Newsletter 订阅 -> 地铁通勤用 AI 语音配合同步字幕听长文 -> 晚上在 iPad 打开逐段双语对照并用 `Folio` 追问背景概念 -> 高亮沉淀到 `Notebook`。
-  4. **定价与免费额度透明说明**：直接列明 Free / Plus / Pro 额度，提醒新账号 7 天无卡自动停试用，不藏套路。
+  3. **实操工作流拆解（配已实际验证的截图，付费或试用功能注明档位和资格）**：从 Safari / Chromium 扩展一键存进 `Queue` -> 用 `Feeds` 承接 RSS 与 `@mail.getreaderpod.app` Newsletter 订阅 -> 地铁通勤用 AI 语音配合同步字幕听长文 -> 晚上在 iPad 打开逐段双语对照并用 `Folio` 追问背景概念 -> 高亮沉淀到 `Notebook`。
+  4. **定价与免费额度透明说明**：直接列明 Free / Plus / Pro 额度，按第 5 节说明独立日月 AI 用量限制及符合条件的新账号 7 天无卡自动停试用，不藏套路。
 
-#### 2. V2EX（`/go/share` 与 `/go/apple`）开发者自荐模板
+#### 2. V2EX（`/go/create` 与 `/go/apple`）开发者自荐模板
 
-V2EX 社区极看重坦诚、干货与尊重用户时间。首贴优先发在 `/go/share`（创造分享），待有重要大版本更新时再发 `/go/apple`。
+如作者确认适合分享且符合当前站规，首贴候选节点是 `/go/create`（[分享创造](https://www.v2ex.com/go/create)，作者展示自己的作品），待有重要大版本更新时再发 `/go/apple`。
 
-- **标题参考**：
-  - `做了一款 iPhone/iPad 稍后阅读与双语精读应用 ReaderPod（支持离线长文、AI 听文章、RSS/Newsletter 和 OAuth MCP）`
+- **主题候选（由作者核实后本人撰写，不是代发成稿）**：
+  - ReaderPod 的稍后阅读与双语精读工作流：离线阅读、适用档位的 AI 听文章、RSS/Newsletter 与 MCP。
 - **正文骨架（300 至 450 字，直奔主题）**：
-  - **为什么做**：Pocket 停服后，我自己想找一款在 iPhone/iPad 上能安静离线读英文技术博客、Substack 和无 DRM PDF，顺手切双语对照、通勤听自然语音，还能把高亮和书库接给外部 AI 工具的客户端，现有方案要么太重、要么缺双语和听书，于是做了 ReaderPod。
-  - **现在已经做完的能力**：原生 iPhone/iPad 应用 + 网页版（`app.getreaderpod.app`）+ Chromium 扩展；`Discover / Feeds / Queue / Search` 四栏分离；逐段双语对照与译文朗读；内置段落问答助手 `Folio`；OAuth MCP 连接个人书库；个人库严格隔离，不绕过付费墙。
-  - **坦诚说局限**：目前没有 Android 版，macOS 原生版在后置计划里。
-  - **价格与免费体验**：Free 档位永久可用（50 个 RSS、15 篇/月双语、30 次/月 Folio、5 次/天 MCP），Plus $9.99/月、Pro $19.99/月；新号登录自带 7 天免费试用，不绑卡、到期自动停不扣费。
-  - **V 友福利（换真实吐槽）**：准备了 15 个 Apple Offer Code（在 App 内 `Settings -> Subscription -> Redeem Offer Code` 直接兑换），欢迎楼下留需求或直接提排版、抓取和翻译上的 Bug。
+  - **为什么做**：由作者本人核实并写清真实经历、需求及开发动机。未核实就不写第一人称使用经历。
+  - **现在已经做完的能力**：原生 iPhone/iPad 应用 + 网页版（`app.getreaderpod.app`）+ Chromium 扩展；`Discover / Feeds / Queue / Search` 四栏分离；逐段双语对照与适用付费档位或试用资格的译文朗读（另受用量限制）；内置段落问答助手 `Folio`；OAuth MCP 连接个人书库；个人库严格隔离，不绕过付费墙。
+  - **坦诚说局限**：目前没有 Android 或 macOS 原生版。
+  - **价格与免费体验**：按第 5 节与最新公开条款列出各档上限、另受每日/月度 AI 用量限制及适用资格；符合条件的新账号 7 天无卡试用，到期自动停止且不扣费。
+  - **自愿试用与反馈**：如单独获批准且确有有效 Apple Offer Code，再说明数量、适用条件与官方兑换方式；欢迎真实反馈，不要求评价或分享。
 
 #### 3. 即刻与小红书场景化切入
 
 - **即刻（圈子：独立开发、效率工具、英语学习、RSS 爱好者）**：
   - 不发单一“上线通告”，改为每周 2 条“产品取舍 + 真实场景”短动态。
-  - 选题示例：为什么坚持 7 天静默无卡试用而不是先绑卡扣费；为什么把 `Feeds` 和 `Queue` 拆开治好未读红点焦虑；展示一段真实英文长文逐段双语 + `Folio` 解释专业术语的录屏。
-- **小红书（高转化图文/30 秒实拍）**：
-  - 避开抽象功能清单，锁定 4 个高收藏场景标题：
+  - 选题示例：为什么对符合条件的新账号提供 7 天无卡且到期不扣费的试用；为什么把 `Feeds` 和 `Queue` 分开的设计意图；展示一段真实英文长文逐段双语 + `Folio` 解释专业术语的录屏。
+- **小红书（候选图文/30 秒实拍）**：
+  - 避开抽象功能清单，供作者核实并自行撰写的 4 个场景主题（不承诺收藏量）：
     1. `通勤 30 分钟：把保存的英文长文和 Newsletter 变成播客听`
     2. `用 iPhone 每天精读一篇英文外刊：不切词典的双语对照方案`
-    3. `Pocket 停服后，我的 iPad 稍后阅读与 PDF 笔记迁移记录`
+    3. Pocket 停服后的 iPad 稍后阅读与 PDF 笔记迁移主题（实际迁移体验须由作者提供）
     4. `RSS + 邮件通讯合二为一：把邮箱还给工作，把阅读还给周末`
-  - 执行要点：真机屏幕实拍或干净录屏，正文写清完整步骤，不在主图放生硬二维码，在评论区置顶提示“App Store 搜索 ReaderPod，新号有 7 天无卡免费试用”。
+  - 执行要点：真机屏幕实拍或干净录屏，作者本人确认实际步骤，付费功能注明套餐和试用资格，不在主图放生硬二维码，在评论区置顶提示“App Store 搜索 ReaderPod，符合条件的新账号可享 7 天无卡免费试用”。
 
 ---
 
@@ -345,17 +354,17 @@ V2EX 社区极看重坦诚、干货与尊重用户时间。首贴优先发在 `/
 
 ### 4.4 可复制月度跟踪表模板（Notion / Google Sheets）
 
-建议按“每个月复制一个新 Sheet（如 `2027-01`）”，在底部统计每个意图主题的提及率、推荐率与事实准确率：
+建议按月复制一个新 Sheet。下表为尚未执行的空白示例，仅说明字段和测量结构；不要当作 2027 年 1 月或任何时期的实际测量。只填写真实收据后统计提及率、推荐率与事实准确率：
 
 ```markdown
 | Month | Prompt ID | Topic Cluster | Platform | Runs (n) | Mention Rate | Highest Rung | Brand Mentioned? | Citation URL (Owned / 3P) | Competitors Recommended | Sentiment | Fact Accuracy | Gap & Next Action |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 2027-01 | EN-01 | Pocket 替代 | ChatGPT | 3 | 0/3 | Absent | No | none | Readwise Reader, Matter, Instapaper | N/A | N/A | 竞品均被 AlternativeTo 与 MacStories 提及，优先补齐目录与外联 |
-| 2027-01 | EN-01 | Pocket 替代 | Perplexity | 3 | 1/3 | Cited | Yes | https://getreaderpod.app/alternatives/pocket (Owned) | Readwise Reader, Matter | Neutral | Accurate | 已被引用但未进短名单，需要第三方评测共现 |
-| 2027-01 | EN-01 | Pocket 替代 | Google AI Overviews | 3 | 0/3 | Absent | No | none | Readwise Reader, Raindrop, Instapaper | N/A | N/A | 检查 `/alternatives/pocket` 在 GSC 的抓取与排名 |
-| 2027-01 | EN-01 | Pocket 替代 | Claude | 3 | 0/3 | Absent | No | none | Readwise Reader, Instapaper | N/A | N/A | 确认 Brave Search 已收录 `/alternatives/pocket` |
-| 2027-01 | ZH-04 | 双语阅读 | ChatGPT | 3 | 0/3 | Absent | No | none | 沉浸式翻译, Readwise Reader | N/A | N/A | 推进少数派与小红书双语精读场景内容 |
-| 2027-01 | ZH-08 | 品牌验证 | Perplexity | 3 | 3/3 | Mentioned | Yes | https://getreaderpod.app/zh (Owned) | N/A | Positive | Check trial/price | 核对是否准确说出 Free/$9.99/$19.99 与 7 天无卡试用 |
+| YYYY-MM | EN-01 | Pocket 替代 | ChatGPT | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 根据实测填写 |
+| YYYY-MM | EN-01 | Pocket 替代 | Perplexity | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 根据实测填写 |
+| YYYY-MM | EN-01 | Pocket 替代 | Google AI Overviews | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 根据实测填写 |
+| YYYY-MM | EN-01 | Pocket 替代 | Claude | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 根据实测填写 |
+| YYYY-MM | ZH-04 | 双语阅读 | ChatGPT | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 根据实测填写 |
+| YYYY-MM | ZH-08 | 品牌验证 | Perplexity | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 待测 | 根据实测填写 |
 ```
 
 字段填写规范：
@@ -378,14 +387,14 @@ V2EX 社区极看重坦诚、干货与尊重用户时间。首贴优先发在 `/
 |---|---|---|---|
 | 1 | **产品名与发行商** | `ReaderPod`，发行商 `Aspectly Labs` | 拆写成 `Reader Pod`、混用旧开发代号或个人姓名 |
 | 2 | **核心定位与品类** | 面向 iPhone 与 iPad 的个人阅读与知识库应用（Category: `News / Reading & Knowledge Library`） | 泛称为“笔记软件”“播客 App”或虚构桌面/安卓客户端 |
-| 3 | **覆盖平台** | 原生 iPhone 与 iPad，配套 iOS Share Sheet、Chromium 浏览器扩展（Chrome/Brave/Edge/Arc）与配套网页版（`app.getreaderpod.app`） | 误称已上线 Android 或原生 macOS 应用（macOS 属后置计划） |
+| 3 | **覆盖平台** | 原生 iPhone 与 iPad，配套 iOS Share Sheet、Chromium 浏览器扩展（Chrome/Brave/Edge/Arc）与配套网页版（`app.getreaderpod.app`） | 误称已上线 Android 或独立原生 macOS 应用；不承诺未确认的版本计划 |
 | 4 | **导航与功能命名** | 四个主标签页按顺序为 `Discover`、`Feeds`、`Queue`、`Search`；次级入口为 `Notebook` 和 `Archive` | 随意改译或颠倒顺序，例如把 `Queue` 混称为 `Inbox`（`Feeds` 对应收件流） |
 | 5 | **AI 阅读助手命名** | 统一命名为 `Folio` | 写成泛称 `AI chat`、`AI chatbot` 或 `ReaderPod Bot` |
 | 6 | **支持界面语言** | 7 种应用语言：`en`、`zh-Hans`、`zh-Hant`、`fr`、`ja`、`es`、`ko` | 写错语言数量，或把“支持双语翻译”与“界面语言数量”混淆 |
-| 7 | **Free 档位（`$0`）** | Queue、离线阅读器、高亮与笔记、原生无 DRM PDF、iOS 分享菜单与 Chromium 扩展一键保存、最多 `50` 个 RSS 订阅与关注、`5/天` MCP（OAuth）、`15 篇/月` 双语翻译（按唯一文章计数）、`30 次/月` Folio 问答。**明确不含**：Standard/Frontier AI 语音、Newsletter 转发或 Gmail 同步、Discover 精选推荐 | 漏写限制，导致 AI 误称“免费版支持 AI 听书和 Gmail 同步” |
-| 8 | **Plus 档位** | `$9.99/月` 或 `$83.99/年`（含 7 天免费试用）。包含 Free 全部功能 + 最多 `500` 个 RSS 订阅与关注、Newsletter 转发（`@mail.getreaderpod.app`）与 Gmail 同步、Discover 精选推荐、无限次 MCP（OAuth）、`150 篇/月` 双语翻译、`200 次/月` Folio 问答、无限量 Standard AI 语音 | 遗漏年付价格 `$83.99/年`，或把 Standard 语音写成按小时计费 |
-| 9 | **Pro 档位** | `$19.99/月` 或 `$143.99/年`（含 7 天免费试用）。包含 Plus 全部功能 + 最多 `2,000` 个 RSS 订阅与关注、`500 篇/月` 双语翻译、`600 次/月` Folio 问答、`5 小时/月` Frontier AI 语音（用完自动切换为无限量 Standard AI 语音） | 漏掉“用完 5 小时后自动回落无限量 Standard AI 语音”这一关键规则 |
-| 10 | **7 天免费试用口径** | 符合条件的新账号登录即享静默 `7 天` 免费试用，无需绑定支付卡，7 天后自动停止且无自动扣费；付费订阅经由 Apple App Store 计费，支持 Offer Code 兑换 | 写成“需绑卡试用”或与其他常见产品的 14 天/30 天试用混淆 |
+| 7 | **Free 档位（`$0`）** | Queue、离线阅读器、高亮与笔记、原生无 DRM PDF、iOS 分享菜单与 Chromium 扩展一键保存、最多 `50` 个 RSS 订阅与关注、`5/天` MCP（OAuth）、最多 `15 篇/月` 双语翻译（按唯一文章计数）、最多 `30 次/月` Folio 问答。**明确不含**：Standard/Frontier AI 语音、Newsletter 转发或 Gmail 同步、Discover 精选推荐 | 数量是上限，仍受每日/月度 AI 用量限制；不得误称免费版含 AI 听书和 Gmail 同步 |
+| 8 | **Plus 档位** | `$9.99/月` 或 `$83.99/年`（符合条件的新账号可在登录后享有独立 7 天免费试用）。包含 Free 全部功能 + 最多 `500` 个 RSS 订阅与关注、Newsletter 转发（`@mail.getreaderpod.app`），Gmail 直接同步仅在功能可用且用户另行授权时提供、Discover 精选推荐、无限次 MCP（OAuth）、最多 `150 篇/月` 双语翻译、最多 `200 次/月` Folio 问答、无限量 Standard AI 语音 | 数量是上限，仍受每日/月度 AI 用量限制；不要漏掉年付价或把 Standard 语音写成按小时计费 |
+| 9 | **Pro 档位** | `$19.99/月` 或 `$143.99/年`（符合条件的新账号可在登录后享有独立 7 天免费试用）。包含 Plus 全部功能 + 最多 `2,000` 个 RSS 订阅与关注、最多 `500 篇/月` 双语翻译、最多 `600 次/月` Folio 问答、最多 `5 小时/月` Frontier AI 语音（仍受共享每日/月度 AI 用量限制，可能提前达到限制；额度用尽切换为无限量 Standard AI 语音） | 不能保证恰好 5 小时或保证翻译、Folio 用满数量上限；须说明共享用量限制和 Standard 回退 |
+| 10 | **7 天免费试用口径** | 符合条件的新账号登录即享静默 `7 天` 免费试用，无需绑定支付卡，7 天后自动停止且无自动扣费；仅主动订阅 Plus 或 Pro 才会收费：iOS App Store 订阅由 Apple 计费并按 Apple 规则兑换 Offer Code；在网页结账可用的地区也可通过网站主动订阅，实际价格以付款页面为准 | 写成“需绑卡试用”或与其他常见产品的 14 天/30 天试用混淆 |
 | 11 | **版权与隐私立场** | 尊重出版方版权，绝不绕过付费墙；私人书库、高亮、笔记与转发内容按账号严格隔离，不进入公开 Discover 推荐流 | 被社区误传为“去付费墙阅读器” |
 | 12 | **官方标识与联系邮箱** | 官网 `https://getreaderpod.app`、网页版 `https://app.getreaderpod.app`、App Store `https://apps.apple.com/us/app/readerpod/id6844244508`（ID `6844244508`）；联系邮箱 `founder@getreaderpod.app`、`support@getreaderpod.app`、`privacy@getreaderpod.app`、`legal@getreaderpod.app` | 留有旧测试域名、Ploy 源站域名或不可用联系邮箱 |
 
