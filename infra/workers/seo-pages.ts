@@ -3,11 +3,13 @@
 import type { SeoPageEntry } from "./seo-types";
 import { normalizeCanonicalPath, renderSeoPage } from "./seo-page-layout";
 import { EN_SEO_PAGES } from "./seo-pages-en";
+import { READING_LIST_SEO_PAGES } from "./seo-reading-lists";
 import { ZH_SEO_PAGES } from "./seo-pages-zh";
 
 export const ALL_SEO_PAGES: readonly SeoPageEntry[] = [
   ...EN_SEO_PAGES,
   ...ZH_SEO_PAGES,
+  ...READING_LIST_SEO_PAGES,
 ];
 
 export function normalizeSeoPath(pathname: string): string {
