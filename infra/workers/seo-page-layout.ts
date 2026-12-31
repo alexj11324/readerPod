@@ -82,24 +82,8 @@ export function buildSoftwareApplicationSchema(): Record<string, unknown> {
     offers: [
       {
         "@type": "Offer",
-        name: "ReaderPod Free",
+        name: "ReaderPod free download",
         price: "0",
-        priceCurrency: "USD",
-        availability: "https://schema.org/InStock",
-        url: APP_STORE_URL,
-      },
-      {
-        "@type": "Offer",
-        name: "ReaderPod Plus",
-        price: "9.99",
-        priceCurrency: "USD",
-        availability: "https://schema.org/InStock",
-        url: APP_STORE_URL,
-      },
-      {
-        "@type": "Offer",
-        name: "ReaderPod Pro",
-        price: "19.99",
         priceCurrency: "USD",
         availability: "https://schema.org/InStock",
         url: APP_STORE_URL,

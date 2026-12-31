@@ -353,14 +353,14 @@ test("enrichHomepageHtml injects SoftwareApplication + Organization JSON-LD and 
   assert.equal(app.downloadUrl, APP_STORE_URL);
   assert.equal(app.installUrl, APP_STORE_URL);
   assert.equal(app.aggregateRating, undefined, "must not fabricate AggregateRating");
-  assert.deepEqual(
-    app.offers.map((o) => [o.price, o.priceCurrency]),
-    [
-      ["0", "USD"],
-      ["9.99", "USD"],
-      ["19.99", "USD"],
-    ]
-  );
+  assert.deepEqual(app.offers, [{
+    "@type": "Offer",
+    name: "ReaderPod free download",
+    price: "0",
+    priceCurrency: "USD",
+    availability: "https://schema.org/InStock",
+    url: APP_STORE_URL,
+  }]);
 
   // Does not duplicate an already-present hreflang link
   const withExistingEn = `<html><head><link rel="alternate" hreflang="en" href="https://getreaderpod.app/" /></head><body></body></html>`;
@@ -450,7 +450,14 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
 
     const app = graph.find((n) => n["@type"] === "SoftwareApplication");
     assert.equal(app.aggregateRating, undefined);
-    assert.equal(app.offers.length, 3);
+    assert.deepEqual(app.offers, [{
+      "@type": "Offer",
+      name: "ReaderPod free download",
+      price: "0",
+      priceCurrency: "USD",
+      availability: "https://schema.org/InStock",
+      url: APP_STORE_URL,
+    }]);
 
     if (entry.schemaType === "Article") {
       const article = graph.find((n) => n["@type"] === "Article");
@@ -667,5 +674,31 @@ test("saving guides preserve free saving and disclose optional reading plan limi
     const cta = html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1];
     assert.match(cta, /Free plan|免费的稍后阅读队列/, path);
     assert.doesNotMatch(cta, /trial|试用/, path);
+  }
+});
+
+test("actual English and Chinese routes share the free app install offer without changing visible optional subscription prices", async () => {
+  const homepage = enrichHomepageHtml('<html lang="en"><head><title>ReaderPod</title></head><body></body></html>');
+  function apps(html) {
+    return [...html.matchAll(/<script[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/g)]
+      .flatMap(match => JSON.parse(match[1])["@graph"] || [])
+      .filter(node => node["@type"] === "SoftwareApplication");
+  }
+  const [homepageApp] = apps(homepage);
+  assert.equal(apps(enrichHomepageHtml(homepage)).length, 1);
+  assert.equal(homepageApp.offers.length, 1);
+  assert.equal(homepageApp.offers[0].price, "0");
+  for (const path of ["/guides", "/zh", "/guides/save-articles-iphone", "/zh/save-articles-iphone"]) {
+    const html = await handleSeoContentRoute(path).text();
+    assert.deepEqual(apps(html), [homepageApp], path);
+    if (path === "/guides" || path === "/zh") {
+      const body = html.replace(/<head>[\s\S]*?<\/head>/i, "");
+      for (const price of ["$9.99", "$83.99", "$19.99", "$143.99"]) {
+        assert.ok(body.includes(price), path + ": missing visible optional plan price " + price);
+      }
+    }
+  }
+  for (const content of [await handleLlmsFullTxt().text(), await handlePublicSiteRoute("/terms").text()]) {
+    for (const price of ["$9.99", "$83.99", "$19.99", "$143.99"]) assert.ok(content.includes(price), price);
   }
 });
