@@ -40,6 +40,7 @@ import {
   type EmailTemplateName,
   type EmailTemplatePayloads,
 } from "./email-templates";
+import type { MarketingAssets } from "./marketing-assets";
 import { handlePloySiteProxy, isBackendReservedPath } from "./ploy-proxy";
 import {
   hasExistingOwnerReceipt,
@@ -415,6 +416,7 @@ export interface Env
   GOOGLE_RANKING_API_KEY?: string;
   WEB_MEMBERSHIP_LISTED?: "true" | "false";
   PLOY_SITE_ORIGIN?: string;
+  MARKETING_ASSETS?: MarketingAssets;
 }
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -7684,7 +7686,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     if (!isBackendReservedPath(url.pathname)) {
       return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN, undefined, undefined,
-        env.WEB_MEMBERSHIP_LISTED === "true");
+        env.WEB_MEMBERSHIP_LISTED === "true", env.MARKETING_ASSETS);
     }
 
     // RFC 9728 Protected Resource Metadata for OAuth 2.1 MCP discovery (public, unauthenticated)

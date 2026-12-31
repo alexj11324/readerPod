@@ -26,6 +26,17 @@ c.check_config(stock, render)
 assert render == stock
 denied(lambda: c.check_config(stock, {**config, "compatibility_flags": []}))
 denied(lambda: c.check_config(stock, {**config, "triggers": {"crons": []}}))
+# Initial addition/rename/config drift still cannot cross the literal fence.
+old_config = deepcopy(stock)
+old_config.pop("assets")
+denied(lambda: c.check_config(old_config, stock))
+denied(lambda: c.check_config(stock, old_config))
+bad_config=deepcopy(stock)
+bad_config["assets"]["binding"]="OTHER"
+denied(lambda: c.check_config(bad_config,bad_config))
+bad_config=deepcopy(stock)
+bad_config["assets"]["run_worker_first"]=1
+denied(lambda: c.check_config(bad_config,bad_config))
 denied(lambda: unique_json('{"cron":false,"cron":true}'))
 
 gate = SimpleNamespace(WORKER="fixture-worker")
@@ -48,5 +59,29 @@ with patch.object(gate, "gate", SimpleNamespace(VERSION=re.compile(r"[a-f0-9-]{3
     get.assert_called_once_with("GET", f"/workers/scripts/fixture-worker/versions/{version}")
     with patch.dict(metadata["resources"]["bindings"][0], {"namespace_id": ""}):
         denied(lambda: c.binding_inventory(gate,version))
+
+    # Only the official assets binding discriminator with the exact declared
+    # name is supported. No plaintext aliases, extra fields, duplicates or
+    # absent asset inventory can satisfy a same-config protected cut.
+    asset = {"name": "MARKETING_ASSETS", "type": "assets"}
+    rows = metadata["resources"]["bindings"]
+    rows.append(asset)
+    expected = c.binding_inventory(gate, version, assets_declared=True)
+    assert expected["MARKETING_ASSETS"] == ("assets", {})
+    assert c.binding_inventory(gate, version, assets_declared=True) == expected
+    denied(lambda: c.binding_inventory(gate, version))
+    for bad in [
+        {"name": "OTHER", "type": "assets"},
+        {"name": "MARKETING_ASSETS", "type": "plain_text"},
+        {**asset, "unexpected": "synthetic"},
+    ]:
+        rows[-1] = bad
+        denied(lambda: c.binding_inventory(gate, version, assets_declared=True))
+    rows[-1] = asset
+    rows.append(asset.copy())
+    denied(lambda: c.binding_inventory(gate, version, assets_declared=True))
+    rows.pop()
+    rows.pop()
+    denied(lambda: c.binding_inventory(gate, version, assets_declared=True))
 
 print("current-capability replay passed: cron/binding shape and denied drift; no writes")

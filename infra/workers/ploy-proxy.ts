@@ -1,10 +1,9 @@
-// Transparent reverse proxy from https://getreaderpod.app -> Ploy production origin
-// while keeping all backend/API routes (/v1/*, /admin/*, /health, /.well-known/*) on the Cloudflare Worker.
+// Public marketing pages use the shared, atomic static build. A small legacy Ploy compatibility path remains for previously published assets/services.
 
-import { handlePublicSiteRoute } from "./legal-pages";
-import { enrichHomepageHtml, handleSeoMetaRoute, isSeoMetaRoute } from "./seo-meta";
-import { ALL_SEO_PAGES, findSeoPage, handleSeoContentRoute } from "./seo-pages";
+import { handleSeoMetaRoute, isSeoMetaRoute } from "./seo-meta";
+import { ALL_SEO_PAGES, findSeoPage } from "./seo-pages";
 import type { SeoPageEntry } from "./seo-types";
+import { marketingPageKey, isMarketingAsset, marketingNotFoundKey, serveMarketingAsset, type MarketingAssets } from "./marketing-assets";
 
 export const DEFAULT_PLOY_SITE_ORIGIN = "https://my-site-267c9698.ploy.build";
 export const PUBLIC_SITE_ORIGIN = "https://getreaderpod.app";
@@ -59,7 +58,8 @@ export async function handlePloySiteProxy(
   ployOriginRaw?: string,
   fetchImpl: typeof fetch = fetch,
   seoPages: readonly SeoPageEntry[] = ALL_SEO_PAGES,
-  webCheckoutListed = false
+  webCheckoutListed = false,
+  marketingAssets?: MarketingAssets
 ): Promise<Response> {
   const incomingUrl = new URL(request.url);
   const publicRead = request.method === "GET" || request.method === "HEAD";
@@ -89,7 +89,7 @@ export async function handlePloySiteProxy(
   const isSeoContentPath =
     normalizedPath !== "/" && findSeoPage(normalizedPath, seoPages) !== undefined;
   const isFirstPartySlashNormalized =
-    isVersionedLegalPage || isSeoMetaPath || isSeoContentPath;
+    normalizedPath === "/" || isVersionedLegalPage || isSeoMetaPath || isSeoContentPath;
 
   if (publicRead && (incomingUrl.origin === PUBLIC_SITE_ORIGIN || incomingUrl.origin === "http://getreaderpod.app")) {
     const normalizePath = isFirstPartySlashNormalized && incomingUrl.pathname !== normalizedPath;
@@ -105,29 +105,20 @@ export async function handlePloySiteProxy(
       ? new Response(null, { status: 302, headers: { ...headers, Location: "https://app.getreaderpod.app/membership" } })
       : new Response(null, { status: 404, headers });
   }
-  if (publicRead && isVersionedLegalPage) {
-    const page = handlePublicSiteRoute(normalizedPath, webCheckoutListed);
-    if (page) {
-      return toHeadIfNeeded(request.method, page);
-    }
-  }
   if (publicRead && isSeoMetaPath) {
     const metaResponse = handleSeoMetaRoute(normalizedPath, seoPages);
-    if (metaResponse) {
-      return toHeadIfNeeded(request.method, metaResponse);
-    }
+    if (metaResponse) return toHeadIfNeeded(request.method, metaResponse);
   }
-  if (publicRead && isSeoContentPath) {
-    const seoResponse = handleSeoContentRoute(normalizedPath, seoPages);
-    if (seoResponse) {
-      return toHeadIfNeeded(request.method, seoResponse);
-    }
+  if (incomingUrl.origin !== PUBLIC_SITE_ORIGIN) return new Response(null,{status:404});
+  if (publicRead && (normalizedPath === "/" || isVersionedLegalPage || isSeoContentPath)) {
+    const key=marketingPageKey(normalizedPath,webCheckoutListed);
+    if(!key)return new Response("Marketing artifact unavailable",{status:503,headers:{"Cache-Control":"no-store"}});
+    return serveMarketingAsset(marketingAssets,key,request.method);
   }
-  // The finite editorial directory is owned by the public Worker, never the Ploy fallback.
-  if (publicRead && incomingUrl.origin === PUBLIC_SITE_ORIGIN &&
-      (normalizedPath === "/reading-lists" || normalizedPath.startsWith("/reading-lists/"))) {
-    return new Response(null, { status: 404, headers: { "Cache-Control": "no-store" } });
-  }
+  if(publicRead && isMarketingAsset(incomingUrl.pathname))return serveMarketingAsset(marketingAssets,incomingUrl.pathname,request.method);
+  // Only known prior marketing integrations/assets; no arbitrary Ploy HTML fallback.
+  const legacy=publicRead&&["/_p/v1.js","/_p/script.js","/_ploy_static/_astro/site-footer.CVLN6gly.css","/_ploy_static/_astro/client.SaWFFlwU.js","/_ploy_static/_astro/page.DVjPWO1H.js","/_ploy_static/_astro/page.L9deajzs.js"].includes(incomingUrl.pathname)||request.method==="POST"&&["/_ploy/ingest","/_ploy/form-submit","/_ploy/forms/submit"].includes(incomingUrl.pathname);
+  if(!legacy)return publicRead?serveMarketingAsset(marketingAssets,marketingNotFoundKey(),request.method,404):new Response(null,{status:404});
   const ployOrigin = (ployOriginRaw || DEFAULT_PLOY_SITE_ORIGIN).trim().replace(/\/+$/, "");
   const publicOrigin =
     incomingUrl.hostname === "getreaderpod.app" || incomingUrl.hostname === "www.getreaderpod.app"
@@ -181,30 +172,12 @@ export async function handlePloySiteProxy(
     });
   } catch {
     clearTimeout(timer);
-    const fallback =
-      request.method === "GET" || request.method === "HEAD"
-        ? handlePublicSiteRoute(incomingUrl.pathname)
-        : null;
-    if (fallback) {
-      if (request.method === "HEAD") {
-        return new Response(null, { status: fallback.status, headers: fallback.headers });
-      }
-      return fallback;
-    }
     return new Response("Upstream site temporarily unavailable", { status: 502 });
   } finally {
     clearTimeout(timer);
   }
 
-  if (upstreamResponse.status >= 500 && (request.method === "GET" || request.method === "HEAD")) {
-    const fallback = handlePublicSiteRoute(incomingUrl.pathname);
-    if (fallback) {
-      if (request.method === "HEAD") {
-        return new Response(null, { status: fallback.status, headers: fallback.headers });
-      }
-      return fallback;
-    }
-  }
+
 
   const responseHeaders = new Headers();
   const ployHost = (() => {
@@ -237,6 +210,7 @@ export async function handlePloySiteProxy(
     responseHeaders.append(key, value);
   });
   responseHeaders.set("X-ReaderPod-Site-Origin", "ploy");
+  if (responseHeaders.get("content-type")?.toLowerCase().includes("text/html")) return new Response("Legacy integration unavailable", {status:502});
 
   if (request.method === "HEAD" || upstreamResponse.status === 304) {
     return new Response(null, {
@@ -249,14 +223,7 @@ export async function handlePloySiteProxy(
   const contentType = responseHeaders.get("content-type") || "";
   if (isRewritableTextContentType(contentType)) {
     const rawText = await upstreamResponse.text();
-    let rewritten = rewritePloyOriginText(rawText, ployOrigin, publicOrigin);
-    if (
-      (incomingUrl.pathname === "/" || incomingUrl.pathname === "") &&
-      upstreamResponse.status === 200 &&
-      contentType.toLowerCase().includes("text/html")
-    ) {
-      rewritten = enrichHomepageHtml(rewritten);
-    }
+    const rewritten = rewritePloyOriginText(rawText, ployOrigin, publicOrigin);
     return new Response(rewritten, {
       status: upstreamResponse.status,
       statusText: upstreamResponse.statusText,

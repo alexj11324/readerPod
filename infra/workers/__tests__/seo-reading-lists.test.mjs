@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildReadingListPages, READING_LISTS, READING_LIST_SEO_PAGES } from "../seo-reading-lists.ts";
-import { ALL_SEO_PAGES, handleSeoContentRoute } from "../seo-pages.ts";
-import { handleSitemapUrls, handleLlmsTxt, handleLlmsFullTxt, enrichHomepageHtml } from "../seo-meta.ts";
-import { handlePloySiteProxy } from "../ploy-proxy.ts";
+import { ALL_SEO_PAGES } from "../seo-pages.ts";
+import { handleSitemapUrls, handleLlmsTxt, handleLlmsFullTxt } from "../seo-meta.ts";
+import { handlePloySiteProxy, readSeoPage as handleSeoContentRoute, readHome } from "./marketing-artifact.mjs";
+import { parseHTML } from "linkedom";
 import { APP_STORE_URL } from "../seo-page-layout.ts";
 
 const origin = "https://getreaderpod.app";
@@ -16,16 +17,16 @@ test("curated directory entries are finite, distinct, and publicly linked withou
   const sitemap = await handleSitemapUrls().text();
   const llms = await handleLlmsTxt().text();
   const llmsFull = await handleLlmsFullTxt().text();
-  const home = enrichHomepageHtml("<!doctype html><html><head><title>ReaderPod</title></head><body><main><h1>Existing homepage</h1></main></body></html>");
+  const home = readHome();
   const hub = await handleSeoContentRoute("/reading-lists").text();
-  assert.match(home, /<h1>Existing homepage<\/h1>/);
+  assert.match(parseHTML(home).document.querySelector("h1").textContent, /read-it-later library/i);
   assert.equal(new Set(READING_LIST_SEO_PAGES.map(page => page.path)).size, READING_LIST_SEO_PAGES.length);
   for (const entry of READING_LIST_SEO_PAGES) {
     assert.ok(ALL_SEO_PAGES.includes(entry));
     const response = await handlePloySiteProxy(new Request(origin + entry.path), undefined, noFetch);
     assert.equal(response.status, 200);
     const html = await response.text();
-    assert.ok(html.includes(`<link rel="canonical" href="${origin}${entry.path}" />`));
+    assert.ok(html.includes(`<link rel="canonical" href="${origin}${entry.path}"/>`));
     assert.ok(html.includes(APP_STORE_URL));
     const appPosition = html.indexOf('Download ReaderPod from the App Store');
     assert.ok(appPosition >= 0);
@@ -74,12 +75,12 @@ test("directory rejects unknown slugs without fetching and leaves ordinary proxy
     assert.equal(handleSeoContentRoute(path), null);
     for (const method of ["GET", "HEAD"]) {
       const response = await handlePloySiteProxy(new Request(origin + path, {method}), undefined, noFetch);
-      assert.equal(response.status, 404); assert.equal(await response.text(), "");
+      assert.equal(response.status, 404); if(method==="HEAD")assert.equal(await response.text(), "");else assert.match(await response.text(),/Page not found/);
     }
   }
   let calls = 0;
   const res = await handlePloySiteProxy(new Request(origin + "/reading-lists-other"), undefined, () => {calls++;return Promise.resolve(new Response("upstream", {status: 200}));});
-  assert.equal(res.status, 200); assert.equal(calls, 1);
+  assert.equal(res.status, 404); assert.equal(calls, 0);
 });
 
 test("template escapes authored data, rejects duplicate and invalid slugs and non-HTTPS links", () => {

@@ -1,0 +1,5 @@
+
+# Generated unified public marketing build, verified before deployment
+marketing/.generated/
+marketing/dist/
+marketing/manifest.json

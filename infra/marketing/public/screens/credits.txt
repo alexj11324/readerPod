@@ -1,0 +1,24 @@
+ReaderPod  /  Image credits
+
+The screenshots show ReaderPod running in an iPhone 18 Pro simulator,
+framed in Apple’s black portrait product bezel. The sample library uses
+published headlines and short excerpts selected for this demonstration.
+Reading times may reflect the length of a preview. The recommendations
+are illustrative. Folio shows an unsent question.
+
+Artwork and photography shown in the app
+
+Katsushika Hokusai, Under the Wave off Kanagawa, ca. 1830–32.
+The Metropolitan Museum of Art, JP1847, CC0.
+
+NASA, Artemis II, Earthset, April 6, 2026. Frame art002e009288.
+
+Vincent van Gogh, Sunflowers, 1888. National Gallery, London.
+
+Pillars of Creation. James Webb Space Telescope, NIRCam, 2022.
+NASA, ESA, CSA, STScI. J. DePasquale, A. Koekemoer, A. Pagan (STScI).
+ESA/Webb image weic2216b. Creative Commons Attribution 4.0 International.
+https://creativecommons.org/licenses/by/4.0/
+
+Images were resized and cropped in the app. The appearance of publications
+and artwork in screenshots does not imply an endorsement.

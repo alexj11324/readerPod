@@ -45,7 +45,7 @@ const BILINGUAL_ALTERNATES = {
   ],
 };
 
-const VOID_HTML_TAGS = new Set(["meta", "br", "hr", "img", "link", "input", "col"]);
+const VOID_HTML_TAGS = new Set(["meta", "br", "hr", "img", "link", "input", "source", "wbr", "col", "col"]);
 
 function stripHtmlToText(html) {
   return html
@@ -246,7 +246,7 @@ test("zero em-dashes, zero banned engineering jargon, and zero AI slop clichés 
 test("every Article page has >= 750 words and valid balanced HTML structure without embedded <h1>", () => {
   for (const page of EN_SEO_PAGES) {
     assertBalancedHtmlTags(page.path, page.bodyHtml);
-    assert.match(page.bodyHtml, /<h2>.+?<\/h2>/, `${page.path} bodyHtml must contain at least one <h2>`);
+    assert.match(page.bodyHtml, /<h2\b[^>]*>.+?<\/h2>/, `${page.path} bodyHtml must contain at least one <h2>`);
     assert.doesNotMatch(page.bodyHtml, /<h1\b/i, `${page.path} bodyHtml must NOT contain <h1>`);
     assert.match(page.bodyHtml, /<table>[\s\S]+?<\/table>/, `${page.path} bodyHtml must contain a structured <table>`);
 
@@ -381,7 +381,8 @@ test("pricing, quotas, and product naming strictly match .agents/product-marketi
 });
 
 test("comparison pages acknowledge current competitor reading and library tools with official references", async () => {
-  const { ALL_SEO_PAGES, handleSeoContentRoute } = await import("../seo-pages.ts");
+  const { ALL_SEO_PAGES } = await import("../seo-pages.ts");
+  const { readSeoPage: handleSeoContentRoute } = await import("./marketing-artifact.mjs");
   for (const path of ["/compare/matter", "/alternatives/pocket", "/alternatives/omnivore", "/zh/pocket-alternative"]) {
     const response = handleSeoContentRoute(path, ALL_SEO_PAGES);
     assert.equal(response.status, 200);
@@ -404,7 +405,7 @@ test("comparison pages acknowledge current competitor reading and library tools 
   const matterIntegrations = cellsFor(matter, "External AI &amp; highlight workflows")[2];
   assert.ok(matterIntegrations.includes('href="https://docs.getmatter.com/api/authentication"'));
   assert.ok(matterIntegrations.includes('href="https://github.com/getmatterapp/matter-cli"'));
-  const answer = matter.match(/<h3>How is ReaderPod different from Matter\?<\/h3>\s*<p>([\s\S]*?)<\/p>/)?.[1];
+  const answer = matter.match(/<h3\b[^>]*>How is ReaderPod different from Matter\?<\/h3>\s*<p\b[^>]*>([\s\S]*?)<\/p>/)?.[1];
   assert.match(answer, /Both apps offer AI reading assistance.*Co-Reader.*Pro library API.*side-by-side bilingual translation/);
   const matterMeta = matter.match(/<meta name="description" content="([^"]+)"\s*\/>/)?.[1];
   assert.match(matterMeta, /Co-Reader, Mac beta/);

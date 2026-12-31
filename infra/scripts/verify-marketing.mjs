@@ -1,0 +1,19 @@
+import fs from 'node:fs';import path from 'node:path';import {parseHTML} from 'linkedom';import {sha,walk,marketingData} from './prepare-marketing.mjs';
+const root=path.resolve(import.meta.dirname,'../marketing'), dist=path.join(root,'dist'), mf=path.join(root,'manifest.json');
+export function computeManifest(data=marketingData(), artifactDir=dist){
+ const pages=Object.fromEntries([data.home,...data.pages].map(p=>[p.route,p.route==='/'?'/index.html':`${p.route}/index.html`]));
+ const controls={};for(const name of ['.assetsignore','_headers']){const actual=fs.readFileSync(path.join(artifactDir,name));const source=fs.readFileSync(path.join(root,'public',name));if(!actual.equals(source))throw Error('Stale marketing deployment control '+name);controls[name]={sha256:sha(actual),bytes:actual.length};}
+ const allFiles=walk(artifactDir).filter(f=>!['.assetsignore','_headers'].includes(path.basename(f)));const files={};let max=0,total=0;
+ for(const f of allFiles){const key='/'+path.relative(artifactDir,f).split(path.sep).join('/');if(/(?:^|\/)(?:\.env|\.git|private|node_modules)(?:\/|$)|\.map$|\.(?:ts|tsx|astro|mjs)$/i.test(key))throw Error(`Forbidden public asset ${key}`);const b=fs.readFileSync(f);if(b.length>25*1024*1024)throw Error('Asset exceeds 25MiB');max=Math.max(max,b.length);total+=b.length;files[key]={sha256:sha(b),bytes:b.length};}
+ if(Object.keys(files).length>20000)throw Error('Marketing free-plan safe asset count exceeded');
+ const homeHtml=fs.readFileSync(path.join(artifactDir,pages['/']),'utf8');const {document:home}=parseHTML(homeHtml);const css=home.querySelector('link[rel="stylesheet"]')?.getAttribute('href');const navClient=home.querySelector('script[type="module"][src]')?.getAttribute('src');
+ if(!css||!navClient||!files[css]||!files[navClient])throw Error('Shared stylesheet or navigation hydration missing');
+ function verifyShell(html,route){const {document:d}=parseHTML(html);if(d.documentElement.getAttribute('data-marketing-build')!==data.buildId||d.querySelectorAll('header.site-nav').length!==1||d.querySelectorAll('footer.site-footer').length!==1||d.querySelectorAll('main').length!==1||d.querySelectorAll('link[rel="stylesheet"]').length!==1||d.querySelector('link[rel="stylesheet"]')?.getAttribute('href')!==css||d.querySelectorAll('[data-marketing-island="SiteNav"]').length!==1||d.querySelector('script[type="module"][src]')?.getAttribute('src')!==navClient)throw Error(`Mixed or nonstandard marketing shell ${route}`);for(const style of d.querySelectorAll('style'))throw Error(`Unexpected inline global style ${route}`);}
+ for(const [route,asset] of Object.entries(pages)){if(!files[asset])throw Error(`Missing marketing page ${route}`);verifyShell(fs.readFileSync(path.join(artifactDir,asset),'utf8'),route);}
+ const notFound='/404.html';if(!files[notFound])throw Error('Missing same-shell 404');verifyShell(fs.readFileSync(path.join(artifactDir,notFound),'utf8'),'/404');
+ const expectedHtml=new Set([...Object.values(pages),notFound]);
+ for(const key of Object.keys(files).filter(x=>x.endsWith(".html")))if(!expectedHtml.has(key))throw Error(`Unregistered marketing HTML ${key}`);
+ const assets=Object.keys(files).filter(key=>!key.endsWith('.html')).sort();
+ return {buildId:data.buildId,controls,pages,notFound,assets,files,capacity:{files:Object.keys(files).length,maxBytes:max,totalBytes:total}};
+}
+if(process.argv.includes('--write')){const m=computeManifest();fs.writeFileSync(mf,JSON.stringify(m,null,2));console.log(JSON.stringify(m.capacity));}else if(process.argv[1]===new URL(import.meta.url).pathname){const existing=JSON.parse(fs.readFileSync(mf,'utf8'));const rebuilt=computeManifest();if(JSON.stringify(existing)!==JSON.stringify(rebuilt))throw Error('Stale or mixed marketing manifest');console.log(JSON.stringify(rebuilt.capacity));}

@@ -2,6 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "readerpod-staging",
   "main": "workers/index.ts",
+  "assets": { "directory": "./marketing/dist", "binding": "MARKETING_ASSETS", "run_worker_first": true, "html_handling": "none", "not_found_handling": "none" },
   "version_metadata": { "binding": "RELEASE_VERSION" },
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_als", "fetch_redirect_error"],

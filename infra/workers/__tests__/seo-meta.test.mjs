@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
-import { handlePublicSiteRoute } from "../legal-pages.ts";
+import { readPublicPage as handlePublicSiteRoute, readSeoPage as handleSeoContentRoute, readHome } from "./marketing-artifact.mjs";
+import { parseHTML } from "linkedom";
 import {
-  enrichHomepageHtml,
   handleLlmsFullTxt,
   handleLlmsTxt,
   handleRobotsTxt,
@@ -12,11 +12,11 @@ import {
   handleSitemapRedirect,
   handleSitemapUrls,
 } from "../seo-meta.ts";
-import { APP_STORE_URL, ORGANIZATION_SAME_AS, PRODUCT_HUNT_URL, renderSeoPage } from "../seo-page-layout.ts";
+import { APP_STORE_URL, ORGANIZATION_SAME_AS, PRODUCT_HUNT_URL, buildSeoPageJsonLd } from "../seo-page-layout.ts";
 import { READING_LISTS } from "../seo-reading-lists.ts";
-import { ALL_SEO_PAGES, handleSeoContentRoute } from "../seo-pages.ts";
+import { ALL_SEO_PAGES } from "../seo-pages.ts";
 
-const VOID_HTML_TAGS = new Set(["meta", "br", "hr", "img", "link", "input"]);
+const VOID_HTML_TAGS = new Set(["meta", "br", "hr", "img", "link", "input", "source", "wbr", "col"]);
 
 function assertBalancedHtmlTags(label, html) {
   const withoutStyleOrScript = html
@@ -306,102 +306,26 @@ test("/llms.txt and /llms-full.txt are factual, grounded in product-marketing.md
   }
 });
 
-test("enrichHomepageHtml injects SoftwareApplication + Organization JSON-LD and hreflang idempotently", () => {
-  const original = `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>ReaderPod</title>
-  <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"ReaderPod"}</script>
-</head>
-<body><main>Hello Ploy</main><script src="/_p/script.js"></script></body>
-</html>`;
-
-  const enrichedOnce = enrichHomepageHtml(original);
-  const enrichedTwice = enrichHomepageHtml(enrichedOnce);
-  assert.equal(enrichedTwice, enrichedOnce, "enrichHomepageHtml must be strictly idempotent");
-
-  // Preserves existing Ploy markup and scripts verbatim
-  assert.ok(enrichedOnce.includes('<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"ReaderPod"}</script>'));
-  assert.ok(enrichedOnce.includes('<script src="/_p/script.js"></script>'));
-
-  // Injects bidirectional hreflang tags before </head>
-  const head = enrichedOnce.match(/<head>[\s\S]*?<\/head>/i)?.[0] ?? "";
-  assert.ok(head.includes('<link rel="alternate" hreflang="en" href="https://getreaderpod.app/" />'));
-  assert.ok(head.includes('<link rel="alternate" hreflang="zh-Hans" href="https://getreaderpod.app/zh" />'));
-  assert.ok(head.includes('<link rel="alternate" hreflang="x-default" href="https://getreaderpod.app/" />'));
-
-  // Validates injected JSON-LD @graph
-  const jsonLdMatch = head.match(/<script id="readerpod-seo-jsonld" type="application\/ld\+json">([\s\S]*?)<\/script>/);
-  assert.ok(jsonLdMatch, "expected injected readerpod-seo-jsonld script tag");
-  const parsed = JSON.parse(jsonLdMatch[1]);
-  assert.equal(parsed["@context"], "https://schema.org");
-  assert.ok(Array.isArray(parsed["@graph"]));
-
-  const org = parsed["@graph"].find((n) => n["@type"] === "Organization");
-  assert.equal(org.name, "ReaderPod");
-  assert.equal(org.legalName, "Aspectly Labs");
-  assert.deepEqual(org.sameAs, [APP_STORE_URL, PRODUCT_HUNT_URL]);
-  assert.deepEqual(org.sameAs, [...ORGANIZATION_SAME_AS]);
-  // Product Hunt stays strictly in JSON-LD sameAs — never rendered as visible markup
-  const bodyOnly = enrichedOnce.replace(/<head>[\s\S]*?<\/head>/i, "");
-  assert.doesNotMatch(bodyOnly, /producthunt/i);
-
-  const app = parsed["@graph"].find((n) => n["@type"] === "SoftwareApplication");
-  assert.equal(app.name, "ReaderPod");
-  assert.equal(app.applicationCategory, "NewsApplication");
-  assert.equal(app.operatingSystem, "iOS, iPadOS");
-  assert.equal(app.downloadUrl, APP_STORE_URL);
-  assert.equal(app.installUrl, APP_STORE_URL);
-  assert.equal(app.aggregateRating, undefined, "must not fabricate AggregateRating");
-  assert.deepEqual(app.offers, [{
-    "@type": "Offer",
-    name: "ReaderPod free download",
-    price: "0",
-    priceCurrency: "USD",
-    availability: "https://schema.org/InStock",
-    url: APP_STORE_URL,
-  }]);
-
-  // Does not duplicate an already-present hreflang link
-  const withExistingEn = `<html><head><link rel="alternate" hreflang="en" href="https://getreaderpod.app/" /></head><body></body></html>`;
-  const enrichedExisting = enrichHomepageHtml(withExistingEn);
-  assert.equal([...enrichedExisting.matchAll(/hreflang="en"/g)].length, 1);
-
-  // Safe no-op when </head> is absent
-  assert.equal(enrichHomepageHtml("<div>fragment</div>"), "<div>fragment</div>");
-
-  // Injects Web App CTA bar before <astro-island> and SEO directory after </astro-island>
-  // without mutating inside the Astro/React island, linking every canonical SEO/GEO route + Web App.
-  const astroHome = `<!doctype html><html lang="en"><head><title>ReaderPod</title></head><body><astro-island uid="abc"><main>Hero</main></astro-island></body></html>`;
-  const enrichedAstro = enrichHomepageHtml(astroHome);
-  assert.equal(enrichHomepageHtml(enrichedAstro), enrichedAstro, "astro homepage enrichment must be idempotent");
-  assertBalancedHtmlTags("enriched-astro-homepage", enrichedAstro);
-  assert.ok(enrichedAstro.includes('<astro-island uid="abc"><main>Hero</main></astro-island>'), "must never mutate inside astro-island");
-  assert.ok(enrichedAstro.indexOf('id="readerpod-web-bar"') < enrichedAstro.indexOf("<astro-island"));
-  assert.ok(enrichedAstro.indexOf('id="readerpod-seo-links"') > enrichedAstro.indexOf("</astro-island>"));
-  assert.ok(enrichedAstro.includes('class="rp-bar-cta" href="https://app.getreaderpod.app?rp_entry=home"'));
-  assert.doesNotMatch(enrichedAstro.replace(/<head>[\s\S]*?<\/head>/i, ""), /producthunt/i);
-  for (const page of ALL_SEO_PAGES) {
-    assert.ok(
-      enrichedAstro.includes(`href="${page.path}"`),
-      `enriched homepage must link directly to ${page.path} at crawl depth 1`
-    );
-  }
+test("actual shared homepage preserves all hreflang, schema and direct links without runtime enrichment",()=>{
+ const html=readHome(),{document:d}=parseHTML(html);assert.equal(d.documentElement.lang,"en");assert.equal(d.querySelectorAll("header.site-nav").length,1);assert.equal(d.querySelectorAll("footer.site-footer").length,1);
+ const links=[...d.querySelectorAll('link[rel="alternate"]')].map(x=>[x.getAttribute('hrefLang')??x.getAttribute('hreflang'),x.getAttribute('href')]);
+ assert.deepEqual(links,[["en","https://getreaderpod.app/"],["zh-Hans","https://getreaderpod.app/zh"],["x-default","https://getreaderpod.app/"]]);
+ const scripts=d.querySelectorAll('script[type="application/ld+json"]');assert.equal(scripts.length,1);const graph=JSON.parse(scripts[0].textContent)["@graph"];const org=graph.find(n=>n["@type"]==="Organization"),app=graph.find(n=>n["@type"]==="SoftwareApplication");assert.equal(org.name,"ReaderPod");assert.equal(org.legalName,"Aspectly Labs");assert.deepEqual(org.sameAs,ORGANIZATION_SAME_AS);assert.equal(app.applicationCategory,"NewsApplication");assert.equal(app.operatingSystem,"iOS, iPadOS");assert.equal(app.downloadUrl,APP_STORE_URL);assert.equal(app.installUrl,APP_STORE_URL);assert.equal(app.aggregateRating,undefined);assert.deepEqual(app.offers,[{"@type":"Offer",name:"ReaderPod free download",price:"0",priceCurrency:"USD",availability:"https://schema.org/InStock",url:APP_STORE_URL}]);
+ assert.doesNotMatch(d.body.textContent,/producthunt/i);assert.ok(d.querySelector('a[href="https://app.getreaderpod.app?rp_entry=home"]'));for(const page of ALL_SEO_PAGES)assert.ok(d.querySelector(`a[href="${page.path}"]`),page.path);
 });
 
 test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated types, and all required links", async () => {
-  for (const entry of SAMPLE_PAGES) {
-    const res = renderSeoPage(entry, SAMPLE_PAGES);
+  for (const entry of ALL_SEO_PAGES) {
+    const res = handleSeoContentRoute(entry.path);
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("content-type"), "text/html; charset=utf-8");
     assert.equal(res.headers.get("cache-control"), "public, max-age=300");
 
     const html = await res.text();
-    assert.ok(html.startsWith("<!doctype html>"));
-    assert.ok(html.includes(`<html lang="${entry.lang}">`));
-    assert.ok(html.includes('<meta name="robots" content="index, follow" />'));
-    assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${entry.path}" />`));
+    assert.ok(/^<!doctype html>/i.test(html));
+    assert.ok(parseHTML(html).document.documentElement.getAttribute("lang") === entry.lang);
+    assert.ok(html.includes('<meta name="robots" content="index, follow"/>'));
+    assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${entry.path}"/>`));
     assert.ok(html.includes('content="https://getreaderpod.app/readerpod-share.jpg"'));
     assert.ok(html.includes(`href="${APP_STORE_URL}"`));
     assert.ok(html.includes('href="https://app.getreaderpod.app"'));
@@ -468,9 +392,9 @@ test("renderSeoPage produces valid HTML5, JSON-LD @graph without deprecated type
     }
 
     if (entry.quickAnswers && entry.quickAnswers.length > 0) {
-      assert.match(html, /<section class="quick-answers"/);
+      assert.ok(parseHTML(html).document.querySelector("section.quick-answers"));
       for (const qa of entry.quickAnswers) {
-        assert.ok(html.includes(`<h3>${qa.question}</h3>`));
+        assert.ok([...parseHTML(html).document.querySelectorAll(".quick-answers h3")].some(h=>h.textContent===qa.question));
       }
     }
   }
@@ -532,8 +456,8 @@ test("integrated ALL_SEO_PAGES registry renders every page and populates each ca
     assert.ok(res instanceof Response, `Expected Response for ${entry.path}`);
     assert.equal(res.status, 200);
     const html = await res.text();
-    assert.ok(html.includes(`<html lang="${entry.lang}">`), `${entry.path} lang attribute mismatch`);
-    assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${entry.path}" />`));
+    assert.ok(parseHTML(html).document.documentElement.getAttribute("lang") === entry.lang, `${entry.path} lang attribute mismatch`);
+    assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${entry.path}"/>`));
     const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
     assert.ok(ldMatch, `${entry.path} missing JSON-LD`);
     const parsed = JSON.parse(ldMatch[1]);
@@ -547,7 +471,7 @@ test("integrated ALL_SEO_PAGES registry renders every page and populates each ca
     const pageNode = graph.find(node => node["@type"] === entry.schemaType);
     assert.equal(pageNode.dateModified, expectedLastmod, `${entry.path}: structured modification date`);
     assert.equal(pageNode.datePublished, entry.schemaType === "Article" ? (newPaths.includes(entry.path) ? "2026-12-31" : "2026-12-23") : undefined);
-    assert.ok(html.includes(`<time datetime="${expectedLastmod}">${expectedLastmod}</time>`), `${entry.path}: visible modification date`);
+    assert.ok(html.toLowerCase().includes(`<time datetime="${expectedLastmod}">${expectedLastmod}</time>`), `${entry.path}: visible modification date`);
     const org = graph.find((n) => n["@type"] === "Organization");
     assert.deepEqual(org.sameAs, [APP_STORE_URL, PRODUCT_HUNT_URL]);
     const bodyOnly = html.replace(/<head>[\s\S]*?<\/head>/i, "");
@@ -568,8 +492,8 @@ test("legal-pages.ts includes Organization sameAs (App Store + Product Hunt, JSO
     assert.deepEqual(schema.publisher.sameAs, [APP_STORE_URL, PRODUCT_HUNT_URL]);
     const bodyOnly = html.replace(/<head>[\s\S]*?<\/head>/i, "");
     assert.doesNotMatch(bodyOnly, /producthunt/i);
-    assert.ok(html.includes('<a href="/guides">Guides</a>'));
-    assert.ok(html.includes('<a href="/zh">中文</a>'));
+    assert.equal(parseHTML(html).document.querySelector('footer a[href="/guides"]').textContent,"Guides");
+    assert.equal(parseHTML(html).document.querySelector('footer a[href="/zh"]').textContent,"中文");
   }
 });
 
@@ -639,7 +563,7 @@ test("each actual CTA and standalone quota table advertises eligibility and ceil
   const { ALL_SEO_PAGES } = await import("../seo-pages.ts");
   for (const entry of ALL_SEO_PAGES) {
     const html = await handleSeoContentRoute(entry.path).text();
-    const cta = html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1];
+    const cta = parseHTML(html).document.querySelector(".cta-box p")?.textContent;
     assert.ok(cta, entry.path);
     if (entry.lang === "zh-Hans") {
       if (/7\s*天/.test(cta)) assert.match(cta, /符合条件的新账号/, entry.path);
@@ -654,7 +578,7 @@ test("each actual CTA and standalone quota table advertises eligibility and ceil
       .map(m => m[1]).find(cell => /7-day/.test(cell));
     assert.match(readerpodPlanCell, /7-day (?:free )?trial for eligible new accounts/);
   }
-  const faq = readwise.match(/<h3>[^<]*free[^<]*<\/h3>\s*<p>([\s\S]*?)<\/p>/i)?.[1];
+  const faq = readwise.match(/<h3\b[^>]*>[^<]*free[^<]*<\/h3>\s*<p\b[^>]*>([\s\S]*?)<\/p>/i)?.[1];
   assert.match(faq, /7-day free trial for eligible new accounts/);
   for (const [path, amounts] of [
     ["/bilingual-reading", ["15", "150", "500"]],
@@ -664,7 +588,7 @@ test("each actual CTA and standalone quota table advertises eligibility and ceil
     for (const amount of amounts) {
       assert.ok(html.includes(`<td>Up to ${amount} unique articles/month</td>`), path + ": " + amount);
     }
-    assert.match(html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1],
+    assert.match(parseHTML(html).document.querySelector(".cta-box p")?.textContent,
       /up to (?:15|30).*subject to separate daily and monthly AI usage allowances/);
   }
 });
@@ -675,11 +599,11 @@ test("saving guides preserve free saving and disclose optional reading plan limi
     ["/zh/save-articles-iphone", /翻译受套餐上限及每日、每月独立 AI 用量限制/, /AI 语音朗读需符合条件的付费套餐或试用资格，不影响免费保存文章/],
   ]) {
     const html = await handleSeoContentRoute(path).text();
-    const feature = [...html.matchAll(/<p>([\s\S]*?)<\/p>/g)].map(m => m[1])
+    const feature = [...html.matchAll(/<p\b[^>]*>([\s\S]*?)<\/p>/g)].map(m => m[1])
       .find(p => p.includes('/bilingual-reading"') && p.includes('/listen-to-articles"'));
     assert.match(feature, limit, path);
     assert.match(feature, voice, path);
-    const cta = html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1];
+    const cta = parseHTML(html).document.querySelector(".cta-box p")?.textContent;
     assert.match(cta, /Free plan|免费的稍后阅读队列/, path);
     assert.doesNotMatch(cta, /trial|试用/, path);
   }
@@ -699,7 +623,7 @@ test("Chinese editorial footer uses localized reading-guide destinations instead
 
 test("Chinese bilingual guide addresses the actual alternatives, task steps and offline limits", async () => {
   const html = await handleSeoContentRoute("/zh/bilingual-reading").text();
-  const comparison = html.match(/<h2>[^<]*浏览器翻译[^<]*<\/h2>([\s\S]*?)<h2>/)?.[1];
+  const comparison = html.match(/<h2\b[^>]*>[^<]*浏览器翻译[^<]*<\/h2>([\s\S]*?)<h2>/)?.[1];
   assert.ok(comparison);
   for (const source of [
     "https://support.apple.com/zh-cn/guide/iphone/iph1fbef4daa/27/ios/27",
@@ -714,7 +638,7 @@ test("Chinese bilingual guide addresses the actual alternatives, task steps and 
   assert.match(modeStep, /翻译为（Translate To）.*简体中文/);
   assert.match(modeStep, /原文（Original）.*双语对照（Bilingual）.*已翻译（Translated，纯译文）/);
   assert.match(html, /首次翻译需要联网/);
-  const faq = html.match(/<h3>用 Safari 翻译网页和 ReaderPod 双语阅读有什么区别？<\/h3>\s*<p>([\s\S]*?)<\/p>/)?.[1];
+  const faq = html.match(/<h3\b[^>]*>用 Safari 翻译网页和 ReaderPod 双语阅读有什么区别？<\/h3>\s*<p\b[^>]*>([\s\S]*?)<\/p>/)?.[1];
   assert.match(faq, /联网下载正文并生成译文后，再离线精读/);
 });
 
@@ -729,24 +653,24 @@ test("machine-readable product reference makes bounded saving and paid AI use ex
   assert.match(llms, /https:\/\/getreaderpod\.app\/zh\/bilingual-reading/);
 });
 
-test("Worker fallback homepage exposes an accurate task-oriented title, H1 and search description", async () => {
+test("Standard production homepage exposes an accurate task-oriented title, H1 and search description", async () => {
   const html = await handlePublicSiteRoute("/").text();
   const description = html.match(/<meta name="description" content="([^"]+)"/)?.[1];
   assert.match(description, /read-it-later.*iPhone and iPad/i);
-  assert.match(description, /offline.*bilingual/i);
-  assert.match(html, /<h1>Read later on iPhone and iPad<\/h1>/);
-  assert.match(html, /<title>[^<]*reading library[^<]*<\/title>/i);
+  assert.match(description, /offline.*translations beside the original/i);
+  assert.match(parseHTML(html).document.querySelector("h1").textContent,/read-it-later library[\s\S]*iPhone and iPad/i);
+  assert.match(parseHTML(html).document.title,/read-it-later app for iPhone and iPad/i);
 });
 
 test("actual English and Chinese routes share the free app install offer without changing visible optional subscription prices", async () => {
-  const homepage = enrichHomepageHtml('<html lang="en"><head><title>ReaderPod</title></head><body></body></html>');
+  const homepage = readHome();
   function apps(html) {
     return [...html.matchAll(/<script[^>]*type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/g)]
       .flatMap(match => JSON.parse(match[1])["@graph"] || [])
       .filter(node => node["@type"] === "SoftwareApplication");
   }
   const [homepageApp] = apps(homepage);
-  assert.equal(apps(enrichHomepageHtml(homepage)).length, 1);
+  assert.equal(apps(readHome()).length, 1);
   assert.equal(homepageApp.offers.length, 1);
   assert.equal(homepageApp.offers[0].price, "0");
   for (const path of ["/guides", "/zh", "/guides/save-articles-iphone", "/zh/save-articles-iphone"]) {
@@ -770,8 +694,8 @@ test("free read-it-later selection guide answers the free annotation decision wi
   assert.ok(response, "the existing guide registry must serve the selection guide");
   assert.equal(response.status, 200);
   const html = await response.text();
-  assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${path}" />`));
-  assert.match(html, /<h1>Free Read-It-Later Apps for iPhone and iPad<\/h1>/);
+  assert.ok(html.includes(`<link rel="canonical" href="https://getreaderpod.app${path}"/>`));
+  assert.match(html, /<h1\b[^>]*>Free Read-It-Later Apps for iPhone and iPad<\/h1>/);
   assert.doesNotMatch(html, /<link rel="alternate" hreflang=/, "no untranslated alternate for this English-only guide");
   const rows = [...html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(match => match[1]);
   for (const [name, source, evidence] of [
@@ -786,20 +710,20 @@ test("free read-it-later selection guide answers the free annotation decision wi
     assert.match(row, evidence, name);
   }
   assert.match(rows.find(row => row.startsWith("<td>ReaderPod</td>")), /account.*highlights.*notes/);
-  const freeFaq = html.match(/<h3>Can I save and highlight articles in ReaderPod without paying\?<\/h3>\s*<p>([\s\S]*?)<\/p>/)?.[1];
+  const freeFaq = html.match(/<h3\b[^>]*>Can I save and highlight articles in ReaderPod without paying\?<\/h3>\s*<p\b[^>]*>([\s\S]*?)<\/p>/)?.[1];
   assert.match(freeFaq, /Free plan.*highlights and notes.*sign in/);
   assert.match(freeFaq, /downloaded article text/);
-  const freeLimits = html.match(/<h2>What ReaderPod Free includes<\/h2>([\s\S]*?)<h2>/)?.[1];
+  const freeLimits = html.match(/<h2\b[^>]*>What ReaderPod Free includes<\/h2>([\s\S]*?)<h2>/)?.[1];
   assert.match(freeLimits, /up to 50 RSS feeds/);
   assert.match(freeLimits, /up to 15 distinct translated articles and 30 Folio queries per month/);
   assert.match(freeLimits, /separate daily and monthly AI usage allowances/);
   assert.match(freeLimits, /AI narration and newsletter forwarding.*paid/);
-  const cta = html.match(/<section class="cta-box"[^>]*>[\s\S]*?<p>([\s\S]*?)<\/p>/)?.[1];
+  const cta = parseHTML(html).document.querySelector(".cta-box p")?.textContent;
   assert.match(cta, /Free plan/);
   assert.doesNotMatch(cta, /trial/);
   const hub = await handleSeoContentRoute("/guides").text();
   assert.ok(hub.includes(`href="${path}"`));
-  const homepage = enrichHomepageHtml("<html><head></head><body></body></html>");
+  const homepage = readHome();
   assert.ok(homepage.includes(`href="${path}"`));
   const sitemap = await handleSitemapUrls().text();
   const sitemapRow = [...sitemap.matchAll(/<url>[\s\S]*?<\/url>/g)].map(match => match[0]).find(row => row.includes(`<loc>https://getreaderpod.app${path}</loc>`));
