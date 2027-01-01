@@ -253,8 +253,8 @@ def test_reextract_happy_path_bumps_edition_persists_r2_and_skips_bs4_scraper(
     )
     assert resp_json.status_code == 200
     json_body = resp_json.json()
-    assert json_body["library_item"]["article"]["content_version"] == 3
-    # Empty authors list in reextract must preserve existing non-empty authors
+    assert json_body["library_item"]["article"]["content_version"] == 2
+    # Repeated ordinary submission preserves the newly accepted edition and metadata.
     assert json_body["library_item"]["article"]["authors"] == ["Ada Lovelace"]
     assert json_body["content"]["content_format"] == "json_v1"
     assert json_body["content"]["markdown_body"] is None
@@ -267,7 +267,7 @@ def test_reextract_happy_path_bumps_edition_persists_r2_and_skips_bs4_scraper(
 
 
 @pytest.mark.django_db
-def test_reextract_supports_public_x_post(auth_client, users):
+def test_reextract_reuses_accepted_public_x_post(auth_client, users):
     article, item = _seed_v1_article(
         users["alice"],
         url="https://x.com/karpathy/status/1900000000000000001",
@@ -291,8 +291,8 @@ def test_reextract_supports_public_x_post(auth_client, users):
     )
     assert resp.status_code == 200
     article.refresh_from_db()
-    assert article.content_version == 2
-    assert article.r2_markdown_key == f"public-catalog/{article.id}/v2.md"
+    assert article.content_version == 1
+    assert article.r2_markdown_key == f"public-catalog/{article.id}/v1.md"
 
 
 @pytest.mark.django_db
@@ -491,7 +491,10 @@ def test_reextract_validates_preextracted_canonical_url_against_ssrf_and_paywall
 ):
     if blocklist:
         monkeypatch.setenv("EXTRACTION_DOMAIN_BLOCKLIST", blocklist)
-    article, item = _seed_v1_article(users["alice"])
+    article, item = _seed_v1_article(
+        users["alice"], access_state=CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+        import_status=LibraryItem.ImportStatus.FALLBACK, fallback_reason="legacy_partial_body",
+    )
     old_key = article.r2_markdown_key
 
     preextracted = _build_clean_preextracted_payload()
@@ -563,7 +566,7 @@ def test_reextract_rejects_withdrawn_or_restricted_catalog_item_or_source(
 @pytest.mark.parametrize(
     ("body_factory", "expected_code"),
     [
-        (lambda: {}, "reextract_invalid_content"),
+        (lambda: {}, "reextract_first_capture_required"),
         (
             lambda: {
                 "preextracted_content": {
@@ -627,7 +630,10 @@ def test_reextract_rejects_withdrawn_or_restricted_catalog_item_or_source(
 def test_reextract_rejects_invalid_paywall_empty_or_checksum_mismatched_payloads(
     auth_client, users, body_factory, expected_code
 ):
-    article, item = _seed_v1_article(users["alice"])
+    article, item = _seed_v1_article(
+        users["alice"], access_state=CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+        import_status=LibraryItem.ImportStatus.FALLBACK, fallback_reason="legacy_partial_body",
+    )
     old_key = article.r2_markdown_key
     old_v1_text = content_store.get_text(old_key)
 
@@ -649,7 +655,10 @@ def test_reextract_rejects_invalid_paywall_empty_or_checksum_mismatched_payloads
 
 @pytest.mark.django_db
 def test_reextract_rolls_back_db_when_r2_write_fails(auth_client, users, monkeypatch):
-    article, item = _seed_v1_article(users["alice"])
+    article, item = _seed_v1_article(
+        users["alice"], access_state=CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+        import_status=LibraryItem.ImportStatus.FALLBACK, fallback_reason="legacy_partial_body",
+    )
     old_key = article.r2_markdown_key
     old_sidecar_key = article.r2_sidecar_key
     old_v1_text = content_store.get_text(old_key)
@@ -693,8 +702,11 @@ def test_reextract_rolls_back_db_when_r2_write_fails(auth_client, users, monkeyp
 def test_reextract_rolls_back_when_library_item_deleted_during_r2_write(
     auth_client, users, monkeypatch
 ):
-    """LibraryItem is not held locked across R2 writes; concurrent deletion rolls back the article bump."""
-    article, item = _seed_v1_article(users["alice"])
+    """Synthetic deletion during a storage write rolls back the unaccepted article bump."""
+    article, item = _seed_v1_article(
+        users["alice"], access_state=CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
+        import_status=LibraryItem.ImportStatus.FALLBACK, fallback_reason="legacy_partial_body",
+    )
     old_key = article.r2_markdown_key
     original_write = article_content_repo.write_article_content
 
@@ -715,3 +727,98 @@ def test_reextract_rolls_back_when_library_item_deleted_during_r2_write(
     article.refresh_from_db()
     assert article.content_version == 1
     assert article.r2_markdown_key == old_key
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("probe_only", [True, False], ids=["preflight", "late_payload"])
+def test_reextract_reuses_accepted_edition_without_storage_writes(auth_client, users, monkeypatch, probe_only):
+    article, item = _seed_v1_article(
+        users["alice"], body_markdown="First accepted paragraph.\n\nKeep the reading anchor."
+    )
+    stored = article_content_repo.read_article_content(article, requesting_user_id=users["alice"].id)
+    assert stored is not None
+    locator = stored["blocks"][1]["locator_id"]
+    item.progress_locator_id = locator
+    item.save(update_fields=["progress_locator_id"])
+    original = (article.content_version, article.r2_markdown_key, article.title, article.updated_at)
+    writes = []
+
+    def forbid_write(*args, **kwargs):
+        writes.append("attempted")
+        raise AssertionError("Accepted edition must never write storage on ordinary reextract")
+
+    monkeypatch.setattr(article_content_repo, "write_article_content", forbid_write)
+    payload = {} if probe_only else {"preextracted_content": _build_clean_preextracted_payload()}
+    response = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract?format=markdown_v1",
+        data=json.dumps(payload), content_type="application/json", **_headers("tok-alice"),
+    )
+    assert response.status_code == 200, response.content
+    body = response.json()
+    assert body["content"]["content_version"] == 1
+    assert "First accepted paragraph." in body["content"]["markdown_body"]
+    assert body["content"]["blocks"][1]["locator_id"] == locator
+    assert writes == []
+    article.refresh_from_db()
+    item.refresh_from_db()
+    assert (article.content_version, article.r2_markdown_key, article.title, article.updated_at) == original
+    assert item.progress_locator_id == locator
+    assert content_store.get_text(f"public-catalog/{article.id}/v2.md") is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("source_type,url", [
+    (CanonicalArticle.SourceType.WEB, "https://example-journal.org/essays/reextract-target"),
+    (CanonicalArticle.SourceType.X_POST, "https://x.com/author/status/1900000000000000001"),
+])
+def test_first_bodyless_capture_and_late_winner_preserve_first_edition(auth_client, users, source_type, url):
+    article, item = _seed_v1_article(
+        users["alice"], source_type=source_type, url=url, body_markdown="",
+        access_state=CanonicalArticle.AccessState.FETCH_FAILED,
+        import_status=LibraryItem.ImportStatus.FAILED, fallback_reason="first_fetch_failed",
+    )
+    preflight = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract", data="{}", content_type="application/json", **_headers("tok-alice"),
+    )
+    assert preflight.status_code == 422 and preflight.json()["code"] == "reextract_first_capture_required"
+    winner = _build_clean_preextracted_payload(markdown_body="First accepted body.")
+    winner["canonical_url"] = url
+    response = auth_client.post(f"/v1/library/items/{item.id}/reextract", data=json.dumps({"preextracted_content": winner}), content_type="application/json", **_headers("tok-alice"))
+    assert response.status_code == 200, response.content
+    article.refresh_from_db()
+    assert article.content_version == 1
+    assert response.json()["content"]["markdown_body"].strip() == "First accepted body."
+    late = _build_clean_preextracted_payload(markdown_body="Late proposed different body.")
+    late["canonical_url"] = url
+    late_response = auth_client.post(f"/v1/library/items/{item.id}/reextract", data=json.dumps({"preextracted_content": late}), content_type="application/json", **_headers("tok-alice"))
+    assert late_response.status_code == 200
+    assert late_response.json()["content"] == response.json()["content"]
+    article.refresh_from_db()
+    assert article.content_version == 1
+    assert content_store.get_text(f"public-catalog/{article.id}/v2.md") is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("failure", ["missing_marker", "missing_body", "wrong_version", "wrong_checksum", "storage_error"])
+def test_accepted_or_ready_unknown_storage_fails_closed(auth_client, users, monkeypatch, failure):
+    article, item = _seed_v1_article(users["alice"], body_markdown="" if failure == "missing_marker" else "Accepted stored prose.")
+    stored = article_content_repo.read_article_content(article, requesting_user_id=users["alice"].id)
+    def _read(*args, **kwargs):
+        if failure == "storage_error":
+            raise OSError("fixture read outage")
+        if failure == "wrong_version":
+            return {**stored, "content_version": 99}
+        if failure == "wrong_checksum":
+            return {**stored, "content_sha256": "0" * 64}
+        return None
+    if failure != "missing_marker":
+        monkeypatch.setattr(article_content_repo, "read_article_content", _read)
+    def _write(*args, **kwargs):
+        pytest.fail("Uncertain accepted edition must not be overwritten")
+    monkeypatch.setattr(article_content_repo, "write_article_content", _write)
+    for payload in ({}, {"preextracted_content": _build_clean_preextracted_payload()}):
+        response = auth_client.post(f"/v1/library/items/{item.id}/reextract", data=json.dumps(payload), content_type="application/json", **_headers("tok-alice"))
+        assert response.status_code == 502, response.content
+        assert response.json()["code"] == "reextract_storage_failed"
+    article.refresh_from_db()
+    assert article.content_version == 1

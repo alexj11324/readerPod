@@ -56,6 +56,7 @@ from apps.library.import_processing import (
     matching_import_items,
     record_bodyless_web_verdict,
     reserve_import_job,
+    stored_body_matches_article_edition,
 )
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import (
@@ -74,6 +75,7 @@ from apps.library.storage import (
     content_store,
     effective_article_metadata,
     is_failed_fetch,
+    is_storage_read_error,
 )
 from apps.sync.service import (
     append_direct_progress,
@@ -1583,13 +1585,14 @@ def _check_reextract_eligibility(item: LibraryItem, article: CanonicalArticle) -
     },
     operation_id="reextractLibraryItem",
 )
+@transaction.atomic
 def reextract_library_item(
     request: Any,
     item_id: UUID,
     payload: ReextractLibraryItemRequestSchema,
     format: str | None = Query(default=None),
 ):
-    """Persist an explicit user-initiated Edge re-extraction as a new immutable R2 + PG edition."""
+    """Reuse an accepted edition; only complete an unaccepted first capture."""
     user = _get_current_user(request)
     if not _has_manual_reextract_attestation(request):
         return Status(
@@ -1619,17 +1622,68 @@ def reextract_library_item(
     except TenantIsolationError:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 
-    eligibility_error = _check_reextract_eligibility(item, article)
+    # All writers serialize on the canonical article. Lock the requesting owner's
+    # still-present item before any storage mutation, then recheck rights and scope.
+    locked_article = CanonicalArticle.objects.select_for_update().filter(id=article.id).first()
+    if locked_article is None:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    locked_item = LibraryItem.objects.select_for_update().filter(
+        id=item.id, user=user, article_id=locked_article.id
+    ).first()
+    if locked_item is None:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    locked_item.article = locked_article
+    try:
+        assert_can_read_article(
+            visibility_zone=locked_article.visibility_zone,
+            owner_user_id=locked_article.owner_user_id,
+            requesting_user_id=user.id,
+        )
+    except TenantIsolationError:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+    eligibility_error = _check_reextract_eligibility(locked_item, locked_article)
     if eligibility_error is not None:
         return Status(422, ErrorResponseSchema(code=eligibility_error[0], message=eligibility_error[1]))
+
+    has_stored_content = article_has_stored_content(locked_article)
+    if locked_article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL and (
+        has_stored_content or locked_item.import_status == LibraryItem.ImportStatus.READY
+    ):
+        # A stored accepted marker (or already-ready orphan) is never a recrawl
+        # invitation. A corrupt/missing body fails closed instead. Ignore late
+        # proposed content, including its metadata and cover, even after a race.
+        try:
+            raw_payload = article_content_repo.read_article_content(
+                locked_article, requesting_user_id=user.id
+            ) if has_stored_content else None
+        except TenantIsolationError:
+            return Status(404, ErrorResponseSchema(code="not_found", message="Article content not found."))
+        except Exception as exc:
+            if not is_storage_read_error(exc):
+                raise
+            raw_payload = None
+        if (
+            raw_payload is None
+            or not stored_body_matches_article_edition(locked_article, raw_payload)
+            or (
+                raw_payload.get("content_format") == CONTENT_FORMAT_MARKDOWN_V1
+                and locked_article.content_sha256
+                and raw_payload.get("content_sha256") != locked_article.content_sha256
+            )
+            or not has_readable_text_blocks(raw_payload.get("blocks") or [])
+        ):
+            return Status(502, ErrorResponseSchema(
+                code="reextract_storage_failed", message="Stored article content is unavailable."
+            ))
+        return _build_reextract_response(request, locked_item, user, raw_payload, format)
 
     preextracted = payload.preextracted_content
     if preextracted is None:
         return Status(
             422,
             ErrorResponseSchema(
-                code="reextract_invalid_content",
-                message="Pre-extracted article content is required.",
+                code="reextract_first_capture_required",
+                message="This article does not have an accepted edition yet.",
             ),
         )
     if preextracted.access_state != CanonicalArticle.AccessState.PUBLIC_FULL:
@@ -1642,7 +1696,7 @@ def reextract_library_item(
             422,
             ErrorResponseSchema(
                 code=error_code,
-                message="Only full public extracted content may replace a stored edition.",
+                message="Only full public extracted content may complete the first edition.",
             ),
         )
 
@@ -1730,18 +1784,7 @@ def reextract_library_item(
         )
 
     with transaction.atomic():
-        locked_article = (
-            CanonicalArticle.objects.select_for_update()
-            .filter(id=article.id)
-            .first()
-        )
-        if locked_article is None:
-            return Status(
-                404, ErrorResponseSchema(code="not_found", message="Library item not found.")
-            )
-        item.article = locked_article
-
-        locked_error = _check_reextract_eligibility(item, locked_article)
+        locked_error = _check_reextract_eligibility(locked_item, locked_article)
         if locked_error is not None:
             return Status(422, ErrorResponseSchema(code=locked_error[0], message=locked_error[1]))
 
@@ -1753,7 +1796,9 @@ def reextract_library_item(
             )
         )
 
-        locked_article.content_version = max(1, int(locked_article.content_version or 1)) + 1
+        # Only old unaccepted stored artifacts need a new storage version.
+        if has_stored_content:
+            locked_article.content_version = max(1, int(locked_article.content_version or 1)) + 1
         try:
             if use_markdown:
                 written = article_content_repo.write_article_content(
@@ -1865,7 +1910,13 @@ def reextract_library_item(
             ),
         )
 
-    hero_image_url = _sanitize_media_url(preextracted.hero_image_url)
+    return _build_reextract_response(
+        request, locked_item, user, raw_payload, format, proposed_hero=preextracted.hero_image_url,
+    )
+
+
+def _build_reextract_response(request, item, user, raw_payload, format_param, *, proposed_hero=None):
+    hero_image_url = _sanitize_media_url(proposed_hero)
     if hero_image_url is None:
         for blk in raw_payload.get("blocks", []):
             if blk.get("block_type") == "cover" and blk.get("media_ref"):
@@ -1874,12 +1925,12 @@ def reextract_library_item(
                     break
 
     content_payload = _build_article_content_payload(
-        request, locked_article, user, raw_payload, format
+        request, item.article, user, raw_payload, format_param
     )
     return Status(
         200,
         LibraryItemReextractResponseSchema(
-            library_item=_serialize_library_item(locked_item),
+            library_item=_serialize_library_item(item),
             content=content_payload,
             hero_image_url=hero_image_url,
         ),

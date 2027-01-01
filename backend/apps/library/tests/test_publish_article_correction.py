@@ -2,7 +2,9 @@ import pytest
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
+from django.test import Client
 
+from apps.accounts.auth import ClerkBearerAuth
 from apps.accounts.models import UserProfile
 from apps.audio.models import Highlight
 from apps.library.api import _serialize_article
@@ -84,6 +86,22 @@ def test_correction_publishes_only_one_new_public_edition(settings, monkeypatch,
     assert content_store.get_text(article.r2_markdown_key).strip() == corrected
     installed = article_content_repo.read_article_content(article, prefer_markdown=True)
     assert installed["blocks"][position]["locator_id"] == retained_locator
+    # Existing authorized cloud metadata/content routes expose the reviewed stored
+    # edition to background hydration without consulting the publisher.
+    visitor = UserProfile.objects.create(clerk_user_id="correction-test-visitor")
+    monkeypatch.setattr(ClerkBearerAuth, "authenticate", lambda _self, _request, token: {
+        "fixture-owner": owner, "fixture-visitor": visitor,
+    }.get(token))
+    client = Client()
+    path = f"/v1/library/items/{saved.id}"
+    meta = client.get(path, HTTP_AUTHORIZATION="Bearer fixture-owner")
+    content = client.get(path + "/content?format=markdown_v1", HTTP_AUTHORIZATION="Bearer fixture-owner")
+    assert meta.status_code == content.status_code == 200
+    assert meta.json()["article"]["content_version"] == content.json()["content_version"] == 2
+    assert content.json()["blocks"][position]["locator_id"] == retained_locator
+    assert content.json()["markdown_body"].strip() == corrected
+    assert client.get(path, HTTP_AUTHORIZATION="Bearer fixture-visitor").status_code == 404
+    assert client.get(path + "/content", HTTP_AUTHORIZATION="Bearer fixture-visitor").status_code == 404
     with pytest.raises(CommandError, match="no longer current"):
         call_command("publish_article_correction", str(article.id), "1", str(correction), "--apply")
     call_command("publish_article_correction", str(article.id), "2", str(correction), "--apply")

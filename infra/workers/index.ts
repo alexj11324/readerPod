@@ -3048,7 +3048,48 @@ export async function handleLibraryItemReextract(
     );
   }
 
-  // Step B: Edge Defuddle/FxTwitter extraction with force_refresh: true (bounded timeout).
+  // Django is the edition authority. An accepted edition is returned as-is;
+  // only the explicit first-capture decision authorizes publisher acquisition.
+  let admission: Response;
+  try {
+    admission = await fetchDjangoContainer(env, buildContainerForwardRequest(request, {
+      method: "POST",
+      pathname: `/v1/library/items/${itemId}/reextract`,
+      verifiedApiUserId,
+      workerSecret,
+      attachWorkerSecret: true,
+      manualReextract: true,
+      bodyOverride: "{}",
+    }));
+  } catch (error) {
+    return Response.json(
+      { code: "reextract_failed", message: "Could not verify the stored article edition." },
+      { status: isUpstreamTimeoutError(error) ? 504 : 502, headers: privateHeaders }
+    );
+  }
+  if (admission.status === 200) {
+    // Preserve the existing stored Discover publication/administrative rights
+    // check even on reuse. Never return its body or permit origin acquisition.
+    const rights = await handleWebExtract(new Request("https://internal.readerpod.local/v1/extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: canonicalUrl, context: "manual_reextract" }),
+    }), env, ctx, undefined, undefined, true);
+    if (rights.status === 200 || rights.status === 204) return admission;
+    if (rights.status === 451 || (rights.headers.get("X-Discover-Reading") === "withheld" && rights.status !== 503)) {
+      return Response.json({ code: "reextract_withheld", message: "This article is withheld or excluded from public re-extraction." }, { status: 422, headers: privateHeaders });
+    }
+    return Response.json({ code: "reextract_failed", message: "Reading authority is temporarily unavailable; please retry." }, { status: 503, headers: privateHeaders });
+  }
+  if (admission.status !== 422) return admission;
+  let firstCaptureRequired = false;
+  try {
+    const decision = await admission.clone().json() as { code?: unknown };
+    firstCaptureRequired = decision?.code === "reextract_first_capture_required";
+  } catch { /* An unreadable decision is never permission to fetch origin. */ }
+  if (!firstCaptureRequired) return admission;
+
+  // Step B: First permitted capture uses the existing bounded extraction path.
   let extractResp: Response | null = null;
   let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
