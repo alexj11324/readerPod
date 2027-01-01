@@ -871,6 +871,23 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         )
     }
 
+    /// Opt-in for Folio/HN. The same decoder preserves the actual quota reason and
+    /// never infers a paid tier from an opaque response.
+    public static func parseReaderAIAdmission(response: HTTPURLResponse, data: Data?) -> EdgeQuotaError? {
+        if response.statusCode == 503, hasMembershipUnavailableHeader(response) {
+            return .membershipUnavailable(serverMessage: nil)
+        }
+        return parseReaderAIAdmission(
+            statusCode: response.statusCode, data: data, retryAfterHeader: response.value(forHTTPHeaderField: "Retry-After")
+        )
+    }
+
+    public static func parseReaderAIAdmission(
+        statusCode: Int, data: Data?, retryAfterHeader: String? = nil
+    ) -> EdgeQuotaError? {
+        parse(statusCode: statusCode, data: data, retryAfterHeader: retryAfterHeader, isTranslation: false, isReaderAI: true)
+    }
+
     /// Read a structured Edge error code without using its diagnostic message as UI copy.
     public static func responseCode(from data: Data?) -> String? {
         decodePayloadSafely(from: data)?.normalizedCode
@@ -883,7 +900,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
     }
 
     private static func parse(
-        statusCode: Int, data: Data?, retryAfterHeader: String?, isTranslation: Bool
+        statusCode: Int, data: Data?, retryAfterHeader: String?, isTranslation: Bool, isReaderAI: Bool = false
     ) -> EdgeQuotaError? {
         if statusCode == 503 {
             guard let payload = decodePayloadSafely(from: data) else {
@@ -916,7 +933,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         // codes for legacy reasons (`FRONTIER_TTS_REQUIRES_PRO`, `MONTHLY_QUOTA_EXCEEDED`).
         // checkEdgeRateLimit uses RATE_LIMIT_EXCEEDED for brief bursts. The shared
         // quota matcher also accepts *_LIMIT_EXCEEDED, so exclude this route code.
-        let translationBurst = isTranslation && statusCode == 429 && normalizedCode == "RATE_LIMIT_EXCEEDED"
+        let translationBurst = (isTranslation || isReaderAI) && statusCode == 429 && normalizedCode == "RATE_LIMIT_EXCEEDED"
         let quotaCode: String = {
             if statusCode == 429 && (normalizedCode == "RATE_LIMITED" || translationBurst)
                 && (normalizedReason == "DAILY_QUOTA_EXCEEDED" || normalizedReason == "MCP_DAILY_LIMIT_EXCEEDED") {
@@ -924,12 +941,14 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
             }
             if isQuotaExceededCode(normalizedCode),
                normalizedReason == "FRONTIER_TTS_DURATION_EXCEEDED"
-                || (isTranslation && ["TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED"].contains(normalizedReason)) {
+                || ((isTranslation || isReaderAI) && ["TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED"].contains(normalizedReason))
+                || (isReaderAI && normalizedReason == "FOLIO_LIMIT_EXCEEDED") {
                 return normalizedReason
             }
             return normalizedCode
         }()
-        if isQuotaExceededCode(quotaCode), !translationBurst || quotaCode != normalizedCode {
+        let knownAIQuota = ["FOLIO_LIMIT_EXCEEDED", "TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED", "DAILY_QUOTA_EXCEEDED", "QUOTA_EXCEEDED"].contains(quotaCode)
+        if isQuotaExceededCode(quotaCode), !translationBurst || quotaCode != normalizedCode, !isReaderAI || knownAIQuota {
             let recommended = resolveUpgradeTierForQuotaExceeded(
                 explicitRequired: explicitRequiredTier,
                 currentTier: currentTier
@@ -945,7 +964,13 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         }
 
         if statusCode == 402 {
-            if isTranslation, normalizedCode != "TIER_REQUIRED" || explicitRequiredTier?.isPaid != true { return nil }
+            if isTranslation || isReaderAI {
+                guard normalizedCode == "TIER_REQUIRED", let required = explicitRequiredTier, required.isPaid else { return nil }
+                if isReaderAI, let currentTier {
+                    guard let paid = currentTier.paidTierEquivalent, paid < required else { return nil }
+                }
+                if isReaderAI, payload?.currentTierRaw != nil, currentTier == nil { return nil }
+            }
             let tierCode: String = {
                 if normalizedReason == "STANDARD_TTS_REQUIRES_PLUS"
                     && (normalizedCode.isEmpty || normalizedCode == "TIER_REQUIRED") {

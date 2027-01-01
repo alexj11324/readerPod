@@ -527,6 +527,166 @@ final class ReaderPodSnapshotTests: XCTestCase {
         }
     }
 
+    // Real shipping views in a native test host. The synthetic HTTP transport is
+    // scoped to this HN store; Folio views exercise their real offline entry.
+    // iPad-sized traits here are not an actual iPad simulator run.
+    func testReaderAIRefusalSurfacesNativeTraitAttachments() async throws {
+        let base = try XCTUnwrap(URL(string: "https://readerpod.invalid/v1"))
+        let hnStore = HackerNewsDiscussionStore {
+            ReaderPodAPIClient(
+                baseURL: base,
+                tokenProvider: StaticAuthTokenProvider(token: "visual-fixture"),
+                transport: ReaderAIVisualRefusalTransport(),
+                requireAuthToken: true
+            )
+        }
+        let timestamp = Date(timeIntervalSince1970: 1_735_689_600)
+        hnStore.story = HNStoryDTO(
+            id: 9903491, title: "Reader discussion", url: nil,
+            hnURL: "https://news.ycombinator.com/item?id=9903491",
+            author: "fixture", points: 12, numComments: 1, createdAt: timestamp
+        )
+        hnStore.comments = [HNCommentDTO(
+            id: 9903492, parentID: nil, author: "fixture",
+            text: "The original comment remains readable after the translation request is declined.",
+            createdAt: timestamp, depth: 0, childrenCount: 0
+        )]
+        await hnStore.loadDigestIfNeeded(targetLang: SupportedLanguage.zhHans.rawValue, isOffline: false)
+        await hnStore.setCommentLanguageMode(.bilingual, targetLang: SupportedLanguage.zhHans.rawValue, isOffline: false)
+        XCTAssertEqual(hnStore.digestErrorMessage, String(localized: "Monthly Folio limit reached"))
+        XCTAssertEqual(hnStore.translationErrorMessage, String(localized: "Monthly translation limit reached"))
+        XCTAssertNil(hnStore.digestFailure?.recoveryAction(at: Date(), isOffline: false))
+        XCTAssertNil(hnStore.translationFailure?.recoveryAction(at: Date(), isOffline: false))
+        XCTAssertEqual(hnStore.comments.count, 1)
+
+        for trait in multiTraitMatrix {
+            var appearance = ReaderAppearanceSettings()
+            appearance.theme = trait.readerTheme
+            for (tab, name) in [
+                (HackerNewsDiscussionStore.DiscussionTab.digest, "HN_Digest_MonthlyRefusal"),
+                (.comments, "HN_Comments_MonthlyRefusal")
+            ] {
+                hnStore.activeTab = tab
+                try captureReaderAIView(
+                    HackerNewsDiscussionView(
+                        hnStore: hnStore, targetLanguage: .zhHans, appearance: appearance,
+                        isOffline: false, onOpenHNURL: { _ in XCTFail("Unexpected external navigation") },
+                        onViewPlans: { _ in XCTFail("Unexpected upgrade") }
+                    ),
+                    name: name, trait: trait, minHeight: trait.size.height
+                )
+            }
+
+            // No API credentials, no live request and no injected private @State.
+            // Each fixture article is unique to avoid the production summary cache.
+            let item = makeSampleLibraryItem(
+                id: "snap-ai-offline-\(UUID().uuidString)",
+                canonicalURL: "https://example.com/fixture/reader-ai-offline",
+                sourceDomain: "example.com", title: "A long-form reading fixture",
+                authors: ["Fixture"], accessState: .publicFull,
+                blocks: [ContentBlock(locatorID: "p-1", position: 0, blockType: "paragraph",
+                                      plainText: "Reading takes time, attention and a reliable way to return to a useful passage.")]
+            )
+            let store = ReaderPodAppStore(
+                database: try ReaderPodDatabase.inMemory(), seedItems: [item],
+                apiBaseURL: nil, overrideOnboardingCompleted: true
+            )
+            store.appearance = appearance
+            store.isOfflineMode = true
+            if trait.suffix == defaultIPhoneLightTrait.suffix {
+                // Opening without a failed question still presents the existing
+                // contextual offline prompt. No request or private state injection.
+                try captureReaderAIView(
+                    FolioSheetView(item: item, store: store, onJumpToLocator: { _ in }),
+                    name: "Folio_Question_Offline_NoPrompt", trait: trait, minHeight: trait.size.height
+                )
+            }
+            try captureReaderAIView(
+                FolioSheetView(item: item, store: store,
+                               initialPrompt: "What is the main idea?", onJumpToLocator: { _ in }),
+                name: "Folio_Question_Offline", trait: trait, minHeight: trait.size.height
+            )
+            try captureReaderAIView(
+                InlineArticleSummaryCard(item: item, store: store, onCollapse: {})
+                    .padding(20).background(Color(uiColor: .systemBackground)),
+                name: "Folio_InlineSummary_Offline", trait: trait, minHeight: 180
+            )
+        }
+    }
+
+    func testReaderAISharedRecoveryButtonNativeAttachments() throws {
+        let paidLimit = FolioError.fromQuota(.quotaExceeded(
+            currentTier: .pro, recommendedUpgradeTier: nil, resetAt: nil,
+            retryAfterSeconds: nil, code: "FOLIO_LIMIT_EXCEEDED", serverMessage: nil
+        ))
+        let explicitTier = FolioError.fromQuota(.tierRequired(
+            requiredTier: .plus, currentTier: .free, code: "TIER_REQUIRED", serverMessage: nil
+        ))
+        let cases: [(FolioError, ReaderTranslationFailureNotice.Action?)] = [
+            (paidLimit, nil), (.requestDeclined, nil), (.offline, nil),
+            (explicitTier, .viewPlans(.plus)), (.signInRequired(sessionExpired: true), .signIn(again: true)),
+            (.accountVerificationUnavailable, .retry)
+        ]
+        for (failure, action) in cases {
+            XCTAssertEqual(failure.recoveryAction(at: Date(), isOffline: false), action)
+            XCTAssertNil(failure.recoveryAction(at: Date(), isOffline: true))
+        }
+
+        // Actual shared action component, not a replica of a notice/surface.
+        for trait in multiTraitMatrix {
+            try captureReaderAIView(
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(cases.enumerated()), id: \.offset) { entry in
+                        ReaderAIRecoveryButton(
+                            failure: entry.element.0, isOffline: false,
+                            color: trait.colorScheme == .dark ? .white : .blue,
+                            identifier: "visual-action-\(entry.offset)",
+                            onAction: { _ in XCTFail("Snapshot must not invoke recovery") }
+                        )
+                    }
+                }
+                .padding(20)
+                .background(Color(uiColor: .systemBackground)),
+                name: "ReaderAI_ActualRecoveryButtons", trait: trait, minHeight: 220
+            )
+        }
+    }
+
+    private func captureReaderAIView<V: View>(
+        _ view: V, name: String, trait: SnapshotTraitConfiguration, minHeight: CGFloat
+    ) throws {
+        let image = try renderAndAssertSnapshot(
+            view, named: "ReaderAI_\(name)_\(trait.suffix)", minHeight: minHeight, trait: trait
+        )
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "ReaderAI_\(name)_\(trait.suffix)"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private struct ReaderAIVisualRefusalTransport: HTTPTransport, Sendable {
+        func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.host, "readerpod.invalid")
+            let reason: String
+            if url.path.hasSuffix("/hn/digest") {
+                reason = "FOLIO_LIMIT_EXCEEDED"
+            } else if url.path.hasSuffix("/hn/translate-comments") {
+                reason = "TRANSLATION_LIMIT_EXCEEDED"
+            } else {
+                throw URLError(.unsupportedURL)
+            }
+            let data = try JSONSerialization.data(withJSONObject: [
+                "code": "QUOTA_EXCEEDED", "reason": reason,
+                "current_tier": "pro", "message": "opaque diagnostic must not appear"
+            ])
+            let response = try XCTUnwrap(HTTPURLResponse(
+                url: url, statusCode: 402, httpVersion: nil, headerFields: nil
+            ))
+            return (data, response)
+        }
+    }
+
     // MARK: - Snapshot Harness
 
     @discardableResult

@@ -628,7 +628,8 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
             method: "POST",
             path: "/hn/digest",
             body: body,
-            expectedStatuses: [200]
+            expectedStatuses: [200],
+            handlesReaderAIAdmission: true
         )
     }
 
@@ -647,7 +648,8 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
             method: "POST",
             path: "/hn/translate-comments",
             body: body,
-            expectedStatuses: [200]
+            expectedStatuses: [200],
+            handlesReaderAIAdmission: true
         )
     }
 
@@ -702,7 +704,8 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         queryItems: [URLQueryItem] = [],
         body: Data? = nil,
         extraHeaders: [String: String] = [:],
-        expectedStatuses: Set<Int>
+        expectedStatuses: Set<Int>,
+        handlesReaderAIAdmission: Bool = false
     ) async throws -> T {
         let request = try await buildRequest(
             method: method,
@@ -711,7 +714,17 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
             body: body,
             extraHeaders: extraHeaders
         )
-        let (data, response) = try await transport.data(for: request)
+        let data: Data
+        let response: URLResponse
+        if handlesReaderAIAdmission, let resilient = transport as? ResilientHTTPClient {
+            (data, response) = try await resilient.data(for: request, handlingTranslationAdmission: true)
+        } else {
+            (data, response) = try await transport.data(for: request)
+        }
+        if handlesReaderAIAdmission, let http = response as? HTTPURLResponse,
+           let quota = EdgeQuotaError.parseReaderAIAdmission(response: http, data: data) {
+            throw quota
+        }
         let statusCode = try validateStatus(data: data, response: response, expectedStatuses: expectedStatuses)
         _ = statusCode
         do {

@@ -90,8 +90,20 @@ extension FolioError: CoreErrorCategorizable {
             return code > 0 ? .fromHTTPStatus(code) : .serverUnavailable(statusCode: nil)
         case .networkUnavailable:
             return isDeviceOffline ? .offline : .connectionInterrupted
+        case .offline:
+            return .offline
+        case .connectivityRestored:
+            return .connectionInterrupted
         case .emptyArticle:
             return .decodeFailed
+        case .signInRequired:
+            return .unauthorized
+        case .requestDeclined, .planChanged:
+            return .serverUnavailable(statusCode: nil)
+        case .accountVerificationUnavailable, .quotaVerificationUnavailable:
+            return .serverUnavailable(statusCode: 503)
+        case .admission(let quota, _):
+            return quota.toAppNetworkErrorCategory(isDeviceOffline: isDeviceOffline)
         }
     }
 }

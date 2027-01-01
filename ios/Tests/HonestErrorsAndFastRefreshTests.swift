@@ -1,10 +1,107 @@
 import Foundation
+import os
 @testable import ReaderPod
 import ReaderPodCore
 import XCTest
 
 @MainActor
 final class HonestErrorsAndFastRefreshTests: XCTestCase {
+    func testFolioOfflineContextDoesNotDuplicateAnActualOfflineRefusal() {
+        XCTAssertTrue(FolioSheetView.showsOfflineContextBanner(isOffline: true, displayedFailure: nil))
+        XCTAssertFalse(FolioSheetView.showsOfflineContextBanner(isOffline: true, displayedFailure: .offline))
+        // A distinct refusal still communicates a different problem while offline.
+        XCTAssertTrue(FolioSheetView.showsOfflineContextBanner(isOffline: true, displayedFailure: .requestDeclined))
+        XCTAssertFalse(FolioSheetView.showsOfflineContextBanner(isOffline: false, displayedFailure: nil))
+        XCTAssertFalse(FolioSheetView.showsOfflineContextBanner(isOffline: false, displayedFailure: .offline))
+        XCTAssertFalse(FolioSheetView.showsOfflineContextBanner(isOffline: false, displayedFailure: .connectivityRestored))
+        XCTAssertNil(FolioError.offline.recoveryAction(at: Date(), isOffline: true))
+        XCTAssertNil(FolioError.connectivityRestored.recoveryAction(at: Date(), isOffline: true))
+        XCTAssertEqual(FolioError.connectivityRestored.recoveryAction(at: Date(), isOffline: false), .retry)
+    }
+
+    func testFolioAdmissionRefusalUsesOneRequestAndNoAlternateThread() async throws {
+        let item = LibraryItemViewModel(
+            id: UUID().uuidString, articleID: "folio-fixture", sourceType: .web,
+            canonicalURL: "https://example.com/essay", sourceDomain: "example.com",
+            title: "Fixture essay", authors: ["Fixture"], summary: "Fixture", state: .queue,
+            queueOrder: 1, isPinned: false, isFavorite: false, tags: [], note: "",
+            accessState: .publicFull, fallbackReason: nil, importStatus: "ready", estimatedMinutes: 1,
+            publishedAt: nil, savedAt: Date(), progressLocatorID: nil, progressRatio: 0,
+            blocks: [ContentBlock(locatorID: "p1", position: 0, blockType: "paragraph", plainText: "A genuine readable synthetic paragraph.")],
+            transcriptMetadata: nil, transcriptSegments: [], authorAvatarURL: nil
+        )
+        let base = try XCTUnwrap(URL(string: "https://readerpod.invalid"))
+        let cases: [(Int, String, [String: String])] = [
+            (402, #"{"code":"QUOTA_EXCEEDED","reason":"FOLIO_LIMIT_EXCEEDED","current_tier":"pro","message":"opaque diagnostic"}"#, [:]),
+            (402, #"{"code":"TIER_REQUIRED","required_tier":"plus","current_tier":"free"}"#, [:]),
+            (402, "not JSON", [:]),
+            (401, #"{"code":"TOKEN_EXPIRED"}"#, [:]),
+            (403, #"{"code":"UNKNOWN_SKU"}"#, [:]),
+            (429, #"{"code":"RATE_LIMIT_EXCEEDED"}"#, ["Retry-After": "30"]),
+            (503, #"{"code":"MEMBERSHIP_UNAVAILABLE"}"#, [:]),
+            (503, "", ["X-ReaderPod-Error-Code": "MEMBERSHIP_UNAVAILABLE"]),
+            (503, #"{"code":"ACCOUNT_ACCESS_UNAVAILABLE"}"#, [:]),
+            (503, #"{"code":"QUOTA_LEDGER_UNAVAILABLE"}"#, [:])
+        ]
+        for (status, body, headers) in cases {
+            FolioAdmissionURLProtocol.prepare(status: status, body: body, headers: headers)
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = [FolioAdmissionURLProtocol.self]
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+            let transport = ResilientHTTPClient(configuration: .init(maxRetries: 2, circuitBreakerFailureThreshold: 1),
+                                                 transport: session, streamingSession: session, sleeper: { _ in })
+            for mode in [nil, "summary"] as [String?] {
+                let result = await FolioLiveClient.sendPrompt(
+                    prompt: "Explain this", item: item, selectedBlock: nil, allowExternalContext: false,
+                    responseLanguage: .en, existingThreadID: nil, mode: mode,
+                    transport: transport, tokenProvider: StaticAuthTokenProvider(token: "fixture"), baseURL: base
+                )
+                guard case .failure(let error) = result else { XCTFail("Expected refusal"); continue }
+                XCTAssertFalse(error.allowsAlternateThread)
+                XCTAssertFalse(error.userFacingMessage.contains("opaque diagnostic"))
+                if status == 401 { XCTAssertEqual(error.recoveryAction(at: Date(), isOffline: false), .signIn(again: true)) }
+                if status == 403 || body == "not JSON" { XCTAssertNil(error.recoveryAction(at: Date(), isOffline: false)) }
+                if status == 503 { XCTAssertEqual(error.recoveryAction(at: Date(), isOffline: false), .retry) }
+                XCTAssertNil(error.recoveryAction(at: Date(), isOffline: true))
+            }
+            XCTAssertEqual(FolioAdmissionURLProtocol.paths, ["/co-reader/co-reader/ask", "/co-reader/co-reader/summary"])
+        }
+    }
+
+    func testReaderAIRecoveryUsesActualDeadlineAndOnlyExplicitTier() throws {
+        let received = Date(timeIntervalSince1970: 1_800_000_000)
+        let reset = received.addingTimeInterval(600)
+        let exhausted = FolioError.fromQuota(.quotaExceeded(
+            currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: reset,
+            retryAfterSeconds: nil, code: "FOLIO_LIMIT_EXCEEDED", serverMessage: "diagnostic"), now: received)
+        XCTAssertNil(exhausted.recoveryAction(at: received, isOffline: false))
+        XCTAssertEqual(exhausted.confirmedResetAt, reset)
+        XCTAssertEqual(exhausted.recoveryAction(at: reset, isOffline: false), .retry)
+        XCTAssertNil(exhausted.recoveryAction(at: reset, isOffline: true))
+        for elapsed in [received, received.addingTimeInterval(-1)] {
+            let boundary = FolioError.fromQuota(.quotaExceeded(
+                currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: elapsed, retryAfterSeconds: nil,
+                code: "FOLIO_LIMIT_EXCEEDED", serverMessage: nil), now: received)
+            XCTAssertEqual(boundary.confirmedResetAt, elapsed)
+            XCTAssertEqual(boundary.recoveryAction(at: received, isOffline: false), .retry)
+        }
+        let paced = FolioError.fromQuota(.quotaExceeded(
+            currentTier: .plus, recommendedUpgradeTier: nil, resetAt: received.addingTimeInterval(-1), retryAfterSeconds: 30,
+            code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil), now: received)
+        XCTAssertNil(paced.recoveryAction(at: received, isOffline: false))
+        XCTAssertEqual(paced.recoveryAction(at: received.addingTimeInterval(30), isOffline: false), .retry)
+        let trueOffline = FolioLiveClient.mapError(URLError(.notConnectedToInternet))
+        XCTAssertEqual(trueOffline, .offline)
+        XCTAssertNil(trueOffline.recoveryAction(at: received, isOffline: false))
+        XCTAssertNil(FolioLiveClient.mapError(URLError(.dataNotAllowed)).recoveryAction(at: received, isOffline: false))
+        XCTAssertEqual(FolioError.connectivityRestored.recoveryAction(at: received, isOffline: false), .retry)
+        XCTAssertNil(FolioError.connectivityRestored.recoveryAction(at: received, isOffline: true))
+        let explicit = FolioError.fromQuota(.tierRequired(requiredTier: .plus, currentTier: .free,
+                                                          code: "TIER_REQUIRED", serverMessage: nil))
+        XCTAssertEqual(explicit.recoveryAction(at: received, isOffline: false), .viewPlans(.plus))
+    }
+
     private func makeSampleDirectoryPayload() throws -> Data {
         let item = FeedDirectoryItemDTO(
             id: "test-feed-1",
@@ -212,4 +309,24 @@ final class HonestErrorsAndFastRefreshTests: XCTestCase {
         XCTAssertEqual(outcome.succeededCount, 0)
         XCTAssertEqual(coordinator.state(for: item.id), StarterPackRowState.idle(selected: true))
     }
+}
+
+private final class FolioAdmissionURLProtocol: URLProtocol, @unchecked Sendable {
+    private struct Fixture { var status = 402; var body = ""; var headers: [String: String] = [:]; var paths: [String] = [] }
+    private static let fixture = OSAllocatedUnfairLock(initialState: Fixture())
+    static var paths: [String] { fixture.withLock { $0.paths } }
+    static func prepare(status: Int, body: String, headers: [String: String]) {
+        fixture.withLock { $0 = Fixture(status: status, body: body, headers: headers) }
+    }
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "readerpod.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let value = Self.fixture.withLock { state in state.paths.append(url.path); return state }
+        guard let response = HTTPURLResponse(url: url, statusCode: value.status, httpVersion: nil, headerFields: value.headers) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(value.body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
 }

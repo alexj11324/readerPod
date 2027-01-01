@@ -22,7 +22,16 @@ struct InlineArticleSummaryCard: View {
 
     @State private var summaryText: String?
     @State private var isLoading: Bool = false
-    @State private var errorMessage: String? = nil
+    @State private var failure: FolioError? = nil
+    @State private var failureLanguage: SupportedLanguage?
+    @State private var failureLease: LiveServicesManager.ProductReadLease?
+    @State private var failureTier: SubscriptionTier?
+    private var displayedFailure: FolioError? {
+        guard let failure, failureLanguage == targetLanguage,
+              failureLease == LiveServicesManager.productReadLease else { return nil }
+        return failureTier == store.paidSubscriptionTier ? failure : .planChanged
+    }
+    private var errorMessage: String? { displayedFailure?.noticeText }
     @State private var activeTask: Task<Void, Never>? = nil
     @State private var activeRequestID: UUID? = nil
 
@@ -98,7 +107,8 @@ struct InlineArticleSummaryCard: View {
                 let normalized = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(summaryText)
                 summaryLayout(normalized)
                     .textSelection(.enabled)
-            } else if let errorMessage {
+            }
+            if let errorMessage {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.subheadline)
@@ -109,17 +119,16 @@ struct InlineArticleSummaryCard: View {
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 6)
-                    Button {
-                        loadSummary(force: true)
-                    } label: {
-                        Text("Retry")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                    if let failure = displayedFailure {
+                        ReaderAIRecoveryButton(failure: failure, isOffline: store.isOfflineMode,
+                                               color: .accentColor, identifier: "folio-summary") { action in
+                            switch action {
+                            case .retry: loadSummary(force: true)
+                            case .viewPlans(let tier): store.openSubscriptionPaywall(preferredTier: tier)
+                            case .signIn: NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .disabled(store.isOfflineMode)
                 }
             }
         }
@@ -136,6 +145,9 @@ struct InlineArticleSummaryCard: View {
                     lineWidth: 0.5
                 )
         )
+        .onChange(of: store.isOfflineMode) { wasOffline, isOffline in
+            if wasOffline, !isOffline, displayedFailure == .offline { setFailure(.connectivityRestored) }
+        }
         .task(id: "\(sessionArticleKey)::\(targetLanguage.rawValue)") {
             loadSummary(force: false)
         }
@@ -187,18 +199,27 @@ struct InlineArticleSummaryCard: View {
 
     // MARK: - Pure Summary Fetch & Cache
 
+    private func setFailure(_ error: FolioError) {
+        failure = error
+        failureLanguage = targetLanguage
+        failureLease = LiveServicesManager.productReadLease
+        failureTier = store.paidSubscriptionTier
+    }
+
     private func loadSummary(force: Bool) {
         if !force, let cached = ArticleAISummaryCache.shared.get(for: item, language: targetLanguage) {
             let pure = Self.normalizedSummaryText(cached.text)
             if !pure.isEmpty {
                 summaryText = pure
-                errorMessage = nil
+                failure = nil
                 isLoading = false
                 return
             }
         }
+        if let failure = displayedFailure, failure.requiresExplicitRecovery,
+           !force || failure.recoveryAction(at: Date(), isOffline: store.isOfflineMode) != .retry { return }
         if store.isOfflineMode {
-            errorMessage = String(localized: "Connect to the internet to generate a summary.")
+            setFailure(.offline)
             isLoading = false
             return
         }
@@ -206,12 +227,14 @@ struct InlineArticleSummaryCard: View {
         activeTask?.cancel()
         let reqID = UUID()
         activeRequestID = reqID
-        summaryText = nil
-        errorMessage = nil
+        if !force { summaryText = nil }
+        failure = nil
         isLoading = true
 
         let targetItem = item
         let lang = targetLanguage
+        let requestLease = LiveServicesManager.productReadLease
+        let requestTier = store.paidSubscriptionTier
 
         activeTask = Task { @MainActor in
             // Summary mode is server-authoritative; this compatibility string is ignored by the Edge handler.
@@ -267,12 +290,12 @@ struct InlineArticleSummaryCard: View {
                         )
                     }
                 } else {
-                    errorMessage = String(localized: "Could not generate summary right now.")
+                    setFailure(.serverError(204))
                 }
             case .failure(let error):
-                if error != .cancelled {
-                    summaryText = nil
-                    errorMessage = error.userFacingMessage
+                if error != .cancelled, LiveServicesManager.productReadLease == requestLease,
+                   store.paidSubscriptionTier == requestTier, targetLanguage == lang {
+                    setFailure(error)
                 }
             }
         }
