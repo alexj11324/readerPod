@@ -1,0 +1,85 @@
+name: Independent Reader D2 Simulator QA (one scoped branch)
+
+# Supplemental evidence only, not a required check, release, or production workflow.
+on:
+  push:
+    branches: ["qa/readerpod-d2-1102-3ad0a38-20270101"]
+    paths:
+      - ".github/workflows/readerpod-hosted-d2-qa.yml"
+      - "scripts/qa/hosted-reader-d2/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readerpod-hosted-d2-1102-3ad0a38-20270101
+  cancel-in-progress: false
+
+jobs:
+  native-qa:
+    name: "D2 actual iPad zh-Hans AX3 (${{ matrix.target }})"
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: "1102"
+            revision: 3ad0a38d26ff4b5434b67a4121a55c03ab68056b
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - name: Checkout independently reviewed QA-only workflow
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Checkout exact original reviewed PR head separately
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.revision }}
+          path: target
+          persist-credentials: false
+      - name: Restore existing SwiftPM cache without saving
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            target/ios/.spm-cache
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-app-${{ hashFiles('target/ios/project.yml', 'target/ios/Packages/ReaderPodCore/Package.swift', 'target/ios/Packages/ReaderPodCore/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-app-
+      - name: Install XcodeGen as in normal iOS CI
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      # The existing Apple gate's Bash arrays require modern nounset semantics.
+      - name: Resolve modern Bash for unchanged Apple diagnostic gates
+        run: |
+          set -euo pipefail
+          if ! brew list --versions bash >/dev/null 2>&1; then brew install bash; fi
+          modern_bin="$(brew --prefix bash)/bin"
+          test -x "$modern_bin/bash"
+          "$modern_bin/bash" -c '(( BASH_VERSINFO[0] >= 4 ))'
+          "$modern_bin/bash" --version
+          echo "$modern_bin" >> "$GITHUB_PATH"
+      - name: Verify immutable app source, run exact affected tests and capture evidence
+        env:
+          QA_TARGET: ${{ matrix.target }}
+          QA_REVISION: ${{ matrix.revision }}
+        run: bash scripts/qa/hosted-reader-d2/run.sh
+      - name: Upload scoped native evidence (not release artifacts)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ReaderPod-D2-iPad-zh-Hans-AX3-${{ matrix.target }}
+          path: |
+            target/build/HostedReaderD2.xcresult
+            target/build/HostedReaderD2.log
+            target/build/HostedReaderD2-build.log
+            target/build/HostedReaderD2-build-input-diff.txt
+            target/build/HostedReaderD2-locale-receipt.json
+            target/build/HostedReaderD2-summary.json
+            target/build/HostedReaderD2-tests.json
+            target/build/HostedReaderD2-identity.txt
+          retention-days: 1
+          if-no-files-found: error
