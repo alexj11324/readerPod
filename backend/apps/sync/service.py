@@ -24,8 +24,11 @@ from django.db.models.functions import Lower
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
+from apps.discovery.metadata_policy import discover_owner_paywall_held
+from apps.discovery.models import CatalogItem
 from apps.extraction.markdown_content import CONTENT_FORMAT_MARKDOWN_V1
 from apps.extraction.models import ImportJob, TranscriptDocument
+from apps.extraction.policy import evaluate_extraction_policy
 from apps.ingestion.models import FeedSubscription
 from apps.library.import_processing import delete_library_item_records
 from apps.library.models import CanonicalArticle, ContentMigrationLedger, LibraryItem
@@ -755,6 +758,8 @@ def _apply_library_item_mutation(
     device_label: str,
     batch_ctx: _PushBatchContext | None = None,
 ) -> tuple[str, int, dict[str, Any], str | None]:
+    if "approved_article_version" in payload:
+        return "rejected", 0, {}, "server_owned_article_correction"
     if batch_ctx is not None:
         item = batch_ctx.library_items.get(entity_id)
     else:
@@ -1189,21 +1194,64 @@ def append_direct_progress(item: LibraryItem, before: dict[str, Any]) -> None:
         )
 
 
+ARTICLE_CORRECTION_ORIGIN = "server:article-correction"
+_RESERVED_SERVER_ORIGIN = "server:"
+
+
+def public_correction_article_allowed(article: CanonicalArticle) -> bool:
+    """Stored public edition authority, not an origin or publisher check."""
+    return (
+        article.source_type == CanonicalArticle.SourceType.WEB
+        and article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+        and article.owner_user_id is None
+        and article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+        and not evaluate_extraction_policy(article.canonical_url).is_blocklisted
+        and not discover_owner_paywall_held(article.canonical_url)
+        and not discover_owner_paywall_held(article.source_domain)
+        and not CatalogItem.objects.filter(article_id=article.pk).filter(
+            Q(rights_state__in=(CatalogItem.RightsState.WITHDRAWN, CatalogItem.RightsState.ACCESS_RESTRICTED))
+            | Q(source__is_withdrawn=True)
+        ).exists()
+    )
+
+
+def public_correction_holder(item: LibraryItem) -> bool:
+    """Exclude private/authorized and local-file captures from correction delivery."""
+    return item.saved_via not in (
+        LibraryItem.SavedVia.AUTHORIZED_WEB, LibraryItem.SavedVia.FILE_IMPORT,
+        LibraryItem.SavedVia.NEWSLETTER_FORWARDING,
+    )
+
+
 def append_library_item_change(
     item: LibraryItem,
     *,
     operation: str = SyncChangeLog.Operation.UPSERT,
     origin_device_id: str = "server:extension",
+    approved_article_version: int | None = None,
 ) -> SyncChangeLog:
     """Append a library_item change log entry inside the caller's locked atomic transaction."""
     if not transaction.get_connection().in_atomic_block:
         raise RuntimeError("Library item sync delta requires an atomic transaction")
+    payload = _serialize_library_item_sync(item)
+    if approved_article_version is not None:
+        if (
+            origin_device_id != ARTICLE_CORRECTION_ORIGIN
+            or operation != SyncChangeLog.Operation.UPSERT
+            or approved_article_version < 2
+            or item.article.content_version != approved_article_version
+            or not public_correction_holder(item)
+        ):
+            raise ValueError("Invalid server correction hint")
+        payload["approved_article_version"] = approved_article_version
+    elif origin_device_id == ARTICLE_CORRECTION_ORIGIN:
+        raise ValueError("Server correction requires an approved article version")
     return SyncChangeLog.objects.create(
         user_id=item.user_id,
         entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
         entity_id=item.pk,
         operation=operation,
-        payload_json=_serialize_library_item_sync(item),
+        payload_json=payload,
         origin_device_id=origin_device_id,
         mutation_id=uuid4(),
     )
@@ -1267,6 +1315,13 @@ def push_sync_mutations(
     """Apply a batch of offline mutations idempotently with non-destructive conflict resolution."""
     device_label = device_name or device_id
     results: list[dict[str, Any]] = []
+    if device_id.startswith(_RESERVED_SERVER_ORIGIN):
+        return {"server_cursor": get_current_server_cursor(user), "results": [
+            {"mutation_id": UUID(str(mut["mutation_id"])), "status": "rejected",
+             "server_seq": None, "entity_version": None, "merged_payload": None,
+             "error_code": "reserved_server_origin"}
+            for mut in mutations
+        ]}
 
     parsed_mutations = [
         {
@@ -1552,10 +1607,11 @@ def pull_sync_deltas(
     cursor: int,
     device_id: str,
     limit: int = 100,
+    article_corrections: bool = False,
 ) -> dict[str, Any]:
-    """Pull strictly monotonic changes after cursor, flagging resync if cursor is stale."""
+    """Pull monotonic changes; upgraded readers may replay retained correction hints."""
     min_valid = compute_min_valid_cursor(user)
-    if cursor > 0 and min_valid > 0 and cursor < min_valid:
+    if not article_corrections and cursor > 0 and min_valid > 0 and cursor < min_valid:
         return {
             "resync_required": True,
             "min_valid_cursor": min_valid,
@@ -1564,12 +1620,22 @@ def pull_sync_deltas(
             "changes": [],
         }
 
-    rows = list(
-        SyncChangeLog.objects.filter(user=user, seq__gt=cursor).order_by("seq")[: limit + 1]
-    )
+    stream = SyncChangeLog.objects.filter(user=user, seq__gt=cursor)
+    if article_corrections and cursor < min_valid:
+        # Only the server-identified correction hints can cross the normal expiry
+        # boundary. No expired ordinary payload is replayed.
+        stream = stream.filter(Q(seq__gt=min_valid) | Q(
+            origin_device_id=ARTICLE_CORRECTION_ORIGIN,
+            entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
+            operation=SyncChangeLog.Operation.UPSERT,
+        ))
+    rows = list(stream.order_by("seq")[: limit + 1])
     has_more = len(rows) > limit
     page = rows[:limit]
     next_cursor = page[-1].seq if page else cursor
+    if article_corrections and not has_more:
+        # All retained hints at or below the expiry floor have been scanned.
+        next_cursor = max(next_cursor, min_valid)
 
     if not page:
         existing_cursor = (
@@ -1577,7 +1643,7 @@ def pull_sync_deltas(
             .only("id", "last_synced_cursor")
             .first()
         )
-        if existing_cursor is None or existing_cursor.last_synced_cursor < cursor:
+        if existing_cursor is None or existing_cursor.last_synced_cursor < next_cursor:
             SyncCursor.objects.update_or_create(
                 user=user,
                 device_id=device_id,
@@ -1590,19 +1656,51 @@ def pull_sync_deltas(
             defaults={"last_synced_cursor": next_cursor},
         )
 
-    changes = [
-        {
+    correction_rows = [row for row in page if row.origin_device_id == ARTICLE_CORRECTION_ORIGIN]
+    holders = {
+        item.pk: item for item in LibraryItem.objects.filter(
+            user=user, pk__in=[row.entity_id for row in correction_rows],
+            article__source_type=CanonicalArticle.SourceType.WEB,
+            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            article__owner_user_id__isnull=True,
+            article__access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+        ).select_related("article").defer("article__content_json")
+    } if article_corrections and correction_rows else {}
+    rights: dict[UUID, bool] = {}
+    changes = []
+    for row in page:
+        payload = _client_change_payload(row.payload_json)
+        if row.origin_device_id == ARTICLE_CORRECTION_ORIGIN:
+            # An older consumer cannot install a correction safely. Preserve
+            # its cursor/pagination contract but omit this server-only hint
+            # entirely; triggering an ordinary metadata refresh could stamp
+            # old body blocks with the new edition number.
+            if not article_corrections:
+                continue
+            else:
+                holder = holders.get(row.entity_id)
+                version = payload.get("approved_article_version")
+                if (
+                    holder is None or not public_correction_holder(holder)
+                    or payload.get("article_id") != str(holder.article_id)
+                    or type(version) is not int or version < 2 or version > holder.article.content_version
+                ):
+                    continue
+                if holder.article_id not in rights:
+                    rights[holder.article_id] = public_correction_article_allowed(holder.article)
+                if not rights[holder.article_id]:
+                    continue
+                payload = {"article_id": str(holder.article_id), "approved_article_version": version}
+        changes.append({
             "seq": row.seq,
             "entity_type": row.entity_type,
             "entity_id": row.entity_id,
             "operation": row.operation,
             "entity_version": row.entity_version,
-            "payload": _client_change_payload(row.payload_json),
+            "payload": payload,
             "origin_device_id": row.origin_device_id,
             "created_at": row.created_at,
-        }
-        for row in page
-    ]
+        })
     return {
         "resync_required": False,
         "min_valid_cursor": min_valid,

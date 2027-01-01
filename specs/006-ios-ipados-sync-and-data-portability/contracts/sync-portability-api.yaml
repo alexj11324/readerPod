@@ -93,6 +93,19 @@ paths:
             minimum: 1
             maximum: 200
             default: 100
+        - name: article_corrections
+          in: query
+          required: false
+          description: >
+            Opt in to server-owned approved public article correction hints on the
+            existing library-item stream. Retained eligible hints may cross the
+            ordinary expiry floor; expired ordinary metadata does not. Use an
+            independent local cursor and acknowledge only successfully consumed
+            hints. Default legacy responses omit the unsupported correction row,
+            while preserving the existing cursor progression.
+          schema:
+            type: boolean
+            default: false
       responses:
         '200':
           description: Paginated delta change set or resync_required directive
