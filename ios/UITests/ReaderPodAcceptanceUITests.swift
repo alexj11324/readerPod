@@ -417,15 +417,28 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         let listen = app.buttons["reader.toolbar.listen"].firstMatch
         XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertEqual(listen.label, "Listen to article")
+        XCTAssertEqual(listen.value as? String, "Paused")
         listen.tap()
-        let unavailable = app.alerts["Playback Unavailable"].firstMatch
-        XCTAssertTrue(unavailable.waitForExistence(timeout: 6))
-        let signIn = unavailable.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "Sign in"))
-        XCTAssertTrue(signIn.firstMatch.exists)
+        // Authentication is a real native action, not a generic playback error.
+        let signInRequired = app.alerts["Sign In Required"].firstMatch
+        XCTAssertTrue(signInRequired.waitForExistence(timeout: 6))
+        XCTAssertEqual(signInRequired.staticTexts.matching(identifier: "Sign In Required").count, 2)
+        let signIn = signInRequired.buttons["Sign In"]
+        let cancel = signInRequired.buttons["Cancel"]
+        XCTAssertTrue(signIn.isHittable)
+        XCTAssertTrue(cancel.isHittable)
+        XCTAssertFalse(signInRequired.buttons["Upgrade"].exists)
+        XCTAssertFalse(signInRequired.buttons["Choose Standard Voice"].exists)
+        XCTAssertFalse(app.buttons["paywall.close_button"].exists)
         snap("p06_signed_out_listen")
-        unavailable.buttons["Cancel"].tap()
-        XCTAssertEqual(waitForElementToDisappear(unavailable), .completed)
+        cancel.tap()
+        XCTAssertEqual(waitForElementToDisappear(signInRequired), .completed)
+        XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertEqual(listen.label, "Listen to article")
+        XCTAssertEqual(listen.value as? String, "Paused")
+        XCTAssertTrue(miniPlayer.exists)
+        XCTAssertTrue(bilingualText.exists)
+        XCTAssertFalse(app.buttons["paywall.close_button"].exists)
     }
 
     // MARK: - Page 7: Profile -> Settings -> Dynamic StoreKit Paywall
