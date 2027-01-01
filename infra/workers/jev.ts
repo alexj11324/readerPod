@@ -1487,7 +1487,8 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   preferredTopics: string[],
   candidates: T[],
   maxCandidates: number = 10,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  options?: { preloadedLedgerPromise?: Promise<JevBudgetLedger> | null }
 ): Promise<JevRerankResult<T>> {
   if ((env?.DISCOVER_JEV_PERSONALIZED_RERANK || "").trim().toLowerCase() !== "true") {
     return { ordered: candidates, usedJev: false, reason: "feature_disabled" };
@@ -1499,14 +1500,16 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   const head = candidates.slice(0, Math.min(maxCandidates, 10));
   const tail = candidates.slice(head.length);
 
-  // Read monthly budget ledger ONCE per request. Personalized reranking is optional:
-  // if accounting storage is unavailable/corrupt, degrade to the deterministic ranked candidates
-  // rather than failing the whole Discover feed.
+  // Read monthly budget ledger ONCE per request (reusing prefetched promise when available).
+  // Personalized reranking is optional: if accounting storage is unavailable/corrupt, degrade
+  // to the deterministic ranked candidates rather than failing the whole Discover feed.
   const now = new Date();
   const capUsd = resolveJevBudgetCapUsd(env);
   let preloadedLedger: JevBudgetLedger;
   try {
-    preloadedLedger = await readJevBudgetLedger(env, now);
+    preloadedLedger = options?.preloadedLedgerPromise
+      ? await options.preloadedLedgerPromise
+      : await readJevBudgetLedger(env, now);
   } catch (error) {
     console.error(
       JSON.stringify({

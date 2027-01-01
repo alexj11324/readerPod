@@ -1858,7 +1858,7 @@ export async function lookupPublisherBrandBatch(
   env: PublisherBrandEnv | undefined,
   domains: ReadonlyArray<string>,
   ctx?: ExecutionContext,
-  options?: { maxSvgHeals?: number; nowMs?: number }
+  options?: { maxSvgHeals?: number; nowMs?: number; deferredTasks?: Array<() => Promise<unknown>> }
 ): Promise<Map<string, PublisherBrandRecord>> {
   const out = new Map<string, PublisherBrandRecord>();
   const bucket = env?.CONTENT_BUCKET;
@@ -1927,12 +1927,20 @@ export async function lookupPublisherBrandBatch(
   }
 
   if (toHeal.length > 0) {
-    await Promise.all(
-      toHeal.map(async (rec) => {
-        const healed = await healUnstyledSvgLogosIfNeeded(env, rec, ctx);
-        out.set(healed.domain, healed);
-      })
-    );
+    if (options?.deferredTasks) {
+      options.deferredTasks.push(async () => {
+        await Promise.allSettled(
+          toHeal.map((rec) => healUnstyledSvgLogosIfNeeded(env, rec, ctx))
+        );
+      });
+    } else {
+      await Promise.all(
+        toHeal.map(async (rec) => {
+          const healed = await healUnstyledSvgLogosIfNeeded(env, rec, ctx);
+          out.set(healed.domain, healed);
+        })
+      );
+    }
   }
 
   return out;

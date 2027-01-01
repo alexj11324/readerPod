@@ -147,12 +147,14 @@ import {
   liveRecommendationKeys, readDiscoverRecommendationGate, type DiscoverRecommendations,
 } from "./discover-exposure";
 import {
+  buildPositiveSourceHostSet,
   computeEditorialReachMultiplier,
   EFFECTIVE_QUALITY_JEV_WEIGHT,
   EFFECTIVE_QUALITY_SOURCE_WEIGHT,
   FLAGSHIP_EVERGREEN_FRESHNESS_FLOOR,
   interleaveDiscoverHomePools,
   isFlagshipEvergreen,
+  precomputeRankingItemSignals,
   resolveCalibratedQualityWeight,
   resolveEditorialReach,
   STANDARD_EVERGREEN_FRESHNESS_FLOOR,
@@ -2962,7 +2964,18 @@ export interface EditionItemMeta {
   editorialDenied: boolean;
   inMemoryEligible: boolean;
   publishedMs: number;
+  publishedOnlyMs: number;
+  historicalLane: boolean;
   tieHash: number;
+  rankingHost: string;
+  calibratedQualityWeight: number;
+  editorialReach: EditorialReach;
+  flagshipEvergreen: boolean;
+  lowerSourceDomain: string;
+  effectiveQuality: number;
+  downrankFactor: number;
+  mediaBonus: number;
+  timelinessHalfLifeDays: number;
 }
 
 export interface EditionIndex {
@@ -6577,9 +6590,10 @@ export function buildExposureFatigueLookup(
 export function computeExposureFatiguePenalty(
   canonicalUrl: string,
   nowMs: number,
-  lookup: ExposureFatigueLookup
+  lookup: ExposureFatigueLookup,
+  precomputedKey?: string | null
 ): number {
-  const key = canonicalizeUrl(canonicalUrl);
+  const key = precomputedKey !== undefined ? precomputedKey : canonicalizeUrl(canonicalUrl);
   if (!key) return 0;
 
   const savedPenalty = lookup.savedUrls.has(key) ? SAVED_FATIGUE_PENALTY : 0;
@@ -6769,13 +6783,16 @@ function scoreArticleHybridDetailed(
   preferredTopics: Set<string>,
   profile: UserSignalProfile | null,
   halfLifeDays: number = 10,
-  fatigueLookup?: ExposureFatigueLookup | null
-): { score: number; rawScore: number; downrankFactor: number } {
-  const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
+  fatigueLookup?: ExposureFatigueLookup | null,
+  itemMeta?: EditionItemMeta,
+  positiveSourceHosts?: ReadonlySet<string> | null
+): { score: number; rawScore: number; downrankFactor: number; fatigueFactor: number } {
+  const pubMs = itemMeta ? (itemMeta.publishedMs || nowMs) : (Date.parse(item.published_at || item.discovered_at || "") || nowMs);
   const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
-  const timelinessHalfLifeDays =
-    JEV_TIMELINESS_HALF_LIFE_DAYS[item.jev_timeliness_type || "timely_discussion"] ||
-    JEV_TIMELINESS_HALF_LIFE_DAYS.timely_discussion;
+  const timelinessHalfLifeDays = itemMeta
+    ? itemMeta.timelinessHalfLifeDays
+    : (JEV_TIMELINESS_HALF_LIFE_DAYS[item.jev_timeliness_type || "timely_discussion"] ||
+        JEV_TIMELINESS_HALF_LIFE_DAYS.timely_discussion);
   // Short-horizon sections (`rising` = 3d, `five_min_reads` = 7d) cap the timeliness half-life
   // and disable the evergreen floor so old essays cannot crowd out fresh picks.
   const effectiveHalfLifeDays = item.jev_timeliness_type
@@ -6783,10 +6800,18 @@ function scoreArticleHybridDetailed(
       ? Math.min(timelinessHalfLifeDays, halfLifeDays)
       : timelinessHalfLifeDays
     : halfLifeDays;
-  const calibratedQw = resolveCalibratedQualityWeight(item);
-  const reach = resolveEditorialReach(item);
-  const reachMultiplier = computeEditorialReachMultiplier(item, reach, preferredTopics, profile);
-  const flagshipEvergreen = isFlagshipEvergreen(item);
+  const calibratedQw = itemMeta ? itemMeta.calibratedQualityWeight : resolveCalibratedQualityWeight(item);
+  const reach = itemMeta ? itemMeta.editorialReach : resolveEditorialReach(item);
+  const rankingHost = itemMeta?.rankingHost;
+  const reachMultiplier = computeEditorialReachMultiplier(
+    item,
+    reach,
+    preferredTopics,
+    profile,
+    rankingHost,
+    positiveSourceHosts,
+  );
+  const flagshipEvergreen = itemMeta ? itemMeta.flagshipEvergreen : isFlagshipEvergreen(item);
   const evergreenFloor =
     item.jev_timeliness_type === "evergreen_deep" && halfLifeDays >= 10
       ? flagshipEvergreen
@@ -6802,34 +6827,41 @@ function scoreArticleHybridDetailed(
   const freshness = item.published_at ? rawFreshness : Math.min(0.75, rawFreshness);
 
   let topicBoost = 0;
-  for (const topic of item.topics) {
-    if (preferredTopics.has(topic)) {
-      topicBoost += 0.35;
+  if (preferredTopics.size > 0 || profile?.topic_weights) {
+    for (const topic of item.topics) {
+      if (preferredTopics.has(topic)) {
+        topicBoost += 0.35;
+      }
+      if (profile?.topic_weights[topic]) {
+        topicBoost += profile.topic_weights[topic] * 0.12;
+      }
     }
-    if (profile?.topic_weights[topic]) {
-      topicBoost += profile.topic_weights[topic] * 0.12;
-    }
+    topicBoost = Math.max(-0.5, Math.min(1.0, topicBoost));
   }
-  topicBoost = Math.max(-0.5, Math.min(1.0, topicBoost));
 
-  const sourceAffinity = profile?.source_weights[item.source_domain.toLowerCase()]
-    ? Math.max(-0.15, Math.min(0.15, profile.source_weights[item.source_domain.toLowerCase()] * 0.05))
+  const lowerDomain = itemMeta ? itemMeta.lowerSourceDomain : item.source_domain.toLowerCase();
+  const sourceWeight = profile?.source_weights[lowerDomain];
+  const sourceAffinity = sourceWeight
+    ? Math.max(-0.15, Math.min(0.15, sourceWeight * 0.05))
     : 0;
 
   // Apply qualified cover bonus once, BEFORE multiplicative reach and fatigue decay.
   // Keep cover bonus modest (0.025) so missing RSS thumbnails never outweigh +0.25 Jev quality.
-  const mediaBonus = hasQualifiedDiscoverCover(item) ? 0.025 : 0;
-  const isJevVerified =
-    item.jev_assessed === true &&
-    typeof item.jev_composite_score === "number" &&
-    item.jev_triage_action !== "unassessed";
-  // Fix unassessed score inversion: unassessed items get a conservative scaled prior (`calibratedQw * 0.72`)
-  // so Jev-verified substantive articles reliably outrank unassessed candidates while preserving source order.
-  const effectiveQuality = isJevVerified
-    ? item.jev_composite_score! * EFFECTIVE_QUALITY_JEV_WEIGHT + calibratedQw * EFFECTIVE_QUALITY_SOURCE_WEIGHT
-    : calibratedQw * 0.72;
-  const downrankFactor =
-    item.jev_triage_action === "downrank"
+  const mediaBonus = itemMeta ? itemMeta.mediaBonus : (hasQualifiedDiscoverCover(item) ? 0.025 : 0);
+  const effectiveQuality = itemMeta
+    ? itemMeta.effectiveQuality
+    : (() => {
+        const isJevVerified =
+          item.jev_assessed === true &&
+          typeof item.jev_composite_score === "number" &&
+          item.jev_triage_action !== "unassessed";
+        return isJevVerified
+          ? item.jev_composite_score! * EFFECTIVE_QUALITY_JEV_WEIGHT + calibratedQw * EFFECTIVE_QUALITY_SOURCE_WEIGHT
+          : calibratedQw * 0.72;
+      })();
+  const downrankFactor = itemMeta
+    ? itemMeta.downrankFactor
+    : item.jev_triage_action === "downrank"
       ? 0.45
       : item.jev_triage_action === "uncertain"
         ? 0.82
@@ -6841,7 +6873,7 @@ function scoreArticleHybridDetailed(
       downrankFactor
   );
   const fatigueFactor = fatigueLookup
-    ? computeExposureFatiguePenalty(item.canonical_url, nowMs, fatigueLookup)
+    ? computeExposureFatiguePenalty(item.canonical_url, nowMs, fatigueLookup, itemMeta?.canonicalKey)
     : 0;
   // Multiplicative decay preserves relative quality/freshness ordering instead of
   // collapsing repeatedly seen items into flat 0.01 ties.
@@ -6850,6 +6882,7 @@ function scoreArticleHybridDetailed(
     score: Number(Math.max(0.01, decayedScore).toFixed(4)),
     rawScore: Number(rawScore.toFixed(4)),
     downrankFactor,
+    fatigueFactor,
   };
 }
 
@@ -7123,7 +7156,9 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
       }
       // 3. Per-key R2 fallback + non-blocking backfill for confirmed hits/misses only (never transient R2 errors).
       if (unresolvedDomains.length > 0) {
-        const fetched = await lookupPublisherBrandBatch(env, unresolvedDomains, ctx);
+        const fetched = await lookupPublisherBrandBatch(env, unresolvedDomains, ctx, {
+          deferredTasks: options.deferredTasks,
+        });
         for (const [dom, rec] of fetched) {
           brandMap.set(dom, rec);
         }
@@ -7387,6 +7422,8 @@ export function buildSectionItems(
     preFiltered?: boolean;
     applyExposureFatigue?: boolean;
     editionIndex?: EditionIndex;
+    fatigueLookup?: ExposureFatigueLookup | null;
+    positiveSourceHosts?: ReadonlySet<string> | null;
   }
 ): Array<{
   item: DiscoverCatalogArticle;
@@ -7411,9 +7448,17 @@ export function buildSectionItems(
   const affinity = personalized ? options.preferredTopics : new Set<string>();
   const profile = personalized ? options.profile : null;
   const fatigueLookup =
-    options.applyExposureFatigue && options.profile
-      ? buildExposureFatigueLookup(options.profile, options.nowMs)
-      : null;
+    options.fatigueLookup !== undefined
+      ? options.fatigueLookup
+      : options.applyExposureFatigue && options.profile
+        ? buildExposureFatigueLookup(options.profile, options.nowMs)
+        : null;
+  const positiveSourceHosts =
+    options.positiveSourceHosts !== undefined
+      ? options.positiveSourceHosts
+      : profile
+        ? buildPositiveSourceHostSet(profile)
+        : null;
 
   let filtered: DiscoverCatalogArticle[] = eligible;
   let halfLifeDays = 10;
@@ -7440,7 +7485,14 @@ export function buildSectionItems(
       break;
     }
     case "rising":
-      filtered = eligible.filter(i => isRecentPublication(i, options.nowMs));
+      filtered = eligible.filter(i => {
+        const meta = editionIndex?.itemMeta.get(i);
+        if (meta) {
+          const age = options.nowMs - meta.publishedOnlyMs;
+          return !meta.historicalLane && age >= 0 && age < 7 * 86400_000;
+        }
+        return isRecentPublication(i, options.nowMs);
+      });
       halfLifeDays = 3;
       reasonType = "external_trending";
       reasonLabel = "Freshly published";
@@ -7454,7 +7506,16 @@ export function buildSectionItems(
   return filtered
     .map((item) => {
       const meta = editionIndex?.itemMeta.get(item);
-      const detailed = scoreArticleHybridDetailed(item, options.nowMs, affinity, profile, halfLifeDays, fatigueLookup);
+      const detailed = scoreArticleHybridDetailed(
+        item,
+        options.nowMs,
+        affinity,
+        profile,
+        halfLifeDays,
+        fatigueLookup,
+        meta,
+        positiveSourceHosts,
+      );
       let sectionBonus = 0;
       const publishedMs = meta ? meta.publishedMs : (Date.parse(item.published_at || item.discovered_at || "") || 0);
       if (section === "deep_reads" || section === "five_min_reads") {
@@ -7467,12 +7528,13 @@ export function buildSectionItems(
         );
         sectionBonus = Math.exp(-ageHours / 48) * 0.35;
       }
-      const fatigueFactor = fatigueLookup
-        ? computeExposureFatiguePenalty(item.canonical_url, options.nowMs, fatigueLookup)
-        : 0;
+      const fatigueFactor = detailed.fatigueFactor;
       const rawScore = Number((detailed.rawScore + sectionBonus * detailed.downrankFactor).toFixed(4));
       const score = Number(Math.max(0.01, detailed.score + sectionBonus * detailed.downrankFactor * (1 - fatigueFactor)).toFixed(4));
-      const matches = item.topics.filter((topic) => affinity.has(topic) || (profile?.topic_weights[topic] ?? 0) > 0);
+      const hasTopicWeight = profile?.topic_weights !== undefined;
+      const matches = (affinity.size > 0 || hasTopicWeight)
+        ? item.topics.filter((topic) => affinity.has(topic) || (profile?.topic_weights[topic] ?? 0) > 0)
+        : [];
       const topic = section === "topics" ? item.topics[0] : undefined;
       return {
         item,
@@ -7933,8 +7995,31 @@ export function getOrBuildEditionIndex(
     const exposurePublisher = identity?.publisher ?? fallbackExposureHost(item.source_domain);
     const exposureCeiling = identity?.ceiling ?? (topSet.has(exposurePublisher) ? topPct : normalPct);
     const inMemoryEligible = passesInMemoryReadingEligibility(env, snapshot, item);
-    const publishedMs = Date.parse(item.published_at || item.discovered_at || "") || 0;
+    const publishedOnlyMs = item.published_at ? Date.parse(item.published_at) : Number.NaN;
+    const publishedMs = Number.isFinite(publishedOnlyMs)
+      ? publishedOnlyMs
+      : (item.discovered_at ? Date.parse(item.discovered_at) : 0) || 0;
+    const historicalLane = item.acquisition_lane === "priority" || item.acquisition_lane === "archive";
     const tieHash = deterministicTieBreakHash(item.canonical_url);
+    const rankingSignals = precomputeRankingItemSignals(item);
+    const isJevVerified =
+      item.jev_assessed === true &&
+      typeof item.jev_composite_score === "number" &&
+      item.jev_triage_action !== "unassessed";
+    const effectiveQuality = isJevVerified
+      ? item.jev_composite_score! * EFFECTIVE_QUALITY_JEV_WEIGHT +
+        rankingSignals.calibratedQualityWeight * EFFECTIVE_QUALITY_SOURCE_WEIGHT
+      : rankingSignals.calibratedQualityWeight * 0.72;
+    const downrankFactor =
+      item.jev_triage_action === "downrank"
+        ? 0.45
+        : item.jev_triage_action === "uncertain"
+          ? 0.82
+          : 1.0;
+    const mediaBonus = hasQualifiedDiscoverCover(item) ? 0.025 : 0;
+    const timelinessHalfLifeDays =
+      JEV_TIMELINESS_HALF_LIFE_DAYS[item.jev_timeliness_type || "timely_discussion"] ||
+      JEV_TIMELINESS_HALF_LIFE_DAYS.timely_discussion;
 
     itemMeta.set(item, {
       canonicalKey,
@@ -7944,7 +8029,18 @@ export function getOrBuildEditionIndex(
       editorialDenied: !approved,
       inMemoryEligible,
       publishedMs,
+      publishedOnlyMs,
+      historicalLane,
       tieHash,
+      rankingHost: rankingSignals.rankingHost,
+      calibratedQualityWeight: rankingSignals.calibratedQualityWeight,
+      editorialReach: rankingSignals.editorialReach,
+      flagshipEvergreen: rankingSignals.flagshipEvergreen,
+      lowerSourceDomain: item.source_domain.toLowerCase(),
+      effectiveQuality,
+      downrankFactor,
+      mediaBonus,
+      timelinessHalfLifeDays,
     });
     exposureKeyByUrl.set(item.canonical_url, exposureKey);
     exposureByUrl.set(item.canonical_url, { publisher: exposurePublisher, ceiling: exposureCeiling });
@@ -8218,9 +8314,9 @@ export async function handleDiscoverFeed(
 
   // Strictly per-HTTP-request proof & authority confirmation cache. Never shared across requests.
   const requestCache = createDiscoverRequestProofCache();
-  // On a cold isolate, overlap card-chrome.json R2 load with catalog/policy/profile so
-  // post-Django card hydration does not wait on a serial R2 fetch.
-  if (env.CONTENT_BUCKET && !hasLoadedDiscoverCardChrome(env.CONTENT_BUCKET)) {
+  // Overlap card-chrome.json load (cold read or conditional ETag check) with catalog/policy/profile
+  // and Django so post-Django card hydration does not wait on a serial R2 roundtrip.
+  if (env.CONTENT_BUCKET) {
     void loadDiscoverCardChrome(env.CONTENT_BUCKET, requestCache);
   }
   const [policyOutcome, catalogOutcome, profileOutcome] = await timeFeedIO(observation, "catalog", () => Promise.all([
@@ -8310,6 +8406,14 @@ export async function handleDiscoverFeed(
     hasExposureFatigueSignals(profile)
   );
   const homeWindowCap = recommendationKeys ? recommendationWindowCap(20, operatingPolicy, editionIndex) : null;
+  const rankFatigueLookup =
+    candidateExposureFatigue && profile ? buildExposureFatigueLookup(profile, rankTime) : null;
+  const positiveSourceHosts = buildPositiveSourceHostSet(profile);
+  const resolveInterleaveSignals = (item: DiscoverCatalogArticle) => {
+    const meta = editionIndex.itemMeta.get(item);
+    if (meta) return meta;
+    return precomputeRankingItemSignals(item);
+  };
   const interleaveHome = (
     entries: SectionEntries,
     topics: ReadonlySet<string> = preferredTopics,
@@ -8319,6 +8423,7 @@ export async function handleDiscoverFeed(
       nowMs: rankTime,
       preferredTopics: topics,
       profile: userProfile,
+      resolveItemSignals: resolveInterleaveSignals,
     });
   const diversifyRankedHome = (entries: SectionEntries) =>
     homeWindowCap
@@ -8331,6 +8436,8 @@ export async function handleDiscoverFeed(
     preFiltered: true,
     applyExposureFatigue: candidateExposureFatigue,
     editionIndex,
+    fatigueLookup: rankFatigueLookup,
+    positiveSourceHosts,
   });
   // Stage 3 deterministic 3-pool Home interleaving strictly BEFORE ADR-0299 discoverWindows,
   // preserving a 1:1 permutation for ADR-0294 cursor traversal while surfacing mainstream +
@@ -8412,7 +8519,7 @@ export async function handleDiscoverFeed(
     const maxSectionExtras = Math.max(0, MAX_REFRESH_WINDOW - primaryTop.length);
     for (const sectionSlug of HOME_SLICED_SECTIONS) {
       if (sectionExtras.length >= maxSectionExtras) break;
-      const sectionEntries = diversifyRankedHome(
+        const sectionEntries = diversifyRankedHome(
         buildSectionItems(sectionSlug, pool, {
           nowMs: rankTime,
           preferredTopics,
@@ -8420,6 +8527,8 @@ export async function handleDiscoverFeed(
           preFiltered: true,
           applyExposureFatigue: applyFatigue,
           editionIndex,
+          fatigueLookup: applyFatigue ? rankFatigueLookup : null,
+          positiveSourceHosts,
         }),
       );
       let added = 0;
@@ -8521,7 +8630,21 @@ export async function handleDiscoverFeed(
     : [];
   const unresolved = new Set<string>();
   const initialAuthorityInput = windowProof ? authorityItems.filter(windowProof.eligible) : authorityItems;
-  // Run Django projection and servingAuthority in parallel to cut hot-path latency waterfall.
+  const shouldPrefetchJevLedger =
+    scanToken === null &&
+    preferredTopics.size > 0 &&
+    homeItems.length > 0 &&
+    (env.DISCOVER_JEV_PERSONALIZED_RERANK || "").trim().toLowerCase() === "true" &&
+    isJevConfigured(env) &&
+    Boolean(env.CONTENT_BUCKET);
+  const prefetchedJevLedgerPromise = shouldPrefetchJevLedger
+    ? readJevBudgetLedger(env, new Date())
+    : null;
+  if (prefetchedJevLedgerPromise) {
+    // Prevent unhandled rejections when backend skips Edge Jev or feed returns early.
+    void prefetchedJevLedgerPromise.catch(() => undefined);
+  }
+  // Run Django projection, servingAuthority, and optional Jev budget check in parallel to cut hot-path waterfall.
   const [initialProjection, initialAuthority] = await Promise.all([
     loadProjection
       ? timeFeedIO(observation, "projection", () => loadFeedPersonalization(loadProjection, shortlist, observation))
@@ -8944,6 +9067,12 @@ export async function handleDiscoverFeed(
   }
   let jevScoreMap: Map<string, number> | null = null;
   let jevRejectedUrls: Set<string> | null = null;
+  const activeFatigueLookup =
+    applyExposureFatigue && profile
+      ? rankTime === nowMs && rankFatigueLookup
+        ? rankFatigueLookup
+        : buildExposureFatigueLookup(profile, nowMs)
+      : null;
   if (!skipEdgeJevForBackend && personal && homeItems.length > 0 && preferredTopics.size > 0) {
     const rawForYouPool = buildSectionItems("for_you", homeItems, {
       nowMs,
@@ -8953,6 +9082,8 @@ export async function handleDiscoverFeed(
       preFiltered: true,
       applyExposureFatigue,
       editionIndex,
+      fatigueLookup: activeFatigueLookup,
+      positiveSourceHosts,
     });
     const rerankInputPool =
       refreshSeed !== null
@@ -8989,7 +9120,8 @@ export async function handleDiscoverFeed(
       Array.from(preferredTopics),
       rerankCandidates.filter(rerankGuard),
       8,
-      ctx
+      ctx,
+      { preloadedLedgerPromise: prefetchedJevLedgerPromise }
     ));
     if (rerankRes.usedJev) {
       rankingEngine = "jev_system_one";
@@ -9025,6 +9157,8 @@ export async function handleDiscoverFeed(
             preFiltered: true,
             applyExposureFatigue,
             editionIndex,
+            fatigueLookup: activeFatigueLookup,
+            positiveSourceHosts,
           });
       // A sparse feed should be short, not repeat the same article across rails.
       const scoredRaw =
@@ -9124,7 +9258,7 @@ export async function handleDiscoverFeed(
       }
 
       for (const entry of diversified) {
-        used.add(canonicalizeUrl(entry.item.canonical_url)!);
+        used.add((editionIndex.itemMeta.get(entry.item)?.canonicalKey ?? canonicalizeUrl(entry.item.canonical_url))!);
       }
       if (slug === "top_picks" && wantsRefill) {
         // A1 may already be completed locally, but not yet on the server.
@@ -9365,7 +9499,7 @@ export async function handleDiscoverFeed(
   const preCeilingPublishers = new Set(
     payload.sections.flatMap(section =>
       section.cards.map(card =>
-        canonicalExposurePublisher(card.canonical_url, card.source_domain, operatingPolicy),
+        canonicalExposurePublisher(card.canonical_url, card.source_domain, operatingPolicy, editionIndex),
       ),
     ),
   ).size;
