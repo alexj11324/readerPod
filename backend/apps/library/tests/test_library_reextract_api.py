@@ -822,3 +822,81 @@ def test_accepted_or_ready_unknown_storage_fails_closed(auth_client, users, monk
         assert response.json()["code"] == "reextract_storage_failed"
     article.refresh_from_db()
     assert article.content_version == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("race", ["none", "edition_changed", "pointer_changed", "withdrawn", "owner_item_removed", "progress_changed"])
+def test_reextract_reads_outside_lock_and_rechecks_current_edition(auth_client, users, monkeypatch, race):
+    """A stored read may overlap an approved change; no stale body or acquisition."""
+    from django.db import connection
+
+    article, item = _seed_v1_article(users["alice"], body_markdown="Accepted edition before the read.")
+    original_read = article_content_repo.read_article_content
+    seen = []
+
+    def read_during_change(*args, **kwargs):
+        assert not connection.in_atomic_block, "Stored edition I/O must not hold a database transaction"
+        result = original_read(*args, **kwargs)
+        seen.append(result)
+        if race == "edition_changed":
+            CanonicalArticle.objects.filter(id=article.id).update(content_version=2)
+        elif race == "pointer_changed":
+            CanonicalArticle.objects.filter(id=article.id).update(r2_markdown_key="synthetic-replaced-pointer")
+        elif race == "withdrawn":
+            CanonicalArticle.objects.filter(id=article.id).update(access_state=CanonicalArticle.AccessState.PAYWALL_PREVIEW)
+        elif race == "owner_item_removed":
+            LibraryItem.objects.filter(id=item.id).delete()
+        elif race == "progress_changed":
+            LibraryItem.objects.filter(id=item.id).update(progress_ratio=0.5)
+        return result
+
+    def forbid_write(*args, **kwargs):
+        pytest.fail("A racing accepted edition cannot authorize an ordinary replacement")
+
+    monkeypatch.setattr(article_content_repo, "read_article_content", read_during_change)
+    monkeypatch.setattr(article_content_repo, "write_article_content", forbid_write)
+    response = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract", data="{}", content_type="application/json", **_headers("tok-alice")
+    )
+    expected = {
+        "none": 200, "edition_changed": 502, "pointer_changed": 502,
+        "withdrawn": 422, "owner_item_removed": 404, "progress_changed": 200,
+    }
+    assert response.status_code == expected[race], response.content
+    assert len(seen) == 1 and seen[0] is not None
+    if race in ("edition_changed", "pointer_changed"):
+        assert response.json()["code"] == "reextract_edition_changed"
+    elif race == "withdrawn":
+        assert response.json()["code"] == "reextract_withheld"
+    elif race == "progress_changed":
+        assert response.json()["library_item"]["progress_ratio"] == 0.5
+    if response.status_code != 200:
+        assert "Accepted edition before the read." not in response.content.decode()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_first_capture_readback_releases_database_transaction(auth_client, users, monkeypatch):
+    from django.db import connection
+
+    article, item = _seed_v1_article(
+        users["alice"], body_markdown="", access_state=CanonicalArticle.AccessState.FETCH_FAILED,
+        import_status=LibraryItem.ImportStatus.FAILED, fallback_reason="first_fetch_failed",
+    )
+    original_read = article_content_repo.read_article_content
+    calls = []
+
+    def read_without_lock(*args, **kwargs):
+        assert not connection.in_atomic_block
+        calls.append(True)
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(article_content_repo, "read_article_content", read_without_lock)
+    response = auth_client.post(
+        f"/v1/library/items/{item.id}/reextract",
+        data=json.dumps({"preextracted_content": _build_clean_preextracted_payload()}),
+        content_type="application/json", **_headers("tok-alice"),
+    )
+    assert response.status_code == 200, response.content
+    assert calls == [True]
+    article.refresh_from_db()
+    assert article.content_version == 1
