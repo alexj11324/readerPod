@@ -65,7 +65,7 @@ jobs:
             IOS_CHANGED="false"
           fi
 
-          if echo "$CHANGED" | grep -qE '^(\.github/workflows/|\.github/dependabot\.yml|\.github/CODEOWNERS|\.mergify\.yml|scripts/ci-governance-guard\.sh|scripts/__tests__/test_ci_queue_rules\.rb|scripts/release-crash-gate\.sh|scripts/__tests__/test_release_crash_gate\.py)'; then
+          if echo "$CHANGED" | grep -qE '^(\.github/workflows/|\.github/dependabot\.yml|\.github/CODEOWNERS|\.mergify\.yml|scripts/ci-governance-guard\.sh|scripts/__tests__/test_ci_queue_rules\.rb|scripts/release-crash-gate\.sh|scripts/__tests__/test_release_crash_gate\.py|scripts/ios-hosted-release-gate\.py|scripts/ios-hosted-testflight\.sh|scripts/ios-testflight-upload\.sh|scripts/__tests__/test_ios_hosted_release\.py|scripts/__tests__/test-ios-testflight-upload\.sh)'; then
             WORKFLOWS_CHANGED="true"
           else
             WORKFLOWS_CHANGED="false"
@@ -200,6 +200,7 @@ jobs:
           bash scripts/ci-governance-guard.sh
           ruby scripts/__tests__/test_ci_queue_rules.rb
           python3 scripts/__tests__/test_release_crash_gate.py
+          python3 -B scripts/__tests__/test_ios_hosted_release.py
 
       - name: Write Governance Summary
         run: |

@@ -27,6 +27,7 @@ VERIFY_UPLOAD_ONLY=0
 DRY_RUN=0
 SKIP_WAIT=0
 NO_FETCH=0
+HOSTED_SIGNING=0
 ARCHIVE_PATH_OVERRIDE=""
 WAIT_TIMEOUT="20m"
 POLL_INTERVAL="15s"
@@ -58,6 +59,7 @@ Options:
   --wait-timeout <duration>  Timeout for asc builds wait (default: 20m)
   --poll-interval <duration> Poll interval for asc builds wait (default: 15s)
   --no-fetch                 Do not fetch origin before resolving --ref
+  --hosted-signing           Trusted owner-only hosted release with approved ASC team-key provisioning
   --dry-run                  Print the resolved release plan without archiving or uploading
   --skip-wait                Skip post-upload processing wait & TestFlight verification (escape hatch)
   -h, --help                 Show this help message
@@ -160,6 +162,10 @@ parse_args() {
         ;;
       --no-fetch)
         NO_FETCH=1
+        shift
+        ;;
+      --hosted-signing)
+        HOSTED_SIGNING=1
         shift
         ;;
       --dry-run)
@@ -987,11 +993,57 @@ verify_post_upload_distribution() {
   printf '================================================================\n'
 }
 
+# Hosted signing is an explicit, isolated mode of the same archive owner.
+# The standard local signing path and all 14 archive checks remain unchanged.
+validate_hosted_signing() {
+  [[ "$GIT_REF" == "${RELEASE_SHA:-}" && "$NO_FETCH" -eq 1 && "$SKIP_WAIT" -eq 0 \
+    && "$DRY_RUN" -eq 0 && "$VERIFY_UPLOAD_ONLY" -eq 0 && -z "$VERIFY_ARCHIVE_PATH" \
+    && -n "$VERSION_OVERRIDE" && "$VERSION_OVERRIDE" == "${RELEASE_MARKETING_VERSION:-}" \
+    && -n "$BUILD_NUMBER_OVERRIDE" && "$BUILD_NUMBER_OVERRIDE" == "${RELEASE_BUILD_NUMBER:-}" && -z "$INTERNAL_GROUP_ID" \
+    && "$APP_ID" == "6844244508" && "$TEAM_ID" == "72UN4PF4BL" ]] \
+    || die "Hosted signing requires the exact trusted-main full release with default app/team and verification."
+  [[ "${ASC_KEY_TYPE:-}" == team && "${ASC_KEY_ID:-}" =~ ^[A-Z0-9]{10}$ \
+    && "${ASC_ISSUER_ID:-}" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ \
+    && "${ASC_PRIVATE_KEY_PATH:-}" == /* && -f "$ASC_PRIVATE_KEY_PATH" && ! -L "$ASC_PRIVATE_KEY_PATH" ]] \
+    || die "Hosted ASC team signing configuration missing or invalid (values redacted)."
+  python3 - "$ASC_PRIVATE_KEY_PATH" <<'PYKEY'
+import os, stat, sys
+s = os.stat(sys.argv[1])
+if not stat.S_ISREG(s.st_mode) or stat.S_IMODE(s.st_mode) != 0o600 or s.st_uid != os.getuid():
+    sys.exit("Hosted key file must be private, regular and runner-owned.")
+PYKEY
+  # The wrapper removed GH_TOKEN from its exported environment before handling
+  # the team key. Read a private FD, close it, and never export the token to Xcode/ASC.
+  unset HOSTED_AUTHORITY_TOKEN GH_TOKEN GITHUB_TOKEN
+  IFS= read -r HOSTED_AUTHORITY_TOKEN <&3 || die "Hosted GitHub authority token unavailable."
+  exec 3<&-
+  [[ -n "$HOSTED_AUTHORITY_TOKEN" ]] || die "Hosted GitHub authority token empty."
+  hosted_authority_check
+}
+
+hosted_authority_check() (
+  unset ASC_PRIVATE_KEY_PATH ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY ASC_PRIVATE_KEY_B64 ASC_TEAM_PRIVATE_KEY_P8 \
+    READERPOD_PROD_CLERK_PUBLISHABLE_KEY READERPOD_PROD_POSTHOG_PROJECT_TOKEN READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY
+  GH_TOKEN="$HOSTED_AUTHORITY_TOKEN" python3 -B "$SCRIPT_DIR/ios-hosted-release-gate.py"
+)
+
+xcodebuild_with_release_auth() {
+  if [[ "$HOSTED_SIGNING" -eq 1 ]]; then
+    xcodebuild -authenticationKeyPath "$ASC_PRIVATE_KEY_PATH" \
+      -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" "$@"
+  else
+    xcodebuild "$@"
+  fi
+}
+
 main() {
   parse_args "$@"
   validate_inputs
   require_cmd python3 "Python 3 is required for plist and JSON inspection."
   resolve_repo_root
+  if [[ "$HOSTED_SIGNING" -eq 1 ]]; then
+    validate_hosted_signing
+  fi
 
   # Mode 1: Archive-only 14-point safety audit
   if [[ -n "$VERIFY_ARCHIVE_PATH" ]]; then
@@ -1028,6 +1080,10 @@ main() {
   if [[ -n "$BUILD_NUMBER_OVERRIDE" ]]; then
     build_number="$BUILD_NUMBER_OVERRIDE"
     build_number_source="override (--build-number)"
+    if [[ "$HOSTED_SIGNING" -eq 1 ]]; then
+      [[ "$(query_next_build_number "$APP_ID" "$version")" == "$build_number" ]] \
+        || die "Hosted requested build is not the available next build number for this version; no auto-increment."
+    fi
   else
     build_number="$(query_next_build_number "$APP_ID" "$version")"
     build_number_source="asc builds next-build-number"
@@ -1119,7 +1175,7 @@ main() {
   local derived_data="${TMP_RUN_DIR}/DerivedData"
 
   log_info "Archiving ReaderPod ${version} (${build_number}) [Release, generic/platform=iOS]..."
-  xcodebuild archive \
+  xcodebuild_with_release_auth archive \
     -project "${WORKTREE_DIR}/ios/ReaderPod.xcodeproj" \
     -scheme ReaderPodApp \
     -configuration Release \
@@ -1142,7 +1198,14 @@ main() {
   write_export_options_plist "$export_plist" "$TEAM_ID"
 
   log_info "Uploading verified Release archive to App Store Connect..."
-  xcodebuild -exportArchive \
+  if [[ "$HOSTED_SIGNING" -eq 1 ]]; then
+    # Main or crash evidence may have changed while building. Never upload stale work.
+    [[ "$(query_next_build_number "$APP_ID" "$version")" == "$build_number" ]] \
+      || die "Hosted requested build is no longer available; no auto-increment."
+    hosted_authority_check
+    unset HOSTED_AUTHORITY_TOKEN
+  fi
+  xcodebuild_with_release_auth -exportArchive \
     -archivePath "$archive_path" \
     -exportPath "$export_dir" \
     -exportOptionsPlist "$export_plist" \
