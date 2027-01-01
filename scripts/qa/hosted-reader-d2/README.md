@@ -1,0 +1,34 @@
+# Supplemental simulator-only D2 evidence
+
+One bounded QA-only branch, no main push, no change to the existing PRs or their
+four required gates. GitHub standard macOS runner for the public repository
+(no larger runner, credentials, deployment, release, or physical device). Each
+matrix case checks out its original independently reviewed full commit, uses
+the existing RuntimeAPI plan, creates exactly one normal hosted test build
+and selects a real **iPad** simulator with Chinese (Simplified), China region,
+dark appearance and accessibility size 3. No alternate destination and no
+retry. Runtime settings must be asserted in the actual native UIKit host.
+
+The existing #1102 tests verify late saved position/accepted-body and edition
+isolation using the original native fixtures; the existing real reopen/first
+swipe UI test supplies its metrics and screenshot. #1103 executes the original
+admission, localization and native view attachment tests. The one independently
+reviewed Swift proof is copied into the ephemeral unit test target after checking
+the precise original source tree; the original production source and existing
+test files must remain unmodified. Thus this is a supplemental test-only overlay
+of exact app source, not a claim that the entire test bundle is byte-identical
+to the previous PR artifact.
+
+The iPad's operating system is set by the hosted environment, not a resized
+iPhone. Existing snapshot test per-view trait overrides are still component
+renderings and are not full-device screenshots; distinguish their scope when
+reporting. The same workflow does not rerun English/iPhone; the original green
+required jobs and existing EN iPhone evidence stay separate. A nonzero result,
+missing probe, locale/device mismatch, diagnostic issue or missing selected
+test is not acceptance. Keep only short-lived raw results and inspect the
+actual attachments independently before any final verdict.
+
+Public standard hosted runners are free: https://docs.github.com/en/actions/concepts/billing-and-usage .
+The one-time branch trigger avoids adding a workflow to default main solely
+for manual dispatch. It must be independently reviewed before its only push,
+and must not be merged, used for release, or rerun to hide a failure.
