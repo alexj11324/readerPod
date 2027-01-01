@@ -1632,6 +1632,9 @@ public final class ReaderPodAppStore {
         // Protect a substantial full body from being wiped while open, or downgraded by a stale
         // non-publicFull hydration DTO (.partialExtraction/.paywallPreview/.fetchFailed).
         if existingHasFullBody {
+            // An already accepted version cannot be replaced by another payload with
+            // the same version; only a later stored cloud edition is eligible.
+            if existing.contentVersion == content.contentVersion { return }
             if isCurrentlyOpen {
                 return
             }
@@ -1640,22 +1643,7 @@ public final class ReaderPodAppStore {
             }
         }
         if dto.article.sourceType == .web {
-            let readOnlyProjected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
-            guard LibraryItemViewModel.hasReadableWebBody(readOnlyProjected.blocks) else { return }
-            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                payload: content,
-                preferMarkdown: preferMarkdown
-            )
-            var updated = existing
-            updated.blocks = projected.blocks
-            updated.contentVersion = dto.article.contentVersion
-            updated.bodyCompleteness = [.publicFull, .authorizedFull].contains(dto.article.accessState) ? .full : .partial
-            do {
-                try persistSyncedWebEdition(updated, edition: content)
-                items[idx] = updated
-            } catch {
-                // Keep previous body intact on persistence failure
-            }
+            publishStoredWebEdition(content, at: idx, access: dto.article.accessState, preferMarkdown: preferMarkdown)
         } else {
             let readOnlyProjected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
             guard !readOnlyProjected.blocks.isEmpty else { return }
@@ -1677,6 +1665,27 @@ public final class ReaderPodAppStore {
                 items[idx] = updated
                 persist(updated, includeContent: true)
             }
+        }
+    }
+
+    // The single stored-edition publication seam is shared by queue hydration and a
+    // reader downloading the already accepted edition missing from this device.
+    private func publishStoredWebEdition(
+        _ content: ArticleContentPayload, at index: Int, access: AccessState, preferMarkdown: Bool
+    ) {
+        guard items.indices.contains(index), items[index].articleID == content.articleID else { return }
+        let readOnlyProjected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
+        guard LibraryItemViewModel.hasReadableWebBody(readOnlyProjected.blocks) else { return }
+        var updated = items[index]
+        updated.blocks = readOnlyProjected.blocks
+        updated.contentVersion = content.contentVersion
+        updated.bodyCompleteness = [.publicFull, .authorizedFull].contains(access) ? .full : .partial
+        do {
+            try persistSyncedWebEdition(updated, edition: content)
+            _ = ArticleDocumentProjectionCache.shared.projectAndCache(payload: content, preferMarkdown: preferMarkdown)
+            items[index] = updated
+        } catch {
+            // Neither the in-memory edition nor its projection may precede the disk commit.
         }
     }
 
@@ -3143,10 +3152,15 @@ public final class ReaderPodAppStore {
         return items.firstIndex(where: { isSameReconciledItem($0.id, id) })
     }
 
+    private func isAcceptedCloudTextEdition(_ item: LibraryItemViewModel) -> Bool {
+        isSyncedCloudLibraryItemID(item.id) && !item.isTranscriptItem && item.importStatus == "ready"
+            && [.publicFull, .authorizedFull].contains(item.accessState)
+    }
+
     internal func openExtractionPlan(for itemID: String) -> OpenExtractionPlan? {
         guard let idx = itemIndex(matching: itemID) else { return nil }
         let item = items[idx]
-        if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
+        if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport || isAcceptedCloudTextEdition(item) {
             return OpenExtractionPlan(
                 needsExtraction: false,
                 isLegacyPaywallNeedingHeal: false,
@@ -3250,7 +3264,7 @@ public final class ReaderPodAppStore {
         let hasAttemptedLegacyHeal = legacyHealAttemptedItemIDs.contains(itemID)
             || legacyHealAttemptedItemIDs.contains(item.id)
         let allowLegacySelfHeal = openAction == .showSkeletonAndFetchFull
-            || (item.bodyCompleteness != .full && !hasAttemptedLegacyHeal)
+            || (!Self.hasSubstantialExtractedBody(item) && !hasAttemptedLegacyHeal)
         let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
             openAction == .showSkeletonAndFetchFull
                 || needsPodcastTranscript
@@ -3280,8 +3294,24 @@ public final class ReaderPodAppStore {
         }
         // A verified text edition is immutable on reader open. Only an approved cloud edition
         // or initial incomplete extraction may publish another body.
-        if item.bodyCompleteness == .full && !item.isTranscriptItem { return }
+        if Self.hasSubstantialExtractedBody(item) && !item.isTranscriptItem { return }
         let account = LiveServicesManager.productReadLease
+        if isAcceptedCloudTextEdition(item) {
+            // This device lacks the body, not the cloud edition. Download the stored
+            // body using its exact item ID; do not re-fetch the publisher or probe for a version.
+            guard let apiClient, let account else { return }
+            let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+            guard let content = try? await apiClient.getArticleContent(itemID: item.id, preferMarkdown: preferMarkdown),
+                  LiveServicesManager.hasProductAdmission(account), !Task.isCancelled,
+                  let index = itemIndex(matching: item.id),
+                  items[index].id == item.id, items[index].articleID == item.articleID,
+                  items[index].contentVersion == item.contentVersion,
+                  items[index].accessState == item.accessState, items[index].savedVia == item.savedVia,
+                  !Self.hasSubstantialExtractedBody(items[index]),
+                  content.articleID == item.articleID, content.contentVersion == item.contentVersion else { return }
+            publishStoredWebEdition(content, at: index, access: item.accessState, preferMarkdown: preferMarkdown)
+            return
+        }
         // Backfill structured transcriptSegments immediately when an existing YouTube/podcast item
         // already has timestamped `[MM:SS]` blocks from an earlier extraction.
         if (item.sourceType == .youtube || item.sourceType == .podcast),
@@ -3428,7 +3458,8 @@ public final class ReaderPodAppStore {
             return
         }
         var updated = items[idx]
-        guard updated.bodyCompleteness != .full || updated.isTranscriptItem else { return }
+        guard (!Self.hasSubstantialExtractedBody(updated) || updated.isTranscriptItem),
+              !isAcceptedCloudTextEdition(updated) else { return }
         let reason = error.localizedDescription
         let hasOnlyPlaceholder = updated.blocks.isEmpty
             || (updated.blocks.count <= 1 && (updated.blocks.first?.plainText.hasPrefix("Queued for extraction") == true || updated.blocks.first?.plainText.hasPrefix("Extraction failed") == true))
@@ -3493,7 +3524,8 @@ public final class ReaderPodAppStore {
         let previousItemSnapshot = items[idx]
         // A late anonymous extraction result can race the first accepted edition.
         // Only the authoritative stored cloud edition path may replace that body.
-        if previousItemSnapshot.bodyCompleteness == .full && !previousItemSnapshot.isTranscriptItem {
+        if (Self.hasSubstantialExtractedBody(previousItemSnapshot) && !previousItemSnapshot.isTranscriptItem)
+            || isAcceptedCloudTextEdition(previousItemSnapshot) {
             return
         }
         var updated = previousItemSnapshot

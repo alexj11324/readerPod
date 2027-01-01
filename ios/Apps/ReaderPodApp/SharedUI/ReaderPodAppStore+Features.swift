@@ -253,51 +253,52 @@ public extension ReaderPodAppStore {
     private func matchingLibraryItemIndex(
         forCanonicalURL canonicalURL: String,
         articleID: String,
-        id: String? = nil
+        id: String? = nil,
+        incomingItem: LibraryItemViewModel? = nil
     ) -> Int? {
         ensureItemsIndexUpToDate()
+        let incomingProtected = incomingItem.map(Self.isProtectedPrivateOrAuthorizedItem) ?? false
+        let incomingSavedVia = incomingItem?.savedVia ?? .manual
+        func allowed(_ index: Int?) -> Int? {
+            guard let index, items.indices.contains(index),
+                  Self.canMatchProtectedBoundary(existing: items[index], incomingProtected: incomingProtected, incomingSavedVia: incomingSavedVia) else { return nil }
+            return index
+        }
         if let id {
-            if let idx = itemIndexByID[id], items.indices.contains(idx) {
-                return idx
-            }
-            let canonicalID = canonicalItemID(for: id)
-            if canonicalID != id, let idx = itemIndexByID[canonicalID], items.indices.contains(idx) {
-                return idx
-            }
+            if let idx = allowed(itemIndexByID[id]) { return idx }
+            if let idx = allowed(itemIndexByID[canonicalItemID(for: id)]) { return idx }
         }
-        let targetKey = Self.normalizedCanonicalURLKey(canonicalURL)
-        let urlIdx = targetKey.isEmpty ? nil : itemIndexByCanonicalURLKey[targetKey]
-        let articleIdx: Int? = {
-            guard !articleID.isEmpty else { return nil }
-            if let direct = itemIndexByArticleID[articleID] { return direct }
+        if !articleID.isEmpty {
             let canonicalArticle = canonicalArticleID(for: articleID)
-            return canonicalArticle == articleID ? nil : itemIndexByArticleID[canonicalArticle]
-        }()
-        let resolvedIdx: Int?
-        switch (urlIdx, articleIdx) {
-        case let (u?, a?): resolvedIdx = min(u, a)
-        case let (u?, nil): resolvedIdx = u
-        case let (nil, a?): resolvedIdx = a
-        case (nil, nil): resolvedIdx = nil
+            let indexedArticle = itemIndexByArticleID[articleID] ?? itemIndexByArticleID[canonicalArticle]
+            if let idx = allowed(indexedArticle) { return idx }
+            if indexedArticle != nil, let idx = items.firstIndex(where: {
+                canonicalArticleID(for: $0.articleID) == canonicalArticle
+                    && Self.canMatchProtectedBoundary(existing: $0, incomingProtected: incomingProtected, incomingSavedVia: incomingSavedVia)
+            }) { return idx }
         }
-        if let resolvedIdx, items.indices.contains(resolvedIdx) {
-            return resolvedIdx
+        // Different access scopes can intentionally share the same URL. A protected
+        // item has no URL alias; public previews may reuse only another public row.
+        guard !incomingProtected else { return nil }
+        let targetKey = Self.normalizedCanonicalURLKey(canonicalURL)
+        guard !targetKey.isEmpty else { return nil }
+        guard let indexedURL = itemIndexByCanonicalURLKey[targetKey] else { return nil }
+        if let idx = allowed(indexedURL) { return idx }
+        return items.firstIndex {
+            !Self.isProtectedPrivateOrAuthorizedItem($0)
+                && Self.normalizedCanonicalURLKey($0.canonicalURL) == targetKey
         }
-        return nil
     }
 
     private func matchingLibraryItem(
         forCanonicalURL canonicalURL: String,
         articleID: String,
-        id: String? = nil
+        id: String? = nil,
+        incomingItem: LibraryItemViewModel? = nil
     ) -> LibraryItemViewModel? {
         guard let idx = matchingLibraryItemIndex(
-            forCanonicalURL: canonicalURL,
-            articleID: articleID,
-            id: id
-        ) else {
-            return nil
-        }
+            forCanonicalURL: canonicalURL, articleID: articleID, id: id, incomingItem: incomingItem
+        ) else { return nil }
         return items[idx]
     }
 
@@ -329,7 +330,7 @@ public extension ReaderPodAppStore {
         guard let idx = matchingLibraryItemIndex(
             forCanonicalURL: item.canonicalURL,
             articleID: item.articleID,
-            id: item.id
+            id: item.id, incomingItem: item
         ) else {
             return false
         }
@@ -340,7 +341,7 @@ public extension ReaderPodAppStore {
         guard var resolved = matchingLibraryItem(
             forCanonicalURL: item.canonicalURL,
             articleID: item.articleID,
-            id: item.id
+            id: item.id, incomingItem: item
         ) else { return item }
         resolved.discoveryCoverURL = item.discoveryCoverURL ?? resolved.discoveryCoverURL
         return resolved
@@ -493,7 +494,7 @@ public extension ReaderPodAppStore {
         if let existing = matchingLibraryItem(
             forCanonicalURL: item.canonicalURL,
             articleID: item.articleID,
-            id: item.id
+            id: item.id, incomingItem: item
         ) {
             if existing.state != .queue {
                 moveItem(existing.id, to: .queue)
@@ -566,7 +567,7 @@ public extension ReaderPodAppStore {
         if let existing = matchingLibraryItem(
             forCanonicalURL: item.canonicalURL,
             articleID: item.articleID,
-            id: item.id
+            id: item.id, incomingItem: item
         ) {
             await ensureExtractedIfPlaceholder(for: existing.id)
             return resolvedLibraryItem(for: item)
