@@ -24,8 +24,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: "1102"
-            revision: 64c66ff9f76f2c2bb7bb0256feb8644f0e4a627d
           - target: "1103"
             revision: 902ae92e30b1e1c82bca2b4f9d8b7c2ab9e46cdf
     env:

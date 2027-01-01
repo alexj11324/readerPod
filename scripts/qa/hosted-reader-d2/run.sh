@@ -5,20 +5,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 qa_root="$(cd "$here/../../.." && pwd)"
 target="$qa_root/target"
-has_ui=false
 case "${QA_TARGET:-}:${QA_REVISION:-}" in
-  1102:64c66ff9f76f2c2bb7bb0256feb8644f0e4a627d)
-    expected_revision=64c66ff9f76f2c2bb7bb0256feb8644f0e4a627d
-    app_tests=(
-      'ReaderCollectionEngineTests/lateSavedRestoreCannotReplaceLiveViewport()'
-      'ReaderToastAndBackgroundSyncStabilityTests/incompletePendingImportUsesSkeletonUntilBodyIsReady()'
-      'ReaderToastAndBackgroundSyncStabilityTests/protectedEditionReadingStateDoesNotMirrorPublicURL()'
-      'ReaderToastAndBackgroundSyncStabilityTests/mergeHistoricalProgressAndExplicitLivePosition()'
-      'ReaderToastAndBackgroundSyncStabilityTests/importSaveKeepsRetainedBodyEdition()'
-    )
-    ui_tests=(ReaderPodLayoutStabilityUITests/testReaderExitReopenAndFirstSwipeStability)
-    has_ui=true
-    ;;
   1103:902ae92e30b1e1c82bca2b4f9d8b7c2ab9e46cdf)
     expected_revision=902ae92e30b1e1c82bca2b4f9d8b7c2ab9e46cdf
     app_tests=(
@@ -207,9 +194,6 @@ tpc=()
 if grep -Fq 'enableThreadPerformanceChecker' "$tmp_help"; then tpc=(-enableThreadPerformanceChecker YES); fi
 filters=()
 for name in "${app_tests[@]}"; do filters+=("-only-testing:ReaderPodAppTests/$name"); done
-if [[ "$has_ui" == true ]]; then
-  for name in "${ui_tests[@]}"; do filters+=("-only-testing:ReaderPodUITests/$name"); done
-fi
 test_status=0
 xcodebuild test-without-building -xctestrun "$test_run" \
   -destination "platform=iOS Simulator,id=$SIM_UDID" \
@@ -229,9 +213,6 @@ test "$test_status" = 0
 xcrun xcresulttool get test-results summary --path build/HostedReaderD2.xcresult > build/HostedReaderD2-summary.json
 xcrun xcresulttool get test-results tests --path build/HostedReaderD2.xcresult > build/HostedReaderD2-tests.json
 python3 scripts/verify-focused-tests.py "${app_tests[@]}" < build/HostedReaderD2-tests.json
-if [[ "$has_ui" == true ]]; then
-  python3 scripts/verify-focused-tests.py --ui "${ui_tests[@]}" < build/HostedReaderD2-tests.json
-fi
 grep -Fq 'HostedD2ActualRuntimeIdentity:' build/HostedReaderD2.log
 
 verify_exact_generated_inputs

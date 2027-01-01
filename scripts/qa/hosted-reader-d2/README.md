@@ -71,3 +71,11 @@ the runtime proof. This does not alter either PR's tracked plan or permit
 the user's local wrapper to consume arbitrary test products. A single
 35-minute bounded public standard runner job allows completion without a
 paid runner, retries, or physical device. Earlier failures remain evidence.
+
+Current continuation scope is **#1103 only**, exact 902ae92. The preceding
+#1102 run separately recorded a reader viewport precondition failure
+(expected [0,27], actual [0,26]), the English locale failure and a job
+deadline cancellation. Neither that result nor its business tests are
+altered, retried, accepted, or waived by this workflow revision. #1102
+remains with its original source owner for independent diagnosis and
+ordinary protection. This continuation does not claim #1102 or release QA.
