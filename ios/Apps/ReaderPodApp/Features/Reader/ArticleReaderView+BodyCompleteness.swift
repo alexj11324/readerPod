@@ -471,8 +471,16 @@ extension ArticleReaderView {
 
     func startAudio(startingAt locatorID: String?, expandPlayer: Bool, blocks precomputedBlocks: [ContentBlock]? = nil) {
         guard canRunProseFeature else { return }
-        if AudioPlayerController.directAudioStreamURL(for: liveItem) == nil && !store.hasStandardTTSAccess {
-            store.openSubscriptionPaywall(preferredTier: .plus)
+        if AudioPlayerController.directAudioStreamURL(for: liveItem) == nil,
+           let failure = store.audioAdmission(for: .plus) {
+            if let tier = failure.preferredUpgradeTier {
+                store.openSubscriptionPaywall(preferredTier: tier)
+            } else if let reauthenticate = failure.signInAction {
+                AudioPlaybackFailure.presentAudioSignIn(reauthenticate: reauthenticate)
+            } else {
+                showToast(icon: "exclamationmark.triangle", message: failure.message)
+                Task { await store.refreshSubscriptionStatus() }
+            }
             return
         }
         let blocks = precomputedBlocks ?? displayBlocks

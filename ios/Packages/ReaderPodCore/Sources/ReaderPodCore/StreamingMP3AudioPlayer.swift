@@ -19,28 +19,111 @@ public enum AudioPlaybackFailure: Error, Equatable, Sendable {
     case retryable(String)
     case admission(EdgeQuotaError)
     case unavailable(String)
+    case signInRequired(reauthenticate: Bool)
+    case membershipChecking
+    case membershipCheckUnavailable
+    case voiceRequestDeclined
+
+    public var signInAction: Bool? {
+        if case .signInRequired(let reauthenticate) = self { return reauthenticate }
+        return nil
+    }
+
+    public var needsMembershipRefresh: Bool {
+        self == .membershipCheckUnavailable || self == .membershipChecking
+    }
+
+    /// Presentation only: server-side admission remains the authority.
+    public static func localAdmission(requiredTier: SubscriptionTier, hasAccess: Bool,
+                                      signedIn: Bool, confirmedFree: Bool,
+                                      verifiedPaidTier: SubscriptionTier?, verificationUnavailable: Bool) -> Self? {
+        guard !hasAccess else { return nil }
+        guard signedIn else { return .signInRequired(reauthenticate: false) }
+        let current: QuotaEffectiveTier?
+        if confirmedFree { current = .free }
+        else if verifiedPaidTier == .plus && requiredTier == .pro { current = .plus }
+        else { current = nil }
+        guard let current else {
+            return verificationUnavailable ? .membershipCheckUnavailable : .membershipChecking
+        }
+        return .admission(.tierRequired(requiredTier: requiredTier, currentTier: current,
+            code: requiredTier == .pro ? "FRONTIER_TTS_REQUIRES_PRO" : "STANDARD_TTS_REQUIRES_PLUS",
+            serverMessage: nil))
+    }
+
+    public static var sessionVerificationFailed: Self {
+        .retryable(String(localized: "Session verification unavailable", bundle: .module))
+    }
+
+    /// 401 requires an actual authentication action; 403 (including UNKNOWN_SKU)
+    /// is a refusal, never proof of expiration. 402 is only a generic refusal
+    /// after the shared audio-admission parser has found no recognized payload.
+    public static func httpRefusal(statusCode: Int) -> Self? {
+        switch statusCode {
+        case 401: return .signInRequired(reauthenticate: true)
+        case 402, 403: return .voiceRequestDeclined
+        default: return nil
+        }
+    }
 
     public var canRetry: Bool {
         switch self {
-        case .retryable, .admission(.membershipUnavailable):
+        case .retryable, .membershipChecking, .membershipCheckUnavailable, .admission(.membershipUnavailable):
             return true
-        case .unavailable, .admission:
+        case .unavailable, .signInRequired, .voiceRequestDeclined, .admission:
             return false
         }
     }
 
-    public var preferredUpgradeTier: SubscriptionTier {
+    /// No guessed checkout: show only an explicit, higher paid tier for a
+    /// known effective account tier. A trial may continue with a paid Pro plan.
+    public var preferredUpgradeTier: SubscriptionTier? {
         switch self {
-        case .admission(let error):
-            return error.upgradeTier ?? .plus
-        case .retryable, .unavailable:
-            return .plus
+        case .admission(.tierRequired(let required, let current, _, _)):
+            return Self.higherPaidTier(required, than: current)
+        case .admission(.quotaExceeded(let current, let recommended, _, _, _, _)):
+            return Self.higherPaidTier(recommended, than: current)
+        default:
+            return nil
+        }
+    }
+
+    private static func higherPaidTier(_ target: SubscriptionTier?, than current: QuotaEffectiveTier?) -> SubscriptionTier? {
+        guard let target, target != .free, let current else { return nil }
+        switch current {
+        case .free: return target
+        case .trial, .plus: return target == .pro ? target : nil
+        case .pro: return nil
+        }
+    }
+
+    public var isFrontierAllowanceExhausted: Bool {
+        if case .admission(.quotaExceeded(let current, _, _, _, "FRONTIER_TTS_DURATION_EXCEEDED", _)) = self {
+            return current == .trial || current == .pro
+        }
+        return false
+    }
+
+    private var frontierAllowanceMessage: String? {
+        switch self {
+        case .admission(.quotaExceeded(.trial, _, _, _, "FRONTIER_TTS_DURATION_EXCEEDED", _)):
+            return String(localized: "Trial Frontier allowance reached", bundle: .module)
+        case .admission(.quotaExceeded(.pro, _, _, _, "FRONTIER_TTS_DURATION_EXCEEDED", _)):
+            return String(localized: "Monthly Frontier allowance reached", bundle: .module)
+        case .admission(.quotaExceeded(_, _, _, _, "FRONTIER_TTS_DURATION_EXCEEDED", _)):
+            return String(localized: "Usage limit reached", bundle: .module)
+        default: return nil
         }
     }
 
     public var message: String {
+        if let frontierAllowanceMessage { return frontierAllowanceMessage }
         switch self {
         case .retryable(let message), .unavailable(let message): return message
+        case .signInRequired: return String(localized: "Sign In Required", bundle: .module)
+        case .membershipChecking: return String(localized: "Checking membership", bundle: .module)
+        case .membershipCheckUnavailable: return String(localized: "Membership check unavailable", bundle: .module)
+        case .voiceRequestDeclined: return String(localized: "Voice request declined", bundle: .module)
         case .admission(.tierRequired(.pro, let currentTier, _, _)):
             if currentTier == .free {
                 return String(
@@ -59,7 +142,9 @@ public enum AudioPlaybackFailure: Error, Equatable, Sendable {
     }
 
     public var compactMessage: String {
+        if let frontierAllowanceMessage { return frontierAllowanceMessage }
         switch self {
+        case .signInRequired, .membershipChecking, .membershipCheckUnavailable, .voiceRequestDeclined: return message
         case .retryable:
             return String(localized: "Couldn't play · Tap to retry", bundle: .module, comment: "Compact audio playback retry prompt")
         case .unavailable:
@@ -498,24 +583,28 @@ public final class StreamingMP3AudioPlayer {
                     throw StreamingMP3Error.rejectedResponseHeader(rejectionReason)
                 }
                 guard (200...299).contains(http.statusCode) else {
-                    // Parse structured Edge quota & membership verification errors; successful audio streams unchanged.
-                    if [402, 429, 503].contains(http.statusCode), http.mimeType == "application/json" {
+                    // Use the one shared admission decoder before the opaque
+                    // 402 fallback. The 4KiB streaming error-body bound remains.
+                    if [402, 429, 503].contains(http.statusCode) {
                         let limit = 4_096
-                        var body = Data()
-                        for try await byte in bytes.prefix(limit + 1) {
-                            body.append(byte)
+                        var body: Data?
+                        if http.mimeType == "application/json" {
+                            var bounded = Data()
+                            for try await byte in bytes.prefix(limit + 1) {
+                                bounded.append(byte)
+                            }
+                            if bounded.count <= limit { body = bounded }
                         }
-                        if body.count <= limit, let quotaError = EdgeQuotaError.parse(response: http, data: body) {
-                            if case .membershipUnavailable = quotaError {
-                                let headerCode = http.value(forHTTPHeaderField: "X-ReaderPod-Error-Code")?
-                                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                                    .uppercased()
-                                if headerCode != "MEMBERSHIP_UNAVAILABLE" {
-                                    httpClient.revertCircuitBreakerFailure(for: request.url)
-                                }
+                        if let quotaError = EdgeQuotaError.parseAudioAdmission(response: http, data: body) {
+                            if case .membershipUnavailable = quotaError,
+                               !EdgeQuotaError.hasMembershipUnavailableHeader(http) {
+                                httpClient.revertCircuitBreakerFailure(for: request.url)
                             }
                             throw quotaError
                         }
+                    }
+                    if let refusal = AudioPlaybackFailure.httpRefusal(statusCode: http.statusCode) {
+                        throw refusal
                     }
                     throw StreamingMP3Error.httpStatus(http.statusCode)
                 }

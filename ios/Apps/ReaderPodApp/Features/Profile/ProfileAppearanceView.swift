@@ -241,6 +241,11 @@ struct LanguageAudioSettingsView: View {
                                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                        } else if let failure = store.audioAdmission(for: .plus), failure.preferredUpgradeTier == nil {
+                            Text(failure.message)
+                                .font(DesignTokens.Typography.footnote)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .lineLimit(2)
                         } else if !store.hasStandardTTSAccess {
                             HStack(spacing: 3) {
                                 Image(systemName: "lock.fill")
@@ -441,10 +446,24 @@ private struct VoicePickerSettingsView: View {
 
                         Spacer(minLength: DesignTokens.Spacing.xs)
 
-                        if failed.failure.showsUpgradeAction && store.paidSubscriptionTier != .pro {
+                        if let reauthenticate = failed.failure.signInAction {
+                            Button("Sign In") {
+                                store.audioPlayer.stopVoicePreview()
+                                AudioPlaybackFailure.presentAudioSignIn(reauthenticate: reauthenticate)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(DesignTokens.Colors.accent)
+                        } else if failed.failure.needsMembershipRefresh {
+                            Button("Try Again") {
+                                store.audioPlayer.stopVoicePreview()
+                                Task { await store.refreshSubscriptionStatus() }
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(DesignTokens.Colors.accent)
+                        } else if let upgradeTier = failed.failure.preferredUpgradeTier, store.paidSubscriptionTier != .pro {
                             Button {
                                 store.audioPlayer.stopVoicePreview()
-                                let target: ProPaywallView.PaywallTier = failed.failure.preferredUpgradeTier == .pro ? .pro : .plus
+                                let target: ProPaywallView.PaywallTier = upgradeTier == .pro ? .pro : .plus
                                 if let onRequestProPaywall {
                                     onRequestProPaywall(target)
                                 } else {
@@ -482,16 +501,23 @@ private struct VoicePickerSettingsView: View {
                     ForEach(filteredVoices) { voice in
                         let isFrontierVoice = voice.provider.tier == .premium
                         let isVoiceLocked = isFrontierVoice ? !canUseFrontierVoices : !canUseStandardVoices
+                        let admission = store.audioAdmission(for: isFrontierVoice ? .pro : .plus)
                         let isSelected = !isVoiceLocked && preferredVoiceID == voice.id
                         NarrationVoiceRow(
                             voice: voice,
                             isSelected: isSelected,
                             isLocked: isVoiceLocked,
+                            requiresUpgrade: admission?.preferredUpgradeTier != nil,
                             previewState: store.audioPlayer.previewState,
                             onSelect: {
                                 if isVoiceLocked {
+                                    guard let admission else { return }
+                                    guard let targetTier = admission.preferredUpgradeTier else {
+                                        store.audioPlayer.presentVoiceSelectionFailure(admission, voiceID: voice.id)
+                                        return
+                                    }
                                     store.audioPlayer.stopVoicePreview()
-                                    let target: ProPaywallView.PaywallTier = isFrontierVoice ? .pro : .plus
+                                    let target: ProPaywallView.PaywallTier = targetTier == .pro ? .pro : .plus
                                     if let onRequestProPaywall {
                                         onRequestProPaywall(target)
                                     } else {
@@ -510,13 +536,17 @@ private struct VoicePickerSettingsView: View {
                 } header: {
                     Text(languageName)
                 } footer: {
-                    Text(
+                    if let failure = store.audioAdmission(for: .plus), failure.preferredUpgradeTier == nil {
+                        Text(failure.message)
+                    } else {
+                        Text(
                         canUseFrontierVoices
                             ? String(localized: "Tap play to preview a voice.")
                             : (canUseStandardVoices
                                 ? String(localized: "Tap play to preview a voice. Frontier AI voices require ReaderPod Pro (5h/mo).")
                                 : String(localized: "AI voices require ReaderPod Plus (unlimited Standard AI voices) or Pro (Frontier AI voices)."))
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -537,6 +567,7 @@ private struct NarrationVoiceRow: View {
     let voice: TTSVoiceOption
     let isSelected: Bool
     let isLocked: Bool
+    let requiresUpgrade: Bool
     let previewState: VoicePreviewState
     let onSelect: () -> Void
     let onTogglePreview: () -> Void
@@ -546,7 +577,7 @@ private struct NarrationVoiceRow: View {
     }
 
     private var badgeTitle: String {
-        isFrontierVoice ? voice.provider.badgeLabel : (isLocked ? String(localized: "PLUS") : voice.provider.badgeLabel)
+        isFrontierVoice ? voice.provider.badgeLabel : (isLocked && requiresUpgrade ? String(localized: "PLUS") : voice.provider.badgeLabel)
     }
 
     private var isLoadingPreview: Bool {
