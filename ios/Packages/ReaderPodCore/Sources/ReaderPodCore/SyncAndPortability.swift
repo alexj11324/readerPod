@@ -61,7 +61,26 @@ public struct DeltaSyncChange: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// A server-owned correction hint in an existing library-item delta. It carries
+/// no body, storage key or user annotation. Only the authorized stored endpoint
+/// may supply the edition.
+public struct ApprovedArticleCorrectionHint: Codable, Equatable, Sendable {
+    public let articleID: String
+    public let contentVersion: Int
+
+    enum CodingKeys: String, CodingKey {
+        case articleID = "article_id"
+        case contentVersion = "approved_article_version"
+    }
+
+    public init(articleID: String, contentVersion: Int) {
+        self.articleID = articleID
+        self.contentVersion = contentVersion
+    }
+}
+
 public struct SyncPullChangeDTO: Codable, Equatable, Sendable, Identifiable {
+    public static let correctionOrigin = "server:article-correction"
     public var id: Int64 { seq }
     public let seq: Int64
     public let entityType: SyncEntityType
@@ -70,6 +89,7 @@ public struct SyncPullChangeDTO: Codable, Equatable, Sendable, Identifiable {
     public let entityVersion: Int
     public let originDeviceID: String
     public let createdAt: Date
+    public let approvedCorrection: ApprovedArticleCorrectionHint?
 
     enum CodingKeys: String, CodingKey {
         case seq
@@ -79,6 +99,7 @@ public struct SyncPullChangeDTO: Codable, Equatable, Sendable, Identifiable {
         case entityVersion = "entity_version"
         case originDeviceID = "origin_device_id"
         case createdAt = "created_at"
+        case approvedCorrection = "payload"
     }
 
     public init(
@@ -88,7 +109,8 @@ public struct SyncPullChangeDTO: Codable, Equatable, Sendable, Identifiable {
         operation: SyncOperation,
         entityVersion: Int,
         originDeviceID: String,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        approvedCorrection: ApprovedArticleCorrectionHint? = nil
     ) {
         self.seq = seq
         self.entityType = entityType
@@ -97,6 +119,32 @@ public struct SyncPullChangeDTO: Codable, Equatable, Sendable, Identifiable {
         self.entityVersion = entityVersion
         self.originDeviceID = originDeviceID
         self.createdAt = createdAt
+        self.approvedCorrection = approvedCorrection
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        seq = try c.decode(Int64.self, forKey: .seq)
+        entityType = try c.decode(SyncEntityType.self, forKey: .entityType)
+        entityID = try c.decode(String.self, forKey: .entityID)
+        operation = try c.decode(SyncOperation.self, forKey: .operation)
+        entityVersion = try c.decode(Int.self, forKey: .entityVersion)
+        originDeviceID = try c.decode(String.self, forKey: .originDeviceID)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        if originDeviceID == Self.correctionOrigin {
+            let hint = try c.decode(ApprovedArticleCorrectionHint.self, forKey: .approvedCorrection)
+            guard entityType == .libraryItem, operation == .upsert,
+                  UUID(uuidString: entityID) != nil, UUID(uuidString: hint.articleID) != nil,
+                  hint.contentVersion >= 2 else {
+                throw DecodingError.dataCorruptedError(forKey: .approvedCorrection, in: c,
+                                                       debugDescription: "Invalid server correction hint")
+            }
+            approvedCorrection = hint
+        } else {
+            // Ordinary entity payloads were never decoded by this consumer.
+            // A client-originated payload cannot become a correction hint.
+            approvedCorrection = nil
+        }
     }
 }
 

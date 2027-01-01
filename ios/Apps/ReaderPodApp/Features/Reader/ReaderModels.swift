@@ -1491,6 +1491,15 @@ public final class ArticleDocumentProjectionCache {
         store(projected: entry.projected, markdownBody: entry.markdownBody, for: migratedKey)
     }
 
+    public func retainMatchingEdition(articleID: String, contentVersion: Int, blocks: [ContentBlock]) {
+        guard let key = latestKeyByArticleID[articleID],
+              let entry = entriesByKey[key] else { return }
+        if key.contentVersion != contentVersion || entry.projected.blocks != blocks {
+            latestKeyByArticleID.removeValue(forKey: articleID)
+            entriesByKey.removeValue(forKey: key)
+        }
+    }
+
     public func clearAll() {
         entriesByKey.removeAll()
         latestKeyByArticleID.removeAll()

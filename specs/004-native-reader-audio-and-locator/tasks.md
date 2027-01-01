@@ -99,3 +99,11 @@ description: "Actionable, user-story-sliced implementation tasks for 004-native-
 
 - [x] Link #577, #578 and #579: apply publication-only source labels, use cover-first mini-player artwork, add native “Open Article”, and use the approved text-first author list.
 - [ ] Verify independently on iPhone and iPad: start article A, open article B, use “Open Article”, and check A opens without changing elapsed playback. Repeat with an unsaved A, a cover and a no-cover item, then inspect the author list at default and accessibility text sizes.
+
+### #1100 Audio admission presentation follow-up
+
+- [x] Specify wire-preserving account, tier, quota and action interpretation; retain the shared #1099 decoder foundation and seven-language coverage.
+- [x] Prepare the typed audio interpretation and presentation across the existing player, reader, picker and settings owners; prepare permanent Core/transport and app presentation regression cases.
+- [ ] Reapply the provisional changes to actual protected main after #1099, verify final exact changes and all applicable source, contract, architecture and static gates.
+- [ ] Run full actual Core TSan, affected App and existing audio/reader regression tests; exercise genuine transport refusals, existing fallback/direct audio, and actual native sign-in/verification/checkout actions without production account mutations.
+- [ ] Complete D2 iPhone/iPad native matrix, accessibility audit, and independent exact binary review. Do not report complete or mark Ready until required evidence is satisfied.

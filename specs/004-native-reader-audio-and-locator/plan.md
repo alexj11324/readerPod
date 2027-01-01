@@ -103,3 +103,7 @@ No Constitution violations requiring exception justification. TTS vendor selecti
 ### Article identity and the Now Playing return path
 
 Keep source labels, portraits and article artwork separate. Carry the existing Discover cover into the in-memory reader item and use the existing artwork resolver from the player. Reuse native navigation and the existing playback session; do not fetch a second image record, save a preview, change audio, or change a backend contract.
+
+### Audio admission presentation follow-up (#1100)
+
+Reuse the shared `EdgeQuotaError` decoder with an audio-only strict entry, preserving #1099 reader AI and regular translation behavior. The Core `AudioPlaybackFailure` presentation owner maps known account evidence, explicit 401/403 and unknown 402 to typed actions; use the existing account-scoped verification and sign-in route. Extend the current audio controller, reader entry, native failure alert, picker and settings preview rather than introducing a new playback, subscription or error owner. Preserve synthesis decisions, authorization, direct media, prefetch and existing fallback mechanics. Rejected prefetch results must stay typed rather than trigger another denied request. Extend the generated project and existing transport tests, localize existing surfaces, and perform the verification plan before protected review.
