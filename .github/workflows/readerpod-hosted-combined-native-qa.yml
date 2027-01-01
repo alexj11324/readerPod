@@ -1,0 +1,117 @@
+name: Reviewed Combined Native Validation (supplemental only)
+
+on:
+  push:
+    branches: ["qa/readerpod-combined-1100-correction-20270101"]
+    paths:
+      - ".github/workflows/readerpod-hosted-combined-native-qa.yml"
+      - "scripts/qa/hosted-combined-native/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readerpod-combined-native-1100-correction-20270101
+  cancel-in-progress: false
+
+jobs:
+  native-core:
+    name: "Combined reviewed source native core"
+    runs-on: macos-26
+    timeout-minutes: 20
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Exact stock SwiftPM cache inputs
+        id: core-cache
+        run: |
+          set -euo pipefail
+          swift_build="$(swift --version | shasum -a 256 | awk '{print substr($1,1,12)}')"
+          deps_hash="$(shasum -a 256 ios/Packages/ReaderPodCore/Package.swift ios/Packages/ReaderPodCore/Package.resolved | shasum -a 256 | awk '{print substr($1,1,16)}')"
+          tree_hash="$(git rev-parse HEAD:ios/Packages/ReaderPodCore)"
+          prefix="${{ runner.os }}-spm-core-v2-$swift_build-$deps_hash-"
+          printf 'prefix=%s\nkey=%stree-%s\n' "$prefix" "$prefix" "${tree_hash:0:16}" >> "$GITHUB_OUTPUT"
+      - name: SwiftPM Core dependencies cache (restore only)
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ios/Packages/ReaderPodCore/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ steps.core-cache.outputs.key }}
+          restore-keys: |
+            ${{ steps.core-cache.outputs.prefix }}tree-
+            ${{ steps.core-cache.outputs.prefix }}
+      - name: Modern Bash for unchanged Apple gates
+        run: |
+          set -euo pipefail
+          if ! brew list --versions bash >/dev/null 2>&1; then brew install bash; fi
+          modern_bin="$(brew --prefix bash)/bin"
+          test -x "$modern_bin/bash"
+          "$modern_bin/bash" -c '(( BASH_VERSINFO[0] >= 4 ))'
+          echo "$modern_bin" >> "$GITHUB_PATH"
+      - name: Exact combined source supplemental native evidence
+        run: bash scripts/qa/hosted-combined-native/run.sh core
+      - name: Upload scoped evidence (not release artifacts)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: CombinedNative-core
+          path: |
+            build/CombinedNative-core-*.txt
+            build/CombinedNative-core-*.json
+            build/CombinedNative-core-*.log
+            build/CombinedNative-core.xcresult
+          retention-days: 1
+          if-no-files-found: error
+  native-app:
+    name: "Combined reviewed source native app"
+    runs-on: macos-26
+    timeout-minutes: 35
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: App dependencies cache (restore only)
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ios/.spm-cache
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-spm-app-${{ hashFiles('ios/project.yml', 'ios/Packages/ReaderPodCore/Package.swift', 'ios/Packages/ReaderPodCore/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-app-
+      - name: Install XcodeGen as in ordinary iOS CI
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Modern Bash for unchanged Apple gates
+        run: |
+          set -euo pipefail
+          if ! brew list --versions bash >/dev/null 2>&1; then brew install bash; fi
+          modern_bin="$(brew --prefix bash)/bin"
+          test -x "$modern_bin/bash"
+          "$modern_bin/bash" -c '(( BASH_VERSINFO[0] >= 4 ))'
+          echo "$modern_bin" >> "$GITHUB_PATH"
+      - name: Exact combined source supplemental native evidence
+        run: bash scripts/qa/hosted-combined-native/run.sh app
+      - name: Upload scoped evidence (not release artifacts)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: CombinedNative-app
+          path: |
+            build/CombinedNative-app-*.txt
+            build/CombinedNative-app-*.json
+            build/CombinedNative-app-*.log
+            build/CombinedNative-app.xcresult
+          retention-days: 1
+          if-no-files-found: error
