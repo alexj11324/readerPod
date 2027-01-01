@@ -92,6 +92,8 @@ extension FolioError: CoreErrorCategorizable {
             return isDeviceOffline ? .offline : .connectionInterrupted
         case .offline:
             return .offline
+        case .connectivityRestored:
+            return .connectionInterrupted
         case .emptyArticle:
             return .decodeFailed
         case .signInRequired:

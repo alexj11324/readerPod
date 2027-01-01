@@ -98,6 +98,27 @@ final class HackerNewsDiscussionStoreTests: XCTestCase {
         XCTAssertNil(store.digestFailure)
     }
 
+    func testOldManualDigestRefusalCannotOverwriteNewLanguage() async throws {
+        HackerNewsDiscussionStore.clearMemoryCacheForTesting()
+        let transport = HNLanguageRaceTransport()
+        let base = try XCTUnwrap(URL(string: "https://readerpod.invalid/v1"))
+        let store = HackerNewsDiscussionStore {
+            ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: "fixture"), transport: transport)
+        }
+        store.story = HNStoryDTO(id: 9903389, title: "Fixture", url: nil, hnURL: "https://news.ycombinator.com/item?id=9903389",
+                                 author: "fixture", points: 1, numComments: 1, createdAt: Date())
+        let older = Task { await store.loadDigestIfNeeded(targetLang: "en", force: true, isOffline: false) }
+        await transport.waitForOldRequest()
+        await store.loadDigestIfNeeded(targetLang: "ja", isOffline: false)
+        XCTAssertEqual(store.digestErrorMessage, String(localized: "Can’t verify your membership"))
+        await transport.releaseOldRequest()
+        await older.value
+        XCTAssertEqual(store.digestErrorMessage, String(localized: "Can’t verify your membership"))
+        XCTAssertFalse(store.isLoadingDigest)
+        let requests = await transport.languages
+        XCTAssertEqual(requests, ["en", "ja"])
+    }
+
     func testLookupIsSilentNoOpWhenOfflineOrPrivateDocument() async {
         let transport = StubHNTransport { request in
             XCTFail("Network should not be touched when offline or private: \(request)")
@@ -317,5 +338,43 @@ final class HackerNewsDiscussionStoreTests: XCTestCase {
         // Subsequent .task lookupIfEligible is an immediate no-op with zero extra network calls
         await hydratedStore.lookupIfEligible(url: articleURL, isOffline: false, isPrivateLocalDocument: false)
         XCTAssertEqual(transport.recordedRequests.count, 1)
+    }
+}
+
+private actor HNLanguageRaceTransport: HTTPTransport {
+    private var oldRequest: CheckedContinuation<(Data, URLResponse), any Error>?
+    private var oldResponse: HTTPURLResponse?
+    private var arrivals: [CheckedContinuation<Void, Never>] = []
+    private(set) var languages: [String] = []
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = try XCTUnwrap(request.url)
+        let body = try XCTUnwrap(request.httpBody)
+        let payload = try JSONDecoder().decode(HNDiscussionDigestRequest.self, from: body)
+        let language = try XCTUnwrap(payload.targetLang)
+        languages.append(language)
+        if language == "en" {
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
+            return try await withCheckedThrowingContinuation { continuation in
+                oldResponse = response
+                oldRequest = continuation
+                for arrival in arrivals { arrival.resume() }
+                arrivals.removeAll()
+            }
+        }
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil))
+        return (Data(#"{"code":"MEMBERSHIP_UNAVAILABLE"}"#.utf8), response)
+    }
+
+    func waitForOldRequest() async {
+        if oldRequest != nil { return }
+        await withCheckedContinuation { arrivals.append($0) }
+    }
+
+    func releaseOldRequest() {
+        guard let continuation = oldRequest, let response = oldResponse else { return }
+        oldRequest = nil
+        oldResponse = nil
+        continuation.resume(returning: (Data(#"{"code":"QUOTA_EXCEEDED","reason":"FOLIO_LIMIT_EXCEEDED","current_tier":"plus"}"#.utf8), response))
     }
 }

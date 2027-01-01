@@ -105,5 +105,8 @@ extension ArticleReaderView {
         )
         .safeAreaPadding(.top, hnStore.hasDiscussion ? 48 : 0)
         .onChange(of: store.paidSubscriptionTier) { _, _ in hnStore.notePlanChanged() }
+        .onChange(of: store.isOfflineMode) { wasOffline, isOffline in
+            if wasOffline, !isOffline { hnStore.noteConnectivityRestored() }
+        }
     }
 }

@@ -245,6 +245,9 @@ public struct FolioSheetView: View {
                 }
             }
         }
+        .onChange(of: store.isOfflineMode) { wasOffline, isOffline in
+            if wasOffline, !isOffline, displayedFailure == .offline { setFailure(.connectivityRestored) }
+        }
         .onDisappear {
             cancelActiveSend()
         }

@@ -26,7 +26,9 @@ final class HonestErrorsAndFastRefreshTests: XCTestCase {
             (403, #"{"code":"UNKNOWN_SKU"}"#, [:]),
             (429, #"{"code":"RATE_LIMIT_EXCEEDED"}"#, ["Retry-After": "30"]),
             (503, #"{"code":"MEMBERSHIP_UNAVAILABLE"}"#, [:]),
-            (503, "", ["X-ReaderPod-Error-Code": "MEMBERSHIP_UNAVAILABLE"])
+            (503, "", ["X-ReaderPod-Error-Code": "MEMBERSHIP_UNAVAILABLE"]),
+            (503, #"{"code":"ACCOUNT_ACCESS_UNAVAILABLE"}"#, [:]),
+            (503, #"{"code":"QUOTA_LEDGER_UNAVAILABLE"}"#, [:])
         ]
         for (status, body, headers) in cases {
             FolioAdmissionURLProtocol.prepare(status: status, body: body, headers: headers)
@@ -64,6 +66,24 @@ final class HonestErrorsAndFastRefreshTests: XCTestCase {
         XCTAssertEqual(exhausted.confirmedResetAt, reset)
         XCTAssertEqual(exhausted.recoveryAction(at: reset, isOffline: false), .retry)
         XCTAssertNil(exhausted.recoveryAction(at: reset, isOffline: true))
+        for elapsed in [received, received.addingTimeInterval(-1)] {
+            let boundary = FolioError.fromQuota(.quotaExceeded(
+                currentTier: .plus, recommendedUpgradeTier: .pro, resetAt: elapsed, retryAfterSeconds: nil,
+                code: "FOLIO_LIMIT_EXCEEDED", serverMessage: nil), now: received)
+            XCTAssertEqual(boundary.confirmedResetAt, elapsed)
+            XCTAssertEqual(boundary.recoveryAction(at: received, isOffline: false), .retry)
+        }
+        let paced = FolioError.fromQuota(.quotaExceeded(
+            currentTier: .plus, recommendedUpgradeTier: nil, resetAt: received.addingTimeInterval(-1), retryAfterSeconds: 30,
+            code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil), now: received)
+        XCTAssertNil(paced.recoveryAction(at: received, isOffline: false))
+        XCTAssertEqual(paced.recoveryAction(at: received.addingTimeInterval(30), isOffline: false), .retry)
+        let trueOffline = FolioLiveClient.mapError(URLError(.notConnectedToInternet))
+        XCTAssertEqual(trueOffline, .offline)
+        XCTAssertNil(trueOffline.recoveryAction(at: received, isOffline: false))
+        XCTAssertNil(FolioLiveClient.mapError(URLError(.dataNotAllowed)).recoveryAction(at: received, isOffline: false))
+        XCTAssertEqual(FolioError.connectivityRestored.recoveryAction(at: received, isOffline: false), .retry)
+        XCTAssertNil(FolioError.connectivityRestored.recoveryAction(at: received, isOffline: true))
         let explicit = FolioError.fromQuota(.tierRequired(requiredTier: .plus, currentTier: .free,
                                                           code: "TIER_REQUIRED", serverMessage: nil))
         XCTAssertEqual(explicit.recoveryAction(at: received, isOffline: false), .viewPlans(.plus))

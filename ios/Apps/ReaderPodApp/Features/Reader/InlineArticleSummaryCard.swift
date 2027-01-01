@@ -145,6 +145,9 @@ struct InlineArticleSummaryCard: View {
                     lineWidth: 0.5
                 )
         )
+        .onChange(of: store.isOfflineMode) { wasOffline, isOffline in
+            if wasOffline, !isOffline, displayedFailure == .offline { setFailure(.connectivityRestored) }
+        }
         .task(id: "\(sessionArticleKey)::\(targetLanguage.rawValue)") {
             loadSummary(force: false)
         }

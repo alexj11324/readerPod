@@ -183,6 +183,7 @@ public enum FolioGroundingGate {
 public enum FolioError: Error, Equatable, Sendable {
     case networkUnavailable
     case offline
+    case connectivityRestored
     case timedOut
     case rateLimited
     case serverError(Int)
@@ -202,6 +203,8 @@ public enum FolioError: Error, Equatable, Sendable {
             return String(localized: "Can’t reach ReaderPod")
         case .offline:
             return String(localized: "You’re offline")
+        case .connectivityRestored:
+            return String(localized: "You’re back online")
         case .timedOut:
             return String(localized: "Request Timed Out")
         case .rateLimited:
@@ -270,7 +273,7 @@ public enum FolioError: Error, Equatable, Sendable {
     func recoveryAction(at now: Date, isOffline: Bool) -> ReaderTranslationFailureNotice.Action? {
         guard !isOffline else { return nil }
         switch self {
-        case .timedOut, .networkUnavailable, .offline, .rateLimited, .serverError,
+        case .timedOut, .networkUnavailable, .connectivityRestored, .rateLimited, .serverError,
              .accountVerificationUnavailable, .quotaVerificationUnavailable, .planChanged:
             return .retry
         case .signInRequired(let expired): return .signIn(again: expired)
@@ -281,13 +284,14 @@ public enum FolioError: Error, Equatable, Sendable {
             case .membershipUnavailable, .rateLimited: return deadline.map { now >= $0 } != false ? .retry : nil
             default: return nil
             }
-        case .requestDeclined, .emptyArticle, .cancelled: return nil
+        case .requestDeclined, .emptyArticle, .offline, .cancelled: return nil
         }
     }
 
     var requiresExplicitRecovery: Bool {
         switch self {
-        case .admission, .signInRequired, .requestDeclined, .accountVerificationUnavailable, .quotaVerificationUnavailable, .planChanged: true
+        case .admission, .signInRequired, .requestDeclined, .accountVerificationUnavailable, .quotaVerificationUnavailable,
+             .planChanged, .offline, .connectivityRestored: true
         default: false
         }
     }
@@ -295,9 +299,12 @@ public enum FolioError: Error, Equatable, Sendable {
     static func fromQuota(_ quota: EdgeQuotaError, now: Date = Date()) -> Self {
         let reset = quota.resetAt.flatMap {
             let delay = $0.timeIntervalSince(now)
-            return delay > 0 && delay <= 366 * 86_400 ? $0 : nil
+            return abs(delay) <= 366 * 86_400 ? $0 : nil
         }
-        let deadline = reset ?? quota.retryAfterSeconds.map { now.addingTimeInterval(TimeInterval($0)) }
+        let cooldown = quota.retryAfterSeconds.map { now.addingTimeInterval(TimeInterval($0)) }
+        // A valid server reset at/past the boundary permits explicit retry; a
+        // contemporaneous Retry-After must still be respected.
+        let deadline = [reset, cooldown].compactMap { $0 }.max()
         return .admission(quota, retryAt: deadline)
     }
 
@@ -364,8 +371,9 @@ public enum FolioLiveClient {
                 return .timedOut
             case .userAuthenticationRequired:
                 return .signInRequired(sessionExpired: false)
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
-                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+            case .notConnectedToInternet, .dataNotAllowed:
+                return .offline
+            case .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
                 return .networkUnavailable
             default:
                 return .networkUnavailable

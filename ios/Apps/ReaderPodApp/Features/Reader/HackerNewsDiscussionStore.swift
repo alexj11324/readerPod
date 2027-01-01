@@ -142,11 +142,15 @@ public final class HackerNewsDiscussionStore {
     }
 
     private var digestFailureContext: AdmissionContext?
+    private var digestRequestContext: AdmissionContext?
+    private var digestRequestID: UUID?
+    private var activeDigestTargetLang: String?
     var digestFailure: FolioError?
     public var digestErrorCategory: AppNetworkErrorCategory? { digestFailure?.toAppNetworkErrorCategory(isDeviceOffline: false) }
     public var digestErrorMessage: String? {
         guard let failure = digestFailure, digestFailureContext?.storyID == story?.id,
-              digestFailureContext?.account == LiveServicesManager.productReadLease else { return nil }
+              digestFailureContext?.account == LiveServicesManager.productReadLease,
+              digestFailureContext?.language == activeDigestTargetLang else { return nil }
         switch failure {
         case .serverError:
             return String(localized: "Digest unavailable")
@@ -158,6 +162,8 @@ public final class HackerNewsDiscussionStore {
     public var activeTranslationTargetLang: String? = nil
     public var isTranslatingComments: Bool = false
     private var translationFailureContext: AdmissionContext?
+    private var translationRequestContext: AdmissionContext?
+    private var translationRequestID: UUID?
     var translationFailure: FolioError?
     public var translationErrorCategory: AppNetworkErrorCategory? { translationFailure?.toAppNetworkErrorCategory(isDeviceOffline: false) }
     public var translationErrorMessage: String? {
@@ -221,6 +227,11 @@ public final class HackerNewsDiscussionStore {
         return max(story.numComments, comments.count)
     }
 
+    func noteConnectivityRestored() {
+        if digestErrorMessage != nil, digestFailure == .offline { digestFailure = .connectivityRestored }
+        if translationErrorMessage != nil, translationFailure == .offline { translationFailure = .connectivityRestored }
+    }
+
     func notePlanChanged() {
         if digestFailure?.requiresExplicitRecovery == true { digestFailure = .planChanged }
         if translationFailure?.requiresExplicitRecovery == true { translationFailure = .planChanged }
@@ -239,11 +250,16 @@ public final class HackerNewsDiscussionStore {
         isLoadingDigest = false
         digestFailure = nil
         digestFailureContext = nil
+        digestRequestContext = nil
+        digestRequestID = nil
+        activeDigestTargetLang = nil
         translationsByCommentID = [:]
         activeTranslationTargetLang = nil
         isTranslatingComments = false
         translationFailure = nil
         translationFailureContext = nil
+        translationRequestContext = nil
+        translationRequestID = nil
         collapsedCommentIDs = []
         highlightedCommentID = nil
         pendingScrollCommentID = nil
@@ -310,6 +326,12 @@ public final class HackerNewsDiscussionStore {
     ) async {
         guard let story else { return }
         let context = AdmissionContext(storyID: story.id, language: targetLang, account: LiveServicesManager.productReadLease)
+        activeDigestTargetLang = targetLang
+        if digestRequestContext != context {
+            digestRequestID = nil
+            digestRequestContext = nil
+            isLoadingDigest = false
+        }
         if digestFailureContext != context { digestFailure = nil; digestFailureContext = nil }
         if !force,
            let current = digest,
@@ -333,10 +355,19 @@ public final class HackerNewsDiscussionStore {
         }
         guard !isLoadingDigest else { return }
 
+        let requestID = UUID()
+        digestRequestID = requestID
+        digestRequestContext = context
         isLoadingDigest = true
         digestFailure = nil
         digestFailureContext = nil
-        defer { isLoadingDigest = false }
+        defer {
+            if digestRequestID == requestID {
+                digestRequestID = nil
+                digestRequestContext = nil
+                isLoadingDigest = false
+            }
+        }
 
         let client = apiClientFactory()
         do {
@@ -345,7 +376,8 @@ public final class HackerNewsDiscussionStore {
                 targetLang: targetLang,
                 forceRefresh: force
             )
-            guard !Task.isCancelled, self.story?.id == context.storyID,
+            guard !Task.isCancelled, digestRequestID == requestID,
+                  self.story?.id == context.storyID, activeDigestTargetLang == context.language,
                   LiveServicesManager.productReadLease == context.account else { return }
             digest = fetched
             HackerNewsMemoryCache.shared.storeDigest(fetched)
@@ -355,7 +387,8 @@ public final class HackerNewsDiscussionStore {
             }
             let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isOffline)
             guard category.shouldPresentToUser else { return }
-            guard self.story?.id == context.storyID, LiveServicesManager.productReadLease == context.account else { return }
+            guard digestRequestID == requestID, self.story?.id == context.storyID,
+                  activeDigestTargetLang == context.language, LiveServicesManager.productReadLease == context.account else { return }
             HackerNewsHTTP.logger.warning("HN digest request failed")
             digestFailure = FolioLiveClient.mapError(error)
             digestFailureContext = context
@@ -380,6 +413,11 @@ public final class HackerNewsDiscussionStore {
     ) async {
         guard let story, !comments.isEmpty else { return }
         let context = AdmissionContext(storyID: story.id, language: targetLang, account: LiveServicesManager.productReadLease)
+        if translationRequestContext != context {
+            translationRequestID = nil
+            translationRequestContext = nil
+            isTranslatingComments = false
+        }
         if translationFailureContext != context { translationFailure = nil; translationFailureContext = nil }
 
         if activeTranslationTargetLang != targetLang {
@@ -408,17 +446,26 @@ public final class HackerNewsDiscussionStore {
         }
         guard !isTranslatingComments else { return }
 
+        let requestID = UUID()
+        translationRequestID = requestID
+        translationRequestContext = context
         isTranslatingComments = true
         translationFailure = nil
         translationFailureContext = nil
-        defer { isTranslatingComments = false }
+        defer {
+            if translationRequestID == requestID {
+                translationRequestID = nil
+                translationRequestContext = nil
+                isTranslatingComments = false
+            }
+        }
 
         let client = apiClientFactory()
         let batchSize = 25
         var startIndex = 0
 
         while startIndex < missingIDs.count {
-            guard !Task.isCancelled, commentLanguageMode == .bilingual,
+            guard !Task.isCancelled, translationRequestID == requestID, commentLanguageMode == .bilingual,
                   self.story?.id == context.storyID, activeTranslationTargetLang == context.language,
                   LiveServicesManager.productReadLease == context.account else { return }
             let endIndex = min(startIndex + batchSize, missingIDs.count)
@@ -429,7 +476,7 @@ public final class HackerNewsDiscussionStore {
                     commentIDs: batchIDs,
                     targetLang: targetLang
                 )
-                guard !Task.isCancelled, self.story?.id == context.storyID,
+                guard !Task.isCancelled, translationRequestID == requestID, self.story?.id == context.storyID,
                       activeTranslationTargetLang == context.language,
                       LiveServicesManager.productReadLease == context.account else { return }
                 var newlyDecoded: [Int: String] = [:]
@@ -452,7 +499,7 @@ public final class HackerNewsDiscussionStore {
                 }
                 let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isOffline)
                 guard category.shouldPresentToUser else { return }
-                guard self.story?.id == context.storyID, activeTranslationTargetLang == context.language,
+                guard translationRequestID == requestID, self.story?.id == context.storyID, activeTranslationTargetLang == context.language,
                       LiveServicesManager.productReadLease == context.account else { return }
                 HackerNewsHTTP.logger.warning("HN comment translation request failed")
                 translationFailure = FolioLiveClient.mapError(error)
