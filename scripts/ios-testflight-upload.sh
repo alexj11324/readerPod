@@ -28,6 +28,7 @@ DRY_RUN=0
 SKIP_WAIT=0
 NO_FETCH=0
 HOSTED_SIGNING=0
+ARCHIVE_JOBS=""
 ARCHIVE_PATH_OVERRIDE=""
 WAIT_TIMEOUT="20m"
 POLL_INTERVAL="15s"
@@ -56,6 +57,7 @@ Options:
   --verify-archive <path>    Run ONLY the 14-point Release Archive Safety Audit on an existing .xcarchive
   --verify-upload            Run ONLY the post-upload wait & IN_BETA_TESTING verification loop
   --archive-path <path>      Override output .xcarchive path
+  --jobs <1|2>              Limit local archive concurrent build operations (default: Xcode)
   --wait-timeout <duration>  Timeout for asc builds wait (default: 20m)
   --poll-interval <duration> Poll interval for asc builds wait (default: 15s)
   --no-fetch                 Do not fetch origin before resolving --ref
@@ -150,6 +152,13 @@ parse_args() {
         ARCHIVE_PATH_OVERRIDE="$2"
         shift 2
         ;;
+      --jobs)
+        require_option_value "$1" "$#"
+        [[ -z "$ARCHIVE_JOBS" ]] || die "--jobs can only be specified once."
+        [[ "$2" == 1 || "$2" == 2 ]] || die "--jobs requires 1 or 2."
+        ARCHIVE_JOBS="$2"
+        shift 2
+        ;;
       --wait-timeout)
         require_option_value "$1" "$#"
         WAIT_TIMEOUT="$2"
@@ -199,6 +208,9 @@ require_cmd() {
 }
 
 validate_inputs() {
+  if [[ -n "$ARCHIVE_JOBS" && ( "$HOSTED_SIGNING" -eq 1 || -n "$VERIFY_ARCHIVE_PATH" || "$VERIFY_UPLOAD_ONLY" -eq 1 ) ]]; then
+    die "--jobs is only supported for local archive (or its dry-run)."
+  fi
   if [[ -n "$VERIFY_ARCHIVE_PATH" && "$VERIFY_UPLOAD_ONLY" -eq 1 ]]; then
     die "--verify-archive and --verify-upload cannot be combined."
   fi
@@ -1031,6 +1043,8 @@ xcodebuild_with_release_auth() {
   if [[ "$HOSTED_SIGNING" -eq 1 ]]; then
     xcodebuild -authenticationKeyPath "$ASC_PRIVATE_KEY_PATH" \
       -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" "$@"
+  elif [[ "$1" == archive && -n "$ARCHIVE_JOBS" ]]; then
+    xcodebuild "$1" -jobs "$ARCHIVE_JOBS" "${@:2}"
   else
     xcodebuild "$@"
   fi
@@ -1134,6 +1148,9 @@ main() {
     printf 'Marketing Version    : %s\n' "$version"
     printf 'Build Number         : %s (%s)\n' "$build_number" "$build_number_source"
     printf 'Archive Output Path  : %s\n' "$archive_path"
+    if [[ -n "$ARCHIVE_JOBS" ]]; then
+      printf 'Archive Jobs         : %s\n' "$ARCHIVE_JOBS"
+    fi
     printf 'Release Secrets Src  : %s\n' "$release_config_status"
     printf 'Internal Groups      : %s\n' "$group_summary"
     printf 'Auto-Distribute Group: %s\n' "$has_auto_group"

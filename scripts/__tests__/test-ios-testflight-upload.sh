@@ -779,4 +779,62 @@ grep -Fq "Version (Build)      : 1.2.3 (18)" <<< "$OUT_FETCH" || fail "Missing v
 grep -Fq "Internal Build State : IN_BETA_TESTING" <<< "$OUT_FETCH" || fail "Missing IN_BETA_TESTING in live-fetch summary: ${OUT_FETCH}"
 pass "Live origin/main fetch (without --no-fetch) + READERPOD_PROD_* env fallback emit clean stderr logs without polluting command substitutions"
 
+# 6. Optional bounded local archive concurrency. The default invocation is identical.
+if grep -Eq '(^| )-jobs( |$)' "$E2E_LOG" "$FETCH_LOG"; then
+  fail "Default archive/export unexpectedly added a -jobs argument"
+fi
+for jobs in 1 2; do
+  jobs_state="${TMP_ROOT}/state-jobs-${jobs}"
+  jobs_log="${TMP_ROOT}/jobs-${jobs}.log"
+  jobs_archive="${TMP_ROOT}/out/ReaderPod-Jobs-${jobs}.xcarchive"
+  jobs_export="${TMP_ROOT}/jobs-${jobs}-exported"
+  write_default_group_fixtures "$jobs_state" "true"
+  printf 'IN_BETA_TESTING\n' > "${jobs_state}/internal_build_state.txt"
+  OUT_JOBS="$(
+    cd "$FIX_REPO" && \
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="" PATH="${E2E_BIN}:${PATH}" \
+    MOCK_ASC_STATE_DIR="$jobs_state" MOCK_ASC_NEXT_BUILD="15" \
+    MOCK_ASC_PROCESSING_STATE="VALID" MOCK_ASC_BUILD_ID="build-jobs-${jobs}" \
+    MOCK_E2E_LOG="$jobs_log" MOCK_EXPORT_MARKER="$jobs_export" \
+    MOCK_MAKE_ARCHIVE_HELPER="$HELPER_MAKE_ARCH" MOCK_ARCHIVE_MUTATION="valid" \
+    READERPOD_TF_VERIFY_RETRY_DELAY=0 \
+    "$RUNNER" --ref main --no-fetch --archive-path "$jobs_archive" --jobs "$jobs" 2>&1
+  )" || fail "Local archive --jobs ${jobs} failed: ${OUT_JOBS}"
+  assert_no_secrets_leaked "$OUT_JOBS" "local archive --jobs ${jobs}"
+  grep '^xcodebuild archive ' "$jobs_log" | grep -Eq "(^| )-jobs ${jobs}( |$)" || fail "Archive missing exact -jobs ${jobs}"
+  if grep '^xcodebuild -exportArchive ' "$jobs_log" | grep -Eq '(^| )-jobs( |$)'; then
+    fail "Export unexpectedly received -jobs ${jobs}"
+  fi
+  [[ -f "$jobs_export" ]] || fail "Expected export after 14-point audit with --jobs ${jobs}"
+  grep -Fq "PASS: All 14 Release Archive Safety Audit checks passed." <<< "$OUT_JOBS" || fail "Missing 14-point audit with --jobs ${jobs}"
+  grep -Fq "Internal Build State : IN_BETA_TESTING" <<< "$OUT_JOBS" || fail "Missing final distribution with --jobs ${jobs}"
+  OUT_PLAN="$(
+    cd "$FIX_REPO" && \
+    HOME="$FAKE_HOME" XDG_CONFIG_HOME="" PATH="${E2E_BIN}:${PATH}" \
+    MOCK_ASC_STATE_DIR="$jobs_state" MOCK_ASC_NEXT_BUILD="15" \
+    "$RUNNER" --ref main --no-fetch --dry-run --jobs "$jobs" 2>&1
+  )" || fail "--jobs ${jobs} dry-run failed: ${OUT_PLAN}"
+  grep -Fq "Archive Jobs         : ${jobs}" <<< "$OUT_PLAN" || fail "Dry-run did not report archive jobs ${jobs}"
+  pass "Local archive --jobs ${jobs} limits only archive, retains audit/export/ASC wait and dry-run reports it"
+done
+
+reject_jobs() {
+  local expected="$1"
+  shift
+  local output rc=0
+  output="$(PATH="$NO_ASC_BIN" "$RUNNER" "$@" 2>&1)" || rc=$?
+  (( rc != 0 )) || fail "Unexpected success for invalid local archive jobs option"
+  grep -Fq -- "$expected" <<< "$output" || fail "Wrong failure before tools: ${output}"
+  [[ "$output" != *"Archiving ReaderPod"* ]] || fail "Invalid --jobs reached archive"
+}
+for bad in '' 0 3 -1 01 1.5 xyz; do
+  reject_jobs "--jobs requires 1 or 2" --jobs "$bad"
+done
+reject_jobs "requires a value" --jobs
+reject_jobs "--jobs can only be specified once" --jobs 1 --jobs 2
+reject_jobs "--jobs is only supported for local archive" --jobs 1 --hosted-signing
+reject_jobs "--jobs is only supported for local archive" --verify-archive "$VALID_ARCH" --jobs 2
+reject_jobs "--jobs is only supported for local archive" --jobs 1 --verify-upload --build-number 1
+pass "Invalid, duplicate, missing, hosted and verify-only --jobs options fail closed before tools"
+
 printf '\nALL %d TESTS PASSED for scripts/ios-testflight-upload.sh.\n' "$PASS_COUNT"
