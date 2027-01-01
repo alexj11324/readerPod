@@ -3285,3 +3285,60 @@ def test_upsert_author_identity_bounds_strings_and_rejects_slug_owner_collision(
     persisted = AuthorProfile.objects.get(display_name="Long Url Writer")
     assert len(persisted.primary_domain) <= 255
     assert len(persisted.feed_url or "") <= 1000
+
+
+@pytest.mark.django_db
+def test_author_upsert_accepts_large_payload_and_normalizes_control_chars(author_api_client, client, settings):
+    settings.WORKER_SHARED_SECRET = "test-worker-secret-42"
+    assert settings.DATA_UPLOAD_MAX_MEMORY_SIZE >= 16 * 1024 * 1024
+
+    # Payload exceeding Django's historical 2.5 MiB DATA_UPLOAD_MAX_MEMORY_SIZE must return 200, not 500.
+    author_id = str(uuid.uuid4())
+    large_summary = "x" * 1000
+    large_articles = [
+        {
+            "title": f"Long bibliography entry {idx}",
+            "url": f"https://large.example/posts/{idx}",
+            "summary": large_summary,
+            "source_domain": "sub-" + ("d" * 270) + ".example",
+            "acquisition_layer": "edge_sync",
+        }
+        for idx in range(2500)
+    ]
+    large_payload = {
+        "author_id": author_id,
+        "display_name": "Ada\x1c\x1fLovelace",
+        "domain": "large.example",
+        "enrichment_layer": "edge_sync",
+        "enrichment_status": "ready",
+        "articles": large_articles,
+        "same_as": [],
+    }
+    import json
+
+    raw_body = json.dumps(large_payload)
+    assert len(raw_body.encode("utf-8")) > 2_621_440
+
+    large_resp = client.post(
+        "/v1/authors/upsert",
+        data=raw_body,
+        content_type="application/json",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+    )
+    assert large_resp.status_code == 200
+    assert large_resp.json()["display_name"] == "Ada Lovelace"
+    assert large_resp.json()["article_count"] == 2500
+    assert AuthorArticle.objects.filter(author_id=author_id).count() == 2500
+
+    empty_control_resp = author_api_client.post(
+        "/authors/upsert",
+        headers={"X-Worker-Secret": "test-worker-secret-42"},
+        json={
+            "author_id": str(uuid.uuid4()),
+            "display_name": "\x1c\x1d ",
+            "domain": "control.example",
+            "articles": [],
+            "same_as": [],
+        },
+    )
+    assert empty_control_resp.status_code == 400

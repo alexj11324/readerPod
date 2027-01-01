@@ -4319,10 +4319,62 @@ export interface AuthorSyncMessage {
 
 const AUTHOR_SYNC_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const OWNERSHIP_REFUSAL = "author_identity_unverified";
+const SYNC_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]+/g;
+const SYNC_MULTILINE_CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g;
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+function sanitizeSyncText(value: unknown, maxLength: number, multiline = false): string {
+  if (typeof value !== "string") return "";
+  const noSurrogates = value.replace(LONE_SURROGATE_RE, "");
+  const cleaned = (multiline
+    ? noSurrogates.replace(SYNC_MULTILINE_CONTROL_CHAR_RE, " ")
+    : noSurrogates.replace(SYNC_CONTROL_CHAR_RE, " ")).trim();
+  return cleaned.length > maxLength ? cleaned.slice(0, maxLength).trim() : cleaned;
+}
+
+function sanitizeOptionalSyncText(value: unknown, maxLength: number, multiline = false): string | null {
+  const cleaned = sanitizeSyncText(value, maxLength, multiline);
+  return cleaned || null;
+}
 
 async function hasOwnershipRefusal(bucket: R2Bucket, key: string, digest: string) {
   const prior = await (await bucket.get(key))?.json<{ status?: string; reason?: string; digest?: string }>();
   return prior?.status === "quarantined" && prior.reason === OWNERSHIP_REFUSAL && prior.digest === digest;
+}
+
+export async function handleAuthorRegistrySyncQueueMessage(
+  env: AuthorRegistryEnv,
+  message: Pick<Message<AuthorSyncMessage>, "body" | "attempts" | "ack" | "retry">,
+  replay: (env: AuthorRegistryEnv, authorId: string) => Promise<"synced" | "quarantined"> = replayDjangoAuthorSync,
+): Promise<"acked" | "dropped" | "retried"> {
+  const authorId = message.body?.authorId;
+  const attempts = typeof message.attempts === "number" && message.attempts > 0 ? message.attempts : 1;
+  if (typeof authorId !== "string" || !AUTHOR_SYNC_UUID.test(authorId)) {
+    console.warn("author_registry_sync_dropped", "invalid_author_sync", attempts);
+    message.ack();
+    return "dropped";
+  }
+  try {
+    await replay(env, authorId);
+    message.ack();
+    return "acked";
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "unavailable";
+    if (reason === "invalid_author_sync" || reason === "author_snapshot_unavailable") {
+      console.warn("author_registry_sync_dropped", reason, attempts);
+      message.ack();
+      return "dropped";
+    }
+    if ((reason === "author_sync_http_400" || reason === "author_sync_http_422") && attempts >= 2) {
+      console.warn("author_registry_sync_dropped", reason, attempts);
+      message.ack();
+      return "dropped";
+    }
+    const safeReason = /^[a-z0-9_]{1,70}$/.test(reason) ? reason : "unavailable";
+    console.warn("author_registry_sync_retry", safeReason, attempts);
+    message.retry({ delaySeconds: Math.min(900, 60 * attempts) });
+    return "retried";
+  }
 }
 
 export async function replayDjangoAuthorSync(env: AuthorRegistryEnv, authorId: string) {
@@ -4348,7 +4400,46 @@ async function postDjangoAuthorSync(
 ): Promise<"synced" | "quarantined"> {
   const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
   const { record: healedRecord } = healAuthorRegistryRecord(record);
-  const normalizedArticles = healedRecord.articles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
+  const cleanDisplayName =
+    sanitizeSyncText(healedRecord.display_name, 255) ||
+    sanitizeSyncText(healedRecord.normalized_name, 255) ||
+    sanitizeSyncText(healedRecord.domain, 255);
+  if (!cleanDisplayName) throw new Error("invalid_author_sync");
+
+  const cappedArticles = healedRecord.articles.slice(0, MAX_PERSISTED_AUTHOR_ARTICLES);
+  const normalizedArticles = cappedArticles.flatMap((article) => {
+    const cleanTitle = sanitizeSyncText(article?.title, 500);
+    const cleanUrl = sanitizeSyncText(article?.url, 2000);
+    if (!cleanTitle || !cleanUrl) return [];
+    const rawMinutes = article.reading_time_minutes;
+    const clampedMinutes =
+      typeof rawMinutes === "number" && Number.isFinite(rawMinutes)
+        ? Math.max(0, Math.min(240, Math.trunc(rawMinutes)))
+        : undefined;
+    return [{
+      ...article,
+      author_name: sanitizeOptionalSyncText(article.author_name, 255) ?? undefined,
+      title: cleanTitle,
+      url: cleanUrl,
+      summary: sanitizeOptionalSyncText(article.summary, 1000, true) ?? undefined,
+      source_domain: sanitizeSyncText(article.source_domain, 255),
+      source_name: sanitizeOptionalSyncText(article.source_name, 255) ?? undefined,
+      reading_time_minutes: clampedMinutes,
+      evidence_url: sanitizeOptionalSyncText(article.evidence_url, 2000) ?? undefined,
+    }];
+  });
+  const normalizedSourceFeeds = (Array.isArray(healedRecord.source_feeds) ? healedRecord.source_feeds : []).flatMap(
+    (sourceFeed) => {
+      const sourceUrl = sanitizeSyncText(sourceFeed?.sourceUrl, 2000);
+      if (!sourceUrl) return [];
+      return [{
+        source_url: sourceUrl,
+        feed_url: sanitizeOptionalSyncText(sourceFeed.feedUrl, 2000),
+        rsshub_route: sanitizeOptionalSyncText(sourceFeed.rsshubRoute, 512),
+        rsshub_route_source_url: sanitizeOptionalSyncText(sourceFeed.rsshubRouteSourceUrl, 2000),
+      }];
+    },
+  );
   const { fetchedPageUrls, nextArchiveUrls } = mergePaginationLedgers({
     existingFetched: healedRecord.fetched_page_urls,
     existingNext: healedRecord.next_archive_urls,
@@ -4357,9 +4448,9 @@ async function postDjangoAuthorSync(
   const workerSecret = (env?.WORKER_SHARED_SECRET || env?.INTERNAL_WORKER_SECRET || "").trim();
   const payload = {
     author_id: healedRecord.author_id,
-    domain: healedRecord.domain,
+    domain: sanitizeSyncText(healedRecord.domain, 255),
     ...(healedRecord.substack_rss_only ? { platform: "substack" } : {}),
-    display_name: healedRecord.display_name,
+    display_name: cleanDisplayName,
     is_personal_site: healedRecord.is_personal_site,
     avatar_url: publicAvatarUrl ?? healedRecord.avatar_source_url,
     avatar_source_url: healedRecord.avatar_source_url,
@@ -4367,21 +4458,14 @@ async function postDjangoAuthorSync(
     avatar_source: healedRecord.avatar_source,
     avatar_license: healedRecord.avatar_license,
     avatar_attribution: healedRecord.avatar_attribution,
-    feed_url: healedRecord.feed_url,
-    profile_url: healedRecord.profile_url,
-    rsshub_route: healedRecord.rsshub_route,
-    source_feeds: (Array.isArray(healedRecord.source_feeds) ? healedRecord.source_feeds : [])
-      .filter((sourceFeed) => typeof sourceFeed.sourceUrl === "string" && sourceFeed.sourceUrl.trim())
-      .map((sourceFeed) => ({
-        source_url: sourceFeed.sourceUrl,
-        feed_url: sourceFeed.feedUrl || null,
-        rsshub_route: sourceFeed.rsshubRoute || null,
-        rsshub_route_source_url: sourceFeed.rsshubRouteSourceUrl || null,
-      })),
-    bio: healedRecord.bio,
+    feed_url: sanitizeOptionalSyncText(healedRecord.feed_url, 1000),
+    profile_url: sanitizeOptionalSyncText(healedRecord.profile_url, 2000),
+    rsshub_route: sanitizeOptionalSyncText(healedRecord.rsshub_route, 512),
+    source_feeds: normalizedSourceFeeds,
+    bio: sanitizeOptionalSyncText(healedRecord.bio, 4000, true),
     same_as: healedRecord.same_as,
     articles: normalizedArticles,
-    article_count: healedRecord.article_count,
+    article_count: normalizedArticles.length,
     fetched_page_urls: fetchedPageUrls,
     next_archive_urls: nextArchiveUrls,
     enrichment_layer: healedRecord.enrichment_layer,
@@ -4389,7 +4473,7 @@ async function postDjangoAuthorSync(
     // A rolling or capped list cannot establish that an older article disappeared.
     bibliography_incomplete: healedRecord.enrichment_status !== "completed" ||
       healedRecord.bibliography_exhausted === false || nextArchiveUrls.length > 0 ||
-      normalizedArticles.length >= MAX_PERSISTED_AUTHOR_ARTICLES,
+      cappedArticles.length >= MAX_PERSISTED_AUTHOR_ARTICLES,
     identity_conflict: healedRecord.identity_conflict,
     cached_at: healedRecord.cached_at,
   };
