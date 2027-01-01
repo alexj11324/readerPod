@@ -560,15 +560,68 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
         let firstZh = app.textViews.matching(NSPredicate(format: "value CONTAINS '[Z00]'")).firstMatch
         XCTAssertTrue(firstZh.waitForExistence(timeout: 6), "Bilingual Chinese paragraph [Z00] must appear.")
 
-        // Scroll deep into the middle of the 40-paragraph bilingual article (>= [P15], ~5,500pt below top)
-        // using controlled `.default` swipes so we never hit the bottom overscroll next-article trigger.
-        for _ in 0..<10 {
-            scrollView.swipeUp(velocity: .default)
+        // Advance with real native swipes until an English paragraph >= P15 is
+        // visible. AX3 paragraphs can span multiple screens, so a fixed gesture
+        // count is not evidence of the same reading position on every device.
+        // Include the visible Chinese marker when a swipe is within one tall
+        // bilingual block; a stable marker can still move by real screen points.
+        func visibleProgressMarker() -> (order: Int, tag: String, frame: CGRect)? {
+            let viewport = scrollView.frame.insetBy(dx: 0, dy: 60)
+            let markers = scrollView.textViews.matching(
+                NSPredicate(format: "value BEGINSWITH '[P' OR value BEGINSWITH '[Z'")
+            ).allElementsBoundByIndex
+            var furthest: (order: Int, tag: String, frame: CGRect)?
+            for element in markers {
+                let frame = element.frame
+                let intersection = frame.intersection(viewport)
+                guard !intersection.isNull, intersection.height >= 20,
+                      let text = element.value as? String, text.count >= 5,
+                      let index = Int(text.dropFirst(2).prefix(2)) else { continue }
+                let tag = String(text.prefix(5))
+                guard (text.hasPrefix("[P") || text.hasPrefix("[Z")), tag.hasSuffix("]"),
+                      (0..<40).contains(index) else { continue }
+                let order = index * 2 + (text.hasPrefix("[Z") ? 1 : 0)
+                if order > (furthest?.order ?? -1) {
+                    furthest = (order, tag, frame)
+                }
+            }
+            return furthest
         }
-        var scrollAttempts = 0
-        while visibleContinuityParagraph(in: app, minIndex: 15) == nil && scrollAttempts < 8 {
+
+        guard var previous = visibleProgressMarker() else {
+            XCTFail("Bilingual article must expose an actual visible paragraph before the first swipe.")
+            return
+        }
+        let scrollDeadline = ProcessInfo.processInfo.systemUptime + 210
+        var noProgress = 0
+        for attempt in 1...32 {
+            if visibleContinuityParagraph(in: app, minIndex: 15) != nil { break }
+            if ProcessInfo.processInfo.systemUptime >= scrollDeadline { break }
             scrollView.swipeUp(velocity: .default)
-            scrollAttempts += 1
+            guard let current = visibleProgressMarker() else {
+                noProgress += 1
+                if noProgress >= 3 {
+                    XCTFail("Three native swipes produced no visible continuity marker before P15.")
+                    return
+                }
+                continue
+            }
+            NSLog("[ReaderContinuityScrollSetup] swipe %d %@ %@ -> %@ %@",
+                  attempt, previous.tag, NSStringFromCGRect(previous.frame),
+                  current.tag, NSStringFromCGRect(current.frame))
+            if current.order < previous.order ||
+                (current.order == previous.order && current.frame.minY - previous.frame.minY >= 10) {
+                XCTFail("Upward native swipe moved the reader backward from \(previous.tag) to \(current.tag).")
+                return
+            }
+            let advanced = current.order > previous.order ||
+                (current.order == previous.order && previous.frame.minY - current.frame.minY >= 10)
+            noProgress = advanced ? 0 : noProgress + 1
+            if noProgress >= 3 {
+                XCTFail("Three native swipes did not advance the paragraph marker or its frame toward P15.")
+                return
+            }
+            previous = current
         }
 
         // Wait deterministically (no sleep()) until a deep mid-article paragraph (>= P15) is visible.

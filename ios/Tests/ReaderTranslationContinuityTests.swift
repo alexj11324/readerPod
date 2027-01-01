@@ -3307,111 +3307,134 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
             .appendingPathComponent("reader-edition-\(UUID().uuidString)", isDirectory: true)
         let databasePath = databaseDirectory.appendingPathComponent("fixture.sqlite").path
         let db = try ReaderPodDatabase.atPath(databasePath)
-        defer { try? FileManager.default.removeItem(at: databaseDirectory) }
+        var fixtureConnectionCloseFailed = false
+        // Never unlink a live WAL database. A failed close keeps the isolated
+        // fixture on disk and records a failing test issue instead of hiding it.
+        defer {
+            do {
+                try db.dbWriter.close()
+                if !fixtureConnectionCloseFailed {
+                    try FileManager.default.removeItem(at: databaseDirectory)
+                }
+            } catch {
+                Issue.record("Unable to close and remove the isolated edition fixture: \(error)")
+            }
+        }
 
         func executeFixtureSQL(_ sql: String) throws {
             var connection: OpaquePointer?
             let openCode = sqlite3_open_v2(databasePath, &connection, SQLITE_OPEN_READWRITE, nil)
-            defer { if let connection { sqlite3_close(connection) } }
+            defer {
+                if let connection {
+                    let closeCode = sqlite3_close(connection)
+                    if closeCode != SQLITE_OK {
+                        fixtureConnectionCloseFailed = true
+                        Issue.record("Unable to close the isolated fixture SQL connection (code \(closeCode)).")
+                    }
+                }
+            }
             try #require(openCode == SQLITE_OK)
             let opened = try #require(connection)
             try #require(sqlite3_busy_timeout(opened, 5_000) == SQLITE_OK)
             try #require(sqlite3_exec(opened, sql, nil, nil, nil) == SQLITE_OK)
         }
-        let store = ReaderPodAppStore(database: db, seedItems: [localItem], apiBaseURL: nil, overrideOnboardingCompleted: true)
-        store.selectedArticleID = localID
-        let session = store.selectedReaderSession?.id
-        store.updateReadingProgress(itemID: localID, locatorID: localItem.blocks[26].locatorID, ratio: 0.9)
-        let remoteID = UUID().uuidString
-        let remoteArticleID = "server-body-" + UUID().uuidString
-        let dto = LibraryItemDTO(
-            id: remoteID, articleID: remoteArticleID, state: .queue, savedVia: .manual,
-            importStatus: .ready, savedAt: localItem.savedAt,
-            article: ArticleSummaryDTO(id: remoteArticleID, sourceType: .web, canonicalURL: localItem.canonicalURL,
-                sourceDomain: "example.com", title: localItem.title, authors: localItem.authors,
-                publishedAt: localItem.publishedAt, detectedLanguage: "en", accessState: .publicFull,
-                wordCount: 250, contentVersion: 2)
-        )
-        let result = store.applyImportedCloudLibraryItem(dto: dto, content: nil, localID: localID, fallbackItem: localItem, preferMarkdown: true)
-        #expect(store.selectedReaderSession?.id == session)
-        #expect(result.preservedExistingBody)
-        #expect(result.synced.blocks == localItem.blocks)
-        #expect(result.synced.contentVersion == localItem.contentVersion)
-        #expect(store.item(for: remoteID)?.progressLocatorID == localItem.blocks[26].locatorID)
-        #expect(!ReaderPodAppStore.shouldAnonymouslyReExtractDuplicate(result.synced))
-        #expect(!ReaderPodAppStore.shouldAnonymouslySupplementSyncedItem(result.synced, backendTextCount: 0, backendHasCover: false))
-        let lateOrigin = ExtractedWebArticle(
-            title: "Late origin response", authors: ["Other"], summary: "Other body",
-            heroImageURL: nil, blocks: makeExtractedXArticle(id: "late", articleID: "late", blockCount: 35).blocks,
-            estimatedReadingMinutes: 5, audioStreamURL: nil, isPodcast: false
-        )
-        store.applyExtractedWebArticle(lateOrigin, targetID: remoteID, fallbackLocalID: localID)
-        #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
-        #expect(store.item(for: remoteID)?.contentVersion == 1)
+        // Scope the store and all its fixture operations before closing the pool.
+        do {
+            let store = ReaderPodAppStore(database: db, seedItems: [localItem], apiBaseURL: nil, overrideOnboardingCompleted: true)
+            store.selectedArticleID = localID
+            let session = store.selectedReaderSession?.id
+            store.updateReadingProgress(itemID: localID, locatorID: localItem.blocks[26].locatorID, ratio: 0.9)
+            let remoteID = UUID().uuidString
+            let remoteArticleID = "server-body-" + UUID().uuidString
+            let dto = LibraryItemDTO(
+                id: remoteID, articleID: remoteArticleID, state: .queue, savedVia: .manual,
+                importStatus: .ready, savedAt: localItem.savedAt,
+                article: ArticleSummaryDTO(id: remoteArticleID, sourceType: .web, canonicalURL: localItem.canonicalURL,
+                    sourceDomain: "example.com", title: localItem.title, authors: localItem.authors,
+                    publishedAt: localItem.publishedAt, detectedLanguage: "en", accessState: .publicFull,
+                    wordCount: 250, contentVersion: 2)
+            )
+            let result = store.applyImportedCloudLibraryItem(dto: dto, content: nil, localID: localID, fallbackItem: localItem, preferMarkdown: true)
+            #expect(store.selectedReaderSession?.id == session)
+            #expect(result.preservedExistingBody)
+            #expect(result.synced.blocks == localItem.blocks)
+            #expect(result.synced.contentVersion == localItem.contentVersion)
+            #expect(store.item(for: remoteID)?.progressLocatorID == localItem.blocks[26].locatorID)
+            #expect(!ReaderPodAppStore.shouldAnonymouslyReExtractDuplicate(result.synced))
+            #expect(!ReaderPodAppStore.shouldAnonymouslySupplementSyncedItem(result.synced, backendTextCount: 0, backendHasCover: false))
+            let lateOrigin = ExtractedWebArticle(
+                title: "Late origin response", authors: ["Other"], summary: "Other body",
+                heroImageURL: nil, blocks: makeExtractedXArticle(id: "late", articleID: "late", blockCount: 35).blocks,
+                estimatedReadingMinutes: 5, audioStreamURL: nil, isPodcast: false
+            )
+            store.applyExtractedWebArticle(lateOrigin, targetID: remoteID, fallbackLocalID: localID)
+            #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
+            #expect(store.item(for: remoteID)?.contentVersion == 1)
 
-        // A genuinely published complete edition is accepted only as a whole, after the
-        // current reading session closes; the source retained its original version above.
-        let revisedBlocks = localItem.blocks + [ContentBlock(
-            locatorID: "reviewed-addendum", position: 30, blockType: "paragraph", plainText: "Reviewed correction adds a missing final paragraph."
-        )]
-        let revisedPayload = ArticleContentPayload(
-            articleID: remoteArticleID, contentVersion: 2, detectedLanguage: "en",
-            blocks: revisedBlocks
-        )
-        store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
-        #expect(store.item(for: remoteID)?.contentVersion == 1)
-        #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
-        store.selectedArticleID = nil
-        let staleDTO = LibraryItemDTO(
-            id: remoteID, articleID: remoteArticleID, state: .queue, savedVia: .manual,
-            importStatus: .ready, savedAt: localItem.savedAt,
-            article: ArticleSummaryDTO(id: remoteArticleID, sourceType: .web, canonicalURL: localItem.canonicalURL,
-                sourceDomain: "example.com", title: localItem.title, authors: localItem.authors,
-                publishedAt: localItem.publishedAt, detectedLanguage: "en", accessState: .publicFull,
-                wordCount: 250, contentVersion: 1)
-        )
-        let replay = ArticleContentPayload(articleID: remoteArticleID, contentVersion: 1,
-            detectedLanguage: "en", blocks: revisedBlocks)
-        store.applyBackgroundHydratedContent(replay, for: staleDTO, preferMarkdown: true)
-        #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
-        #expect(store.item(for: remoteID)?.contentVersion == 1)
-        let retained = try #require(store.item(for: remoteID))
-        let repeatedSave = store.applyImportedCloudLibraryItem(dto: staleDTO, content: replay, localID: remoteID, fallbackItem: retained, preferMarkdown: true)
-        #expect(repeatedSave.preservedExistingBody)
-        #expect(repeatedSave.synced.blocks == localItem.blocks)
-        #expect(repeatedSave.synced.contentVersion == 1)
+            // A genuinely published complete edition is accepted only as a whole, after the
+            // current reading session closes; the source retained its original version above.
+            let revisedBlocks = localItem.blocks + [ContentBlock(
+                locatorID: "reviewed-addendum", position: 30, blockType: "paragraph", plainText: "Reviewed correction adds a missing final paragraph."
+            )]
+            let revisedPayload = ArticleContentPayload(
+                articleID: remoteArticleID, contentVersion: 2, detectedLanguage: "en",
+                blocks: revisedBlocks
+            )
+            store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
+            #expect(store.item(for: remoteID)?.contentVersion == 1)
+            #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
+            store.selectedArticleID = nil
+            let staleDTO = LibraryItemDTO(
+                id: remoteID, articleID: remoteArticleID, state: .queue, savedVia: .manual,
+                importStatus: .ready, savedAt: localItem.savedAt,
+                article: ArticleSummaryDTO(id: remoteArticleID, sourceType: .web, canonicalURL: localItem.canonicalURL,
+                    sourceDomain: "example.com", title: localItem.title, authors: localItem.authors,
+                    publishedAt: localItem.publishedAt, detectedLanguage: "en", accessState: .publicFull,
+                    wordCount: 250, contentVersion: 1)
+            )
+            let replay = ArticleContentPayload(articleID: remoteArticleID, contentVersion: 1,
+                detectedLanguage: "en", blocks: revisedBlocks)
+            store.applyBackgroundHydratedContent(replay, for: staleDTO, preferMarkdown: true)
+            #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
+            #expect(store.item(for: remoteID)?.contentVersion == 1)
+            let retained = try #require(store.item(for: remoteID))
+            let repeatedSave = store.applyImportedCloudLibraryItem(dto: staleDTO, content: replay, localID: remoteID, fallbackItem: retained, preferMarkdown: true)
+            #expect(repeatedSave.preservedExistingBody)
+            #expect(repeatedSave.synced.blocks == localItem.blocks)
+            #expect(repeatedSave.synced.contentVersion == 1)
 
-        // Exercise the actual SQLite transaction with a deterministic local write
-        // failure. The production cache/row must still represent the prior edition.
-        ArticleDocumentProjectionCache.shared.cacheExtracted(
-            articleID: remoteArticleID, blocks: localItem.blocks, markdownBody: nil,
-            contentSha256: nil, tables: [:], codeLanguages: [:]
-        )
-        let priorProjection = ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID)
-        try executeFixtureSQL("CREATE TRIGGER fixture_reject_edition BEFORE INSERT ON local_content_blocks BEGIN SELECT RAISE(ABORT, 'fixture rejects persisted body'); END;")
-        store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
-        #expect(store.item(for: remoteID)?.contentVersion == 1)
-        #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
-        #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID) == priorProjection)
-        #expect(try db.fetchItem(id: remoteID)?.contentVersion == 1)
-        #expect(try db.fetchContentBlocks(articleID: remoteArticleID) == localItem.blocks)
-        // The ordinary import response is also prohibited from publishing a new
-        // edition/alias if the same real transaction fails.
-        let failedSave = store.applyImportedCloudLibraryItem(dto: dto, content: revisedPayload, localID: remoteID,
-            fallbackItem: try #require(store.item(for: remoteID)), preferMarkdown: true)
-        #expect(failedSave.synced.contentVersion == 1)
-        #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
-        #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID) == priorProjection)
-        try executeFixtureSQL("DROP TRIGGER fixture_reject_edition")
+            // Exercise the actual SQLite transaction with a deterministic local write
+            // failure. The production cache/row must still represent the prior edition.
+            ArticleDocumentProjectionCache.shared.cacheExtracted(
+                articleID: remoteArticleID, blocks: localItem.blocks, markdownBody: nil,
+                contentSha256: nil, tables: [:], codeLanguages: [:]
+            )
+            let priorProjection = ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID)
+            try executeFixtureSQL("CREATE TRIGGER fixture_reject_edition BEFORE INSERT ON local_content_blocks BEGIN SELECT RAISE(ABORT, 'fixture rejects persisted body'); END;")
+            store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
+            #expect(store.item(for: remoteID)?.contentVersion == 1)
+            #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
+            #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID) == priorProjection)
+            #expect(try db.fetchItem(id: remoteID)?.contentVersion == 1)
+            #expect(try db.fetchContentBlocks(articleID: remoteArticleID) == localItem.blocks)
+            // The ordinary import response is also prohibited from publishing a new
+            // edition/alias if the same real transaction fails.
+            let failedSave = store.applyImportedCloudLibraryItem(dto: dto, content: revisedPayload, localID: remoteID,
+                fallbackItem: try #require(store.item(for: remoteID)), preferMarkdown: true)
+            #expect(failedSave.synced.contentVersion == 1)
+            #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
+            #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID) == priorProjection)
+            try executeFixtureSQL("DROP TRIGGER fixture_reject_edition")
 
-        store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
-        let expected = MarkdownBlockProjector.resolveBlocks(from: revisedPayload, preferMarkdown: true).blocks
-        #expect(store.item(for: remoteID)?.contentVersion == 2)
-        #expect(store.item(for: remoteID)?.blocks == expected)
-        let persisted = try db.fetchItem(id: remoteID)
-        #expect(persisted?.contentVersion == 2)
-        #expect(try db.fetchContentBlocks(articleID: remoteArticleID) == revisedBlocks)
-        #expect(store.item(for: remoteID)?.progressLocatorID == localItem.blocks[26].locatorID)
+            store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
+            let expected = MarkdownBlockProjector.resolveBlocks(from: revisedPayload, preferMarkdown: true).blocks
+            #expect(store.item(for: remoteID)?.contentVersion == 2)
+            #expect(store.item(for: remoteID)?.blocks == expected)
+            let persisted = try db.fetchItem(id: remoteID)
+            #expect(persisted?.contentVersion == 2)
+            #expect(try db.fetchContentBlocks(articleID: remoteArticleID) == revisedBlocks)
+            #expect(store.item(for: remoteID)?.progressLocatorID == localItem.blocks[26].locatorID)
+        }
     }
 
     @Test("Cloud sync reconciling provisional local X-import preserves body, session identity, Folio, Audio, Summary cache, Annotations, and Reading State")
