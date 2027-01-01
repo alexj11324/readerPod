@@ -39,3 +39,16 @@ Apple diagnostic gate. The supplemental workflow now selects a modern Bash
 from Homebrew on the ephemeral runner and keeps both validation and negative
 self-test, including a real required-tool check. The original failure is not
 counted as native evidence.
+
+The second hosted attempt (53081839615) successfully built both native bundles
+on actual iPad mini simulators but stopped before test execution. Its complete
+tracked diff was four XcodeGen references for the sole proof test (build file,
+file reference, Tests group, ReaderPodAppTests Sources) and an already existing
+lock mismatch. Both ordinary required CI builds and supplemental builds use
+Nuke 13.2.3 at 9e37a277bdb527bf3ae71156ded1423f495f5168; the tracked Core
+lock records 14.0.2 instead. The hosted script checks the unmodified baseline
+generation and full SHA-256 of the only allowed project/lock outputs, preserves
+the original lock in Git, records the actual diff, checks all 12 real graph
+entries and checkout commits, and refuses every other tracked change.
+This does not claim execution against the stale tracked pin and does not
+resolve the repository's separate dependency-lock ownership problem.

@@ -77,6 +77,8 @@ jobs:
           path: |
             target/build/HostedReaderD2.xcresult
             target/build/HostedReaderD2.log
+            target/build/HostedReaderD2-build.log
+            target/build/HostedReaderD2-build-input-diff.txt
             target/build/HostedReaderD2-summary.json
             target/build/HostedReaderD2-tests.json
             target/build/HostedReaderD2-identity.txt

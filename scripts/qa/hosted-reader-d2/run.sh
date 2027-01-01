@@ -47,6 +47,14 @@ test "$(git rev-parse HEAD)" = "$expected_revision"
 git diff --exit-code HEAD
 source_scope=(ios/Apps ios/Tests ios/UITests ios/Packages ios/project.yml ios/TestPlans ios/Config)
 test -z "$(git status --porcelain --untracked-files=all -- "${source_scope[@]}")"
+# Verify the original graph before any test-only file is introduced.
+(cd ios && xcodegen generate)
+git diff --exit-code HEAD
+project=ios/ReaderPod.xcodeproj/project.pbxproj
+lock=ios/Packages/ReaderPodCore/Package.resolved
+hashfile() { shasum -a 256 "$1" | awk '{print $1}'; }
+test "$(hashfile "$project")" = 31ddf43ff8e563bfe55962d9048211629005ad229ba86765e1983dfa118da7fd
+test "$(hashfile "$lock")" = 47403b049bdc144e7fc803f5f6541668c1447aafd19736709083c9ca950f14d8
 mkdir -p build
 identity="$target/build/HostedReaderD2-identity.txt"
 {
@@ -116,6 +124,12 @@ raise SystemExit("Unexpected native destination")
 # Stock CI project generation/Swift 6 checks; build once on the hosted runner.
 cd ios
 xcodegen generate
+# Exact four additions only, observed in both prior hosted builds (53081839615):
+# one proof file reference, one build file, one Tests group entry, and one
+# ReaderPodAppTests Sources entry. This full hash includes every project byte.
+test "$(hashfile ../"$project")" = b8fa7be0e34e2d8d92e62310087f979475dac4f44f5a1921416c908b36e5c3e9
+test "$(git diff --name-only HEAD)" = "$project"
+shasum -a 256 ../"$project" | tee -a "$identity"
 for plist in Apps/{ReaderPodApp,ShareExtension}/Info.plist; do
   test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = '$(MARKETING_VERSION)'
   test "$(plutil -extract CFBundleVersion raw "$plist")" = '$(CURRENT_PROJECT_VERSION)'
@@ -139,10 +153,22 @@ xcodebuild build-for-testing -project ReaderPod.xcodeproj -scheme ReaderPodApp \
   -testProductsPath "$target/build/HostedReaderD2.xctestproducts" ARCHS=arm64 \
   ONLY_ACTIVE_ARCH=YES COMPILATION_CACHE_ENABLE_CACHING=YES \
   COMPILATION_CACHE_CAS_PATH="$target/.ci-xcode-cas" COMPILATION_CACHE_LIMIT_SIZE=2G \
-  CODE_SIGNING_ALLOWED=NO
+  CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$target/build/HostedReaderD2-build.log"
 cd "$target"
-git diff --exit-code HEAD
-test "$(git status --porcelain --untracked-files=all -- "${source_scope[@]}")" = "?? $proof"
+# The regular required CI and both previous QA builds resolved Nuke 13.2.3,
+# although the tracked Core lock lists 14.0.2. Do not restore or mask that
+# existing drift: require the exact observed full lock bytes and actual graph.
+verify_exact_generated_inputs() {
+  test "$(hashfile "$project")" = b8fa7be0e34e2d8d92e62310087f979475dac4f44f5a1921416c908b36e5c3e9
+  test "$(hashfile "$lock")" = fb584f2ca71b9e47e751b83b4b7753c078be52ace1baf569dc4dcff36b3b9365
+  test "$(git diff --name-only HEAD)" = "$(printf '%s\n%s' "$lock" "$project")"
+  test "$(git ls-files --others --exclude-standard -- "${source_scope[@]}")" = "$proof"
+  cmp "$proof" "$here/HostedD2RuntimeProofTests.swift"
+}
+verify_exact_generated_inputs
+git diff HEAD -- "$lock" "$project" | tee "$target/build/HostedReaderD2-build-input-diff.txt"
+shasum -a 256 "$lock" "$project" | tee -a "$identity"
+python3 "$here/verify-resolved-graph.py" "$lock" "$target/build/HostedReaderD2-build.log" "$target/ios/Packages/ReaderPodCore" "$target/ios/.spm-cache/checkouts" | tee -a "$identity"
 # No retries. Verify actual native host locale in the supplemental proof.
 xcodebuild -help > "$tmp_help" 2>&1 || true
 grep -Fq -- '-testLanguage' "$tmp_help"
@@ -169,3 +195,5 @@ if [[ "$has_ui" == true ]]; then
   python3 scripts/verify-focused-tests.py --ui "${ui_tests[@]}" < build/HostedReaderD2-tests.json
 fi
 grep -Fq 'HostedD2ActualRuntimeIdentity:' build/HostedReaderD2.log
+
+verify_exact_generated_inputs
