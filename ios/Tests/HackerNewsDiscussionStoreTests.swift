@@ -38,6 +38,87 @@ final class HackerNewsDiscussionStoreTests: XCTestCase {
         }
     }
 
+    func testSecondCommentBatchDenialKeepsFirstAndDoesNotReplayOnToggle() async throws {
+        HackerNewsDiscussionStore.clearMemoryCacheForTesting()
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let transport = StubHNTransport { request in
+            let attempt = count.withLock { value in value += 1; return value }
+            let url = try XCTUnwrap(request.url)
+            XCTAssertTrue(url.path.hasSuffix("/hn/translate-comments"))
+            let status = attempt == 1 ? 200 : 402
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil))
+            if attempt == 1 {
+                let translations = Dictionary(uniqueKeysWithValues: (1...25).map { (String($0), "翻译 \($0)") })
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "hn_id": 9903381, "target_lang": "zh-Hans", "translations": translations,
+                    "cached_count": 0, "translated_count": 25
+                ])
+                return (data, response)
+            }
+            return (Data(#"{"code":"QUOTA_EXCEEDED","reason":"TRANSLATION_LIMIT_EXCEEDED","current_tier":"pro","message":"diagnostic"}"#.utf8), response)
+        }
+        let store = makeStore(transport: transport)
+        store.story = HNStoryDTO(id: 9903381, title: "Fixture", url: nil, hnURL: "https://news.ycombinator.com/item?id=9903381",
+                                 author: "fixture", points: 1, numComments: 26, createdAt: Date())
+        store.comments = (1...26).map { HNCommentDTO(id: $0, parentID: nil, author: "fixture", text: "Original \($0)",
+                                                   createdAt: Date(), depth: 0, childrenCount: 0) }
+        await store.setCommentLanguageMode(.bilingual, targetLang: "zh-Hans", isOffline: false)
+        XCTAssertEqual(store.translationsByCommentID.count, 25)
+        XCTAssertEqual(store.comments.count, 26)
+        XCTAssertEqual(store.translationFailure?.userFacingMessage, String(localized: "Monthly translation limit reached"))
+        XCTAssertNil(store.translationFailure?.recoveryAction(at: Date(), isOffline: false))
+        await store.setCommentLanguageMode(.original, targetLang: "zh-Hans", isOffline: false)
+        await store.setCommentLanguageMode(.bilingual, targetLang: "zh-Hans", isOffline: false)
+        await store.translateLoadedCommentsIfNeeded(targetLang: "zh-Hans", isOffline: false, retry: true)
+        XCTAssertEqual(transport.recordedRequests.count, 2)
+        XCTAssertEqual(store.translationsByCommentID[25], "翻译 25")
+        XCTAssertNil(store.translationsByCommentID[26])
+        XCTAssertEqual(store.translationErrorMessage, String(localized: "Monthly translation limit reached"))
+        // Changing target language has its own admission context; stale errors do not block it.
+        await store.translateLoadedCommentsIfNeeded(targetLang: "ja", isOffline: false)
+        XCTAssertEqual(transport.recordedRequests.count, 3)
+    }
+
+    func testDigestQuotaNeverBecomesUpgradeOrAutomaticReplay() async {
+        let transport = StubHNTransport { request in
+            let url = try XCTUnwrap(request.url)
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
+            return (Data(#"{"code":"QUOTA_EXCEEDED","reason":"FOLIO_LIMIT_EXCEEDED","current_tier":"plus","required_tier":"pro"}"#.utf8), response)
+        }
+        let store = makeStore(transport: transport)
+        store.story = HNStoryDTO(id: 9903382, title: "Fixture", url: nil, hnURL: "https://news.ycombinator.com/item?id=9903382",
+                                 author: "fixture", points: 1, numComments: 1, createdAt: Date())
+        await store.loadDigestIfNeeded(targetLang: "en", isOffline: false)
+        await store.loadDigestIfNeeded(targetLang: "en", isOffline: false)
+        await store.loadDigestIfNeeded(targetLang: "en", force: true, isOffline: false)
+        XCTAssertEqual(transport.recordedRequests.count, 1)
+        XCTAssertEqual(store.digestFailure?.userFacingMessage, String(localized: "Monthly Folio limit reached"))
+        XCTAssertNil(store.digestFailure?.recoveryAction(at: Date(), isOffline: false))
+        store.resetForNewArticle()
+        XCTAssertNil(store.digestFailure)
+    }
+
+    func testOldManualDigestRefusalCannotOverwriteNewLanguage() async throws {
+        HackerNewsDiscussionStore.clearMemoryCacheForTesting()
+        let transport = HNLanguageRaceTransport()
+        let base = try XCTUnwrap(URL(string: "https://readerpod.invalid/v1"))
+        let store = HackerNewsDiscussionStore {
+            ReaderPodAPIClient(baseURL: base, tokenProvider: StaticAuthTokenProvider(token: "fixture"), transport: transport)
+        }
+        store.story = HNStoryDTO(id: 9903389, title: "Fixture", url: nil, hnURL: "https://news.ycombinator.com/item?id=9903389",
+                                 author: "fixture", points: 1, numComments: 1, createdAt: Date())
+        let older = Task { await store.loadDigestIfNeeded(targetLang: "en", force: true, isOffline: false) }
+        await transport.waitForOldRequest()
+        await store.loadDigestIfNeeded(targetLang: "ja", isOffline: false)
+        XCTAssertEqual(store.digestErrorMessage, String(localized: "Can’t verify your membership"))
+        await transport.releaseOldRequest()
+        await older.value
+        XCTAssertEqual(store.digestErrorMessage, String(localized: "Can’t verify your membership"))
+        XCTAssertFalse(store.isLoadingDigest)
+        let requests = await transport.languages
+        XCTAssertEqual(requests, ["en", "ja"])
+    }
+
     func testLookupIsSilentNoOpWhenOfflineOrPrivateDocument() async {
         let transport = StubHNTransport { request in
             XCTFail("Network should not be touched when offline or private: \(request)")
@@ -257,5 +338,43 @@ final class HackerNewsDiscussionStoreTests: XCTestCase {
         // Subsequent .task lookupIfEligible is an immediate no-op with zero extra network calls
         await hydratedStore.lookupIfEligible(url: articleURL, isOffline: false, isPrivateLocalDocument: false)
         XCTAssertEqual(transport.recordedRequests.count, 1)
+    }
+}
+
+private actor HNLanguageRaceTransport: HTTPTransport {
+    private var oldRequest: CheckedContinuation<(Data, URLResponse), any Error>?
+    private var oldResponse: HTTPURLResponse?
+    private var arrivals: [CheckedContinuation<Void, Never>] = []
+    private(set) var languages: [String] = []
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = try XCTUnwrap(request.url)
+        let body = try XCTUnwrap(request.httpBody)
+        let payload = try JSONDecoder().decode(HNDiscussionDigestRequest.self, from: body)
+        let language = try XCTUnwrap(payload.targetLang)
+        languages.append(language)
+        if language == "en" {
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 402, httpVersion: nil, headerFields: nil))
+            return try await withCheckedThrowingContinuation { continuation in
+                oldResponse = response
+                oldRequest = continuation
+                for arrival in arrivals { arrival.resume() }
+                arrivals.removeAll()
+            }
+        }
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil))
+        return (Data(#"{"code":"MEMBERSHIP_UNAVAILABLE"}"#.utf8), response)
+    }
+
+    func waitForOldRequest() async {
+        if oldRequest != nil { return }
+        await withCheckedContinuation { arrivals.append($0) }
+    }
+
+    func releaseOldRequest() {
+        guard let continuation = oldRequest, let response = oldResponse else { return }
+        oldRequest = nil
+        oldResponse = nil
+        continuation.resume(returning: (Data(#"{"code":"QUOTA_EXCEEDED","reason":"FOLIO_LIMIT_EXCEEDED","current_tier":"plus"}"#.utf8), response))
     }
 }
