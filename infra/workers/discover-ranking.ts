@@ -322,11 +322,27 @@ export const CALIBRATED_DOMAIN_EDITORIAL_PROFILES: Readonly<Record<string, Calib
   "angrymetalguy.com": p(0.68, "regional_niche"),
 };
 
+const RANKING_HOST_CACHE_MAX = 4096;
+const RANKING_HOST_MAX_INPUT_LEN = 512;
+const rankingHostCache = new Map<string, string>();
+
 export function normalizeRankingHost(rawHost: string | null | undefined): string {
   if (!rawHost || typeof rawHost !== "string") return "";
+  if (rawHost.length <= RANKING_HOST_MAX_INPUT_LEN) {
+    const cached = rankingHostCache.get(rawHost);
+    if (cached !== undefined) return cached;
+  }
   const canonical = canonicalDiscoverPublisherHost(rawHost);
-  if (!canonical) return "";
-  return Object.hasOwn(RANKING_HOST_ALIASES, canonical) ? RANKING_HOST_ALIASES[canonical] : canonical;
+  const resolved = !canonical
+    ? ""
+    : Object.hasOwn(RANKING_HOST_ALIASES, canonical)
+      ? RANKING_HOST_ALIASES[canonical]
+      : canonical;
+  if (rawHost.length <= RANKING_HOST_MAX_INPUT_LEN) {
+    if (rankingHostCache.size >= RANKING_HOST_CACHE_MAX) rankingHostCache.clear();
+    rankingHostCache.set(rawHost, resolved);
+  }
+  return resolved;
 }
 
 export function resolveRankingItemHost(
@@ -354,6 +370,63 @@ export function lookupCalibratedEditorialProfile(
     return CALIBRATED_DOMAIN_EDITORIAL_PROFILES[host];
   }
   return null;
+}
+
+export interface PrecomputedRankingItemSignals {
+  rankingHost: string;
+  calibratedQualityWeight: number;
+  editorialReach: EditorialReach;
+  flagshipEvergreen: boolean;
+}
+
+export function precomputeRankingItemSignals(
+  item: Pick<
+    DiscoverCatalogArticle,
+    | "canonical_url"
+    | "source_domain"
+    | "quality_weight"
+    | "content_kind"
+    | "jev_assessed"
+    | "jev_triage_action"
+    | "jev_timeliness_type"
+    | "jev_composite_score"
+  >,
+): PrecomputedRankingItemSignals {
+  const rankingHost = resolveRankingItemHost(item);
+  const calibrated =
+    rankingHost && Object.hasOwn(CALIBRATED_DOMAIN_EDITORIAL_PROFILES, rankingHost)
+      ? CALIBRATED_DOMAIN_EDITORIAL_PROFILES[rankingHost]
+      : null;
+  let calibratedQualityWeight: number;
+  if (calibrated) {
+    calibratedQualityWeight = calibrated.qualityWeight;
+  } else {
+    const fallback =
+      typeof item.quality_weight === "number" && Number.isFinite(item.quality_weight)
+        ? item.quality_weight
+        : 0.80;
+    calibratedQualityWeight = Math.max(0, Math.min(1.0, fallback));
+  }
+  const editorialReach: EditorialReach = calibrated
+    ? calibrated.editorialReach
+    : item.content_kind === "podcast_episode"
+      ? "global_mainstream"
+      : "specialist_beat";
+  const flagshipEvergreen =
+    isJevVerifiedForRanking(item) &&
+    item.jev_triage_action !== "downrank" &&
+    item.jev_triage_action !== "suppress_from_discover" &&
+    item.jev_triage_action !== "uncertain" &&
+    item.jev_timeliness_type === "evergreen_deep" &&
+    item.jev_composite_score! >= FLAGSHIP_EVERGREEN_MIN_JEV_SCORE &&
+    calibratedQualityWeight >= FLAGSHIP_EVERGREEN_MIN_QUALITY_WEIGHT &&
+    editorialReach !== "regional_niche";
+  return {
+    rankingHost,
+    calibratedQualityWeight,
+    editorialReach,
+    flagshipEvergreen,
+  };
 }
 
 export function resolveCalibratedQualityWeight(
@@ -417,17 +490,35 @@ export function isFlagshipEvergreen(
   return resolveEditorialReach(item) !== "regional_niche";
 }
 
+export function buildPositiveSourceHostSet(profile: UserSignalProfile | null): ReadonlySet<string> | null {
+  const weights = profile?.source_weights;
+  if (!weights) return null;
+  const set = new Set<string>();
+  for (const [key, value] of Object.entries(weights)) {
+    if (value > 0) {
+      const normalized = normalizeRankingHost(key);
+      if (normalized) set.add(normalized);
+    }
+  }
+  return set;
+}
+
 function hasPositiveSourceAffinity(
   item: Pick<DiscoverCatalogArticle, "canonical_url" | "source_domain">,
   profile: UserSignalProfile | null,
+  precomputedHost?: string,
+  precomputedPositiveSourceHosts?: ReadonlySet<string> | null,
 ): boolean {
   const weights = profile?.source_weights;
   if (!weights) return false;
   const rawDomain = (item.source_domain || "").trim().toLowerCase();
   if (rawDomain && (weights[rawDomain] ?? 0) > 0) return true;
-  const normalizedHost = resolveRankingItemHost(item);
-  if (normalizedHost && (weights[normalizedHost] ?? 0) > 0) return true;
+  const normalizedHost = precomputedHost !== undefined ? precomputedHost : resolveRankingItemHost(item);
   if (!normalizedHost) return false;
+  if ((weights[normalizedHost] ?? 0) > 0) return true;
+  if (precomputedPositiveSourceHosts !== undefined) {
+    return precomputedPositiveSourceHosts !== null && precomputedPositiveSourceHosts.has(normalizedHost);
+  }
   for (const [key, value] of Object.entries(weights)) {
     if (value > 0 && normalizeRankingHost(key) === normalizedHost) return true;
   }
@@ -439,8 +530,10 @@ export function hasPositiveUserAffinityForItem(
   reach: EditorialReach,
   preferredTopics: ReadonlySet<string>,
   profile: UserSignalProfile | null,
+  precomputedHost?: string,
+  precomputedPositiveSourceHosts?: ReadonlySet<string> | null,
 ): boolean {
-  if (hasPositiveSourceAffinity(item, profile)) return true;
+  if (hasPositiveSourceAffinity(item, profile, precomputedHost, precomputedPositiveSourceHosts)) return true;
 
   const topicWeights = profile?.topic_weights;
   const hasTopicPreference = (topic: string): boolean => {
@@ -469,11 +562,13 @@ export function computeEditorialReachMultiplier(
   reach: EditorialReach,
   preferredTopics: ReadonlySet<string>,
   profile: UserSignalProfile | null,
+  precomputedHost?: string,
+  precomputedPositiveSourceHosts?: ReadonlySet<string> | null,
 ): number {
   if (reach === "global_mainstream" || reach === "flagship_longform") {
     return 1.0;
   }
-  if (hasPositiveUserAffinityForItem(item, reach, preferredTopics, profile)) {
+  if (hasPositiveUserAffinityForItem(item, reach, preferredTopics, profile, precomputedHost, precomputedPositiveSourceHosts)) {
     return 1.0;
   }
   return EDITORIAL_REACH_MULTIPLIERS[reach];
@@ -544,6 +639,9 @@ export interface HomeInterleaveOptions {
   profile: UserSignalProfile | null;
   windowSize?: number;
   maxRegionalNichePerWindow?: number;
+  resolveItemSignals?: (
+    item: DiscoverCatalogArticle,
+  ) => PrecomputedRankingItemSignals & { rawPublishedOrDiscoveredMs?: number };
 }
 
 interface PoolItem<T> {
@@ -714,19 +812,30 @@ export function interleaveDiscoverHomePools<
   let firstActiveGuarded = false;
   let activeCount = 0;
 
+  const positiveSourceHosts = buildPositiveSourceHostSet(options.profile);
   for (let inputIndex = 0; inputIndex < entries.length; inputIndex += 1) {
     const entry = entries[inputIndex];
     const item = entry.item;
-    const reach = resolveEditorialReach(item);
+    const signals = options.resolveItemSignals?.(item);
+    const reach = signals ? signals.editorialReach : resolveEditorialReach(item);
+    const rankingHost = signals ? signals.rankingHost : resolveRankingItemHost(item);
     const hasAffinity = hasPositiveUserAffinityForItem(
       item,
       reach,
       options.preferredTopics,
       options.profile,
+      rankingHost,
+      positiveSourceHosts,
     );
-    const flagshipEvergreen = isFlagshipEvergreen(item);
-    const archive = isArchiveAt(item, options.nowMs);
-    const publisher = resolveRankingItemHost(item) || (item.source_domain || "").toLowerCase();
+    const flagshipEvergreen = signals ? signals.flagshipEvergreen : isFlagshipEvergreen(item);
+    const archive =
+      item.acquisition_lane === "priority" || item.acquisition_lane === "archive"
+        ? true
+        : signals?.rawPublishedOrDiscoveredMs !== undefined
+          ? Number.isFinite(signals.rawPublishedOrDiscoveredMs) &&
+            options.nowMs - signals.rawPublishedOrDiscoveredMs >= ARCHIVE_WINDOW_MS
+          : isArchiveAt(item, options.nowMs);
+    const publisher = rankingHost || (item.source_domain || "").toLowerCase();
     const guardedRegionalNiche = reach === "regional_niche" && !hasAffinity;
     const isExposureFatigued =
       typeof entry.score === "number" &&

@@ -1,5 +1,187 @@
 import ReaderPodCore
 import SwiftUI
+
+/// Plain non-observed reference holder for 120Hz scroll geometry and deferred progress state so
+/// scrolling never triggers full-view SwiftUI invalidation storms or mid-scroll GRDB writes.
+final class ReaderScrollMetrics {
+    var viewportHeight: CGFloat = 0
+    var scrollOffsetY: CGFloat = 0
+    var blockFrames: [String: ReaderBlockVerticalFrame] = [:]
+    var visibleLocatorIDs: Set<String> = []
+    var hasReportedVisibility: Bool = false
+    var isDraggingScroll: Bool = false
+    var isScrolling: Bool = false
+    var isNearArticleEnd: Bool = false
+    var centeredLocatorID: String?
+    var activeLocatorID: String?
+    var firstVisibleLocatorID: String?
+    var pendingProgressBlock: ContentBlock?
+    var lastPersistedProgressRatio: Double = -1
+    var anchorCoordinator = ReaderScrollAnchorCoordinator()
+    var anchorSettleTask: Task<Void, Never>?
+
+    // One initial-position owner for the reader session. Persisted state may arrive
+    // while content is loading, but it cannot compete with the live viewport.
+    private enum InitialViewport {
+        case waiting
+        case requested(locator: String, ratio: Double?)
+        case placed(locator: String)
+        case settled
+        case userPositioned
+    }
+
+    private var initialViewport: InitialViewport = .waiting
+
+    var initialRestoreLocatorID: String? {
+        switch initialViewport {
+        case .requested(let locator, _), .placed(let locator): return locator
+        case .waiting, .settled, .userPositioned: return nil
+        }
+    }
+
+    var canRequestInitialRestore: Bool {
+        if case .waiting = initialViewport { return true }
+        return false
+    }
+
+    var needsInitialRestorePlacement: Bool {
+        if case .requested = initialViewport { return true }
+        return false
+    }
+
+    var hasUserPositionedViewport: Bool {
+        if case .userPositioned = initialViewport { return true }
+        return false
+    }
+
+    @discardableResult
+    func requestInitialRestore(_ locatorID: String, ratio: Double? = nil) -> Bool {
+        guard canRequestInitialRestore, !locatorID.isEmpty else { return false }
+        initialViewport = .requested(locator: locatorID, ratio: ratio)
+        return true
+    }
+
+    func completeInitialRestore() {
+        guard case .requested(let locator, let ratio) = initialViewport else { return }
+        initialViewport = .placed(locator: locator)
+        if let ratio { lastPersistedProgressRatio = ratio }
+        activeLocatorID = locator
+        firstVisibleLocatorID = locator
+        centeredLocatorID = locator
+        anchorCoordinator.beginLock(
+            anchorLocatorID: locator,
+            reason: .initialRestore,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    func retireInitialRestore(userPositioned: Bool = false) {
+        if userPositioned {
+            initialViewport = .userPositioned
+        } else if !hasUserPositionedViewport {
+            initialViewport = .settled
+        }
+    }
+
+    func resetInitialRestore(locatorID: String? = nil) {
+        initialViewport = .waiting
+        if let locatorID { requestInitialRestore(locatorID) }
+    }
+
+    func resetForNewArticle() {
+        anchorSettleTask?.cancel()
+        anchorSettleTask = nil
+        anchorCoordinator.resetForNewArticle()
+        resetInitialRestore()
+        blockFrames.removeAll()
+        visibleLocatorIDs.removeAll()
+        hasReportedVisibility = false
+        scrollOffsetY = 0
+        isDraggingScroll = false
+        isScrolling = false
+        isNearArticleEnd = false
+        centeredLocatorID = nil
+        activeLocatorID = nil
+        firstVisibleLocatorID = nil
+        pendingProgressBlock = nil
+        lastPersistedProgressRatio = -1
+    }
+
+    func currentReadingAnchorLocatorID(now: TimeInterval) -> String? {
+        ReaderScrollAnchorCoordinator.resolveReadingAnchor(
+            centeredLocatorID: centeredLocatorID,
+            activeLocatorID: activeLocatorID,
+            firstVisibleLocatorID: firstVisibleLocatorID,
+            lockedAnchorLocatorID: anchorCoordinator.lockedAnchorLocatorID,
+            isLockActive: anchorCoordinator.isLocked(now: now)
+        )
+    }
+
+    func computeCenteredLocatorID() -> String? {
+        guard viewportHeight > 0, !blockFrames.isEmpty else { return nil }
+        let targetY = Double(viewportHeight) * 0.45
+        let inViewport = blockFrames.filter { $0.value.midY > 0 && $0.value.midY < Double(viewportHeight) }
+        let candidates = inViewport.isEmpty ? blockFrames : inViewport
+        return candidates.min(by: { abs($0.value.midY - targetY) < abs($1.value.midY - targetY) })?.key
+    }
+
+    @MainActor
+    func translationAnchorIndex(
+        blocks: [ContentBlock],
+        fallbackLocatorID: String?
+    ) -> Int {
+        let descriptors = blocks.map { block in
+            TranslationViewportBlockDescriptor(
+                locatorID: block.locatorID,
+                isTranslatable: LiveTranslationCache.isTranslatableBlock(block),
+                isTranslated: false
+            )
+        }
+        return TranslationViewportPlanner.firstVisibleAnchorIndex(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            isScrolledPastTop: scrollOffsetY >= 48,
+            fallbackLocatorID: fallbackLocatorID
+        )
+    }
+
+    @MainActor
+    func hasVisibleUntranslatedProse(
+        blocks: [ContentBlock],
+        targetLanguage: SupportedLanguage,
+        fallbackLocatorID: String?,
+        cache: LiveTranslationCache = .shared
+    ) -> Bool {
+        let descriptors = blocks.map { block in
+            TranslationViewportBlockDescriptor(
+                locatorID: block.locatorID,
+                isTranslatable: LiveTranslationCache.isTranslatableBlock(block),
+                isTranslated: false
+            )
+        }
+        let anchorIdx = TranslationViewportPlanner.firstVisibleAnchorIndex(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            isScrolledPastTop: scrollOffsetY >= 48,
+            fallbackLocatorID: fallbackLocatorID
+        )
+        let visibleIndices = TranslationViewportPlanner.visibleTranslatableIndices(
+            blocks: descriptors,
+            frames: blockFrames,
+            viewportHeight: Double(viewportHeight),
+            anchorIndex: anchorIdx
+        )
+        return visibleIndices.contains { idx in
+            let block = blocks[idx]
+            let isTranslated = cache.committedTranslatedText(for: block, targetLanguage: targetLanguage) != nil
+                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
+            return !isTranslated
+        }
+    }
+}
+
 #if canImport(UIKit)
 import UIKit
 
@@ -126,8 +308,10 @@ final class ReaderCollectionScrollController {
         coordinator?.capturePixelAnchorForUpcomingReflow(reason: reason)
     }
 
-    func restoreSavedLocator(_ locatorID: String) {
-        coordinator?.restoreSavedLocator(locatorID)
+    @discardableResult
+    func restoreSavedLocator(_ locatorID: String, ratio: Double? = nil, metrics: ReaderScrollMetrics) -> Bool {
+        if let coordinator { return coordinator.restoreSavedLocator(locatorID, ratio: ratio) }
+        return metrics.requestInitialRestore(locatorID, ratio: ratio)
     }
 
     func resetForNewArticle(initialRestoreLocatorID: String? = nil) {
