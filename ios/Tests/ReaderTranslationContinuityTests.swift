@@ -3256,6 +3256,41 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(store.savedReadingState(for: privateItem)?.languageMode == "bilingual")
         #expect(store.savedReadingState(for: publicItem)?.progressLocatorID == "client_blk_2")
         #expect(store.savedReadingState(for: publicItem)?.progressRatio == 0.25)
+
+        let protectedBefore = store.item(for: privateItem.id)
+        let repeatedPublicSave = try #require(store.saveURL(url))
+        #expect(repeatedPublicSave.deduplicated)
+        #expect(repeatedPublicSave.item.id == publicItem.id)
+        #expect(repeatedPublicSave.item.accessState == .publicFull)
+        #expect(store.item(for: privateItem.id) == protectedBefore)
+        #expect(store.resolvedLibraryItem(for: unsavedPublic).id == publicItem.id)
+    }
+
+    @Test("Historical progress keeps its complete pair while an explicit live position wins over stale cloud progress")
+    func mergeHistoricalProgressAndExplicitLivePosition() throws {
+        let url = "https://example.com/reader-progress-pair"
+        var local = makeExtractedXArticle(id: "progress-pair-local", articleID: "progress-pair-local-art", canonicalURL: url, blockCount: 12)
+        local.progressRatio = 0.8
+        local.progressLocatorID = local.blocks[8].locatorID
+        var remote = makeExtractedXArticle(id: "progress-pair-remote", articleID: "progress-pair-remote-art", canonicalURL: url, blockCount: 12)
+        remote.progressRatio = 0.2
+        remote.progressLocatorID = remote.blocks[2].locatorID
+        let store = ReaderPodAppStore(database: try .inMemory(), seedItems: [local, remote], apiBaseURL: nil, overrideOnboardingCompleted: true)
+
+        var historical = remote
+        store.syncReadingStateAndProgress(from: local, into: &historical)
+        #expect(historical.progressRatio == 0.8)
+        #expect(historical.progressLocatorID == local.blocks[8].locatorID)
+
+        // Actual current-reader save, not an inferred URL mirror, owns the viewport.
+        store.selectedArticleID = local.id
+        store.saveArticleReadingProgress(for: local, locatorID: local.blocks[2].locatorID, ratio: 0.2)
+        var incoming = historical
+        store.reconcileItemIdentity(from: local, to: &incoming)
+        #expect(incoming.progressRatio == 0.2)
+        #expect(incoming.progressLocatorID == local.blocks[2].locatorID)
+        #expect(store.savedReadingState(for: incoming)?.progressRatio == 0.2)
+        #expect(store.savedReadingState(for: incoming)?.progressLocatorID == local.blocks[2].locatorID)
     }
 
     @Test("A saved identity can acquire new metadata without advertising an unfetched body edition")

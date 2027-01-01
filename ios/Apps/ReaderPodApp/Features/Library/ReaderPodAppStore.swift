@@ -2347,11 +2347,32 @@ public final class ReaderPodAppStore {
             .filter { !$0.isEmpty }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let existingIndex = items.firstIndex(where: {
-            !normalizedURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == normalizedURLKey
-                && Self.canMatchProtectedBoundary(existing: $0, incomingProtected: incomingProtected, incomingSavedVia: savedVia)
-        }) {
+        let sameURLIndices = items.indices.filter {
+            !normalizedURLKey.isEmpty && Self.normalizedCanonicalURLKey(items[$0].canonicalURL) == normalizedURLKey
+        }
+        let exactScopeIndex = sameURLIndices.first {
+            Self.canMatchProtectedBoundary(existing: items[$0], incomingProtected: incomingProtected, incomingSavedVia: savedVia)
+        }
+        // A user's explicit Save of the exact URL can acknowledge their already-saved,
+        // unique authorized web edition. This is not URL-based authorization: only an
+        // existing in-account row is reused; public preview/identity matching remains
+        // scope-isolated. Never choose a private document, newsletter, or another scope.
+        let alreadySavedAuthorizedIndex: Int? = {
+            guard exactScopeIndex == nil, savedVia == .manual, sameURLIndices.count == 1,
+                  let index = sameURLIndices.first else { return nil }
+            let existing = items[index]
+            guard existing.state == .queue, existing.accessState == .authorizedFull,
+                  [.web, .xArticle].contains(existing.sourceType),
+                  existing.savedVia != .fileImport, !Self.isEmailNewsletterItem(existing),
+                  Self.hasSubstantialExtractedBody(existing) else { return nil }
+            return index
+        }()
+        if let existingIndex = exactScopeIndex ?? alreadySavedAuthorizedIndex {
             var updated = items[existingIndex]
+            if exactScopeIndex == nil {
+                if !silentDuplicateBanner { bannerMessage = String(localized: "Already in your Queue.") }
+                return (updated, true)
+            }
             let wasInQueue = updated.state == .queue
             var changed = false
             // If a previously archived/inbox article is re-saved, surface it back at the top of Queue.
@@ -2729,10 +2750,8 @@ public final class ReaderPodAppStore {
                 merged.isFavorite = winner.isFavorite || loser.isFavorite
                 if loser.progressRatio > winner.progressRatio {
                     merged.progressRatio = loser.progressRatio
-                    if let loserLocator = loser.progressLocatorID, !loserLocator.isEmpty {
-                        merged.progressLocatorID = loserLocator
-                    }
-                } else if merged.progressLocatorID == nil {
+                    merged.progressLocatorID = loser.progressLocatorID
+                } else if loser.progressRatio == winner.progressRatio, merged.progressLocatorID == nil {
                     merged.progressLocatorID = loser.progressLocatorID
                 }
                 if merged.note.isEmpty && !loser.note.isEmpty { merged.note = loser.note }
@@ -4328,23 +4347,32 @@ public final class ReaderPodAppStore {
         let sourceState = savedReadingState(for: source)
         let targetState = savedReadingState(for: target)
 
-        // A reading position is one locator/ratio pair. Keep the active local
-        // reader's saved position, otherwise select the most recent persisted pair.
-        let preferredPosition: ArticleReadingStateRecord? = {
-            if let sourceState, isArticleCurrentlyOpen(id: source.id, articleID: source.articleID, canonicalURL: source.canonicalURL) {
-                return sourceState
+        // Historical library merges preserve the greatest reading progress, while
+        // an explicit position from the currently open reader owns its live location.
+        // A URL mirror alone is not evidence of a user moving the active viewport.
+        let activePosition = [source, target].compactMap { item -> ArticleReadingStateRecord? in
+            guard isArticleCurrentlyOpen(id: item.id, articleID: item.articleID),
+                  let record = articleReadingStatesByKey[readingStateKey(for: item)],
+                  let locator = record.progressLocatorID,
+                  item.blocks.contains(where: { $0.locatorID == locator }) else { return nil }
+            return record
+        }.max { $0.updatedAt < $1.updatedAt }
+        if let activePosition {
+            target.progressRatio = activePosition.progressRatio
+            target.progressLocatorID = activePosition.progressLocatorID
+        } else {
+            let positions: [(ratio: Double, locator: String?)] = [
+                (source.progressRatio, source.progressLocatorID),
+                (sourceState?.progressRatio ?? 0, sourceState?.progressLocatorID),
+                (targetState?.progressRatio ?? 0, targetState?.progressLocatorID)
+            ]
+            for position in positions {
+                if position.ratio > target.progressRatio
+                    || (position.ratio == target.progressRatio && target.progressLocatorID == nil && position.locator != nil) {
+                    target.progressRatio = position.ratio
+                    target.progressLocatorID = position.locator
+                }
             }
-            if let sourceState, let targetState {
-                return sourceState.updatedAt >= targetState.updatedAt ? sourceState : targetState
-            }
-            return sourceState ?? targetState
-        }()
-        if let preferredPosition, preferredPosition.progressLocatorID != nil || preferredPosition.progressRatio > 0 {
-            target.progressRatio = preferredPosition.progressRatio
-            target.progressLocatorID = preferredPosition.progressLocatorID
-        } else if source.progressRatio > target.progressRatio || (target.progressLocatorID == nil && source.progressLocatorID != nil) {
-            target.progressRatio = source.progressRatio
-            target.progressLocatorID = source.progressLocatorID
         }
 
         let targetKey = readingStateKey(for: target)
