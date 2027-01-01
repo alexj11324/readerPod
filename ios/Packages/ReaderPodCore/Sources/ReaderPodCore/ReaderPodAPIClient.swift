@@ -367,6 +367,12 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         )
     }
 
+    /// Exact owner-scoped metadata for a server-approved stored-edition hint.
+    public func getLibraryItem(itemID: String) async throws -> LibraryItemDTO {
+        let escaped = Self.escapePathComponent(itemID)
+        return try await sendJSON(method: "GET", path: "/library/items/\(escaped)", expectedStatuses: [200])
+    }
+
     public func getArticleContent(
         itemID: String,
         preferMarkdown: Bool = true
@@ -520,17 +526,20 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
     public func pullSyncChanges(
         cursor: Int64,
         deviceID: String,
-        limit: Int = 100
+        limit: Int = 100,
+        articleCorrections: Bool = false
     ) async throws -> SyncPullResponseDTO {
         let clampedLimit = min(max(limit, 1), 200)
+        var query = [
+            URLQueryItem(name: "cursor", value: String(max(0, cursor))),
+            URLQueryItem(name: "device_id", value: deviceID),
+            URLQueryItem(name: "limit", value: String(clampedLimit))
+        ]
+        if articleCorrections { query.append(URLQueryItem(name: "article_corrections", value: "true")) }
         return try await sendJSON(
             method: "GET",
             path: "/sync/pull",
-            queryItems: [
-                URLQueryItem(name: "cursor", value: String(max(0, cursor))),
-                URLQueryItem(name: "device_id", value: deviceID),
-                URLQueryItem(name: "limit", value: String(clampedLimit))
-            ],
+            queryItems: query,
             expectedStatuses: [200]
         )
     }
@@ -628,7 +637,8 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
             method: "POST",
             path: "/hn/digest",
             body: body,
-            expectedStatuses: [200]
+            expectedStatuses: [200],
+            handlesReaderAIAdmission: true
         )
     }
 
@@ -647,7 +657,8 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
             method: "POST",
             path: "/hn/translate-comments",
             body: body,
-            expectedStatuses: [200]
+            expectedStatuses: [200],
+            handlesReaderAIAdmission: true
         )
     }
 
@@ -702,7 +713,8 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         queryItems: [URLQueryItem] = [],
         body: Data? = nil,
         extraHeaders: [String: String] = [:],
-        expectedStatuses: Set<Int>
+        expectedStatuses: Set<Int>,
+        handlesReaderAIAdmission: Bool = false
     ) async throws -> T {
         let request = try await buildRequest(
             method: method,
@@ -711,7 +723,17 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
             body: body,
             extraHeaders: extraHeaders
         )
-        let (data, response) = try await transport.data(for: request)
+        let data: Data
+        let response: URLResponse
+        if handlesReaderAIAdmission, let resilient = transport as? ResilientHTTPClient {
+            (data, response) = try await resilient.data(for: request, handlingTranslationAdmission: true)
+        } else {
+            (data, response) = try await transport.data(for: request)
+        }
+        if handlesReaderAIAdmission, let http = response as? HTTPURLResponse,
+           let quota = EdgeQuotaError.parseReaderAIAdmission(response: http, data: data) {
+            throw quota
+        }
         let statusCode = try validateStatus(data: data, response: response, expectedStatuses: expectedStatuses)
         _ = statusCode
         do {

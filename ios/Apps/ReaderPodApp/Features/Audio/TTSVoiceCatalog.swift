@@ -1150,9 +1150,10 @@ public struct VoicePickerSheet: View {
                                 let canUseFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? false
                                 let isVoiceLocked = isFrontierVoice ? !canUseFrontier : !canUseStandard
                                 let requiredTier: SubscriptionTier = isFrontierVoice ? .pro : .plus
+                                let admission = ReaderPodAppStore.current?.audioAdmission(for: requiredTier)
                                 let badgeTitle: String = isFrontierVoice
                                     ? voice.provider.badgeLabel
-                                    : (isVoiceLocked ? String(localized: "PLUS") : voice.provider.badgeLabel)
+                                    : (isVoiceLocked && admission?.preferredUpgradeTier != nil ? String(localized: "PLUS") : voice.provider.badgeLabel)
                                 let isSelected = !isVoiceLocked
                                     && (controller.activeVoice?.id == voice.id
                                         || controller.activeVoice?.providerVoiceID.caseInsensitiveCompare(voice.providerVoiceID) == .orderedSame
@@ -1161,6 +1162,11 @@ public struct VoicePickerSheet: View {
                                 HStack(spacing: 12) {
                                     Button {
                                         if isVoiceLocked {
+                                            guard let admission else { return }
+                                            guard let targetTier = admission.preferredUpgradeTier else {
+                                                controller.presentVoiceSelectionFailure(admission, voiceID: voice.id)
+                                                return
+                                            }
                                             controller.cancelPreviewWithoutResuming()
                                             let hostDismiss = dismissHostBeforePaywall
                                             dismiss()
@@ -1172,7 +1178,7 @@ public struct VoicePickerSheet: View {
                                                 // Let the nested VoicePickerSheet + FullAudioPlayerSheet finish dismissing
                                                 // before opening the root ProPaywall sheet so UIKit never drops it.
                                                 try? await Task.sleep(for: .milliseconds(380))
-                                                ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: requiredTier)
+                                                ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: targetTier)
                                             }
                                         } else {
                                             controller.selectVoice(voice, forLanguageCode: activeLanguageCode)
@@ -1323,15 +1329,31 @@ public struct VoicePickerSheet: View {
                     }
                 )
             ) {
-                if let retryVoice = retryablePreviewVoice {
+                if let reauthenticate = previewFailure?.failure.signInAction {
+                    Button("Sign In") {
+                        controller.cancelPreviewWithoutResuming()
+                        let hostDismiss = dismissHostBeforePaywall
+                        dismiss()
+                        ReaderPodAppStore.current?.isPresentingRootAudioSheet = false
+                        hostDismiss?()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(380))
+                            AudioPlaybackFailure.presentAudioSignIn(reauthenticate: reauthenticate)
+                        }
+                    }
+                } else if previewFailure?.failure.needsMembershipRefresh == true {
+                    Button("Try Again") {
+                        controller.stopVoicePreview()
+                        Task { await ReaderPodAppStore.current?.refreshSubscriptionStatus() }
+                    }
+                } else if let retryVoice = retryablePreviewVoice {
                     Button("Try Again") {
                         lastPreviewedVoice = retryVoice
                         controller.previewVoice(retryVoice)
                     }
                 }
-                if previewFailure?.failure.showsUpgradeAction == true && ReaderPodAppStore.current?.paidSubscriptionTier != .pro {
+                if let targetTier = previewFailure?.failure.preferredUpgradeTier, ReaderPodAppStore.current?.paidSubscriptionTier != .pro {
                     Button("Upgrade") {
-                        let targetTier = previewFailure?.failure.preferredUpgradeTier ?? .plus
                         controller.cancelPreviewWithoutResuming()
                         let hostDismiss = dismissHostBeforePaywall
                         dismiss()

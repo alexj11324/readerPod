@@ -56,7 +56,6 @@ public struct ArticleReaderView: View {
     @State private var bottomPillState = ReaderBottomPillState()
     @State var firstVisibleBlockLocatorID: String? = nil
     @State private var didApplyDefaultReaderMode: Bool = false
-    @State var hasRestoredSavedPosition: Bool = false
     @State var isConfirmingDelete: Bool = false
     @State private var isExtractingContent: Bool = false
     @State var hasCompletedExtractionCheck: Bool = false
@@ -97,7 +96,8 @@ public struct ArticleReaderView: View {
             for: resolvedItem,
             blocks: initialBlocks,
             isExtractingContent: false,
-            hasCompletedExtractionCheck: false
+            hasCompletedExtractionCheck: false,
+            isOffline: store.isOfflineMode
         )
         let restore = Self.resolveFrameZeroRestoreState(
             item: resolvedItem,
@@ -115,6 +115,7 @@ public struct ArticleReaderView: View {
 
         let metrics = ReaderScrollMetrics()
         if let savedLocator = restore.savedLocatorID, let savedIdx = restore.savedIndex {
+            metrics.requestInitialRestore(savedLocator, ratio: restore.savedRatio)
             metrics.activeLocatorID = savedLocator
             metrics.firstVisibleLocatorID = savedLocator
             metrics.centeredLocatorID = savedLocator
@@ -135,7 +136,6 @@ public struct ArticleReaderView: View {
                 detectedLanguage: frameZero.detectedLanguage
             )
         }
-        self._hasRestoredSavedPosition = State(initialValue: restore.savedLocatorID != nil)
         self._scrollMetrics = State(initialValue: metrics)
         self._hnStore = State(initialValue: HackerNewsDiscussionStore(canonicalURL: resolvedItem.canonicalURL))
         let initialSessionKey = resolvedItem.articleID.isEmpty ? resolvedItem.id : resolvedItem.articleID
@@ -227,20 +227,20 @@ public struct ArticleReaderView: View {
         }
         let articleRefererURL = ImageRefererPolicy.originReferer(forArticleURLString: currentItem.canonicalURL)
         let effectiveBodyCompleteness = resolvedBodyCompleteness(for: currentItem, blocks: blocks)
-        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
-            accessState: currentItem.accessState, bodyCompleteness: effectiveBodyCompleteness,
-            importStatus: currentItem.importStatus, proseBlockCount: previewTextBlocks.count,
-            isTranscriptOrMedia: currentItem.isTranscriptItem
-        )
+        let openAction = Self.readerOpenAction(for: currentItem, blocks: blocks)
         let isPaywallHandoff = openAction == .showPaywallHandoff
-        let isAwaitingExtraction = openAction == .showSkeletonAndFetchFull
-            && (isExtractingContent || !hasCompletedExtractionCheck)
-        let canRunFull = Self.canRunFullArticleFeatures(for: currentItem, blocks: blocks)
+        let isAwaitingExtraction = Self.resolveAwaitingExtraction(
+            for: currentItem, blocks: blocks, isExtractingContent: isExtractingContent,
+            hasCompletedExtractionCheck: hasCompletedExtractionCheck, isOffline: store.isOfflineMode
+        )
+        let readableBlocks = isAwaitingExtraction || openAction == .showHonestError
+            || (openAction == .showSkeletonAndFetchFull && currentItem.accessState != .partialExtraction) ? [] : blocks
+        let canRunFull = Self.canRunFullArticleFeatures(for: currentItem, blocks: readableBlocks)
 
         let scrollLayer = readerScrollContainer(
             currentItem: currentItem,
-            blocks: blocks,
-            previewTextBlocks: previewTextBlocks,
+            blocks: readableBlocks,
+            previewTextBlocks: isAwaitingExtraction ? [] : previewTextBlocks,
             effectiveBodyCompleteness: effectiveBodyCompleteness,
             articleRefererURL: articleRefererURL,
             isPaywallHandoff: isPaywallHandoff,
@@ -249,13 +249,13 @@ public struct ArticleReaderView: View {
         let trackedLayer = applyReaderLifecycleModifiers(
             to: scrollLayer,
             currentItem: currentItem,
-            blocks: blocks,
+            blocks: readableBlocks,
             isAwaitingExtraction: isAwaitingExtraction
         )
         return applyReaderPresentationModifiers(
             to: trackedLayer,
             currentItem: currentItem,
-            blocks: blocks,
+            blocks: readableBlocks,
             canRunFull: canRunFull,
             isAwaitingExtraction: isAwaitingExtraction
         )
@@ -288,7 +288,7 @@ public struct ArticleReaderView: View {
             ?? ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
         let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
         let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
-        let articleContentVersion = ArticleDocumentProjectionCache.shared.contentVersion(for: currentItem.articleID)
+        let articleContentVersion = currentItem.contentVersion
         let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id)) { ann in
             LocatorBuilder.resolveLocator(ann.locatorID, aliases: locatorAliases)
         }
@@ -299,7 +299,7 @@ public struct ArticleReaderView: View {
         let isVerifiedOrLegacyFull = effectiveBodyCompleteness == .full
         let hasSubstantialBody = isVerifiedOrLegacyFull && previewTextBlocks.count >= 5
         let showsAccessBanner = !currentItem.isTranscriptItem && !hasSubstantialBody
-            && (currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull || !isVerifiedOrLegacyFull)
+            && currentItem.accessState != .publicFull && currentItem.accessState != .authorizedFull
 
         let needsTranslation = LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
         let translationCache = LiveTranslationCache.shared
@@ -629,7 +629,7 @@ public struct ArticleReaderView: View {
                 guard !ReaderLoadingFixture.isActive, completedExtractionTaskKey != taskKey else { return }
                 isSummaryExpanded = false
                 heroLoadFailed = false
-                await runContentExtraction(taskKey: taskKey, forceResetAnchors: false)
+                await runContentExtraction(taskKey: taskKey, isRetry: false)
             }
             .onAppear {
                 depthLease.acquire(store: store, item: liveItem)
@@ -729,7 +729,7 @@ public struct ArticleReaderView: View {
                     return
                 }
                 let previousArticleIDs = ownedArticleIDs
-                previewItem = nil; completedExtractionTaskKey = nil; didApplyDefaultReaderMode = false; hasRestoredSavedPosition = false
+                previewItem = nil; completedExtractionTaskKey = nil; didApplyDefaultReaderMode = false
                 isScrolledPastMasthead = false; heroLoadFailed = false; initialRestoreLocatorID = nil
                 dismissFindAndKeyboardForNavigation(); findController.clearResults()
                 scrollMetrics.resetForNewArticle()
@@ -753,7 +753,8 @@ public struct ArticleReaderView: View {
                     for: nextItem,
                     blocks: nextBlocks,
                     isExtractingContent: false,
-                    hasCompletedExtractionCheck: false
+                    hasCompletedExtractionCheck: false,
+                    isOffline: store.isOfflineMode
                 )
                 hydratePersistedLanguageStateForCurrentArticle(blocks: nextBlocks)
                 let nextRestore = Self.resolveFrameZeroRestoreState(
@@ -765,6 +766,8 @@ public struct ArticleReaderView: View {
                 initialRestoreLocatorID = nextRestore.savedLocatorID
                 #if canImport(UIKit)
                 scrollController.resetForNewArticle(initialRestoreLocatorID: nextRestore.savedLocatorID)
+                if let locator = nextRestore.savedLocatorID { scrollMetrics.requestInitialRestore(locator, ratio: nextRestore.savedRatio) }
+                scrollMetrics.lastPersistedProgressRatio = nextRestore.savedRatio
                 #endif
                 refreshAuthorIdentityState(); prefetchUpcomingArticleImages(blocks: nextBlocks)
                 if !nextBlocks.isEmpty && !Self.isPlaceholderOnlyBlocks(for: nextItem, blocks: nextBlocks) {
@@ -781,7 +784,7 @@ public struct ArticleReaderView: View {
                     if languageMode == .original && !hasUserDisabledTranslation {
                         applyInitialTranslationMode(blocks: blocks)
                     }
-                    if !hasRestoredSavedPosition && scrollMetrics.scrollOffsetY < 48 {
+                    if scrollMetrics.canRequestInitialRestore {
                         restoreSavedReadingPositionIfNeeded(
                             blocks: blocks,
                             isAwaitingExtraction: isAwaitingExtraction
@@ -984,9 +987,7 @@ public struct ArticleReaderView: View {
     }
 
     var canRunFullArticleFeatures: Bool { Self.canRunFullArticleFeatures(for: liveItem, blocks: displayBlocks) }
-    var canRunProseFeature: Bool {
-        liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText) }
-    }
+    var canRunProseFeature: Bool { canRunFullArticleFeatures }
 
     func requestLiveTranslationsIfNeeded(
         blocks precomputedBlocks: [ContentBlock]? = nil, userInitiatedRetry: Bool = false
@@ -1020,9 +1021,10 @@ public struct ArticleReaderView: View {
     }
 
     @MainActor
-    private func runContentExtraction(taskKey: String, forceResetAnchors: Bool) async {
+    private func runContentExtraction(taskKey: String, isRetry: Bool) async {
         hasCompletedExtractionCheck = false
         let initialItem = liveItem
+        let account = LiveServicesManager.productReadLease
         let initialBlocks = Self.computeDisplayBlocks(for: initialItem)
         let initialProseCount = initialBlocks.filter { $0.blockType != "image" && $0.blockType != "video" }.count
         let initialBodyCompleteness = resolvedBodyCompleteness(for: initialItem, blocks: initialBlocks)
@@ -1031,15 +1033,19 @@ public struct ArticleReaderView: View {
             importStatus: initialItem.importStatus, proseBlockCount: initialProseCount,
             isTranscriptOrMedia: initialItem.isTranscriptItem
         )
-        let startedWithPlaceholder = forceResetAnchors || initialAction == .showSkeletonAndFetchFull || initialBlocks.isEmpty || Self.isPlaceholderOnlyBlocks(for: initialItem, blocks: initialBlocks)
+        let startedWithPlaceholder = isRetry || initialAction == .showSkeletonAndFetchFull || initialBlocks.isEmpty || Self.isPlaceholderOnlyBlocks(for: initialItem, blocks: initialBlocks)
         openTracker.beginOpen(item: initialItem, startedWithPlaceholder: startedWithPlaceholder, isOffline: store.isOfflineMode)
         if startedWithPlaceholder { isExtractingContent = true }
         if let resolved = store.item(for: initialItem.id) {
             await store.ensureExtractedIfPlaceholder(for: resolved.id)
         } else {
-            previewItem = await store.extractPreviewItem(initialItem)
+            let extracted = await store.extractPreviewItem(initialItem)
+            guard !Task.isCancelled, readerArticleTaskKey == taskKey,
+                  LiveServicesManager.productReadLease == account else { return }
+            if store.item(for: initialItem.id) == nil { previewItem = extracted }
         }
-        guard !Task.isCancelled else {
+        guard !Task.isCancelled, readerArticleTaskKey == taskKey,
+              LiveServicesManager.productReadLease == account else {
             openTracker.cancelIfPending(isOffline: store.isOfflineMode)
             return
         }
@@ -1054,31 +1060,28 @@ public struct ArticleReaderView: View {
             preservedScrollAnchor: scrollMetrics.activeLocatorID != nil || scrollMetrics.firstVisibleLocatorID != nil, isOffline: store.isOfflineMode
         )
         let placeholderNow = Self.isPlaceholderOnlyBlocks(for: updatedItem, blocks: resolvedBlocks)
-        if startedWithPlaceholder && (forceResetAnchors || resolvedBlocks.isEmpty || placeholderNow) {
-            scrollMetrics.resetForNewArticle(); firstVisibleBlockLocatorID = nil
-        }
         syncAudioFollowOverlayState(blocks: resolvedBlocks)
-        if !resolvedBlocks.isEmpty && !placeholderNow {
+        let awaitingBody = Self.resolveAwaitingExtraction(for: updatedItem, blocks: resolvedBlocks, isExtractingContent: false, hasCompletedExtractionCheck: true, isOffline: store.isOfflineMode)
+        if !awaitingBody && !resolvedBlocks.isEmpty && !placeholderNow {
             applyInitialTranslationMode(blocks: resolvedBlocks)
-            if !hasRestoredSavedPosition {
-                restoreSavedReadingPositionIfNeeded(blocks: resolvedBlocks, isAwaitingExtraction: false)
-            }
+            restoreSavedReadingPositionIfNeeded(blocks: resolvedBlocks, isAwaitingExtraction: false)
         }
         await openTracker.completeAfterExtraction(item: updatedItem, blocks: resolvedBlocks, hasPlaceholderOnly: placeholderNow, isOffline: store.isOfflineMode)
-        if languageMode == .bilingual || languageMode == .fullTranslation { await requestLiveTranslationsIfNeeded(blocks: resolvedBlocks) }
+        if !awaitingBody && (languageMode == .bilingual || languageMode == .fullTranslation) { await requestLiveTranslationsIfNeeded(blocks: resolvedBlocks) }
     }
 
     private func retryExtraction() {
         guard !isExtractingContent else { return }
         completedExtractionTaskKey = nil
-        Task { @MainActor in await runContentExtraction(taskKey: readerArticleTaskKey, forceResetAnchors: true) }
+        Task { @MainActor in await runContentExtraction(taskKey: readerArticleTaskKey, isRetry: true) }
     }
 
     private func flushPendingReadingProgress(force: Bool = false, blocks precomputedBlocks: [ContentBlock]? = nil) {
         let currentItem = liveItem
         let blocks = precomputedBlocks ?? Self.computeDisplayBlocks(for: currentItem)
         let placeholderOnly = Self.isPlaceholderOnlyBlocks(for: currentItem, blocks: blocks)
-        guard !blocks.isEmpty, !placeholderOnly else {
+        guard !blocks.isEmpty, !placeholderOnly,
+              !Self.resolveAwaitingExtraction(for: currentItem, blocks: blocks, isExtractingContent: isExtractingContent, hasCompletedExtractionCheck: hasCompletedExtractionCheck, isOffline: store.isOfflineMode) else {
             scrollMetrics.pendingProgressBlock = nil
             return
         }
@@ -1087,7 +1090,7 @@ public struct ArticleReaderView: View {
         // and not at the end of a short article, never flush early viewport blocks as mid-article progress.
         if scrollMetrics.scrollOffsetY < 48 && !scrollMetrics.isNearArticleEnd {
             scrollMetrics.pendingProgressBlock = nil
-            if hasRestoredSavedPosition && scrollMetrics.lastPersistedProgressRatio > 0, let firstBlock = blocks.first {
+            if scrollMetrics.hasUserPositionedViewport && scrollMetrics.lastPersistedProgressRatio > 0, let firstBlock = blocks.first {
                 scrollMetrics.lastPersistedProgressRatio = 0
                 let retainedRatio = currentItem.progressRatio
                 store.updateReadingProgress(itemID: currentItem.id, locatorID: firstBlock.locatorID, ratio: retainedRatio)

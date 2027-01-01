@@ -75,6 +75,65 @@ struct ResilientHTTPClientTests {
         let message: String
     }
 
+    @Test("Audio stream 401, opaque 402 and 403 preserve distinct actionable refusals",
+          .timeLimit(.minutes(1)), arguments: [401, 402, 403])
+    @MainActor
+    func audioStreamAuthRefusal(statusCode: Int) async throws {
+        let host = "audio-refusal-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/reader-audio/audio/synthesize"))
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        StubURLProtocol.register(host: host) { _ in
+            attempts.withLock { $0 += 1 }
+            let body: String = switch statusCode {
+            case 401: #"{"code":"TOKEN_EXPIRED"}"#
+            case 402: #"{"code":"TIER_REQUIRED","current_tier":"free"}"#
+            default: #"{"code":"UNKNOWN_SKU","reason":"UNKNOWN_SKU","current_tier":"plus"}"#
+            }
+            return (makeHTTPResponse(url: url, statusCode: statusCode), Data(body.utf8))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+        let client = ResilientHTTPClient(streamingSession: makeStubSession())
+        let player = StreamingMP3AudioPlayer()
+        defer { player.stop() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        let failure: AudioPlaybackFailure? = await withCheckedContinuation { end in
+            player.playStream(request: request, rate: 1, httpClient: client,
+                onComplete: { _, _ in end.resume(returning: nil) },
+                onError: { end.resume(returning: $0 as? AudioPlaybackFailure) })
+        }
+        #expect(failure == (statusCode == 401 ? .signInRequired(reauthenticate: true) : .voiceRequestDeclined))
+        #expect(failure?.canRetry == false)
+        #expect(failure?.preferredUpgradeTier == nil)
+        #expect(attempts.withLock { $0 } == 1)
+        #expect(!player.isPlaying)
+    }
+
+    @Test("Recognized Frontier quota from the actual byte stream remains typed", .timeLimit(.minutes(1)))
+    @MainActor
+    func streamRetainsExplicitFrontierTrialQuota() async throws {
+        let host = "audio-frontier-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/reader-audio/audio/synthesize"))
+        StubURLProtocol.register(host: host) { _ in
+            let body = #"{"code":"QUOTA_EXCEEDED","reason":"FRONTIER_TTS_DURATION_EXCEEDED","current_tier":"trial","required_tier":"pro"}"#
+            return (makeHTTPResponse(url: url, statusCode: 402), Data(body.utf8))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+        let player = StreamingMP3AudioPlayer()
+        defer { player.stop() }
+        let client = ResilientHTTPClient(streamingSession: makeStubSession())
+        let error: EdgeQuotaError? = await withCheckedContinuation { end in
+            player.playStream(request: URLRequest(url: url), rate: 1, httpClient: client,
+                onComplete: { _, _ in end.resume(returning: nil) },
+                onError: { end.resume(returning: $0 as? EdgeQuotaError) })
+        }
+        let quota = try #require(error)
+        #expect(quota.errorCode == "FRONTIER_TTS_DURATION_EXCEEDED")
+        #expect(AudioPlaybackFailure.admission(quota).preferredUpgradeTier == .pro)
+        #expect(AudioPlaybackFailure.admission(quota).isFrontierAllowanceExhausted)
+        #expect(!player.isPlaying)
+    }
+
     @Test("A byte stream flushes its last fragment and cannot turn an incomplete MP3 into playback",
           arguments: [1, 1023, 1024, 1025, 4097, 5121])
     @MainActor

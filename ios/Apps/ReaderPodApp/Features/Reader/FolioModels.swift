@@ -182,26 +182,149 @@ public enum FolioGroundingGate {
 
 public enum FolioError: Error, Equatable, Sendable {
     case networkUnavailable
+    case offline
+    case connectivityRestored
     case timedOut
     case rateLimited
     case serverError(Int)
     case emptyArticle
     case cancelled
+    case signInRequired(sessionExpired: Bool)
+    case requestDeclined
+    case planChanged
+    case accountVerificationUnavailable
+    case quotaVerificationUnavailable
+    case admission(EdgeQuotaError, retryAt: Date?)
 
+    // Shared by Folio Q&A/summary and the two HN AI tools.
     public var userFacingMessage: String {
         switch self {
         case .networkUnavailable:
-            return String(localized: "You appear to be offline. Check your connection and try again.")
+            return String(localized: "Can’t reach ReaderPod")
+        case .offline:
+            return String(localized: "You’re offline")
+        case .connectivityRestored:
+            return String(localized: "You’re back online")
         case .timedOut:
-            return String(localized: "Folio timed out waiting for a response. Please try again.")
+            return String(localized: "Request Timed Out")
         case .rateLimited:
-            return String(localized: "Folio is temporarily busy. Please wait a moment and try again.")
+            return String(localized: "Too many requests")
         case .serverError:
-            return String(localized: "Folio couldn't complete that request right now. Please try again.")
+            return String(localized: "Folio unavailable")
         case .emptyArticle:
             return String(localized: "This article has no extracted text for Folio to analyze.")
         case .cancelled:
             return String(localized: "Request cancelled.")
+        case .signInRequired(true):
+            return String(localized: "Session expired")
+        case .signInRequired(false):
+            return String(localized: "Sign-in required")
+        case .requestDeclined:
+            return String(localized: "Request declined")
+        case .planChanged:
+            return String(localized: "Your plan changed")
+        case .accountVerificationUnavailable:
+            return String(localized: "Can’t verify your account")
+        case .quotaVerificationUnavailable:
+            return String(localized: "Can’t check your remaining allowance")
+        case .admission(let quota, _):
+            switch quota {
+            case .quotaExceeded:
+                switch quota.errorCode {
+                case "FOLIO_LIMIT_EXCEEDED": return String(localized: "Monthly Folio limit reached")
+                case "TRANSLATION_LIMIT_EXCEEDED": return String(localized: "Monthly translation limit reached")
+                case "MONTHLY_QUOTA_EXCEEDED": return String(localized: "Not enough AI allowance this month")
+                case "DAILY_QUOTA_EXCEEDED": return String(localized: "Not enough AI allowance today")
+                default: return String(localized: "Usage limit reached")
+                }
+            case .tierRequired(.pro, _, _, _): return String(localized: "Pro required")
+            case .tierRequired(.plus, _, _, _): return String(localized: "Plus or Pro required")
+            case .tierRequired: return String(localized: "Request declined")
+            case .membershipUnavailable: return String(localized: "Can’t verify your membership")
+            case .rateLimited: return String(localized: "Too many requests")
+            }
+        }
+    }
+
+    var noticeText: String {
+        guard let deadline = retryAt, deadline > Date() else { return userFacingMessage }
+        let date = deadline.formatted(date: .abbreviated, time: .shortened)
+        let cue = confirmedResetAt != nil
+            ? String(localized: "Resets \(date)")
+            : String(localized: "Retry after \(date)")
+        return userFacingMessage + " · " + cue
+    }
+
+    var retryAt: Date? {
+        if case .admission(_, let date) = self { return date }
+        return nil
+    }
+
+    var confirmedResetAt: Date? {
+        if case .admission(let quota, let date) = self, quota.resetAt == date { return date }
+        return nil
+    }
+
+    var allowsAlternateThread: Bool {
+        if case .serverError = self { return true }
+        return false
+    }
+
+    func recoveryAction(at now: Date, isOffline: Bool) -> ReaderTranslationFailureNotice.Action? {
+        guard !isOffline else { return nil }
+        switch self {
+        case .timedOut, .networkUnavailable, .connectivityRestored, .rateLimited, .serverError,
+             .accountVerificationUnavailable, .quotaVerificationUnavailable, .planChanged:
+            return .retry
+        case .signInRequired(let expired): return .signIn(again: expired)
+        case .admission(let quota, let deadline):
+            switch quota {
+            case .tierRequired(let required, _, _, _) where required.isPaid: return .viewPlans(required)
+            case .quotaExceeded: return deadline.map { now >= $0 } == true ? .retry : nil
+            case .membershipUnavailable, .rateLimited: return deadline.map { now >= $0 } != false ? .retry : nil
+            default: return nil
+            }
+        case .requestDeclined, .emptyArticle, .offline, .cancelled: return nil
+        }
+    }
+
+    var requiresExplicitRecovery: Bool {
+        switch self {
+        case .admission, .signInRequired, .requestDeclined, .accountVerificationUnavailable, .quotaVerificationUnavailable,
+             .planChanged, .offline, .connectivityRestored: true
+        default: false
+        }
+    }
+
+    static func fromQuota(_ quota: EdgeQuotaError, now: Date = Date()) -> Self {
+        let reset = quota.resetAt.flatMap {
+            let delay = $0.timeIntervalSince(now)
+            return abs(delay) <= 366 * 86_400 ? $0 : nil
+        }
+        let cooldown = quota.retryAfterSeconds.map { now.addingTimeInterval(TimeInterval($0)) }
+        // A valid server reset at/past the boundary permits explicit retry; a
+        // contemporaneous Retry-After must still be respected.
+        let deadline = [reset, cooldown].compactMap { $0 }.max()
+        return .admission(quota, retryAt: deadline)
+    }
+
+    static func fromHTTP(response: HTTPURLResponse, data: Data?, now: Date = Date()) -> Self {
+        if let quota = EdgeQuotaError.parseReaderAIAdmission(response: response, data: data) {
+            return fromQuota(quota, now: now)
+        }
+        return fromHTTPStatus(response.statusCode, code: EdgeQuotaError.responseCode(from: data))
+    }
+
+    static func fromHTTPStatus(_ status: Int, code: String? = nil) -> Self {
+        switch status {
+        case 401: return .signInRequired(sessionExpired: code == "TOKEN_EXPIRED")
+        case 402, 403: return .requestDeclined
+        case 408: return .timedOut
+        case 429: return .rateLimited
+        case 400..<500 where status != 404: return .requestDeclined
+        case 503 where code == "ACCOUNT_ACCESS_UNAVAILABLE": return .accountVerificationUnavailable
+        case 503 where code == "QUOTA_LEDGER_UNAVAILABLE": return .quotaVerificationUnavailable
+        default: return .serverError(status)
         }
     }
 }
@@ -212,16 +335,30 @@ public enum FolioLiveClient {
         public let threadID: String
     }
 
-    private static func mapError(_ error: Error) -> FolioError {
+    static func mapError(_ error: Error) -> FolioError {
         if error is CancellationError {
             return .cancelled
+        }
+        if let quota = error as? EdgeQuotaError { return .fromQuota(quota) }
+        if let apiError = error as? ReaderPodAPIError {
+            switch apiError {
+            case .missingAuthToken: return .signInRequired(sessionExpired: false)
+            case .serverError(let status, let envelope): return .fromHTTPStatus(status, code: envelope.code.uppercased())
+            case .unexpectedStatusCode(let status, let body):
+                let data = Data(body.utf8)
+                if let quota = EdgeQuotaError.parseReaderAIAdmission(statusCode: status, data: data) { return .fromQuota(quota) }
+                return .fromHTTPStatus(status, code: EdgeQuotaError.responseCode(from: data))
+            default: return .serverError(0)
+            }
         }
         if let clientError = error as? ResilientHTTPClientError {
             switch clientError {
             case .circuitBreakerOpen:
                 return .rateLimited
-            case .httpStatus(let code, _):
-                return code == 429 ? .rateLimited : .serverError(code)
+            case .httpStatus(let code, let body):
+                let data = Data(body.utf8)
+                if let quota = EdgeQuotaError.parseReaderAIAdmission(statusCode: code, data: data) { return .fromQuota(quota) }
+                return .fromHTTPStatus(code, code: EdgeQuotaError.responseCode(from: data))
             case .invalidHTTPResponse, .decodingFailed:
                 return .serverError(0)
             }
@@ -232,8 +369,11 @@ public enum FolioLiveClient {
                 return .cancelled
             case .timedOut:
                 return .timedOut
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed,
-                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+            case .userAuthenticationRequired:
+                return .signInRequired(sessionExpired: false)
+            case .notConnectedToInternet, .dataNotAllowed:
+                return .offline
+            case .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
                 return .networkUnavailable
             default:
                 return .networkUnavailable
@@ -287,8 +427,13 @@ public enum FolioLiveClient {
         existingThreadID: String?,
         history: [FolioMessage] = [],
         mode: String? = nil,
+        transport: ResilientHTTPClient = .shared,
+        tokenProvider: (any AuthTokenProvider)? = nil,
+        baseURL: URL? = nil,
         onDelta: (@MainActor @Sendable (String) -> Void)? = nil
     ) async -> Result<LiveResponse, FolioError> {
+        let tokenProvider = tokenProvider ?? ClerkAuthTokenProvider()
+        let baseURL = baseURL ?? LiveServicesManager.apiBaseURL
         // Direct Cloudflare Edge -> Vertex AI grounded Folio (works for ANY local or synced article)
         let edgeResult = await sendEdgeAsk(
             prompt: prompt,
@@ -298,6 +443,7 @@ public enum FolioLiveClient {
             responseLanguage: responseLanguage,
             history: history,
             mode: mode,
+            transport: transport, tokenProvider: tokenProvider, baseURL: baseURL,
             onDelta: onDelta
         )
         let edgeError: FolioError
@@ -305,12 +451,8 @@ public enum FolioLiveClient {
         case .success(let edgeResponse):
             return .success(edgeResponse)
         case .failure(let error):
-            switch error {
-            case .timedOut, .networkUnavailable, .cancelled, .emptyArticle:
-                return .failure(error)
-            case .rateLimited, .serverError:
-                edgeError = error
-            }
+            guard error.allowsAlternateThread else { return .failure(error) }
+            edgeError = error
         }
 
         if Task.isCancelled { return .failure(.cancelled) }
@@ -320,25 +462,23 @@ public enum FolioLiveClient {
         guard UUID(uuidString: item.id) != nil else {
             return .failure(edgeError)
         }
-        guard let token = try? await ClerkAuthTokenProvider().bearerToken(),
+        guard let token = try? await tokenProvider.bearerToken(),
               !token.isEmpty else {
             return .failure(edgeError)
         }
 
-        let baseURL = LiveServicesManager.apiBaseURL
         let threadID: String
         if let existingThreadID, !existingThreadID.isEmpty, !existingThreadID.hasPrefix("edge-") {
             threadID = existingThreadID
-        } else if let createdID = await createThread(
-            baseURL: baseURL,
-            bearerToken: token,
-            libraryItemID: item.id,
-            title: item.title,
-            allowExternalContext: allowExternalContext
-        ) {
-            threadID = createdID
         } else {
-            return .failure(Task.isCancelled ? .cancelled : edgeError)
+            switch await createThread(
+                baseURL: baseURL, bearerToken: token, libraryItemID: item.id,
+                title: item.title, allowExternalContext: allowExternalContext, transport: transport
+            ) {
+            case .success(let createdID): threadID = createdID
+            case .failure(let error):
+                return .failure(Task.isCancelled ? .cancelled : (error.requiresExplicitRecovery ? error : edgeError))
+            }
         }
 
         let messagesURL = baseURL
@@ -369,15 +509,12 @@ public enum FolioLiveClient {
         request.httpBody = bodyData
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (data, response) = try await transport.data(for: request, handlingTranslationAdmission: true)
             guard let http = response as? HTTPURLResponse else {
                 return .failure(.serverError(0))
             }
-            if http.statusCode == 429 {
-                return .failure(.rateLimited)
-            }
             guard (200...299).contains(http.statusCode) else {
-                return .failure(.serverError(http.statusCode))
+                return .failure(.fromHTTP(response: http, data: data))
             }
             let decoded = try JSONDecoder().decode(MessageTurnResponse.self, from: data)
             let assistant = decoded.assistant_message
@@ -569,6 +706,9 @@ public enum FolioLiveClient {
         responseLanguage: SupportedLanguage,
         history: [FolioMessage],
         mode: String? = nil,
+        transport: ResilientHTTPClient,
+        tokenProvider: any AuthTokenProvider,
+        baseURL: URL,
         onDelta: (@MainActor @Sendable (String) -> Void)? = nil
     ) async -> Result<LiveResponse, FolioError> {
         let blocks = ArticleEditorialMetadata.enrichedBlocks(for: item).filter {
@@ -578,7 +718,7 @@ public enum FolioLiveClient {
         guard !blocks.isEmpty else { return .failure(.emptyArticle) }
 
         let endpointName = (mode == "summary") ? "summary" : "ask"
-        let url = LiveServicesManager.apiBaseURL
+        let url = baseURL
             .appendingPathComponent("co-reader")
             .appendingPathComponent("co-reader")
             .appendingPathComponent(endpointName)
@@ -591,7 +731,7 @@ public enum FolioLiveClient {
         if mode != "summary" {
             request.setValue("vercel-ui-v1", forHTTPHeaderField: "X-ReaderPod-AI-Protocol")
         }
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
+        if let token = try? await tokenProvider.bearerToken(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         if Task.isCancelled { return .failure(.cancelled) }
@@ -672,15 +812,26 @@ public enum FolioLiveClient {
         request.httpBody = bodyData
 
         do {
-            let (bytes, response) = try await ResilientHTTPClient.shared.bytes(for: request)
+            let (bytes, response) = try await transport.bytes(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return .failure(.serverError(0))
             }
-            if http.statusCode == 429 {
-                return .failure(.rateLimited)
-            }
             guard (200...299).contains(http.statusCode) else {
-                return .failure(.serverError(http.statusCode))
+                // A verified membership header already settles the refusal; do not
+                // wait for an optional diagnostic response body.
+                if http.statusCode == 503, EdgeQuotaError.hasMembershipUnavailableHeader(http) {
+                    return .failure(.fromHTTP(response: http, data: nil))
+                }
+                // Preserve a known status even if reading the diagnostic body fails.
+                let data = try? await boundedAdmissionBody(bytes)
+                if Task.isCancelled { return .failure(.cancelled) }
+                let failure = FolioError.fromHTTP(response: http, data: data)
+                // Same existing breaker repair as article translation after confirmed body-only verification.
+                if http.statusCode == 503, failure.requiresExplicitRecovery,
+                   !EdgeQuotaError.hasMembershipUnavailableHeader(http) {
+                    transport.revertCircuitBreakerFailure(for: request.url)
+                }
+                return .failure(failure)
             }
 
             let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
@@ -885,13 +1036,23 @@ public enum FolioLiveClient {
         }
     }
 
+    private static func boundedAdmissionBody(_ bytes: URLSession.AsyncBytes) async throws -> Data? {
+        var body = Data()
+        for try await byte in bytes.prefix(64_001) {
+            try Task.checkCancellation()
+            body.append(byte)
+        }
+        return body
+    }
+
     private static func createThread(
         baseURL: URL,
         bearerToken: String,
         libraryItemID: String,
         title: String,
-        allowExternalContext: Bool
-    ) async -> String? {
+        allowExternalContext: Bool,
+        transport: ResilientHTTPClient
+    ) async -> Result<String, FolioError> {
         let url = baseURL
             .appendingPathComponent("co-reader")
             .appendingPathComponent("co-reader")
@@ -910,19 +1071,20 @@ public enum FolioLiveClient {
             "title": String(title.prefix(255))
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
-            return nil
+            return .failure(.serverError(0))
         }
         request.httpBody = bodyData
 
         do {
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return nil
+            let (data, response) = try await transport.data(for: request, handlingTranslationAdmission: true)
+            guard let http = response as? HTTPURLResponse else { return .failure(.serverError(0)) }
+            guard (200...299).contains(http.statusCode) else {
+                return .failure(.fromHTTP(response: http, data: data))
             }
             let decoded = try JSONDecoder().decode(ThreadDetailResponse.self, from: data)
-            return decoded.thread.id
+            return .success(decoded.thread.id)
         } catch {
-            return nil
+            return .failure(mapError(error))
         }
     }
 }

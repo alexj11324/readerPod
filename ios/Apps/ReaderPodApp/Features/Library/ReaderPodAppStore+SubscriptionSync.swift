@@ -389,8 +389,15 @@ public extension ReaderPodAppStore {
             return CloudFeedSyncResult(isUnauthenticated: true)
         }
 
+        guard !cloudInboxDrainInFlight else {
+            return CloudFeedSyncResult(didSkipBecauseBusy: true)
+        }
+        cloudInboxDrainInFlight = true
         isRefreshingFeeds = true
-        defer { isRefreshingFeeds = false }
+        defer {
+            isRefreshingFeeds = false
+            finishCloudInboxDrain()
+        }
 
         let timer = ReliabilityOperationTimer()
         let activeSubCount = subscriptions.filter { $0.status != .paused }.count
@@ -558,7 +565,19 @@ public extension ReaderPodAppStore {
         for update in plan.matchedUpdates {
             let existing = merged[update.localIndex]
             let dto = filteredDTOs[update.cloudIndex]
-            var updated = makeViewModel(
+            // A metadata inbox refresh is not an edition publication. In
+            // particular, do not stamp old accepted blocks with the newer
+            // server version while an approved correction is deferred.
+            let preserveStoredEdition = existing.id == dto.id &&
+                existing.articleID == dto.articleID &&
+                existing.sourceType == .web && existing.accessState == .publicFull &&
+                dto.article.sourceType == .web && dto.article.accessState == .publicFull &&
+                !Self.isProtectedPrivateOrAuthorizedItem(existing) &&
+                dto.savedVia != .authorizedWeb && dto.savedVia != .fileImport &&
+                dto.savedVia != .newsletterForwarding &&
+                existing.contentVersion != dto.article.contentVersion &&
+                Self.hasSubstantialExtractedBody(existing)
+            var updated = preserveStoredEdition ? existing : makeViewModel(
                 from: dto,
                 blocks: existing.blocks,
                 fallbackSummary: existing.summary
@@ -662,6 +681,106 @@ public extension ReaderPodAppStore {
         return SubscriptionCloudSyncTransport.makeAPIClient(interactive: interactive)
     }
 
+    /// Existing account-owned startup/foreground opportunities use the same
+    /// inbox pull/merge/cursor owner without feed refresh UI or publisher I/O.
+    @discardableResult
+    internal func syncCloudInboxAutomatically(afterReaderClose: Bool = false) async -> Bool {
+        guard !isOfflineMode, !Task.isCancelled,
+              let admission = await resolveCloudFeedSessionAdmission(),
+              admission.isStillAdmitted() else { return false }
+        if afterReaderClose {
+            guard deferredCorrectionAccountID == admission.userID else { return false }
+        }
+        guard !cloudInboxDrainInFlight else {
+            if afterReaderClose { correctionCloseRetryRequested = true }
+            return false
+        }
+        guard let client = resolvedCloudFeedAPIClient(interactive: false) else { return false }
+        cloudInboxDrainInFlight = true
+        defer { finishCloudInboxDrain() }
+        let result = await fetchCloudInboxItems(using: client, admission: admission)
+        guard !isOfflineMode, !Task.isCancelled, admission.isStillAdmitted(),
+              case .success(let outcome) = result else { return false }
+        _ = mergeCloudInboxItems(outcome.items)
+        if let cursor = outcome.cursorToPersist {
+            do { try cloudFeedDatabase?.saveSyncCursor(cursor) }
+            catch { return false }
+        }
+        return true
+    }
+
+    private func finishCloudInboxDrain() {
+        cloudInboxDrainInFlight = false
+        if correctionCloseRetryRequested {
+            correctionCloseRetryRequested = false
+            Task { [weak self] in
+                await self?.syncCloudInboxAutomatically(afterReaderClose: true)
+            }
+        }
+    }
+
+    // The correction-aware version of the existing consumer must not inherit a
+    // cursor an older client advanced while ignoring the new server-owned hint.
+    // Older builds still own "singleton"; the upgraded consumer uses one
+    // distinct cursor row in the same database/table and replays retained hints.
+    internal static let articleCorrectionSyncCursorID = "article-corrections-v1"
+
+    private func consumeApprovedArticleCorrection(
+        _ change: SyncPullChangeDTO, using client: ReaderPodAPIClient, admission: CloudFeedSessionAdmission
+    ) async -> Bool {
+        guard let hint = change.approvedCorrection, change.entityType == .libraryItem,
+              change.operation == .upsert, change.originDeviceID == SyncPullChangeDTO.correctionOrigin,
+              !Task.isCancelled, !isOfflineMode, admission.isStillAdmitted() else { return false }
+        // No local edition to replace. A new device downloads the current stored
+        // edition when its normal library hydration creates this exact row.
+        guard let local = items.first(where: { $0.id == change.entityID }) else { return true }
+        guard local.articleID == hint.articleID, local.sourceType == .web,
+              local.accessState == .publicFull, !Self.isProtectedPrivateOrAuthorizedItem(local) else { return false }
+        if local.contentVersion >= hint.contentVersion && Self.hasSubstantialExtractedBody(local) { return true }
+        guard !isArticleCurrentlyOpen(id: local.id, articleID: local.articleID, canonicalURL: local.canonicalURL) else {
+            return false
+        }
+        do {
+            let dto: LibraryItemDTO
+            do {
+                dto = try await client.getLibraryItem(itemID: change.entityID)
+            } catch let error as ReaderPodAPIError {
+                // The owner-scoped metadata row disappeared after the server
+                // delivered the hint. No existing authorized holder remains.
+                switch error {
+                case .serverError(let status, _), .unexpectedStatusCode(let status, _):
+                    if status == 404 { return admission.isStillAdmitted() && !Task.isCancelled && !isOfflineMode }
+                default: break
+                }
+                throw error
+            }
+            guard !Task.isCancelled, !isOfflineMode, admission.isStillAdmitted(),
+                  dto.id == change.entityID, dto.articleID == hint.articleID,
+                  dto.article.sourceType == .web, dto.article.accessState == .publicFull,
+                  dto.savedVia != .authorizedWeb, dto.savedVia != .fileImport,
+                  dto.savedVia != .newsletterForwarding,
+                  dto.article.contentVersion >= hint.contentVersion else { return false }
+            let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+            let content = try await client.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
+            guard !Task.isCancelled, !isOfflineMode, admission.isStillAdmitted(),
+                  content.articleID == hint.articleID, content.contentVersion == dto.article.contentVersion,
+                  let current = items.first(where: { $0.id == change.entityID }),
+                  current.articleID == hint.articleID, current.accessState == .publicFull,
+                  current.sourceType == .web, !Self.isProtectedPrivateOrAuthorizedItem(current),
+                  !isArticleCurrentlyOpen(id: current.id, articleID: current.articleID, canonicalURL: current.canonicalURL)
+            else { return false }
+            // Reuse the stored-edition owner. Nothing here changes metadata,
+            // locator/annotation identity or storage independently.
+            applyBackgroundHydratedContent(content, for: dto, preferMarkdown: preferMarkdown)
+            guard let installed = items.first(where: { $0.id == change.entityID && $0.articleID == hint.articleID }),
+                  installed.contentVersion >= hint.contentVersion,
+                  Self.hasSubstantialExtractedBody(installed) else { return false }
+            return admission.isStillAdmitted() && !Task.isCancelled && !isOfflineMode
+        } catch {
+            return false
+        }
+    }
+
     private struct CloudInboxFetchOutcome: Sendable {
         let items: [LibraryItemDTO]
         let cursorToPersist: LocalSyncCursorRecord?
@@ -675,8 +794,9 @@ public extension ReaderPodAppStore {
             // Drain `/v1/sync/pull` cleanly across cold start (`cursor: 0`), multi-page `hasMore`,
             // and `resyncRequired` recovery (resetting to `cursor: 0` so we converge to the true
             // server head instead of getting stuck below `min_valid_cursor`).
-            let storedCursor = try? cloudFeedDatabase?.fetchSyncCursor()
-            let deviceID = storedCursor?.deviceID ?? Self.cloudSyncDeviceID()
+            let storedCursor = try? cloudFeedDatabase?.fetchSyncCursor(id: Self.articleCorrectionSyncCursorID)
+            let legacyCursor = try? cloudFeedDatabase?.fetchSyncCursor()
+            let deviceID = storedCursor?.deviceID ?? legacyCursor?.deviceID ?? Self.cloudSyncDeviceID()
             let isColdOrMarkedResync = (storedCursor == nil || storedCursor?.resyncRequired == true)
             var currentCursor: Int64 = isColdOrMarkedResync ? 0 : max(0, storedCursor?.lastSyncedCursor ?? 0)
             var shouldFetchInboxPages = isColdOrMarkedResync
@@ -693,13 +813,15 @@ public extension ReaderPodAppStore {
                     let pullResp = try await client.pullSyncChanges(
                         cursor: currentCursor,
                         deviceID: deviceID,
-                        limit: 200
+                        limit: 200,
+                        articleCorrections: true
                     )
                     guard !Task.isCancelled, admission.isStillAdmitted() else {
                         throw CancellationError()
                     }
                     pagesPulled += 1
                     latestMinValid = max(latestMinValid, pullResp.minValidCursor)
+                    if currentCursor < pullResp.minValidCursor { shouldFetchInboxPages = true }
 
                     if pullResp.resyncRequired {
                         shouldFetchInboxPages = true
@@ -713,10 +835,6 @@ public extension ReaderPodAppStore {
                         break
                     }
 
-                    if pullResp.changes.contains(where: { $0.entityType == .libraryItem }) {
-                        shouldFetchInboxPages = true
-                    }
-
                     let advanced = max(currentCursor, pullResp.nextCursor)
                     if pullResp.hasMore && advanced <= currentCursor {
                         // Guard against non-advancing pagination loop.
@@ -724,11 +842,50 @@ public extension ReaderPodAppStore {
                         latestCursorRecord = nil
                         break
                     }
+                    var confirmed = currentCursor
+                    var deferred = false
+                    for change in pullResp.changes {
+                        guard change.seq > confirmed, change.seq <= advanced else {
+                            throw URLError(.cannotParseResponse)
+                        }
+                        if change.approvedCorrection != nil {
+                            guard await consumeApprovedArticleCorrection(change, using: client, admission: admission) else {
+                                deferred = true
+                                if admission.isStillAdmitted() {
+                                    deferredCorrectionAccountID = admission.userID
+                                }
+                                break
+                            }
+                        } else if change.entityType == .libraryItem {
+                            shouldFetchInboxPages = true
+                        }
+                        confirmed = change.seq
+                    }
+                    if deferred {
+                        // Persist only the prefix that completed successfully. The
+                        // same event stays available when the reader closes or
+                        // storage/network recovers; never silently discard a hint.
+                        guard !Task.isCancelled, !isOfflineMode, admission.isStillAdmitted() else {
+                            throw CancellationError()
+                        }
+                        shouldFetchInboxPages = true
+                        if confirmed > 0 {
+                            latestCursorRecord = LocalSyncCursorRecord(
+                                id: Self.articleCorrectionSyncCursorID, deviceID: deviceID,
+                                lastSyncedCursor: confirmed, minValidCursor: latestMinValid,
+                                resyncRequired: false, lastSyncedAt: Date(), updatedAt: Date()
+                            )
+                        }
+                        break
+                    }
                     currentCursor = advanced
 
                     if !pullResp.hasMore {
+                        if deferredCorrectionAccountID == admission.userID {
+                            deferredCorrectionAccountID = nil
+                        }
                         latestCursorRecord = LocalSyncCursorRecord(
-                            id: "singleton",
+                            id: Self.articleCorrectionSyncCursorID,
                             deviceID: deviceID,
                             lastSyncedCursor: currentCursor,
                             minValidCursor: latestMinValid,
@@ -744,7 +901,7 @@ public extension ReaderPodAppStore {
                         // persist the highest drained seq so the next sync continues seamlessly.
                         shouldFetchInboxPages = true
                         latestCursorRecord = LocalSyncCursorRecord(
-                            id: "singleton",
+                            id: Self.articleCorrectionSyncCursorID,
                             deviceID: deviceID,
                             lastSyncedCursor: currentCursor,
                             minValidCursor: latestMinValid,

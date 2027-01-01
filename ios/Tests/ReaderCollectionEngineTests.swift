@@ -835,6 +835,34 @@ struct ReaderCollectionEngineTests {
         }
     }
 
+    @Test("Late saved position cannot override a user-settled live viewport")
+    func lateSavedRestoreCannotReplaceLiveViewport() throws {
+        let (vc, coordinator) = makeRestoredReader(db: try .inMemory(), index: 2, width: 393)
+        let cv = vc.collectionView
+        let layout = coordinator.layout
+        let blocks = coordinator.snapshot.blocks
+        let live = blocks[26].locatorID
+        let stale = blocks[2].locatorID
+        let center = (cv.bounds.height + cv.adjustedContentInset.top - cv.adjustedContentInset.bottom) / 2
+        let frame = try #require(layout.frame(forItemID: live))
+        coordinator.scrollViewWillBeginDragging(cv)
+        cv.setContentOffset(CGPoint(x: 0, y: frame.midY - center), animated: false)
+        cv.layoutIfNeeded()
+        coordinator.scrollViewDidScroll(cv)
+        coordinator.scrollViewDidEndDragging(cv, willDecelerate: false)
+        let visibleIndex = try #require(layout.index(forItemID: live))
+        try #require(cv.indexPathsForVisibleItems.contains(IndexPath(item: visibleIndex, section: 0)))
+        let priorOffset = cv.contentOffset.y
+
+        // Delayed save/reconciliation provides the initial persisted locator after the
+        // reader has already moved. This is the production imperative restoration entry.
+        coordinator.restoreSavedLocator(stale)
+        cv.layoutIfNeeded()
+
+        #expect(abs(cv.contentOffset.y - priorOffset) < 0.5)
+        #expect(cv.indexPathsForVisibleItems.contains(IndexPath(item: visibleIndex, section: 0)))
+    }
+
     @Test("ReaderArticleCollectionLayout breaks oscillating preferredLayoutAttributes bursts and returns isolated attribute copies")
     func testLayoutSelfSizingCircuitBreakerAndAttributeCopies() throws {
         let layout = ReaderArticleCollectionLayout()
