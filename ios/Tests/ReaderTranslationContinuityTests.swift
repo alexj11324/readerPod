@@ -2468,7 +2468,8 @@ struct ReaderSyncAndReextractionLoopTests {
 
         // Once legacyHealAttemptedItemIDs records a self-heal attempt for an already-full item,
         // reopening it within the same session must not schedule another extraction.
-        store.legacyHealAttemptedItemIDs.insert(updated.id)
+        // A completed verified edition cannot re-extract even in a fresh session.
+        store.legacyHealAttemptedItemIDs.removeAll()
         let afterHealPlan = try #require(store.openExtractionPlan(for: updated.id))
         #expect(afterHealPlan.needsExtraction == false)
         await store.ensureExtractedIfPlaceholder(for: updated.id)
@@ -2786,7 +2787,8 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         sessionArticleKey: String,
         isSummaryExpanded: Bool = true,
         showsTranslationBanner: Bool = false,
-        isDeviceOffline: Bool = false
+        isDeviceOffline: Bool = false,
+        isAwaitingExtraction: Bool = false
     ) -> ReaderArticleCollectionSnapshot {
         let appearance = store.appearance
         let stackBase = CGFloat(ReaderTypographyMetrics.listItemSpacing(fontSize: appearance.fontSize))
@@ -2816,8 +2818,8 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
             effectiveThemeColorScheme: .light,
             mastheadDomain: "x.com",
             mastheadTitle: "X",
-            showBrandMasthead: true,
-            isAwaitingExtraction: false,
+            showBrandMasthead: !isAwaitingExtraction,
+            isAwaitingExtraction: isAwaitingExtraction,
             isPaywallHandoff: false,
             isSummaryExpanded: isSummaryExpanded,
             heroVideo: nil,
@@ -3155,6 +3157,80 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         for block in localItem.blocks {
             #expect(cache.committedTranslatedText(for: block, targetLanguage: .zhHans) == "译-\(block.locatorID)")
         }
+    }
+
+    @Test("A partial first import stays on the existing skeleton until a complete edition is available")
+    func incompletePendingImportUsesSkeletonUntilBodyIsReady() throws {
+        var item = makeExtractedXArticle(id: "partial-reader", articleID: "partial-article", canonicalURL: "https://example.com/partial", blockCount: 3)
+        item.bodyCompleteness = .partial
+        item.importStatus = "processing"
+        let partial = ArticleReaderView.computeDisplayBlocks(for: item)
+        let store = ReaderPodAppStore(database: try .inMemory(), seedItems: [item], apiBaseURL: nil, overrideOnboardingCompleted: true)
+        let awaiting = ArticleReaderView.resolveAwaitingExtraction(for: item, blocks: partial, isExtractingContent: false, hasCompletedExtractionCheck: true)
+        #expect(awaiting)
+        #expect(!ArticleReaderView.canRunFullArticleFeatures(for: item, blocks: partial))
+        #if canImport(UIKit)
+        let loading = makeCollectionSnapshot(item: item, store: store, sessionArticleKey: item.articleID, isAwaitingExtraction: awaiting)
+        #expect(ReaderArticleCollectionCoordinator.buildItems(from: loading).map(\.id) == ["__reader_loading_skeleton"])
+        #endif
+        item.bodyCompleteness = .full
+        item.importStatus = "ready"
+        #expect(!ArticleReaderView.resolveAwaitingExtraction(for: item, blocks: partial, isExtractingContent: true, hasCompletedExtractionCheck: false))
+        item.bodyCompleteness = .partial
+        item.accessState = .paywallPreview
+        #expect(!ArticleReaderView.resolveAwaitingExtraction(for: item, blocks: partial, isExtractingContent: false, hasCompletedExtractionCheck: true))
+        item.accessState = .fetchFailed
+        item.importStatus = "failed"
+        #expect(!ArticleReaderView.resolveAwaitingExtraction(for: item, blocks: partial, isExtractingContent: false, hasCompletedExtractionCheck: true))
+    }
+
+    @Test("Public and authorized editions of one URL have independent positions and language modes")
+    func protectedEditionReadingStateDoesNotMirrorPublicURL() throws {
+        let url = "https://example.com/shared-edition"
+        let publicItem = makeExtractedXArticle(id: "public-item", articleID: "public-article", canonicalURL: url, blockCount: 12)
+        var privateItem = makeExtractedXArticle(id: "protected-item", articleID: "protected-article", canonicalURL: url, blockCount: 12)
+        privateItem.savedVia = .authorizedWeb
+        privateItem.accessState = .authorizedFull
+        let store = ReaderPodAppStore(database: try .inMemory(), seedItems: [publicItem, privateItem], apiBaseURL: nil, overrideOnboardingCompleted: true)
+        store.saveArticleLanguageMode(.bilingual, targetLanguage: .zhHans, for: privateItem)
+        store.saveArticleReadingProgress(for: privateItem, locatorID: "client_blk_10", ratio: 0.9)
+        #expect(store.savedReadingState(for: publicItem) == nil)
+        store.saveArticleLanguageMode(.fullTranslation, targetLanguage: .zhHans, for: publicItem)
+        store.saveArticleReadingProgress(for: publicItem, locatorID: "client_blk_2", ratio: 0.25)
+        #expect(store.savedReadingState(for: privateItem)?.progressLocatorID == "client_blk_10")
+        #expect(store.savedReadingState(for: privateItem)?.progressRatio == 0.9)
+        #expect(store.savedReadingState(for: privateItem)?.languageMode == "bilingual")
+        #expect(store.savedReadingState(for: publicItem)?.progressLocatorID == "client_blk_2")
+        #expect(store.savedReadingState(for: publicItem)?.progressRatio == 0.25)
+    }
+
+    @Test("A saved identity can acquire new metadata without advertising an unfetched body edition")
+    func importSaveKeepsRetainedBodyEdition() throws {
+        let localID = "local-reader-" + UUID().uuidString
+        let articleID = "local-body-" + UUID().uuidString
+        var localItem = makeExtractedXArticle(id: localID, articleID: articleID, canonicalURL: "https://example.com/reader-continuity", blockCount: 30)
+        localItem.bodyCompleteness = .full
+        localItem.contentVersion = 1
+        let store = ReaderPodAppStore(database: try .inMemory(), seedItems: [localItem], apiBaseURL: nil, overrideOnboardingCompleted: true)
+        store.selectedArticleID = localID
+        let session = store.selectedReaderSession?.id
+        store.updateReadingProgress(itemID: localID, locatorID: localItem.blocks[26].locatorID, ratio: 0.9)
+        let remoteID = "server-reader-" + UUID().uuidString
+        let remoteArticleID = "server-body-" + UUID().uuidString
+        let dto = LibraryItemDTO(
+            id: remoteID, articleID: remoteArticleID, state: .queue, savedVia: .manual,
+            importStatus: .ready, savedAt: localItem.savedAt,
+            article: ArticleSummaryDTO(id: remoteArticleID, sourceType: .web, canonicalURL: localItem.canonicalURL,
+                sourceDomain: "example.com", title: localItem.title, authors: localItem.authors,
+                publishedAt: localItem.publishedAt, detectedLanguage: "en", accessState: .publicFull,
+                wordCount: 250, contentVersion: 2)
+        )
+        let result = store.applyImportedCloudLibraryItem(dto: dto, content: nil, localID: localID, fallbackItem: localItem, preferMarkdown: true)
+        #expect(store.selectedReaderSession?.id == session)
+        #expect(result.preservedExistingBody)
+        #expect(result.synced.blocks == localItem.blocks)
+        #expect(result.synced.contentVersion == localItem.contentVersion)
+        #expect(store.item(for: remoteID)?.progressLocatorID == localItem.blocks[26].locatorID)
     }
 
     @Test("Cloud sync reconciling provisional local X-import preserves body, session identity, Folio, Audio, Summary cache, Annotations, and Reading State")

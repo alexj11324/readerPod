@@ -34,9 +34,6 @@ final class ReaderArticleCollectionCoordinator: NSObject,
     private var lastCitationFlashLocator: String?
     private var currentCenteredAudioPreviewLocatorID: String?
 
-    private var pendingInitialRestoreLocatorID: String?
-    private var hasAppliedInitialRestore: Bool = false
-    private var hasUserInteractedWithScroll: Bool = false
     private var pendingReflowAnchor: ReaderPixelAnchor?
     private var isApplyingProgrammaticOffset: Bool = false
     private var representableUpdateDepth: Int = 0
@@ -78,7 +75,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
             appearance: snapshot.appearance,
             systemColorScheme: snapshot.systemColorScheme
         )
-        self.pendingInitialRestoreLocatorID = snapshot.initialRestoreLocatorID
+        if let locatorID = snapshot.initialRestoreLocatorID { scrollMetrics.requestInitialRestore(locatorID) }
         super.init()
 
         layout.onHostedCellHeightUpdated = { [weak self] itemID, height in
@@ -123,9 +120,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         let structureChanged = forceRebuild || articleChanged || nextStructureSignature != lastItemStructureSignature
 
         if articleChanged {
-            hasAppliedInitialRestore = false
-            hasUserInteractedWithScroll = false
-            pendingInitialRestoreLocatorID = nextSnapshot.initialRestoreLocatorID
+            scrollMetrics.resetInitialRestore(locatorID: nextSnapshot.initialRestoreLocatorID)
             pendingReflowAnchor = nil
             exactMeasuredItemIDs.removeAll()
             currentCenteredAudioPreviewLocatorID = nil
@@ -187,7 +182,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         let viewportWidth = resolvedViewportWidth(in: cv)
 
         var anchorToRestore: ReaderPixelAnchor?
-        if !articleChanged, let cv, pendingInitialRestoreLocatorID == nil || hasUserInteractedWithScroll {
+        if !articleChanged, let cv, scrollMetrics.initialRestoreLocatorID == nil {
             if let explicit = pendingReflowAnchor {
                 anchorToRestore = explicit
                 pendingReflowAnchor = nil
@@ -220,7 +215,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         let columnWidth = layout.columnWidth(for: viewportWidth)
         let premeasureLimit = computeExactPremeasureLimit(
             items: nextItems,
-            anchorID: pendingInitialRestoreLocatorID ?? anchorToRestore?.itemID
+            anchorID: scrollMetrics.initialRestoreLocatorID ?? anchorToRestore?.itemID
         )
         let (layoutItems, heights) = buildLayoutSpecsAndHeights(
             items: nextItems,
@@ -239,8 +234,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         guard let cv else { return }
 
         let targetOffsetAfterRebuild: CGFloat?
-        if let restoreID = pendingInitialRestoreLocatorID,
-           !hasUserInteractedWithScroll,
+        if let restoreID = scrollMetrics.initialRestoreLocatorID,
            cv.bounds.width > 0,
            cv.bounds.height > 0 {
             targetOffsetAfterRebuild = layout.targetContentOffsetY(
@@ -250,7 +244,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
                 alignment: .center
             )
             if targetOffsetAfterRebuild != nil {
-                hasAppliedInitialRestore = true
+                scrollMetrics.completeInitialRestore()
             }
         } else if let anchor = anchorToRestore {
             targetOffsetAfterRebuild = layout.targetContentOffsetY(
@@ -300,7 +294,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
 
     func capturePixelAnchorForUpcomingReflow(reason: ReaderAnchorLockReason) {
         guard let cv = collectionView else { return }
-        pendingInitialRestoreLocatorID = nil
+        scrollMetrics.retireInitialRestore()
         let minOffsetY = -cv.adjustedContentInset.top
         guard (cv.contentOffset.y - minOffsetY) >= 48 else {
             pendingReflowAnchor = nil
@@ -327,18 +321,15 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         }
     }
 
-    func restoreSavedLocator(_ locatorID: String) {
-        pendingInitialRestoreLocatorID = locatorID
-        hasAppliedInitialRestore = false
-        guard let cv = collectionView, cv.bounds.width > 0, cv.bounds.height > 0 else { return }
-        ensurePrefixMeasured(throughItemID: locatorID, in: cv)
-        applyInitialRestoreOffset(locatorID: locatorID, in: cv)
+    @discardableResult
+    func restoreSavedLocator(_ locatorID: String, ratio: Double? = nil) -> Bool {
+        guard scrollMetrics.requestInitialRestore(locatorID, ratio: ratio) else { return false }
+        if let cv = collectionView { applyPendingInitialRestoreIfReady(in: cv) }
+        return true
     }
 
     func resetForNewArticle(initialRestoreLocatorID: String? = nil) {
-        hasAppliedInitialRestore = false
-        hasUserInteractedWithScroll = false
-        pendingInitialRestoreLocatorID = initialRestoreLocatorID
+        scrollMetrics.resetInitialRestore(locatorID: initialRestoreLocatorID)
         pendingReflowAnchor = nil
         exactMeasuredItemIDs.removeAll()
         currentCenteredAudioPreviewLocatorID = nil
@@ -353,7 +344,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         alignment: ReaderScrollAlignment,
         animated: Bool
     ) {
-        pendingInitialRestoreLocatorID = nil
+        scrollMetrics.retireInitialRestore(userPositioned: true)
         guard let cv = collectionView, cv.bounds.width > 0, cv.bounds.height > 0 else { return }
         ensurePrefixMeasured(throughItemID: itemID, in: cv)
         guard let targetY = layout.targetContentOffsetY(
@@ -390,8 +381,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         )
         isApplyingProgrammaticOffset = false
 
-        if let restoreID = pendingInitialRestoreLocatorID,
-           !hasUserInteractedWithScroll,
+        if let restoreID = scrollMetrics.initialRestoreLocatorID,
            collectionView.bounds.width > 0,
            collectionView.bounds.height > 0 {
             applyInitialRestoreOffset(locatorID: restoreID, in: collectionView)
@@ -424,7 +414,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         if widthChanged && !items.isEmpty {
             let minOffsetY = -collectionView.adjustedContentInset.top
             var anchor: ReaderPixelAnchor?
-            if previousWidth > 0, pendingInitialRestoreLocatorID == nil,
+            if previousWidth > 0, scrollMetrics.initialRestoreLocatorID == nil,
                (collectionView.contentOffset.y - minOffsetY) >= 48 {
                 anchor = layout.capturePixelAnchor(
                     contentOffsetY: collectionView.contentOffset.y,
@@ -439,7 +429,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
             let columnWidth = layout.columnWidth(for: newSize.width)
             let premeasureLimit = computeExactPremeasureLimit(
                 items: items,
-                anchorID: pendingInitialRestoreLocatorID ?? anchor?.itemID
+                anchorID: scrollMetrics.initialRestoreLocatorID ?? anchor?.itemID
             )
             let (layoutItems, heights) = buildLayoutSpecsAndHeights(
                 items: items,
@@ -455,7 +445,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
             )
 
             var targetOffsetY: CGFloat?
-            if let restoreID = pendingInitialRestoreLocatorID, !hasUserInteractedWithScroll {
+            if let restoreID = scrollMetrics.initialRestoreLocatorID {
                 targetOffsetY = layout.targetContentOffsetY(
                     forCenteringItemID: restoreID,
                     viewportHeight: newSize.height,
@@ -463,7 +453,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
                     alignment: .center
                 )
                 if targetOffsetY != nil {
-                    hasAppliedInitialRestore = true
+                    scrollMetrics.completeInitialRestore()
                 }
             } else if let anchor {
                 targetOffsetY = layout.targetContentOffsetY(
@@ -497,8 +487,8 @@ final class ReaderArticleCollectionCoordinator: NSObject,
     }
 
     func applyPendingInitialRestoreIfReady(in collectionView: UICollectionView) {
-        guard let restoreID = pendingInitialRestoreLocatorID,
-              !hasAppliedInitialRestore,
+        guard let restoreID = scrollMetrics.initialRestoreLocatorID,
+              scrollMetrics.needsInitialRestorePlacement,
               collectionView.bounds.width > 0,
               collectionView.bounds.height > 0 else {
             return
@@ -516,7 +506,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         ) else {
             return
         }
-        hasAppliedInitialRestore = true
+        scrollMetrics.completeInitialRestore()
         setContentOffsetAtomically(targetY, in: collectionView)
         collectionView.layoutIfNeeded()
         syncVisibleGeometry(in: collectionView)
@@ -640,8 +630,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
     // MARK: - UIScrollViewDelegate (Zero SwiftUI State Thrashing at 120Hz)
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        hasUserInteractedWithScroll = true
-        pendingInitialRestoreLocatorID = nil
+        scrollMetrics.retireInitialRestore(userPositioned: true)
         scrollMetrics.isDraggingScroll = true
         scrollMetrics.isScrolling = true
         scrollMetrics.anchorSettleTask?.cancel()

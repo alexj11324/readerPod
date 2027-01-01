@@ -1373,7 +1373,7 @@ public final class ReaderPodAppStore {
             var vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
             if dto.article.sourceType != .web, let existing, !blocks.isEmpty {
                 vm.bodyCompleteness = Self.resolvedStoredOrInferredCompleteness(for: existing)
-                vm.contentVersion = max(vm.contentVersion, existing.contentVersion)
+                vm.contentVersion = existing.contentVersion
             }
             hydrated.append(vm)
         }
@@ -1432,6 +1432,7 @@ public final class ReaderPodAppStore {
                        updated.accessState == .publicFull,
                        Self.hasSubstantialExtractedBody(existing) {
                         updated.blocks = existing.blocks
+                        updated.contentVersion = existing.contentVersion
                         updated.bodyCompleteness = .full
                         reconciledWebContentItemIDs.insert(updated.id)
                     }
@@ -1490,6 +1491,16 @@ public final class ReaderPodAppStore {
                     if existing.id != updated.id {
                         replacedLocalIDsToDelete.append(existing.id)
                         replacedSpotlightCandidates.append(contentsOf: [existing.id, existing.articleID])
+                    }
+                }
+                if !updated.blocks.isEmpty, updated.blocks == existing.blocks,
+                   updated.contentVersion == existing.contentVersion {
+                    ArticleDocumentProjectionCache.shared.rekeyArticle(from: existing.articleID, to: updated.articleID, overwrite: true)
+                    ArticleDocumentProjectionCache.shared.retainMatchingEdition(
+                        articleID: updated.articleID, contentVersion: updated.contentVersion, blocks: updated.blocks
+                    )
+                    if existing.articleID != updated.articleID {
+                        migrateOrClearPersistedArticleDocument(from: existing.articleID, to: updated)
                     }
                 }
                 merged[idx] = updated
@@ -1588,8 +1599,10 @@ public final class ReaderPodAppStore {
         for dto: LibraryItemDTO,
         preferMarkdown: Bool
     ) {
-        guard let idx = items.firstIndex(where: { $0.id == dto.id }) else { return }
+        guard content.articleID == dto.articleID, content.contentVersion == dto.article.contentVersion,
+              let idx = items.firstIndex(where: { $0.id == dto.id && $0.articleID == dto.articleID }) else { return }
         let existing = items[idx]
+        guard existing.contentVersion <= content.contentVersion else { return }
         let dtoIsProtected = dto.savedVia == .authorizedWeb
             || dto.article.accessState == .authorizedFull
             || dto.savedVia == .fileImport
@@ -1627,15 +1640,6 @@ public final class ReaderPodAppStore {
             }
         }
         if dto.article.sourceType == .web {
-            guard content.articleID == dto.articleID,
-                  content.contentVersion == dto.article.contentVersion else {
-                return
-            }
-            if existing.articleID == dto.articleID
-                && existing.accessState == dto.article.accessState
-                && existing.contentVersion > dto.article.contentVersion {
-                return
-            }
             let readOnlyProjected = MarkdownBlockProjector.resolveBlocks(from: content, preferMarkdown: preferMarkdown)
             guard LibraryItemViewModel.hasReadableWebBody(readOnlyProjected.blocks) else { return }
             let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
@@ -1663,7 +1667,7 @@ public final class ReaderPodAppStore {
                 )
                 persistArticleDocumentIfMarkdown(content)
                 updated.blocks = projected.blocks
-                updated.contentVersion = max(updated.contentVersion, dto.article.contentVersion)
+                updated.contentVersion = content.contentVersion
                 if !Self.isProtectedPrivateOrAuthorizedItem(existing),
                    updated.accessState != .authorizedFull,
                    updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
@@ -2853,7 +2857,7 @@ public final class ReaderPodAppStore {
         return nil
     }
 
-    private static func resolvedStoredOrInferredCompleteness(for item: LibraryItemViewModel) -> BodyCompleteness {
+    internal static func resolvedStoredOrInferredCompleteness(for item: LibraryItemViewModel) -> BodyCompleteness {
         if item.bodyCompleteness != .unknown {
             return item.bodyCompleteness
         }
@@ -2901,7 +2905,7 @@ public final class ReaderPodAppStore {
             updated.fallbackReason = existing.fallbackReason
             updated.importStatus = existing.importStatus
             updated.bodyCompleteness = resolvedExistingCompleteness
-            updated.contentVersion = max(updated.contentVersion, existing.contentVersion)
+            updated.contentVersion = existing.contentVersion
             return
         }
         if updated.blocks.isEmpty && !existing.blocks.isEmpty {
@@ -2917,7 +2921,7 @@ public final class ReaderPodAppStore {
             if updated.bodyCompleteness == .unknown || resolvedExistingCompleteness == .full {
                 updated.bodyCompleteness = resolvedExistingCompleteness
             }
-            updated.contentVersion = max(updated.contentVersion, existing.contentVersion)
+            updated.contentVersion = existing.contentVersion
         }
         if TranscriptReusePolicy.shouldPreserveExistingTranscript(
             existingSegmentCount: existing.transcriptSegments.count
@@ -3245,7 +3249,8 @@ public final class ReaderPodAppStore {
             || hasNumericFallbackTitle
         let hasAttemptedLegacyHeal = legacyHealAttemptedItemIDs.contains(itemID)
             || legacyHealAttemptedItemIDs.contains(item.id)
-        let allowLegacySelfHeal = openAction == .showSkeletonAndFetchFull || !hasAttemptedLegacyHeal
+        let allowLegacySelfHeal = openAction == .showSkeletonAndFetchFull
+            || (item.bodyCompleteness != .full && !hasAttemptedLegacyHeal)
         let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
             openAction == .showSkeletonAndFetchFull
                 || needsPodcastTranscript
@@ -3273,6 +3278,10 @@ public final class ReaderPodAppStore {
         if Self.isEmailNewsletterItem(item) || item.savedVia == .fileImport {
             return
         }
+        // A verified text edition is immutable on reader open. Only an approved cloud edition
+        // or initial incomplete extraction may publish another body.
+        if item.bodyCompleteness == .full && !item.isTranscriptItem { return }
+        let account = LiveServicesManager.productReadLease
         // Backfill structured transcriptSegments immediately when an existing YouTube/podcast item
         // already has timestamped `[MM:SS]` blocks from an earlier extraction.
         if (item.sourceType == .youtube || item.sourceType == .podcast),
@@ -3308,9 +3317,13 @@ public final class ReaderPodAppStore {
                 legacyHealAttemptedItemIDs.insert(itemID)
                 legacyHealAttemptedItemIDs.insert(currentID)
             }
-            switch await LiveWebArticleExtractor.fetchAndExtractResult(url: targetURL) {
+            let extraction = await LiveWebArticleExtractor.fetchAndExtractResult(url: targetURL)
+            guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
+            switch extraction {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview || extracted.accessState == .fetchFailed:
                 let resolvedTargetID = itemIndex(matching: itemID).map { items[$0].id } ?? canonicalItemID(for: itemID)
+                guard let current = itemIndex(matching: resolvedTargetID).map({ items[$0] }),
+                      current.bodyCompleteness != .full || current.isTranscriptItem || item.bodyCompleteness == .full else { return }
                 applyExtractedWebArticle(extracted, targetID: resolvedTargetID, fallbackLocalID: itemID, showSavedBanner: false)
             case .success:
                 let resolvedTargetID = itemIndex(matching: itemID).map { items[$0].id } ?? canonicalItemID(for: itemID)
@@ -3327,6 +3340,7 @@ public final class ReaderPodAppStore {
            LiveWebArticleExtractor.hasPlaceholderTweetBlocks(items[currentIdx].blocks) {
             let currentItem = items[currentIdx]
             let healedBlocks = await LiveWebArticleExtractor.rehydratePlaceholderTweetBlocks(currentItem.blocks)
+            guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
             if healedBlocks != currentItem.blocks,
                let idx = itemIndex(matching: itemID) {
                 var updated = items[idx]
@@ -4157,12 +4171,18 @@ public final class ReaderPodAppStore {
     public static func canonicalReadingStateKey(for item: LibraryItemViewModel) -> String {
         ArticleReadingStateRecord.canonicalKey(
             articleID: item.articleID,
-            canonicalURL: item.canonicalURL,
+            canonicalURL: isProtectedPrivateOrAuthorizedItem(item) ? "" : item.canonicalURL,
             itemID: item.id
         )
     }
 
-    internal static func readingStateCandidateKeys(for item: LibraryItemViewModel) -> [String] {
+    private func readingStateKey(for item: LibraryItemViewModel) -> String {
+        let key = Self.canonicalReadingStateKey(for: item)
+        guard key.hasPrefix("url:"), !canMirrorReadingStateByURL(for: item) else { return key }
+        return ArticleReadingStateRecord.canonicalKey(articleID: item.articleID, canonicalURL: "", itemID: item.id)
+    }
+
+    private func readingStateCandidateKeys(for item: LibraryItemViewModel) -> [String] {
         var keys: [String] = []
         var seen = Set<String>()
         func appendKey(_ candidate: String) {
@@ -4170,14 +4190,12 @@ public final class ReaderPodAppStore {
             keys.append(candidate)
         }
 
-        appendKey(canonicalReadingStateKey(for: item))
-        appendKey(
-            ArticleReadingStateRecord.canonicalKey(
-                articleID: "",
-                canonicalURL: item.canonicalURL,
-                itemID: ""
-            )
-        )
+        appendKey(readingStateKey(for: item))
+        if canMirrorReadingStateByURL(for: item) {
+            appendKey(ArticleReadingStateRecord.canonicalKey(
+                articleID: "", canonicalURL: item.canonicalURL, itemID: ""
+            ))
+        }
 
         let trimmedArticleID = item.articleID.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedArticleID.isEmpty {
@@ -4193,6 +4211,14 @@ public final class ReaderPodAppStore {
         return keys
     }
 
+    private func canMirrorReadingStateByURL(for item: LibraryItemViewModel) -> Bool {
+        guard !Self.isProtectedPrivateOrAuthorizedItem(item) else { return false }
+        let key = Self.normalizedCanonicalURLKey(item.canonicalURL)
+        return !key.isEmpty && !items.contains {
+            Self.isProtectedPrivateOrAuthorizedItem($0) && Self.normalizedCanonicalURLKey($0.canonicalURL) == key
+        }
+    }
+
     private func persistReadingState(_ record: ArticleReadingStateRecord, mirroringFor item: LibraryItemViewModel) {
         let primaryKey = record.articleKey
         guard !primaryKey.isEmpty else { return }
@@ -4204,7 +4230,7 @@ public final class ReaderPodAppStore {
             canonicalURL: item.canonicalURL,
             itemID: ""
         )
-        if !urlKey.isEmpty, urlKey != primaryKey {
+        if canMirrorReadingStateByURL(for: item), !urlKey.isEmpty, urlKey != primaryKey {
             var mirrored = record
             mirrored.articleKey = urlKey
             articleReadingStatesByKey[urlKey] = mirrored
@@ -4213,7 +4239,7 @@ public final class ReaderPodAppStore {
     }
 
     public func savedReadingState(for item: LibraryItemViewModel) -> ArticleReadingStateRecord? {
-        let candidates = Self.readingStateCandidateKeys(for: item)
+        let candidates = readingStateCandidateKeys(for: item)
         var best: ArticleReadingStateRecord?
         for key in candidates {
             guard let hit = articleReadingStatesByKey[key] else { continue }
@@ -4222,13 +4248,10 @@ public final class ReaderPodAppStore {
                     currentBest.languageMode = mode
                     currentBest.targetLanguage = currentBest.targetLanguage ?? hit.targetLanguage
                 }
-                if hit.progressRatio > currentBest.progressRatio {
+                if hit.updatedAt > currentBest.updatedAt {
                     currentBest.progressRatio = hit.progressRatio
-                    if let loc = hit.progressLocatorID, !loc.isEmpty {
-                        currentBest.progressLocatorID = loc
-                    }
-                } else if currentBest.progressLocatorID == nil, let loc = hit.progressLocatorID, !loc.isEmpty {
-                    currentBest.progressLocatorID = loc
+                    currentBest.progressLocatorID = hit.progressLocatorID
+                    currentBest.updatedAt = hit.updatedAt
                 }
                 best = currentBest
             } else {
@@ -4242,22 +4265,32 @@ public final class ReaderPodAppStore {
         from source: LibraryItemViewModel,
         into target: inout LibraryItemViewModel
     ) {
+        guard Self.canMatchProtectedBoundary(
+            existing: source, incomingProtected: Self.isProtectedPrivateOrAuthorizedItem(target), incomingSavedVia: target.savedVia
+        ) else { return }
         let sourceState = savedReadingState(for: source)
         let targetState = savedReadingState(for: target)
 
-        let effectiveSourceRatio = max(source.progressRatio, sourceState?.progressRatio ?? 0)
-        let effectiveSourceLocator = source.progressLocatorID ?? sourceState?.progressLocatorID
-
-        if effectiveSourceRatio > target.progressRatio {
-            target.progressRatio = effectiveSourceRatio
-            if let loc = effectiveSourceLocator, !loc.isEmpty {
-                target.progressLocatorID = loc
+        // A reading position is one locator/ratio pair. Keep the active local
+        // reader's saved position, otherwise select the most recent persisted pair.
+        let preferredPosition: ArticleReadingStateRecord? = {
+            if let sourceState, isArticleCurrentlyOpen(id: source.id, articleID: source.articleID, canonicalURL: source.canonicalURL) {
+                return sourceState
             }
-        } else if target.progressLocatorID == nil, let loc = effectiveSourceLocator, !loc.isEmpty {
-            target.progressLocatorID = loc
+            if let sourceState, let targetState {
+                return sourceState.updatedAt >= targetState.updatedAt ? sourceState : targetState
+            }
+            return sourceState ?? targetState
+        }()
+        if let preferredPosition, preferredPosition.progressLocatorID != nil || preferredPosition.progressRatio > 0 {
+            target.progressRatio = preferredPosition.progressRatio
+            target.progressLocatorID = preferredPosition.progressLocatorID
+        } else if source.progressRatio > target.progressRatio || (target.progressLocatorID == nil && source.progressLocatorID != nil) {
+            target.progressRatio = source.progressRatio
+            target.progressLocatorID = source.progressLocatorID
         }
 
-        let targetKey = Self.canonicalReadingStateKey(for: target)
+        let targetKey = readingStateKey(for: target)
         guard !targetKey.isEmpty else { return }
 
         let (preferredLangState, fallbackLangState): (ArticleReadingStateRecord?, ArticleReadingStateRecord?) = {
@@ -4269,19 +4302,8 @@ public final class ReaderPodAppStore {
 
         let mergedLanguageMode = preferredLangState?.languageMode ?? fallbackLangState?.languageMode
         let mergedTargetLanguage = preferredLangState?.targetLanguage ?? fallbackLangState?.targetLanguage
-        let mergedRatio = max(
-            target.progressRatio,
-            max(sourceState?.progressRatio ?? 0, targetState?.progressRatio ?? 0)
-        )
-        let mergedLocator: String? = {
-            if let loc = target.progressLocatorID, !loc.isEmpty { return loc }
-            if (sourceState?.progressRatio ?? 0) >= (targetState?.progressRatio ?? 0),
-               let loc = sourceState?.progressLocatorID, !loc.isEmpty {
-                return loc
-            }
-            if let loc = targetState?.progressLocatorID, !loc.isEmpty { return loc }
-            return sourceState?.progressLocatorID
-        }()
+        let mergedRatio = target.progressRatio
+        let mergedLocator = target.progressLocatorID
 
         guard mergedLanguageMode != nil
             || mergedTargetLanguage != nil
@@ -4306,9 +4328,11 @@ public final class ReaderPodAppStore {
         targetLanguage: SupportedLanguage,
         for item: LibraryItemViewModel
     ) {
-        let key = Self.canonicalReadingStateKey(for: item)
+        let key = readingStateKey(for: item)
         guard !key.isEmpty else { return }
-        var record = savedReadingState(for: item) ?? ArticleReadingStateRecord(articleKey: key)
+        var record = savedReadingState(for: item) ?? ArticleReadingStateRecord(
+            articleKey: key, progressLocatorID: item.progressLocatorID, progressRatio: item.progressRatio
+        )
         record.articleKey = key
         record.languageMode = ReaderTranslationPolicy.persistedModeRawValue(for: mode)
         record.targetLanguage = targetLanguage.rawValue
@@ -4322,7 +4346,7 @@ public final class ReaderPodAppStore {
         ratio: Double
     ) {
         let trimmedLocator = locatorID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let key = Self.canonicalReadingStateKey(for: item)
+        let key = readingStateKey(for: item)
         guard !key.isEmpty, !trimmedLocator.isEmpty else { return }
         let clamped = min(max(ratio, 0), 1)
         var record = savedReadingState(for: item) ?? ArticleReadingStateRecord(articleKey: key)
@@ -4358,7 +4382,7 @@ public final class ReaderPodAppStore {
         } else {
             lastReadTimestamps.removeValue(forKey: canonicalItemID)
             lastReadTimestamps.removeValue(forKey: items[index].articleID)
-            for candidateKey in Self.readingStateCandidateKeys(for: items[index]) {
+            for candidateKey in readingStateCandidateKeys(for: items[index]) {
                 guard var existingState = articleReadingStatesByKey[candidateKey]
                     ?? (try? database?.fetchArticleReadingState(articleKey: candidateKey)) else {
                     continue
@@ -5508,14 +5532,16 @@ public final class ReaderPodAppStore {
     ) {
         guard let store = libraryStore,
               !sourceArticleID.isEmpty,
-              !synced.articleID.isEmpty,
-              sourceArticleID != synced.articleID else {
+              !synced.articleID.isEmpty else {
             return
         }
         if let existingDoc = try? store.fetchArticleDocument(articleID: sourceArticleID),
+           existingDoc.contentVersion == synced.contentVersion,
            existingDoc.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
            let mdBody = existingDoc.markdownBody,
-           !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           MarkdownBlockProjector.project(markdown: mdBody, sidecar: existingDoc.decodedSidecar()).blocks == synced.blocks {
+            guard sourceArticleID != synced.articleID else { return }
             try? store.saveArticleDocument(
                 articleID: synced.articleID,
                 contentVersion: synced.contentVersion,

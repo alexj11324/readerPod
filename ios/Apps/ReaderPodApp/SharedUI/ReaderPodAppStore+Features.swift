@@ -1694,6 +1694,9 @@ public extension ReaderPodAppStore {
     ) -> ImportedCloudApplyResult {
         // Project backend blocks read-only first; NEVER mutate `ArticleDocumentProjectionCache` or
         // SQLite `article_documents` before Zone-C/boundary checks and `preserveExistingBody` resolve.
+        let content = content.flatMap { payload in
+            payload.articleID == dto.articleID && payload.contentVersion == dto.article.contentVersion ? payload : nil
+        }
         let backendBlocks: [ContentBlock] = content.map {
             MarkdownBlockProjector.resolveBlocks(from: $0, preferMarkdown: preferMarkdown).blocks
         } ?? []
@@ -1822,25 +1825,32 @@ public extension ReaderPodAppStore {
                     || backendBlocks.isEmpty
                     || Self.areContentBlocksEquivalent(bodySourceItem?.blocks ?? [], backendBlocks)
             )
-        let preserveExistingBody = compatibleSameAccess
+        let incomingOlderEdition = bodySourceItem.map {
+            $0.articleID == dto.articleID && $0.accessState == incomingAccess
+                && $0.contentVersion > dto.article.contentVersion && !$0.blocks.isEmpty
+        } ?? false
+        let preferExistingBody = compatibleSameAccess
             || openPublicFullResistsServerDowngrade
             || publicFullResistsBackendFailure
+            || incomingOlderEdition
 
-        let chosenBlocks: [ContentBlock] = {
-            if preserveExistingBody, let sourceBlocks = bodySourceItem?.blocks, !sourceBlocks.isEmpty {
-                return sourceBlocks
+        let retainedBody: LibraryItemViewModel? = {
+            if preferExistingBody, let bodySourceItem, !bodySourceItem.blocks.isEmpty {
+                return bodySourceItem
             }
-            if !backendBlocks.isEmpty {
-                return backendBlocks
-            }
+            guard backendBlocks.isEmpty else { return nil }
             if let bodySourceItem, bodySourceItem.accessState == incomingAccess, !bodySourceItem.blocks.isEmpty {
-                return bodySourceItem.blocks
+                return bodySourceItem
             }
-            if fallbackItem.accessState == incomingAccess {
-                return fallbackItem.blocks
+            if fallbackItem.accessState == incomingAccess,
+               Self.canMatchProtectedBoundary(existing: fallbackItem, incomingProtected: dtoIsProtected, incomingSavedVia: dto.savedVia),
+               !fallbackItem.blocks.isEmpty {
+                return fallbackItem
             }
-            return []
+            return nil
         }()
+        let preserveExistingBody = retainedBody != nil
+        let chosenBlocks = retainedBody?.blocks ?? backendBlocks
 
         var synced = makeViewModel(
             from: dto,
@@ -1868,7 +1878,7 @@ public extension ReaderPodAppStore {
                 synced.authorAvatarURL = existing.authorAvatarURL
             }
         }
-        if preserveExistingBody, let bodySourceItem {
+        if let bodySourceItem = retainedBody {
             if openPublicFullResistsServerDowngrade || publicFullResistsBackendFailure {
                 // Keep the lawful client-extracted full public body intact instead of stamping
                 // a server-side bot-block/paywall/fetch-failure status onto an open full article.
@@ -1876,12 +1886,8 @@ public extension ReaderPodAppStore {
                 synced.importStatus = "ready"
                 synced.fallbackReason = nil
             }
-            if synced.accessState == .publicFull || synced.accessState == .authorizedFull {
-                synced.bodyCompleteness = .full
-            } else {
-                synced.bodyCompleteness = bodySourceItem.bodyCompleteness == .unknown ? .partial : bodySourceItem.bodyCompleteness
-            }
-            synced.contentVersion = max(synced.contentVersion, bodySourceItem.contentVersion)
+            synced.bodyCompleteness = Self.resolvedStoredOrInferredCompleteness(for: bodySourceItem)
+            synced.contentVersion = bodySourceItem.contentVersion
         }
 
         // Reconcile every prior identity (local provisional, fallback, and any merged remote/URL row).
@@ -1893,7 +1899,8 @@ public extension ReaderPodAppStore {
            urlMatchedItem.id != remoteItem?.id {
             reconciliationSources.append(urlMatchedItem)
         }
-        if !reconciliationSources.contains(where: { $0.id == fallbackItem.id && $0.articleID == fallbackItem.articleID }) {
+        if Self.canMatchProtectedBoundary(existing: fallbackItem, incomingProtected: dtoIsProtected, incomingSavedVia: dto.savedVia),
+           !reconciliationSources.contains(where: { $0.id == fallbackItem.id && $0.articleID == fallbackItem.articleID }) {
             reconciliationSources.append(fallbackItem)
         }
         for source in reconciliationSources {
@@ -1903,13 +1910,14 @@ public extension ReaderPodAppStore {
         if preserveExistingBody {
             // Keep projection cache and SQLite `article_documents` aligned with preserved client blocks;
             // NEVER write discarded server markdown_v1 payloads over preserved content.
-            if let sourceArticleID = bodySourceItem?.articleID,
-               !sourceArticleID.isEmpty,
-               sourceArticleID != synced.articleID {
+            if let sourceArticleID = retainedBody?.articleID, !sourceArticleID.isEmpty {
                 ArticleDocumentProjectionCache.shared.rekeyArticle(
                     from: sourceArticleID,
                     to: synced.articleID,
                     overwrite: true
+                )
+                ArticleDocumentProjectionCache.shared.retainMatchingEdition(
+                    articleID: synced.articleID, contentVersion: synced.contentVersion, blocks: synced.blocks
                 )
                 migrateOrClearPersistedArticleDocument(from: sourceArticleID, to: synced)
             }
