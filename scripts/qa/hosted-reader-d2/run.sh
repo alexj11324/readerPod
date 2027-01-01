@@ -6,8 +6,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 qa_root="$(cd "$here/../../.." && pwd)"
 target="$qa_root/target"
 case "${QA_TARGET:-}:${QA_REVISION:-}" in
-  1102:6f7a888289e254b5e723862fe74ecf4f98b12b17)
-    expected_revision=6f7a888289e254b5e723862fe74ecf4f98b12b17
+  1102:ae78f3f1b691ce90cff530d5960e03ce84780890)
+    expected_revision=ae78f3f1b691ce90cff530d5960e03ce84780890
     app_tests=(
       'ReaderCollectionEngineTests/lateSavedRestoreCannotReplaceLiveViewport()'
       'ReaderToastAndBackgroundSyncStabilityTests/incompletePendingImportUsesSkeletonUntilBodyIsReady()'

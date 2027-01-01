@@ -83,7 +83,7 @@ ordinary protection. This continuation does not claim #1102 or release QA.
 ## Independent #1102 follow-up (new reviewed source)
 
 This separate one-job branch tests **only #1102 exact
-`6f7a888289e254b5e723862fe74ecf4f98b12b17`**, not the active #1103
+`ae78f3f1b691ce90cff530d5960e03ce84780890`**, not the active #1103
 continuation. The independent test-only increment changed two existing test
 files and no production, project, package, or original test-plan bytes.
 Its original five SwiftTests, the independent locale/trait probe and the
@@ -110,6 +110,12 @@ remains in force. The separate temporary SQLite fixture now closes its
 own pool and records any cleanup failure before removing its own files.
 The previous failed run is retained; this is a new exact source checkpoint,
 not a retry of the previous run or an acceptance waiver.
+
+The superseded 6f7a888 required iOS build (run 53091049446, job
+164403278480) failed to compile only the two rectangle-formatting calls
+in the new diagnostic log. The present target follows the compiler
+diagnostic by using `NSCoder.string(for:)` for both CGRects. No setup
+logic, threshold, assertion, selector, or product byte changes.
 
 The same separately reviewed host proof, generated project and 12-package
 graph checks, two-field ephemeral plan overlay, generated FormatVersion2
