@@ -12,5 +12,5 @@
 | 503 MEMBERSHIP_UNAVAILABLE body/header | Membership check unavailable | Manual Retry only |
 | genuine temporary transport/5xx | Existing degraded behavior | Retry when online; preserve valid normal Folio fallback |
 | offline / cancellation | Offline or silent cancellation | No network action until a true observed offline→online transition; then manual recovery |
- 
+
 `required_tier` on QUOTA_EXCEEDED is a recommendation, not a TIER_REQUIRED; trial is not a paid-tier assertion. Ignore raw diagnostic copy. Preserve existing JSON and non-AI ReaderPodAPIError ABI, response caching, original article and HN comments. Only strict AI opt-in status handling; no TTS or normal translation policy change.
