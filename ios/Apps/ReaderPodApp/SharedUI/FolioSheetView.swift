@@ -45,6 +45,12 @@ public struct FolioSheetView: View {
         return failureTier == store.paidSubscriptionTier ? failure : .planChanged
     }
     private var errorMessage: String? { displayedFailure?.noticeText }
+
+    // A concrete offline refusal already has its own notice near the question.
+    // Keep the contextual banner only when it communicates a distinct state.
+    static func showsOfflineContextBanner(isOffline: Bool, displayedFailure: FolioError?) -> Bool {
+        isOffline && displayedFailure != .offline
+    }
     @State private var failedPrompt: String? = nil
 
     public init(
@@ -84,7 +90,7 @@ public struct FolioSheetView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
-                        if store.isOfflineMode {
+                        if Self.showsOfflineContextBanner(isOffline: store.isOfflineMode, displayedFailure: displayedFailure) {
                             HStack(spacing: 8) {
                                 Image(systemName: "wifi.slash")
                                     .foregroundStyle(.orange)

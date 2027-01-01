@@ -593,6 +593,14 @@ final class ReaderPodSnapshotTests: XCTestCase {
             )
             store.appearance = appearance
             store.isOfflineMode = true
+            if trait.suffix == defaultIPhoneLightTrait.suffix {
+                // Opening without a failed question still presents the existing
+                // contextual offline prompt. No request or private state injection.
+                try captureReaderAIView(
+                    FolioSheetView(item: item, store: store, onJumpToLocator: { _ in }),
+                    name: "Folio_Question_Offline_NoPrompt", trait: trait, minHeight: trait.size.height
+                )
+            }
             try captureReaderAIView(
                 FolioSheetView(item: item, store: store,
                                initialPrompt: "What is the main idea?", onJumpToLocator: { _ in }),

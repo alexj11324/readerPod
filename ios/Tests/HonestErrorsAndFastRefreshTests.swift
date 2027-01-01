@@ -6,6 +6,19 @@ import XCTest
 
 @MainActor
 final class HonestErrorsAndFastRefreshTests: XCTestCase {
+    func testFolioOfflineContextDoesNotDuplicateAnActualOfflineRefusal() {
+        XCTAssertTrue(FolioSheetView.showsOfflineContextBanner(isOffline: true, displayedFailure: nil))
+        XCTAssertFalse(FolioSheetView.showsOfflineContextBanner(isOffline: true, displayedFailure: .offline))
+        // A distinct refusal still communicates a different problem while offline.
+        XCTAssertTrue(FolioSheetView.showsOfflineContextBanner(isOffline: true, displayedFailure: .requestDeclined))
+        XCTAssertFalse(FolioSheetView.showsOfflineContextBanner(isOffline: false, displayedFailure: nil))
+        XCTAssertFalse(FolioSheetView.showsOfflineContextBanner(isOffline: false, displayedFailure: .offline))
+        XCTAssertFalse(FolioSheetView.showsOfflineContextBanner(isOffline: false, displayedFailure: .connectivityRestored))
+        XCTAssertNil(FolioError.offline.recoveryAction(at: Date(), isOffline: true))
+        XCTAssertNil(FolioError.connectivityRestored.recoveryAction(at: Date(), isOffline: true))
+        XCTAssertEqual(FolioError.connectivityRestored.recoveryAction(at: Date(), isOffline: false), .retry)
+    }
+
     func testFolioAdmissionRefusalUsesOneRequestAndNoAlternateThread() async throws {
         let item = LibraryItemViewModel(
             id: UUID().uuidString, articleID: "folio-fixture", sourceType: .web,
