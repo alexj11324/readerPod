@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import logging
 import re
 import time
@@ -57,7 +58,7 @@ from apps.discovery.operating_policy_api import (
     router as operating_policy_router,
 )
 from apps.discovery.public_metadata import (
-    adapter_for_source,
+    adapter_for_source_fields,
     directory_feed_key,
     feed_identity_key,
     first_party_host_matches,
@@ -605,6 +606,16 @@ def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
     return DiscoverySource.SourceKind.RSS
 
 
+_FAST_SLUG_STRIP_RE = re.compile(r"[^\w\s-]+")
+_FAST_SLUG_DASH_RE = re.compile(r"[-\s]+")
+
+
+def _fast_slugify(value: str) -> str:
+    if value.isascii():
+        return _FAST_SLUG_DASH_RE.sub("-", _FAST_SLUG_STRIP_RE.sub("", value.lower())).strip("-_")
+    return slugify(value)
+
+
 def _polling_sources(
     *,
     lifecycle_only: bool = False,
@@ -641,10 +652,12 @@ def get_discover_catalog_source_directory(
 ):
     """Expose PostgreSQL's operator-controlled source directory as the Edge polling projection."""
     normalized_source_kind = (source_kind or "").strip() or None
-    operating_policy_schema: DiscoverOperatingPolicySchema | None = None
+    operating_policy_dict: dict[str, Any] | None = None
     if purpose != "acquisition":
         try:
-            operating_policy_schema = DiscoverOperatingPolicySchema(**read_operating_policy().to_dict())
+            operating_policy_dict = DiscoverOperatingPolicySchema(
+                **read_operating_policy().to_dict()
+            ).model_dump()
         except OperatingPolicyUnavailable:
             return Status(
                 503,
@@ -653,26 +666,60 @@ def get_discover_catalog_source_directory(
                     message="Discover operating policy authority is unavailable or corrupted.",
                 ),
             )
-    grouped_sources: dict[str, list[DiscoverySource]] = {}
+
+    is_acquisition = purpose == "acquisition"
+    cols = (
+        "feed_url",
+        "is_active",
+        "is_withdrawn",
+        "discovery_method",
+        "site_domain",
+        "source_category",
+        "source_kind",
+        "name",
+        "daily_candidate_budget",
+    )
+    if not is_acquisition:
+        cols = (*cols, "default_topics")
+
+    base_rows = discover_polling_source_rows().order_by("feed_url", "created_at")
+    if normalized_source_kind:
+        base_rows = base_rows.filter(source_kind=normalized_source_kind)
+
+    norm_domain_cache: dict[str, str] = {}
+
+    def cached_normalize_domain(raw_value: str) -> str:
+        cached = norm_domain_cache.get(raw_value)
+        if cached is not None:
+            return cached
+        norm = normalize_domain(raw_value)
+        norm_domain_cache[raw_value] = norm
+        return norm
+
+    grouped_sources: dict[str, list[tuple[Any, ...]]] = {}
     source_domains: set[str] = set()
-    for row in _polling_sources(
-        acquisition=purpose == "acquisition",
-        source_kind=normalized_source_kind,
-    ):
-        grouped_sources.setdefault(row.feed_url, []).append(row)
-        norm_domain = normalize_domain(row.site_domain)
+    for row in base_rows.values_list(*cols):
+        feed_url = row[0]
+        if not feed_identity_key(feed_url):
+            continue
+        grouped_sources.setdefault(feed_url, []).append(row)
+        norm_domain = cached_normalize_domain(row[4])
         if norm_domain:
             source_domains.add(norm_domain)
 
     if not grouped_sources:
-        return Status(
-            200,
-            DiscoverCatalogSourceDirectoryResponseSchema.model_construct(
-                ok=True,
-                sources=[],
-                purpose=purpose,
-                operating_policy=operating_policy_schema,
+        return HttpResponse(
+            json.dumps(
+                {
+                    "ok": True,
+                    "purpose": purpose,
+                    "sources": [],
+                    "operating_policy": operating_policy_dict,
+                },
+                separators=(",", ":"),
             ),
+            status=200,
+            content_type="application/json",
         )
 
     authors_by_domain_feed: dict[str, dict[str, tuple[UUID, str] | None]] = {}
@@ -689,7 +736,7 @@ def get_discover_catalog_source_directory(
     if normalized_source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
         # Podcast charts are never Substack feeds and do not use author byline hydration.
         feed_only: set[str] = set()
-    elif purpose == "acquisition":
+    elif is_acquisition:
         # Body verification does not use authorship, titles or topics to grant
         # admission. Retain the positive platform veto via the indexed platform
         # column without AuthorProfile queries or LOWER(...)/ILIKE scans.
@@ -706,7 +753,7 @@ def get_discover_catalog_source_directory(
             .filter(_primary_domain_lower__in=source_hosts)
             .values_list("id", "display_name", "primary_domain", "feed_url")
         ):
-            domain = normalize_domain(primary_domain)
+            domain = cached_normalize_domain(primary_domain)
             if domain:
                 authors_by_id[author_id] = (display_name, domain)
                 if feed_url:
@@ -727,65 +774,108 @@ def get_discover_catalog_source_directory(
                 remember_author_feed(author_id, matched_author[0], matched_author[1], feed_url)
         feed_only = substack_identity_domains(substack_rows)
 
-    entries: list[DiscoverCatalogSourceDirectoryEntrySchema] = []
+    entries: list[dict[str, Any]] = []
     used_slugs: set[str] = set()
+    domain_slug_cache: dict[str, str] = {}
+    substack_host_cache: dict[str, bool] = {}
+
+    def cached_is_substack_host(value: str) -> bool:
+        cached = substack_host_cache.get(value)
+        if cached is not None:
+            return cached
+        res = is_substack_host(value)
+        substack_host_cache[value] = res
+        return res
+
+    # Row tuple layout:
+    # (0:feed_url, 1:is_active, 2:is_withdrawn, 3:discovery_method, 4:site_domain,
+    #  5:source_category, 6:source_kind, 7:name, 8:daily_candidate_budget, [9:default_topics])
+    substack_category = DiscoverySource.SourceCategory.SUBSTACK
+    substack_kind = DiscoverySource.SourceKind.SUBSTACK_CURATED
+    curated_kind = DiscoverySource.SourceKind.CURATED_LIST
+    podcast_kind = DiscoverySource.SourceKind.PODCAST_CHART
 
     for duplicates in grouped_sources.values():
-        edge_projection = next(
-            (row for row in duplicates if row.discovery_method == "edge_discover_v2"), None
-        )
-        source = edge_projection or duplicates[0]
-        lifecycle_is_active = all(row.is_active for row in duplicates)
-        lifecycle_is_withdrawn = any(row.is_withdrawn for row in duplicates)
-        domain = normalize_domain(source.site_domain)
-        category = source.source_category
-        if domain in feed_only or is_substack_host(domain) or any(
-            row.source_category == DiscoverySource.SourceCategory.SUBSTACK
-            or row.source_kind == DiscoverySource.SourceKind.SUBSTACK_CURATED
-            or is_substack_host(row.feed_url) for row in duplicates
+        source = next((row for row in duplicates if row[3] == "edge_discover_v2"), duplicates[0])
+        lifecycle_is_active = all(row[1] for row in duplicates)
+        lifecycle_is_withdrawn = any(row[2] for row in duplicates)
+        domain = cached_normalize_domain(source[4])
+        feed_url = source[0]
+        source_category = source[5]
+        source_kind_val = source[6]
+        source_name = source[7]
+        daily_budget = source[8]
+
+        if (
+            domain in feed_only
+            or domain == "substack.com"
+            or domain.endswith(".substack.com")
+            or any(
+                row[5] == substack_category
+                or row[6] == substack_kind
+                or ("substack" in row[0].lower() and cached_is_substack_host(row[0]))
+                for row in duplicates
+            )
         ):
-            category = DiscoverySource.SourceCategory.SUBSTACK
-        author_claim = authors_by_domain_feed.get(domain, {}).get(directory_feed_key(source.feed_url))
-        base_slug = slugify(f"{source.name}-{domain}") or slugify(domain) or "source"
+            category = substack_category
+        else:
+            category = source_category
+
+        domain_claims = authors_by_domain_feed.get(domain) if authors_by_domain_feed else None
+        author_claim = domain_claims.get(directory_feed_key(feed_url)) if domain_claims else None
+
+        base_slug = _fast_slugify(f"{source_name}-{domain}")
+        if not base_slug:
+            base_slug = domain_slug_cache.get(domain)
+            if base_slug is None:
+                base_slug = _fast_slugify(domain) or "source"
+                domain_slug_cache[domain] = base_slug
         slug = base_slug
         if slug in used_slugs:
-            digest = hashlib.sha256(source.feed_url.encode("utf-8")).hexdigest()[:8]
+            digest = hashlib.sha256(feed_url.encode("utf-8")).hexdigest()[:8]
             slug = f"{base_slug}-{digest}"
         used_slugs.add(slug)
-        if source.source_kind == DiscoverySource.SourceKind.CURATED_LIST:
+
+        if source_kind_val == curated_kind:
             kind = "curator"
-        elif source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
+        elif source_kind_val == podcast_kind:
             kind = "podcast"
         elif author_claim:
-            kind = "newsletter" if category == DiscoverySource.SourceCategory.SUBSTACK else "author"
+            kind = "newsletter" if category == substack_category else "author"
         else:
             kind = "publisher"
+
         entries.append(
-            DiscoverCatalogSourceDirectoryEntrySchema.model_construct(
-                slug=slug,
-                name=source.name,
-                domain=domain,
-                feed_url=source.feed_url,
-                adapter=adapter_for_source(source),
-                source_category=category,
-                topics=[] if purpose == "acquisition" else list(source.default_topics or []),
-                default_author=author_claim[1] if author_claim else None,
-                kind=kind,
-                quality_weight=0.85,
-                typical_read_minutes=10,
-                daily_candidate_budget=max(1, source.daily_candidate_budget),
-                is_active=lifecycle_is_active,
-                is_withdrawn=lifecycle_is_withdrawn,
-            )
+            {
+                "slug": slug,
+                "name": source_name,
+                "domain": domain,
+                "feed_url": feed_url,
+                "adapter": adapter_for_source_fields(source_kind_val, feed_url),
+                "source_category": category,
+                "topics": [] if is_acquisition else list(source[9] or []),
+                "default_author": author_claim[1] if author_claim else None,
+                "kind": kind,
+                "quality_weight": 0.85,
+                "typical_read_minutes": 10,
+                "daily_candidate_budget": daily_budget if daily_budget > 1 else 1,
+                "is_active": lifecycle_is_active,
+                "is_withdrawn": lifecycle_is_withdrawn,
+            }
         )
-    return Status(
-        200,
-        DiscoverCatalogSourceDirectoryResponseSchema.model_construct(
-            ok=True,
-            sources=entries,
-            purpose=purpose,
-            operating_policy=operating_policy_schema,
+
+    return HttpResponse(
+        json.dumps(
+            {
+                "ok": True,
+                "purpose": purpose,
+                "sources": entries,
+                "operating_policy": operating_policy_dict,
+            },
+            separators=(",", ":"),
         ),
+        status=200,
+        content_type="application/json",
     )
 
 

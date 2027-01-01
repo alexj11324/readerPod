@@ -2090,7 +2090,7 @@ def _assemble_section_candidates(
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,
             known_items=known_items_cache,
-            hydrate_qs=uncompleted_base_qs,
+            hydrate_qs=uncompleted_base_qs.select_related(None).defer(*_DEFERRED_CATALOG_CARD_FIELDS),
         )
         bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
@@ -2254,7 +2254,7 @@ def _assemble_section_candidates(
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,
             known_items=known_items_cache,
-            hydrate_qs=uncompleted_base_qs,
+            hydrate_qs=uncompleted_base_qs.select_related(None).defer(*_DEFERRED_CATALOG_CARD_FIELDS),
         )
         bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)

@@ -1119,3 +1119,72 @@ def test_directory_authority_consolidates_writer_language_and_aggregates_decisio
         if s.strip().startswith('select "discovery_article_decision"')
     ]
     assert standalone_decision_queries == [], f"Expected ArticleDecision aggregation inside SQL: {standalone_decision_queries}"
+
+
+def test_build_discover_feed_bm25_hydration_defers_canonical_article_join(monkeypatch):
+    """BM25 missing_ids hydration in build_discover_feed must not join library_canonical_article."""
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="bm25-no-join-u1", email="bm25-no-join@example.org")
+    UserPreference.objects.create(
+        user=user, personalization_enabled=True, preferred_topics=["durable-systems"]
+    )
+    src = DiscoverySource.objects.create(
+        name="Evergreen Blog",
+        feed_url="https://evergreen-join.example.org/rss.xml",
+        site_domain="evergreen-join.example.org",
+        is_active=True,
+    )
+    url = "https://evergreen-join.example.org/articles/systems"
+    url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    art = CanonicalArticle.objects.create(
+        url_hash=url_hash,
+        canonical_url=url,
+        source_domain="evergreen-join.example.org",
+        title="Durable Systems Architecture",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    evergreen = CatalogItem.objects.create(
+        article=art,
+        source=src,
+        url_hash=url_hash,
+        canonical_url=url,
+        title="Durable Systems Architecture",
+        summary="Long-lived distributed systems design notes.",
+        source_name="Evergreen Blog",
+        source_domain="evergreen-join.example.org",
+        topics=["durable-systems"],
+        rights_state=CatalogItem.RightsState.PUBLIC_OR_LICENSED_FULL,
+        triage_action=CatalogItem.TriageAction.PASS,
+        published_at=now - timedelta(days=30),
+    )
+
+    bm25_hydrate_sqls: list[str] = []
+
+    def fake_bm25_recall(*, hydrate_qs=None, **kwargs):
+        assert hydrate_qs is not None
+        with CaptureQueriesContext(connection) as hctx:
+            rows = list(hydrate_qs.filter(id__in=[evergreen.id]))
+        bm25_hydrate_sqls.extend(q["sql"].lower() for q in hctx.captured_queries)
+        return [
+            discovery_service.BM25RecallHit(
+                item=rows[0], relative_score=0.95, evidence="bm25_title_summary"
+            )
+        ]
+
+    monkeypatch.setattr(discovery_service, "_bm25_candidate_recall", fake_bm25_recall)
+    feed = discovery_service.build_discover_feed(
+        user=user, limit_per_section=10, personalized_only=True, now=now
+    )
+    assert any(
+        card["catalog_item_id"] == evergreen.id
+        for sec in feed["sections"]
+        if sec["section_key"] == "for_you"
+        for card in sec["cards"]
+    )
+    assert bm25_hydrate_sqls
+    assert all("library_canonical_article" in sql for sql in bm25_hydrate_sqls)  # WHERE filter EXISTS/IN may ref or join
+    # SELECT projection itself must never select library_canonical_article columns via select_related("article").
+    for sql in bm25_hydrate_sqls:
+        select_clause = sql.split(" from ", 1)[0]
+        assert '"library_canonical_article"' not in select_clause, f"Unexpected CanonicalArticle column in SELECT: {select_clause}"

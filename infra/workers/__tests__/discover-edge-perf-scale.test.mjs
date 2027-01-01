@@ -7,11 +7,15 @@ import {
   getOrBuildEditionIndex,
   handleDiscoverSectionPage,
   hasPendingDiscoverCaptureCheckpoint,
+  mergeDiscoverSourceDirectories,
   parseApplePodcastsTopEpisodesJson,
   rankRelatedArticles,
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
+  sourceStateDigest,
+  sourceStateDigestWithFeedKey,
 } from "../discover.ts";
+import { publisherHost } from "../rss-only.ts";
 import {
   DJANGO_SYNC_BATCH_SIZE,
   DJANGO_SYNC_MAX_CHUNKS_PER_INVOCATION,
@@ -1022,4 +1026,43 @@ test("Recommender P0-3 Edge: podcast servingAuthority uses purpose=acquisition w
   assert.ok(afterRecovery);
   assert.equal(afterRecovery(episodes[0]), true);
   assert.equal(directoryCalls, 4);
+});
+
+test("publisherHost fast-path, mergeDiscoverSourceDirectories memoization, and sourceStateDigestWithFeedKey preserve exact parity", () => {
+  assert.equal(publisherHost("https://WWW.Example.ORG/feed.xml"), "example.org");
+  assert.equal(publisherHost("http://sub.example.com./rss?a=1"), "sub.example.com");
+  assert.equal(publisherHost("https://user@WWW.Hosted.Example:8443/rss"), "hosted.example");
+  assert.equal(publisherHost("not a valid url"), "not a valid url");
+
+  const entries = [
+    {
+      slug: "alpha-feed",
+      name: "Alpha",
+      domain: "alpha.example.org",
+      feed_url: "https://alpha.example.org/rss.xml",
+      adapter: "rss",
+      source_category: "independent_blog",
+      topics: ["tech"],
+      is_active: true,
+      is_withdrawn: false,
+    },
+    {
+      slug: "substack-custom",
+      name: "Writer",
+      domain: "writer.substack.com",
+      feed_url: "https://writer.substack.com/feed",
+      adapter: "rss",
+      source_category: "substack",
+      topics: ["essays"],
+      is_active: true,
+      is_withdrawn: false,
+    },
+  ];
+  const merged = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES.slice(0, 5), entries);
+  const alpha = merged.find((s) => s.domain === "alpha.example.org");
+  assert.ok(alpha);
+  assert.equal(
+    sourceStateDigestWithFeedKey(alpha, "https://alpha.example.org/rss.xml"),
+    sourceStateDigest(alpha),
+  );
 });

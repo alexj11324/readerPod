@@ -2924,3 +2924,73 @@ def test_upsert_batch_skips_redundant_source_updates_within_verification_window(
     src.refresh_from_db()
     assert src.feed_verified_at > stale_at
 
+
+def test_source_directory_fast_slugify_parity_and_constant_query_count(catalog_sync_client):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from django.utils.text import slugify
+
+    from apps.discovery.catalog_sync_api import (
+        DiscoverCatalogSourceDirectoryResponseSchema,
+        _fast_slugify,
+    )
+
+    for sample in [
+        "Pragmatic Engineer - blog.pragmaticengineer.com",
+        "Café & Téchnology — le-monde.fr",
+        "___Leading_And--Trailing---Dashes___",
+        "   ",
+        "HN · Algolia (Top)",
+    ]:
+        assert _fast_slugify(sample) == slugify(sample)
+
+    sources = [
+        DiscoverySource(
+            name=f"Scale Feed {idx}",
+            feed_url=f"https://scale-{idx}.example.org/rss.xml",
+            site_domain=f"scale-{idx}.example.org",
+            source_kind=DiscoverySource.SourceKind.RSS,
+            source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+            is_active=True,
+        )
+        for idx in range(20)
+    ]
+    sources.append(
+        DiscoverySource(
+            name="Substack Writer",
+            feed_url="https://writer.substack.com/feed",
+            site_domain="writer.example.org",
+            source_kind=DiscoverySource.SourceKind.RSS,
+            source_category=DiscoverySource.SourceCategory.INDEPENDENT_BLOG,
+            is_active=True,
+        )
+    )
+    DiscoverySource.objects.bulk_create(sources)
+
+    with CaptureQueriesContext(connection) as acq_queries:
+        acq_resp = catalog_sync_client.get(
+            "/discover/catalog/source-directory?purpose=acquisition",
+            headers=_AUTH,
+        )
+    assert acq_resp.status_code == 200
+    assert len(acq_queries) <= 3
+    acq_payload = acq_resp.json()
+    DiscoverCatalogSourceDirectoryResponseSchema.model_validate(acq_payload)
+    assert acq_payload["purpose"] == "acquisition"
+    assert acq_payload["operating_policy"] is None
+    by_feed = {row["feed_url"]: row for row in acq_payload["sources"]}
+    assert by_feed["https://writer.substack.com/feed"]["source_category"] == "substack"
+    assert by_feed["https://scale-0.example.org/rss.xml"]["slug"] == slugify("Scale Feed 0-scale-0.example.org")
+
+    with CaptureQueriesContext(connection) as full_queries:
+        full_resp = catalog_sync_client.get(
+            "/discover/catalog/source-directory",
+            headers=_AUTH,
+        )
+    assert full_resp.status_code == 200
+    assert len(full_queries) <= 5
+    full_payload = full_resp.json()
+    DiscoverCatalogSourceDirectoryResponseSchema.model_validate(full_payload)
+    assert full_payload["purpose"] is None
+    assert full_payload["operating_policy"] is not None
+

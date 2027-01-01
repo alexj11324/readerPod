@@ -7,7 +7,7 @@ import {
 } from "./django-container";
 import {
   CURATED_DISCOVER_SOURCES, isNonEssayDiscoverCandidate, mergeDiscoverSourceDirectories,
-  normalizeDiscoverDirectoryFeedKey, slugify, sourceStateDigest,
+  normalizeDiscoverDirectoryFeedKey, slugify, sourceStateDigestWithFeedKey,
   type DiscoverCatalogArticle, type DiscoverEnv, type DiscoverCatalogSnapshot,
 } from "./discover";
 import { fetchDiscoverCatalogSourceDirectoryWithPolicy, itemPayload } from "./discover-catalog-sync";
@@ -82,17 +82,26 @@ export async function activeReadingSources(
   );
   if (!rows.length) return null;
   const facts = publicationFacts ?? await rssOnlyOrigins(env.CONTENT_BUCKET);
+  const feedKeyCache = new Map<string, string>();
+  const cachedFeedKey = (rawUrl: string): string => {
+    let cached = feedKeyCache.get(rawUrl);
+    if (cached === undefined) {
+      cached = normalizeDiscoverDirectoryFeedKey(rawUrl);
+      feedKeyCache.set(rawUrl, cached);
+    }
+    return cached;
+  };
   const current = new Map<string, boolean>();
   for (const row of rows) {
-    const key = normalizeDiscoverDirectoryFeedKey(row.feed_url);
+    const key = cachedFeedKey(row.feed_url);
     current.set(key, current.get(key) !== false && row.is_active === true && row.is_withdrawn === false);
   }
   const sources = mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, rows)
     .filter(s => s.sourceCategory !== "substack" && !discoverOwnerPaywallHeld(s.domain, policy) &&
-      !discoverOwnerPaywallUrl(s.feedUrl, policy) && s.isActive === true && current.get(normalizeDiscoverDirectoryFeedKey(s.feedUrl)));
+      !discoverOwnerPaywallUrl(s.feedUrl, policy) && s.isActive === true && current.get(cachedFeedKey(s.feedUrl)));
   const byKey = new Map<string, typeof sources>();
   for (const s of sources) {
-    const key = `${s.slug}\0${sourceStateDigest(s)}`;
+    const key = `${s.slug}\0${sourceStateDigestWithFeedKey(s, cachedFeedKey(s.feedUrl))}`;
     let matched = byKey.get(key);
     if (!matched) {
       matched = [];
