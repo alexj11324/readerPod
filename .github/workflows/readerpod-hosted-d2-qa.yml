@@ -19,7 +19,7 @@ jobs:
   native-qa:
     name: "D2 actual iPad zh-Hans AX3 (${{ matrix.target }})"
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -79,6 +79,7 @@ jobs:
             target/build/HostedReaderD2.log
             target/build/HostedReaderD2-build.log
             target/build/HostedReaderD2-build-input-diff.txt
+            target/build/HostedReaderD2-locale-receipt.json
             target/build/HostedReaderD2-summary.json
             target/build/HostedReaderD2-tests.json
             target/build/HostedReaderD2-identity.txt

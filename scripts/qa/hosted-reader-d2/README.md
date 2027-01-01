@@ -52,3 +52,22 @@ the original lock in Git, records the actual diff, checks all 12 real graph
 entries and checkout commits, and refuses every other tracked change.
 This does not claim execution against the stale tracked pin and does not
 resolve the repository's separate dependency-lock ownership problem.
+
+The third run (53084140174) proved real iPad mini dark AX3 and the complete
+12-package graph on #1103; 9 business/localization/snapshot tests passed.
+The actual-runtime proof failed because the app's bundle and region were
+still English/US; #1102 was cancelled at the 20-minute job limit.
+The original RuntimeAPI plan explicitly hard-codes en/US. Apple documents
+language/region in test-plan Configurations:
+https://developer.apple.com/documentation/xcode/organizing-tests-to-improve-feedback .
+The authorized hosted-only overlay changes exactly those two fields,
+checks full pre/post plan hashes, and keeps the original diagnostic policy,
+negative tests, execution limits, native runtime proof and test targets.
+The ordinary Xcode build-for-testing action generates a FormatVersion2
+.xctestrun whose actual TestLanguage/TestRegion in both native targets must
+be zh-Hans/CN; the very same file is passed to the supported
+test-without-building -xctestrun invocation. No evidence counts without
+the runtime proof. This does not alter either PR's tracked plan or permit
+the user's local wrapper to consume arbitrary test products. A single
+35-minute bounded public standard runner job allows completion without a
+paid runner, retries, or physical device. Earlier failures remain evidence.

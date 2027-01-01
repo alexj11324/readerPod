@@ -52,9 +52,11 @@ test -z "$(git status --porcelain --untracked-files=all -- "${source_scope[@]}")
 git diff --exit-code HEAD
 project=ios/ReaderPod.xcodeproj/project.pbxproj
 lock=ios/Packages/ReaderPodCore/Package.resolved
+plan=ios/TestPlans/RuntimeAPI.xctestplan
 hashfile() { shasum -a 256 "$1" | awk '{print $1}'; }
 test "$(hashfile "$project")" = 31ddf43ff8e563bfe55962d9048211629005ad229ba86765e1983dfa118da7fd
 test "$(hashfile "$lock")" = 47403b049bdc144e7fc803f5f6541668c1447aafd19736709083c9ca950f14d8
+test "$(hashfile "$plan")" = 248fdb5503694dd607c5aa65b56af96a0acfe75e662c54fab6fcbf192259601e
 mkdir -p build
 identity="$target/build/HostedReaderD2-identity.txt"
 {
@@ -74,6 +76,26 @@ git diff --exit-code HEAD
 test "$(git status --porcelain --untracked-files=all -- "${source_scope[@]}")" = "?? $proof"
 shasum -a 256 "$proof" | tee -a "$identity"
 app_tests+=(HostedD2RuntimeProofTests/testActualIPadSimplifiedChineseAndAX3)
+
+# Apple test-plan Application Language/Region are applied when building the
+# xctestrun, not only when consuming a bundle whose plan already says en/US.
+# Change exactly these two fields on the *ephemeral* checkout, not either PR.
+python3 - "$plan" <<'PYPLAN'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1])
+raw=p.read_bytes()
+for old,new in (
+    (b'"language": "en"', b'"language": "zh-Hans"'),
+    (b'"region": "US"', b'"region": "CN"'),
+):
+    assert raw.count(old)==1, "Unexpected original test plan"
+    raw=raw.replace(old,new)
+p.write_bytes(raw)
+PYPLAN
+test "$(hashfile "$plan")" = 55e80feecbde9f05e333188c8bd388ffddaeee5d9a61a8faf3f73a9b3d48433d
+test "$(git diff --name-only HEAD)" = "$plan"
+git diff HEAD -- "$plan" | tee -a "$identity"
 
 bash scripts/verify-apple-gates.sh --ci-mode --require-tool xcodebuild
 bash scripts/verify-apple-gates.sh --self-test
@@ -128,7 +150,7 @@ xcodegen generate
 # one proof file reference, one build file, one Tests group entry, and one
 # ReaderPodAppTests Sources entry. This full hash includes every project byte.
 test "$(hashfile ../"$project")" = b8fa7be0e34e2d8d92e62310087f979475dac4f44f5a1921416c908b36e5c3e9
-test "$(git diff --name-only HEAD)" = "$project"
+test "$(git diff --name-only HEAD)" = "$(printf '%s\n%s' "$project" "$plan")"
 shasum -a 256 ../"$project" | tee -a "$identity"
 for plist in Apps/{ReaderPodApp,ShareExtension}/Info.plist; do
   test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = '$(MARKETING_VERSION)'
@@ -150,7 +172,7 @@ mkdir -p "$target/.ci-xcode-cas"
 xcodebuild build-for-testing -project ReaderPod.xcodeproj -scheme ReaderPodApp \
   -testPlan RuntimeAPI -configuration Debug -destination 'generic/platform=iOS Simulator' \
   -derivedDataPath "$target/.ci-derived-data" -clonedSourcePackagesDirPath .spm-cache \
-  -testProductsPath "$target/build/HostedReaderD2.xctestproducts" ARCHS=arm64 \
+  ARCHS=arm64 \
   ONLY_ACTIVE_ARCH=YES COMPILATION_CACHE_ENABLE_CACHING=YES \
   COMPILATION_CACHE_CAS_PATH="$target/.ci-xcode-cas" COMPILATION_CACHE_LIMIT_SIZE=2G \
   CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$target/build/HostedReaderD2-build.log"
@@ -161,14 +183,22 @@ cd "$target"
 verify_exact_generated_inputs() {
   test "$(hashfile "$project")" = b8fa7be0e34e2d8d92e62310087f979475dac4f44f5a1921416c908b36e5c3e9
   test "$(hashfile "$lock")" = fb584f2ca71b9e47e751b83b4b7753c078be52ace1baf569dc4dcff36b3b9365
-  test "$(git diff --name-only HEAD)" = "$(printf '%s\n%s' "$lock" "$project")"
+  test "$(hashfile "$plan")" = 55e80feecbde9f05e333188c8bd388ffddaeee5d9a61a8faf3f73a9b3d48433d
+  test "$(git diff --name-only HEAD)" = "$(printf '%s\n%s\n%s' "$lock" "$project" "$plan")"
   test "$(git ls-files --others --exclude-standard -- "${source_scope[@]}")" = "$proof"
   cmp "$proof" "$here/HostedD2RuntimeProofTests.swift"
 }
 verify_exact_generated_inputs
-git diff HEAD -- "$lock" "$project" | tee "$target/build/HostedReaderD2-build-input-diff.txt"
-shasum -a 256 "$lock" "$project" | tee -a "$identity"
+git diff HEAD -- "$lock" "$project" "$plan" | tee "$target/build/HostedReaderD2-build-input-diff.txt"
+shasum -a 256 "$lock" "$project" "$plan" | tee -a "$identity"
 python3 "$here/verify-resolved-graph.py" "$lock" "$target/build/HostedReaderD2-build.log" "$target/ios/Packages/ReaderPodCore" "$target/ios/.spm-cache/checkouts" | tee -a "$identity"
+# Read the actual generated Xcode FormatVersion2 run and use the very same
+# file with Apple's documented test-without-building -xctestrun invocation.
+test_run="$(python3 "$here/verify-generated-locale.py" "$target/.ci-derived-data/Build/Products" "$target/build/HostedReaderD2-locale-receipt.json")"
+test -f "$test_run"
+test_run_hash="$(hashfile "$test_run")"
+shasum -a 256 "$test_run" | tee -a "$identity"
+cat "$target/build/HostedReaderD2-locale-receipt.json" | tee -a "$identity"
 # No retries. Verify actual native host locale in the supplemental proof.
 xcodebuild -help > "$tmp_help" 2>&1 || true
 grep -Fq -- '-testLanguage' "$tmp_help"
@@ -180,14 +210,22 @@ for name in "${app_tests[@]}"; do filters+=("-only-testing:ReaderPodAppTests/$na
 if [[ "$has_ui" == true ]]; then
   for name in "${ui_tests[@]}"; do filters+=("-only-testing:ReaderPodUITests/$name"); done
 fi
-xcodebuild test-without-building -testProductsPath "$target/build/HostedReaderD2.xctestproducts" \
-  -testPlan RuntimeAPI -destination "platform=iOS Simulator,id=$SIM_UDID" \
+test_status=0
+xcodebuild test-without-building -xctestrun "$test_run" \
+  -destination "platform=iOS Simulator,id=$SIM_UDID" \
   -testLanguage zh-Hans -testRegion CN -parallel-testing-enabled NO \
   "${filters[@]}" "${tpc[@]+"${tpc[@]}"}" \
   -resultBundlePath "$target/build/HostedReaderD2.xcresult" \
-  2>&1 | tee "$target/build/HostedReaderD2.log"
+  2>&1 | tee "$target/build/HostedReaderD2.log" || test_status=$?
+# Audit the real result/log even when XCTest itself returned a failing status.
+gate_status=0
 bash scripts/verify-apple-gates.sh --ci-mode --require-tool xcodebuild \
-  --require-xcresult build/HostedReaderD2.xcresult --require-clean-runtime-log build/HostedReaderD2.log
+  --require-xcresult build/HostedReaderD2.xcresult --require-clean-runtime-log build/HostedReaderD2.log || gate_status=$?
+printf 'native_test_exit=%s\nposttest_apple_gate_exit=%s\n' "$test_status" "$gate_status" | tee -a "$identity"
+verify_exact_generated_inputs
+test "$(hashfile "$test_run")" = "$test_run_hash"
+test "$gate_status" = 0
+test "$test_status" = 0
 xcrun xcresulttool get test-results summary --path build/HostedReaderD2.xcresult > build/HostedReaderD2-summary.json
 xcrun xcresulttool get test-results tests --path build/HostedReaderD2.xcresult > build/HostedReaderD2-tests.json
 python3 scripts/verify-focused-tests.py "${app_tests[@]}" < build/HostedReaderD2-tests.json
