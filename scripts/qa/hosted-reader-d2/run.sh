@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+(( BASH_VERSINFO[0] >= 4 )) || { echo "Modern Bash is required for unchanged Apple gates"; exit 2; }
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 qa_root="$(cd "$here/../../.." && pwd)"
@@ -51,6 +52,8 @@ identity="$target/build/HostedReaderD2-identity.txt"
 {
   printf 'qa_revision=%s\n' "$(git -C "$qa_root" rev-parse HEAD)"
   printf 'test_target_revision=%s\ntest_target_tree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+  command -v bash
+  bash --version
   xcodebuild -version
 } | tee "$identity"
 
@@ -64,7 +67,7 @@ test "$(git status --porcelain --untracked-files=all -- "${source_scope[@]}")" =
 shasum -a 256 "$proof" | tee -a "$identity"
 app_tests+=(HostedD2RuntimeProofTests/testActualIPadSimplifiedChineseAndAX3)
 
-bash scripts/verify-apple-gates.sh --validate-only
+bash scripts/verify-apple-gates.sh --ci-mode --require-tool xcodebuild
 bash scripts/verify-apple-gates.sh --self-test
 bash scripts/ios-architecture-guard.sh
 

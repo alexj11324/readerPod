@@ -32,3 +32,10 @@ Public standard hosted runners are free: https://docs.github.com/en/actions/conc
 The one-time branch trigger avoids adding a workflow to default main solely
 for manual dispatch. It must be independently reviewed before its only push,
 and must not be merged, used for release, or rerun to hide a failure.
+
+The first hosted attempt (run 53081329892) stopped before any simulator
+activity: system Bash 3.2 rejects empty arrays under nounset in the unchanged
+Apple diagnostic gate. The supplemental workflow now selects a modern Bash
+from Homebrew on the ephemeral runner and keeps both validation and negative
+self-test, including a real required-tool check. The original failure is not
+counted as native evidence.

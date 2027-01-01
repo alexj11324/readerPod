@@ -54,6 +54,16 @@ jobs:
             ${{ runner.os }}-spm-app-
       - name: Install XcodeGen as in normal iOS CI
         run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      # The existing Apple gate's Bash arrays require modern nounset semantics.
+      - name: Resolve modern Bash for unchanged Apple diagnostic gates
+        run: |
+          set -euo pipefail
+          if ! brew list --versions bash >/dev/null 2>&1; then brew install bash; fi
+          modern_bin="$(brew --prefix bash)/bin"
+          test -x "$modern_bin/bash"
+          "$modern_bin/bash" -c '(( BASH_VERSINFO[0] >= 4 ))'
+          "$modern_bin/bash" --version
+          echo "$modern_bin" >> "$GITHUB_PATH"
       - name: Verify immutable app source, run exact affected tests and capture evidence
         env:
           QA_TARGET: ${{ matrix.target }}
