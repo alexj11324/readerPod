@@ -189,12 +189,16 @@ def directory_feed_key(raw_url: str) -> str:
         return ""
 
 
-def adapter_for_source(source: DiscoverySource) -> str:
-    if source.source_kind == DiscoverySource.SourceKind.HN_API:
-        host = urlsplit(source.feed_url).hostname or ""
+def adapter_for_source_fields(source_kind: str, feed_url: str) -> str:
+    if source_kind == DiscoverySource.SourceKind.HN_API:
+        host = urlsplit(feed_url).hostname or ""
         return "hn_algolia" if host.lower() == "hn.algolia.com" else "hn_api"
-    if source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
+    if source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
         return "apple_podcasts_episodes"
-    if source.source_kind == DiscoverySource.SourceKind.X_RANKING_FEED:
+    if source_kind == DiscoverySource.SourceKind.X_RANKING_FEED:
         return "xworkmind_ranking"
     return "rss"
+
+
+def adapter_for_source(source: DiscoverySource) -> str:
+    return adapter_for_source_fields(source.source_kind, source.feed_url)

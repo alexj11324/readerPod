@@ -4538,8 +4538,12 @@ async function fetchSingleFeed(
 
 export { directoryFeedKey as normalizeDiscoverDirectoryFeedKey } from "./article-identity";
 
+export function sourceStateDigestWithFeedKey(source: DiscoverSourceDef, feedKey: string): string {
+  return readingDigest(JSON.stringify([feedKey, source.domain, source.adapter ?? "rss"]));
+}
+
 export function sourceStateDigest(source: DiscoverSourceDef): string {
-  return readingDigest(JSON.stringify([directoryFeedKey(source.feedUrl), source.domain, source.adapter ?? "rss"]));
+  return sourceStateDigestWithFeedKey(source, directoryFeedKey(source.feedUrl));
 }
 
 function discoverDirectoryAdapter(raw: string | undefined): DiscoverSourceAdapter {
@@ -4589,10 +4593,19 @@ export function mergeDiscoverSourceDirectories(
   const merged = new Map<string, DiscoverSourceDef>();
   const guarded = new Set<string>();
   const distinct = new Map<string, Set<string>>();
+  const feedKeyCache = new Map<string, string>();
+  const cachedFeedKey = (raw: string): string => {
+    let cached = feedKeyCache.get(raw);
+    if (cached === undefined) {
+      cached = directoryFeedKey(raw);
+      feedKeyCache.set(raw, cached);
+    }
+    return cached;
+  };
   // Legacy folded names can deny unsafe fallback adoption, never establish
   // a positive match. Distinct operator-approved endpoints remain distinct.
   for (const row of postgresSources) {
-    const key = directoryFeedKey(row.feed_url);
+    const key = cachedFeedKey(row.feed_url);
     if (!key) continue;
     const fold = key.toLowerCase();
     const aliases = distinct.get(fold) ?? new Set<string>();
@@ -4600,7 +4613,7 @@ export function mergeDiscoverSourceDirectories(
     distinct.set(fold, aliases);
   }
   for (const source of fallbackSources) {
-    const key = directoryFeedKey(source.feedUrl);
+    const key = cachedFeedKey(source.feedUrl);
     if (!key) continue;
     const fold = key.toLowerCase();
     const peers = distinct.get(fold);
@@ -4610,7 +4623,7 @@ export function mergeDiscoverSourceDirectories(
     merged.set(key, merged.get(key)?.isActive === false ? { ...source, isActive: false } : source);
   }
   for (const row of postgresSources) {
-    const key = directoryFeedKey(row.feed_url);
+    const key = cachedFeedKey(row.feed_url);
     if (!key) continue;
     const fallback = merged.get(key);
     const fold = key.toLowerCase();
@@ -8205,6 +8218,11 @@ export async function handleDiscoverFeed(
 
   // Strictly per-HTTP-request proof & authority confirmation cache. Never shared across requests.
   const requestCache = createDiscoverRequestProofCache();
+  // On a cold isolate, overlap card-chrome.json R2 load with catalog/policy/profile so
+  // post-Django card hydration does not wait on a serial R2 fetch.
+  if (env.CONTENT_BUCKET && !hasLoadedDiscoverCardChrome(env.CONTENT_BUCKET)) {
+    void loadDiscoverCardChrome(env.CONTENT_BUCKET, requestCache);
+  }
   const [policyOutcome, catalogOutcome, profileOutcome] = await timeFeedIO(observation, "catalog", () => Promise.all([
     loadDiscoverOperatingPolicy(env).then(
       value => ({ ok: true as const, value }),
@@ -8503,11 +8521,6 @@ export async function handleDiscoverFeed(
     : [];
   const unresolved = new Set<string>();
   const initialAuthorityInput = windowProof ? authorityItems.filter(windowProof.eligible) : authorityItems;
-  // On a cold isolate, overlap card-chrome.json R2 load with Django projection so
-  // post-Django card hydration does not pay a serial ~500ms R2 fetch penalty.
-  if (env.CONTENT_BUCKET && !hasLoadedDiscoverCardChrome(env.CONTENT_BUCKET)) {
-    void loadDiscoverCardChrome(env.CONTENT_BUCKET, requestCache);
-  }
   // Run Django projection and servingAuthority in parallel to cut hot-path latency waterfall.
   const [initialProjection, initialAuthority] = await Promise.all([
     loadProjection

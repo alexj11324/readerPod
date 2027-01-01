@@ -43,7 +43,13 @@ function isNonSubstackSharedPlatform(host: string): boolean {
     [...NON_SUBSTACK_SHARED_PLATFORMS].some(root => host.endsWith("." + root));
 }
 
+const SIMPLE_HTTP_HOST_RE = /^https?:\/\/([A-Za-z0-9.-]+)(?:[/?#]|$)/;
+
 export function publisherHost(value: string) {
+  const simpleMatch = SIMPLE_HTTP_HOST_RE.exec(value);
+  if (simpleMatch) {
+    return simpleMatch[1].toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  }
   try {
     const hostname = value.includes("://") ? new URL(value).hostname : value;
     return hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
