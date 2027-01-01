@@ -19,7 +19,7 @@ jobs:
   native-qa:
     name: "D2 actual iPhone public webpage local flow (#1102)"
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -68,6 +68,8 @@ jobs:
           path: |
             target/build/HostedPublicPageD2.xcresult
             target/build/HostedPublicPageD2.log
+            target/build/HostedPublicPageD2-build.log
+            target/build/HostedPublicPageD2-build-input-diff.txt
             target/build/HostedPublicPageD2-summary.json
             target/build/HostedPublicPageD2-tests.json
             target/build/HostedPublicPageD2-identity.txt

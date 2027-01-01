@@ -36,3 +36,23 @@ local extraction/persistence/reader path. It does not verify cloud import,
 production user writes, Clerk login, or paid/private content; those would
 need a separate authorized test account/environment. Preserve the prior
 green required PR evidence, and inspect this new result independently.
+
+The first hosted attempt (53082211223) reached actual iPhone Air, iOS 26.5,
+English-light-default settings but was cancelled by the 20-minute job limit
+while compiling native tests; no selected test, webpage GET or screenshot
+was executed. One authorized standard free hosted continuation has a bounded
+35-minute budget; no retry, larger runner or paid service. The same build and
+all original diagnostic gates remain required.
+
+XcodeGen 2.49.0 independently regenerated the exact original #1102 project
+and the sole public-page overlay in an isolated git archive without compiling
+or touching a simulator. The baseline bytes match the tracked project and the
+overlay changes exactly four references (build file, file reference, Tests
+group and ReaderPodAppTests Sources). Both expected project hashes are
+enforced; the stock CI and previous hosted builds actually resolve Nuke 13.2.3
+rather than the tracked Core lock's 14.0.2, so the only allowed lock output is
+the exact previously observed full SHA (Nuke version/revision and originHash
+only). All twelve real graph versions and checkout commits are checked, the
+actual generated diff is retained, and all other tracked source stays exact.
+This does not claim running against the stale tracked pin or fix the separate
+lock ownership issue.
