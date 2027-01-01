@@ -219,8 +219,17 @@ struct ReaderScrollPerformanceContractTests {
     @Test func readerPrecomputesParagraphStyleContextAndNonObservableScrollMetrics() throws {
         let coordinatorSource = try loadAppSource(relativePath: Self.collectionCoordinatorPath)
         let blockSource = try loadAppSource(relativePath: Self.contentBlockPath)
-        let metricsBody = try extractBlock(containing: "final class ReaderScrollMetrics", in: blockSource)
+        let hostSource = try loadAppSource(relativePath: Self.collectionHostPath)
+        let metricsDeclaration = "final class ReaderScrollMetrics"
+        let metricsBody = try extractBlock(containing: metricsDeclaration, in: hostSource)
+        let declarationRange = try #require(hostSource.range(of: metricsDeclaration))
+        let precedingDeclaration = hostSource[..<declarationRange.lowerBound]
 
+        #expect(!blockSource.contains(metricsDeclaration), "Scroll metrics have one collection-host owner")
+        #expect(hostSource.components(separatedBy: metricsDeclaration).count == 2)
+        #expect(!precedingDeclaration.contains("@Observable"), "Per-frame metrics must remain non-observable")
+        #expect(metricsBody.hasPrefix("final class ReaderScrollMetrics {"))
+        #expect(!metricsBody.contains("@Published"))
         #expect(blockSource.contains("struct ReaderParagraphStyleContext"))
         #expect(coordinatorSource.contains("ReaderParagraphStyleContext("))
         #expect(metricsBody.contains("var isDraggingScroll: Bool"))
