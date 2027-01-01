@@ -6832,15 +6832,19 @@ struct ReaderTranslationAdmissionTests {
 
     @Test("Monthly, daily, burst, membership and transient notices render at Accessibility 3 in both launch languages")
     func refusalNoticeRendersWithLargeText() throws {
+        // The failed hosted image showed 15:07:18, including seconds. The image was
+        // captured near 15:06:17.797 UTC; preserve that fractional retry shape.
+        let renderNow = Date(timeIntervalSince1970: 1_798_815_977.25)
+        let monthlyReset = renderNow.addingTimeInterval(30 * 86_400)
         let monthly = EdgeQuotaError.quotaExceeded(
-            currentTier: .pro, recommendedUpgradeTier: nil, resetAt: Self.resetAt,
+            currentTier: .pro, recommendedUpgradeTier: nil, resetAt: monthlyReset,
             retryAfterSeconds: nil, code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
         )
         let freeMonthly = EdgeQuotaError.quotaExceeded(
-            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
+            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: monthlyReset,
             retryAfterSeconds: nil, code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
         )
-        let dailyReset = Date().addingTimeInterval(86_400)
+        let dailyReset = renderNow.addingTimeInterval(86_400)
         let daily = EdgeQuotaError.quotaExceeded(
             currentTier: .free, recommendedUpgradeTier: .plus, resetAt: dailyReset,
             retryAfterSeconds: 86_400, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
@@ -6848,59 +6852,215 @@ struct ReaderTranslationAdmissionTests {
         let burst = EdgeQuotaError.rateLimited(
             retryAfterSeconds: 60, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil
         )
+        let burstDeadline = renderNow.addingTimeInterval(60)
+        let burstFailure = ReaderTranslationFailure.admission(burst, retryAt: burstDeadline)
         let required = EdgeQuotaError.tierRequired(
             requiredTier: .plus, currentTier: .free, code: "TIER_REQUIRED", serverMessage: nil
         )
         let cases: [(String, ReaderTranslationFailure)] = [
-            ("Translation limit", .admission(monthly, retryAt: Self.resetAt)),
+            ("Translation limit", .admission(monthly, retryAt: monthlyReset)),
             ("Daily allowance", .admission(daily, retryAt: dailyReset)),
-            ("Burst rate limit", .admission(burst, retryAt: Date().addingTimeInterval(60))),
+            ("Burst rate limit", burstFailure),
             ("Membership required", .admission(required, retryAt: nil)),
             ("Membership check unavailable", .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)),
             ("Temporary outage", .unavailable)
         ]
+        let alternateTimes: [(String, Date)] = [
+            ("Burst rate limit previous second", renderNow.addingTimeInterval(-1)),
+            ("Burst rate limit next second", renderNow.addingTimeInterval(1)),
+            ("Burst rate limit minute boundary", Date(timeIntervalSince1970: 1_798_815_960))
+        ]
         for locale in ["en", "zh-Hans"] {
             // The reported 300 pt notice included partial text, a confirmed reset and a plans button.
             // Allow the reason and button to wrap, but catch a return to the 497/703 pt stack at AX3.
-            let free = ReaderTranslationFailure.admission(freeMonthly, retryAt: Self.resetAt)
+            let free = ReaderTranslationFailure.admission(freeMonthly, retryAt: monthlyReset)
             let label = "Free article limit with plans"
-            try checkTranslationNotice(free, label: label, locale: locale, maxHeight: 260)
-            try checkTranslationNotice(free, label: label, locale: locale, size: .large, maxHeight: 132)
+            try checkTranslationNotice(free, label: label, locale: locale, now: renderNow, maxHeight: 260)
+            try checkTranslationNotice(free, label: label, locale: locale, now: renderNow, size: .large, maxHeight: 132)
             for (label, failure) in cases {
-                try checkTranslationNotice(failure, label: label, locale: locale)
+                try checkTranslationNotice(failure, label: label, locale: locale, now: renderNow)
             }
+            for (label, now) in alternateTimes {
+                let failure = ReaderTranslationFailure.admission(burst, retryAt: now.addingTimeInterval(60))
+                try checkTranslationNotice(failure, label: label, locale: locale, now: now)
+            }
+            // Keep the Retry transition at the exact real deadline, not a replacement fixture.
+            let notice = ReaderTranslationFailureNotice(
+                failure: burstFailure, isOfflineMode: false, hasPartialTranslation: true,
+                theme: .paper, currentTime: { renderNow }, onAction: { _ in }
+            )
+            #expect(notice.pendingDeadline(at: renderNow) == burstDeadline)
+            #expect(notice.action(at: renderNow) == nil)
+            #expect(notice.pendingDeadline(at: burstDeadline) == nil)
+            #expect(notice.action(at: burstDeadline) == .retry)
+            try checkTranslationNotice(burstFailure, label: "Burst rate limit after deadline", locale: locale, now: burstDeadline)
         }
     }
 
     private func checkTranslationNotice(
-        _ failure: ReaderTranslationFailure, label: String, locale: String,
+        _ failure: ReaderTranslationFailure, label: String, locale: String, now: Date,
         size: DynamicTypeSize = .accessibility3, maxHeight: CGFloat? = nil
     ) throws {
+        let timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let renderLocale = Locale(identifier: locale)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        calendar.locale = renderLocale
         let notice = ReaderTranslationFailureNotice(
             failure: failure, isOfflineMode: false, hasPartialTranslation: failure != .unavailable,
-            theme: .paper, onAction: { _ in }
+            theme: .paper, currentTime: { now }, onAction: { _ in }
         )
-        .environment(\.locale, Locale(identifier: locale))
+        .environment(\.locale, renderLocale)
+        .environment(\.calendar, calendar)
+        .environment(\.timeZone, timeZone)
+        .environment(\.layoutDirection, .leftToRight)
         .environment(\.dynamicTypeSize, size)
         let width: CGFloat = 300
+        let sizeName = size == .accessibility3 ? "AX3" : "Default"
+        let caseName = "\(label) – \(locale) – \(sizeName)"
         let renderer = ImageRenderer(content: notice.frame(width: width))
-        let image = try #require(renderer.uiImage)
-        #expect(image.size.width == width)
-        #expect(image.size.height > 0)
-        if let maxHeight { #expect(image.size.height <= maxHeight) }
+        let image = try #require(renderer.uiImage, "\(caseName): image rendering failed")
+        #expect(image.size.width == width, "\(caseName): rendered width \(image.size.width) pt")
+        #expect(image.size.height > 0, "\(caseName): rendered height \(image.size.height) pt")
+        if let maxHeight {
+            #expect(image.size.height <= maxHeight, "\(caseName): rendered height \(image.size.height) pt, maximum \(maxHeight) pt")
+        }
 
-        // Use the Reader's actual hosting cell and the same estimate passed by its collection layout.
+        // ImageRenderer and UIHostingConfiguration can wrap the same localized Text
+        // differently. Keep the standalone image/cap evidence and an independent native
+        // reference cell with the Reader's same vertical safe-area contract.
+        Attachment.record(image, named: caseName)
+        let configuration = UIHostingConfiguration { notice }.margins(.all, 0).background(.clear)
+        let referenceCell = ReaderHostedSwiftUICell(frame: CGRect(x: 0, y: 0, width: width, height: 88))
+        referenceCell.contentConfiguration = configuration
+        // Use a separate actual hosting cell and the same estimate passed by its collection layout.
         let cell = ReaderHostedSwiftUICell(frame: CGRect(x: 0, y: 0, width: width, height: 88))
-        cell.contentConfiguration = UIHostingConfiguration { notice }.margins(.all, 0).background(.clear)
+        cell.contentConfiguration = configuration
         cell.layoutIfNeeded()
         let estimate = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: 0, section: 0))
         estimate.size = CGSize(width: width, height: 88)
         let fitted = cell.preferredLayoutAttributesFitting(estimate)
-        #expect(fitted.size.width == width)
-        // Short notices can fit below the estimate. The fitted cell must still match the full content.
-        #expect(abs(fitted.size.height - image.size.height) <= 1)
-        let sizeName = size == .accessibility3 ? "AX3" : "Default"
-        Attachment.record(image, named: "\(label) – \(locale) – \(sizeName)")
+        try checkNativeTranslationNoticeCell(
+            cell, referenceCell: referenceCell, estimate: estimate, fitted: fitted,
+            maxHeight: maxHeight, caseName: caseName, captureReference: label.hasPrefix("Burst rate limit")
+        )
+    }
+
+    private func checkNativeTranslationNoticeCell(
+        _ cell: ReaderHostedSwiftUICell, referenceCell: ReaderHostedSwiftUICell, estimate: UICollectionViewLayoutAttributes,
+        fitted: UICollectionViewLayoutAttributes, maxHeight: CGFloat?, caseName: String, captureReference: Bool
+    ) throws {
+        let previousKeyWindow = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.compactMap(\.keyWindow).first
+        let width = estimate.size.width
+        let estimateFrame = CGRect(origin: .zero, size: estimate.size)
+        // The reference has room to measure its own ideal native size, independent of either renderer's result.
+        let windowFrame = CGRect(x: 0, y: 0, width: width, height: 600)
+        let host = UIViewController()
+        let window = UIWindow(frame: windowFrame)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            referenceCell.removeFromSuperview()
+            cell.removeFromSuperview()
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+        host.view.frame = windowFrame
+        host.view.addSubview(referenceCell)
+        referenceCell.frame = estimateFrame
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        referenceCell.setNeedsLayout()
+        referenceCell.layoutIfNeeded()
+        #expect(referenceCell.window === window, "\(caseName): independent native reference must be attached")
+        #expect(referenceCell.safeAreaInsets.top == 0 && referenceCell.safeAreaInsets.bottom == 0,
+                "\(caseName): native reference must match the Reader cell's vertical safe area")
+        #expect(referenceCell.contentView.bounds.width == width, "\(caseName): native reference viewport width \(referenceCell.contentView.bounds.width) pt")
+        // Measure the independent content view directly, not the production cell's preferred fitting override.
+        let ideal = referenceCell.contentView.systemLayoutSizeFitting(
+            CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+            withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel
+        )
+        try #require(ideal.height.isFinite && ideal.height > 0, "\(caseName): invalid native reference height \(ideal.height) pt")
+        let referenceHeight = ceil(ideal.height)
+        referenceCell.frame.size = CGSize(width: width, height: referenceHeight)
+        referenceCell.setNeedsLayout()
+        referenceCell.layoutIfNeeded()
+        #expect(referenceCell.contentView.bounds.width == width, "\(caseName): laid-out native reference width \(referenceCell.contentView.bounds.width) pt")
+        #expect(referenceCell.contentView.bounds.height >= referenceHeight - 1,
+                "\(caseName): native reference viewport \(referenceCell.contentView.bounds.height) pt, ideal \(referenceHeight) pt")
+        if captureReference {
+            try captureTranslationNoticeView(referenceCell, caseName: "\(caseName) – Native reference (\(referenceHeight) pt)")
+        }
+        referenceCell.removeFromSuperview()
+
+        // Attach the actual cell at the original estimate, never at the detached or reference answer.
+        host.view.addSubview(cell)
+        cell.frame = estimateFrame
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        cell.setNeedsLayout()
+        cell.layoutIfNeeded()
+        #expect(cell.window === window, "\(caseName): real hosting cell must be attached")
+        #expect(cell.safeAreaInsets.top == 0 && cell.safeAreaInsets.bottom == 0,
+                "\(caseName): tested cell must match the Reader vertical safe area")
+        let attached = cell.preferredLayoutAttributesFitting(estimate)
+        let measurements = "\(caseName): attached \(attached.size.height) pt, detached \(fitted.size.height) pt, native reference \(referenceHeight) pt"
+        #expect(fitted.size.width == width, "\(caseName): detached width \(fitted.size.width) pt")
+        #expect(attached.size.width == width, "\(caseName): attached width \(attached.size.width) pt")
+        try #require(fitted.size.height.isFinite && fitted.size.height > 0, "\(measurements): invalid detached height")
+        try #require(attached.size.height.isFinite && attached.size.height > 0, "\(measurements): invalid attached height")
+        // Preserve the original one-point tolerance for equivalent native renderers, not a heterogeneous image oracle.
+        #expect(abs(fitted.size.height - referenceHeight) <= 1, "\(measurements)")
+        #expect(abs(attached.size.height - referenceHeight) <= 1, "\(measurements)")
+        #expect(abs(attached.size.height - fitted.size.height) <= 1, "\(measurements)")
+        if let maxHeight {
+            #expect(referenceHeight <= maxHeight, "\(measurements): maximum \(maxHeight) pt")
+            #expect(fitted.size.height <= maxHeight, "\(measurements): maximum \(maxHeight) pt")
+            #expect(attached.size.height <= maxHeight, "\(measurements): maximum \(maxHeight) pt")
+        }
+        cell.frame.size = attached.size
+        cell.setNeedsLayout()
+        cell.layoutIfNeeded()
+        #expect(cell.contentView.bounds.width == width, "\(caseName): laid-out content width \(cell.contentView.bounds.width) pt")
+        #expect(cell.contentView.bounds.height >= referenceHeight - 1, "\(measurements): content viewport \(cell.contentView.bounds.height) pt")
+        try captureTranslationNoticeView(cell, caseName: "\(caseName) – Hosted cell (\(attached.size.height) pt; detached \(fitted.size.height), reference \(referenceHeight))")
+    }
+
+    private func captureTranslationNoticeView(_ view: UIView, caseName: String) throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        var didDraw = false
+        let hostedImage = UIGraphicsImageRenderer(size: view.bounds.size, format: format).image { _ in
+            didDraw = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        }
+        #expect(didDraw, "\(caseName): actual attached UIKit hierarchy must render")
+        Attachment.record(hostedImage, named: caseName)
+        // Exclude the warning icon and card edges: a blank host previously produced an all-black PNG.
+        let raster = try #require(hostedImage.cgImage)
+        let stride = raster.width * 4
+        var pixels = [UInt8](repeating: 0, count: stride * raster.height)
+        try pixels.withUnsafeMutableBytes { buffer in
+            let context = try #require(CGContext(
+                data: buffer.baseAddress, width: raster.width, height: raster.height,
+                bitsPerComponent: 8, bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(raster, in: CGRect(x: 0, y: 0, width: raster.width, height: raster.height))
+        }
+        var darkest = 255
+        var lightest = 0
+        for y in 12..<max(12, raster.height - 12) {
+            for x in (raster.width / 4)..<max(raster.width / 4, raster.width - 12) {
+                let offset = y * stride + x * 4
+                let brightness = (Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2])) / 3
+                darkest = min(darkest, brightness)
+                lightest = max(lightest, brightness)
+            }
+        }
+        #expect(lightest - darkest > 24, "\(caseName): actual hosted text region must not be blank")
     }
 
     private static func quotaPayload(reason: String, code: String = "QUOTA_EXCEEDED") -> String {
