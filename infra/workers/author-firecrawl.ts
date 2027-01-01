@@ -1,4 +1,4 @@
-import { authorFetch, authorDelay } from "./author-budget";
+import { authorDeadlineReached, authorDelay, authorFetch, authorRemainingBudgetMs } from "./author-budget";
 /**
  * Author Registry V2 — Layer 2: Firecrawl Cloud v2 Unified Acquisition Provider (Strategy A)
  *
@@ -2503,13 +2503,20 @@ export async function firecrawlFetchJson(
   if (transport.mode === "unconfigured" || !transport.baseUrl) {
     return { ok: false, status: 0, data: null, error: "unconfigured" };
   }
+  if (!options.fetchFn && authorDeadlineReached()) {
+    return { ok: false, status: 0, data: null, error: "author_deadline" };
+  }
   const controller = new AbortController();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const requestedTimeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const remainingBudgetMs = options.fetchFn ? Number.POSITIVE_INFINITY : authorRemainingBudgetMs();
+  const timeoutMs = Number.isFinite(remainingBudgetMs)
+    ? Math.min(requestedTimeoutMs, Math.max(1, remainingBudgetMs))
+    : requestedTimeoutMs;
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const url = `${transport.baseUrl}${path.startsWith("/") ? path : `/${path}`}`;
 
   try {
-    const httpFetch = options.fetchFn ?? fetch;
+    const httpFetch = options.fetchFn ?? authorFetch;
     const headers = { ...transport.headers };
     if (transport.mode === "cf_ai_gateway_byok" && options.action) {
       headers["cf-aig-metadata"] = edgeAIGatewayMetadata(

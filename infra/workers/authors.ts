@@ -1,7 +1,7 @@
 import { rssOnly, rssOnlyOrigins } from "./rss-only";
 import { IsolateKeyMutex } from "./single-flight";
 import { storedArticleDigests, storedArticleUrl } from "./public-reading";
-import { archiveStartPage, authorFetch, authorDeadlineReached, withAuthorBudget, currentAuthorDeadline } from "./author-budget";
+import { archiveStartPage, authorFetch, authorDeadlineReached, authorRemainingBudgetMs, withAuthorBudget, currentAuthorDeadline } from "./author-budget";
 // Author Registry V2 Edge Worker Orchestrator
 // Three-Layer Architecture (ADR-0020 & AGENTS.md D9):
 //   - Fast Read-Through (<100ms): Layer 3 R2 Author Registry first with 24h TTL + SWR
@@ -342,6 +342,16 @@ interface ExtractedPageSignals {
 const CACHE_TTL_SECONDS = 86_400; // 24 hours aligned with Registry freshness TTL
 const PAGE_FETCH_TIMEOUT_MS = 5_000;
 const EXTERNAL_CHECK_TIMEOUT_MS = 3_000;
+const INTERACTIVE_AUTHOR_RESOLVE_BUDGET_MS = 11_000;
+const INTERACTIVE_FIRECRAWL_MIN_REMAINING_MS = 3_500;
+const INTERACTIVE_LATE_PROBE_MIN_REMAINING_MS = 1_500;
+
+function hasRemainingEnrichmentBudget(
+  deadlineMs: number | null | undefined,
+  minRemainingMs = 1
+): boolean {
+  return authorRemainingBudgetMs(deadlineMs) >= minRemainingMs;
+}
 const POSTHOG_CAPTURE_TIMEOUT_MS = 2_500;
 const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
 const MAX_HTML_CHARS = 650_000;
@@ -4193,8 +4203,15 @@ async function fetchGoogleNewsRssArticlesDetailed(
   if (!trimmed || trimmed.includes(".") || trimmed.split(/\s+/).length < 2) {
     return { articles: [], incomplete: false };
   }
+  if (authorDeadlineReached()) {
+    return { articles: [], incomplete: true };
+  }
+  const remainingBudgetMs = authorRemainingBudgetMs();
+  const effectiveTimeoutMs = Number.isFinite(remainingBudgetMs)
+    ? Math.min(EXTERNAL_CHECK_TIMEOUT_MS, Math.max(1, remainingBudgetMs))
+    : EXTERNAL_CHECK_TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), EXTERNAL_CHECK_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
   try {
     const cleanPublisherDomain = (publisherDomain || "").trim().toLowerCase().replace(/^www\./, "");
     const baseQuery = `"${trimmed}"${queryModifier ? ` ${queryModifier}` : ""}`;
@@ -6892,6 +6909,7 @@ async function runCrossPlatformEmployerDiscovery(options: {
     try {
       const origin = homepageFinalUrl ? new URL(homepageFinalUrl).origin : `https://${domain}`;
       for (const aboutPath of ["/about", "/about/", "/bio"]) {
+        if (authorDeadlineReached(options.deadlineMs)) break;
         const aboutResp = await fetchWithTimeoutCrossPlatform(`${origin}${aboutPath}`, {
           headers: { "user-agent": "Mozilla/5.0 (compatible; ReaderPod/1.0)", accept: "text/html" },
         });
@@ -6918,10 +6936,11 @@ async function runCrossPlatformEmployerDiscovery(options: {
     const employerClaims = extractEmployerClaims(bioForClaims);
     const publisherCandidates = resolvePublisherCandidates(employerClaims).slice(0, 3);
     for (const candidate of publisherCandidates) {
+      if (authorDeadlineReached(options.deadlineMs)) break;
       if (candidate.domain === domain || candidate.domain.endsWith(`.${domain}`) || domain.endsWith(`.${candidate.domain}`)) continue;
       try {
         const corroborationClassification: { failureStatus: number | null } = { failureStatus: null };
-        const corroborationUrl = await corroboratePublisherArchive(candidate, displayName, fetch, corroborationClassification);
+        const corroborationUrl = await corroboratePublisherArchive(candidate, displayName, authorFetch, corroborationClassification);
         crossPlatformEvidence.push({
           kind: "cross_platform_employer",
           publication: candidate.publication,
@@ -8814,7 +8833,8 @@ async function enrichXAuthor(
   let deepDiscoveryCompleted = false;
   if (
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: countEditorialBibliographyWorks(articles) }) &&
-    isFirecrawlConfigured(env)
+    isFirecrawlConfigured(env) &&
+    hasRemainingEnrichmentBudget(params.deadlineMs, INTERACTIVE_FIRECRAWL_MIN_REMAINING_MS)
   ) {
     const fc = await enrichAuthorViaFirecrawl(
       {
@@ -9823,24 +9843,36 @@ async function enrichMultiAuthorWriter(
   // Google News is a free recall-candidate layer, not an acceptance decision. Exact
   // author-name items can reveal publisher author archives that ordinary CMS probes miss;
   // those archives then enter the normal Layer 1/archive verification pipeline.
-  if (rawAuthor.split(/\s+/).length >= 2 && isGoogleNewsRecallEnabled(env)) {
+  if (rawAuthor.split(/\s+/).length >= 2 && isGoogleNewsRecallEnabled(env) && !authorDeadlineReached(params.deadlineMs)) {
     const googleDecodeBudget = createGoogleNewsDecodeBudget();
-    const targetedGoogleResult = await fetchGoogleNewsRssArticlesDetailed(
-      rawAuthor,
-      domain,
-      undefined,
-      null,
-      24,
-      env,
-      googleDecodeBudget
-    );
+    const emptyGoogleResult = { articles: [] as ResolvedAuthorArticle[], incomplete: false };
+    const [targetedGoogleResult, broadGoogleResult, articlesFacetGoogleResult] = await Promise.all([
+      fetchGoogleNewsRssArticlesDetailed(
+        rawAuthor,
+        domain,
+        undefined,
+        null,
+        24,
+        env,
+        googleDecodeBudget
+      ),
+      domain
+        ? fetchGoogleNewsRssArticlesDetailed(rawAuthor, null, (title) => {
+            const sourceStripped = title.replace(/\s+-\s+[^-]+$/, "").trim();
+            return normalizedExactPersonName(sourceStripped) === normalizedExactPersonName(rawAuthor);
+          }, null, 32, env, googleDecodeBudget)
+        : Promise.resolve(emptyGoogleResult),
+      fetchGoogleNewsRssArticlesDetailed(
+        rawAuthor,
+        null,
+        undefined,
+        "articles",
+        24,
+        env,
+        googleDecodeBudget
+      ).catch(() => ({ articles: [], incomplete: true })),
+    ]);
     const targetedGoogleCandidates = targetedGoogleResult.articles;
-    const broadGoogleResult = domain
-      ? await fetchGoogleNewsRssArticlesDetailed(rawAuthor, null, (title) => {
-          const sourceStripped = title.replace(/\s+-\s+[^-]+$/, "").trim();
-          return normalizedExactPersonName(sourceStripped) === normalizedExactPersonName(rawAuthor);
-        }, null, 32, env, googleDecodeBudget)
-      : { articles: [], incomplete: false };
     const broadGoogleCandidates = broadGoogleResult.articles;
     if (targetedGoogleResult.incomplete || broadGoogleResult.incomplete) googleNewsAttributionIncomplete = true;
     const exactArchiveTitle = (title: string) => {
@@ -9853,28 +9885,23 @@ async function enrichMultiAuthorWriter(
       if (!host || host === domain || host === "news.google.com") continue;
       broadDomainCounts.set(host, (broadDomainCounts.get(host) || 0) + 1);
     }
-    const expansionDomains = Array.from(broadDomainCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 6)
-      .map(([host]) => host);
-    const expandedGoogleResults = await Promise.all(
-      expansionDomains.map((host) =>
-        fetchGoogleNewsRssArticlesDetailed(rawAuthor, host, exactArchiveTitle, null, 16, env, googleDecodeBudget).catch(() => ({
-          articles: [],
-          incomplete: true,
-        }))
-      )
-    );
+    const expansionDomains = authorDeadlineReached(params.deadlineMs)
+      ? []
+      : Array.from(broadDomainCounts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 6)
+          .map(([host]) => host);
+    const expandedGoogleResults = expansionDomains.length > 0
+      ? await Promise.all(
+          expansionDomains.map((host) =>
+            fetchGoogleNewsRssArticlesDetailed(rawAuthor, host, exactArchiveTitle, null, 16, env, googleDecodeBudget).catch(() => ({
+              articles: [],
+              incomplete: true,
+            }))
+          )
+        )
+      : [];
     const expandedGoogleCandidates = expandedGoogleResults.flatMap((result) => result.articles);
-    const articlesFacetGoogleResult = await fetchGoogleNewsRssArticlesDetailed(
-      rawAuthor,
-      null,
-      undefined,
-      "articles",
-      24,
-      env,
-      googleDecodeBudget
-    ).catch(() => ({ articles: [], incomplete: true }));
     const articlesFacetGoogleCandidates = articlesFacetGoogleResult.articles;
     if (
       expandedGoogleResults.some((result) => result.incomplete) ||
@@ -9912,7 +9939,7 @@ async function enrichMultiAuthorWriter(
       }
     }
 
-    if (discoveredArchiveUrls.size > 0) {
+    if (discoveredArchiveUrls.size > 0 && !authorDeadlineReached(params.deadlineMs)) {
       const fromGoogleNewsIdentities = await discoverAuthorViaLayer1(
         {
           domain,
@@ -9953,12 +9980,14 @@ async function enrichMultiAuthorWriter(
         !isExactGoogleNewsAuthorArchiveCandidate(candidate.title, candidate.url, rawAuthor)
       )
       .slice(0, 16);
-    const googleVerification = await verifyGoogleNewsRecallCandidates(env, directVerificationCandidates, {
-      authorName: rawAuthor,
-      primaryDomain: domain,
-      bio,
-      knownTitles: articles.slice(0, 5).map((article) => article.title),
-    });
+    const googleVerification = directVerificationCandidates.length > 0 && !authorDeadlineReached(params.deadlineMs)
+      ? await verifyGoogleNewsRecallCandidates(env, directVerificationCandidates, {
+          authorName: rawAuthor,
+          primaryDomain: domain,
+          bio,
+          knownTitles: articles.slice(0, 5).map((article) => article.title),
+        })
+      : { accepted: [], incomplete: directVerificationCandidates.length > 0, verifiedCount: 0, rejectedCount: 0, unevaluated: directVerificationCandidates };
     await markGoogleNewsCandidateVerificationOutcome(rawAuthor, directVerificationCandidates, googleVerification, env);
     if (googleVerification.incomplete) googleNewsAttributionIncomplete = true;
     for (const accepted of googleVerification.accepted) appendArticle(accepted);
@@ -9973,7 +10002,7 @@ async function enrichMultiAuthorWriter(
   const independentArchiveUrls = Array.from(new Set([...Array.from(sameAs), ...rememberedArchiveUrls])).filter((identityUrl) =>
     isHighPrecisionEditorialArchiveUrl(identityUrl, rawAuthor)
   );
-  if (independentArchiveUrls.length > 0) {
+  if (independentArchiveUrls.length > 0 && !authorDeadlineReached(params.deadlineMs)) {
     const independentArchiveFeeds = await discoverOfficialArchiveFeedArticles(
       {
         authorName: rawAuthor,
@@ -10310,7 +10339,8 @@ async function enrichMultiAuthorWriter(
   }
   if (
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: countEditorialBibliographyWorks(articles) }) &&
-    isFirecrawlConfigured(env)
+    isFirecrawlConfigured(env) &&
+    hasRemainingEnrichmentBudget(params.deadlineMs, INTERACTIVE_FIRECRAWL_MIN_REMAINING_MS)
   ) {
     const fc = await enrichAuthorViaFirecrawl(
       {
@@ -10543,7 +10573,9 @@ async function enrichMultiAuthorWriter(
   //     for any articles that STILL have `cover_image_url === null`
   const finalArticles = await backfillMissingArticleCovers(articles, {
     bucket: env?.CONTENT_BUCKET,
-    maxProbes: COVER_BACKFILL_MAX_PROBES,
+    maxProbes: hasRemainingEnrichmentBudget(params.deadlineMs, INTERACTIVE_LATE_PROBE_MIN_REMAINING_MS)
+      ? COVER_BACKFILL_MAX_PROBES
+      : 0,
     timeoutMs: COVER_BACKFILL_TIMEOUT_MS,
   });
 
@@ -10601,7 +10633,8 @@ async function enrichMultiAuthorWriter(
   // recall. Multi-author writers are exactly the cross-platform population (job-changers,
   // multi-media publishers), so the loop must fire here too.
   const corroboratedSocialProfiles: CorroboratedSocialProfile[] = [];
-  const crossPlatformEvidence = await runCrossPlatformEmployerDiscovery({
+  const crossPlatformEvidence = hasRemainingEnrichmentBudget(params.deadlineMs, INTERACTIVE_LATE_PROBE_MIN_REMAINING_MS)
+    ? await runCrossPlatformEmployerDiscovery({
     bio,
     displayName: rawAuthor,
     domain,
@@ -10625,7 +10658,8 @@ async function enrichMultiAuthorWriter(
     seedSourceFeeds: archiveSourceFeeds,
     fetchedPageUrls,
     nextArchiveUrls,
-  });
+  })
+    : [];
 
   if (!avatarUrl && !params.existingIdentityConflict && corroboratedSocialProfiles.length === 1) {
     const corroborated = corroboratedSocialProfiles.find(
@@ -11273,7 +11307,8 @@ async function enrichPersonalSiteAuthor(
   if (
     !personalLayer1Complete &&
     shouldTriggerFirecrawlFallback({ avatarUrl, articlesCount: countEditorialBibliographyWorks(articles) }) &&
-    isFirecrawlConfigured(env)
+    isFirecrawlConfigured(env) &&
+    hasRemainingEnrichmentBudget(params.deadlineMs, INTERACTIVE_FIRECRAWL_MIN_REMAINING_MS)
   ) {
     const fc = await enrichAuthorViaFirecrawl(
       {
@@ -11324,7 +11359,7 @@ async function enrichPersonalSiteAuthor(
 
   // Universal Google News RSS fallback ONLY if neither feed nor HTML nor Firecrawl found articles;
   // candidates still require deterministic/Jev attribution verification.
-  if (!feedUrl && articles.length === 0 && isGoogleNewsRecallEnabled(env)) {
+  if (!feedUrl && articles.length === 0 && isGoogleNewsRecallEnabled(env) && !authorDeadlineReached(params.deadlineMs)) {
     const newsArticles = await fetchGoogleNewsRssArticles(
       displayName,
       null,
@@ -11357,25 +11392,27 @@ async function enrichPersonalSiteAuthor(
   // appendArticle mutates `articles`, and works discovered after the array is snapshotted
   // would silently drop from persistence — fragmenting one natural person by seed path.
   const personalCorroboratedSocialProfiles: CorroboratedSocialProfile[] = [];
-  const crossPlatformEvidence = await runCrossPlatformEmployerDiscovery({
-    bio,
-    displayName,
-    domain,
-    deadlineMs: params.deadlineMs ?? null,
-    homepageFinalUrl: homepagePage?.finalUrl || null,
-    sameAs: Array.from(sameAs),
-    corroboratedSocialProfiles: personalCorroboratedSocialProfiles,
-    appendArticle,
-    seedSourceFeeds,
-    fetchedPageUrls,
-    nextArchiveUrls,
-    xResumeCursors: params.xResumeCursors,
-    xPriorCountedIds: params.xPriorCountedIds,
-    deepwalkResumeCursors: params.deepwalkResumeCursors,
-    xTokenByUid: params.xTokenByUid,
-    deepwalkTokenByDomain: params.deepwalkTokenByDomain,
-    consumedLedgerTokens: params.consumedLedgerTokens,
-  });
+  const crossPlatformEvidence = hasRemainingEnrichmentBudget(params.deadlineMs, INTERACTIVE_LATE_PROBE_MIN_REMAINING_MS)
+    ? await runCrossPlatformEmployerDiscovery({
+        bio,
+        displayName,
+        domain,
+        deadlineMs: params.deadlineMs ?? null,
+        homepageFinalUrl: homepagePage?.finalUrl || null,
+        sameAs: Array.from(sameAs),
+        corroboratedSocialProfiles: personalCorroboratedSocialProfiles,
+        appendArticle,
+        seedSourceFeeds,
+        fetchedPageUrls,
+        nextArchiveUrls,
+        xResumeCursors: params.xResumeCursors,
+        xPriorCountedIds: params.xPriorCountedIds,
+        deepwalkResumeCursors: params.deepwalkResumeCursors,
+        xTokenByUid: params.xTokenByUid,
+        deepwalkTokenByDomain: params.deepwalkTokenByDomain,
+        consumedLedgerTokens: params.consumedLedgerTokens,
+      })
+    : [];
 
   if (!avatarUrl && !identityConflict && personalCorroboratedSocialProfiles.length === 1) {
     const corroborated = personalCorroboratedSocialProfiles.find(
@@ -11395,7 +11432,9 @@ async function enrichPersonalSiteAuthor(
   // Bounded `<head>` `og:image` / `twitter:image` cover thumbnail backfill for text-only feeds
   const finalArticles = await backfillMissingArticleCovers(articles, {
     bucket: env?.CONTENT_BUCKET,
-    maxProbes: COVER_BACKFILL_MAX_PROBES,
+    maxProbes: hasRemainingEnrichmentBudget(params.deadlineMs, INTERACTIVE_LATE_PROBE_MIN_REMAINING_MS)
+      ? COVER_BACKFILL_MAX_PROBES
+      : 0,
     timeoutMs: COVER_BACKFILL_TIMEOUT_MS,
   });
   bio = sanitizeVerifiedAuthorBio(bio, finalArticles, personalBioOpts);
@@ -12955,7 +12994,8 @@ export async function handleAuthorArticlesPage(
 export async function handleAuthorResolve(
   request: Request,
   ctx?: ExecutionContext,
-  env?: AuthorResolveEnv
+  env?: AuthorResolveEnv,
+  options?: { interactiveBudgetMs?: number }
 ): Promise<Response> {
   const reqUrl = new URL(request.url);
   const rawAuthorId = (reqUrl.searchParams.get("author_id") || "").trim();
@@ -13009,19 +13049,57 @@ export async function handleAuthorResolve(
     }
   }
 
-  // 2. Cold Miss (or explicit refresh=1): Run Layer 1 -> Layer 2 -> Layer 3 persistence
-  const payload = await enrichAuthorAndPersist(
-    {
-      domain,
-      authorName: rawAuthor,
-      handle: rawHandle,
-      articleUrl: rawArticleUrl,
-      existingAuthorId: rawAuthorId || null,
-    },
-    env,
-    ctx,
-    request.url
+  // 2. Cold Miss (or explicit refresh=1): Bound interactive wall-clock latency inside the mobile
+  //    client timeout, persist the partial/Layer 1 snapshot cleanly, and enqueue background
+  //    continuation when the interactive budget deferred heavy Layer 2 / cross-platform discovery.
+  const rawInteractiveBudgetMs = options?.interactiveBudgetMs;
+  const interactiveBudgetMs =
+    typeof rawInteractiveBudgetMs === "number" && Number.isFinite(rawInteractiveBudgetMs)
+      ? Math.max(25, Math.min(30_000, rawInteractiveBudgetMs))
+      : INTERACTIVE_AUTHOR_RESOLVE_BUDGET_MS;
+  const interactiveDeadlineMs = Date.now() + interactiveBudgetMs;
+  const payload = await withAuthorBudget(interactiveDeadlineMs, () =>
+    enrichAuthorAndPersist(
+      {
+        domain,
+        authorName: rawAuthor,
+        handle: rawHandle,
+        articleUrl: rawArticleUrl,
+        existingAuthorId: rawAuthorId || null,
+        deadlineMs: interactiveDeadlineMs,
+      },
+      env,
+      ctx,
+      request.url
+    )
   );
+  if (
+    !hasRemainingEnrichmentBudget(interactiveDeadlineMs, INTERACTIVE_FIRECRAWL_MIN_REMAINING_MS) &&
+    payload.enrichment_status !== "completed" &&
+    payload.author_id &&
+    env?.CONTENT_BUCKET &&
+    env?.IMPORT_QUEUE
+  ) {
+    const queueFollowup = enqueueAuthorEnrichJob(
+      env,
+      {
+        authorId: payload.author_id,
+        domain: payload.domain,
+        authorName: payload.display_name,
+        articleUrl: rawArticleUrl,
+        handle: rawHandle,
+        trigger: "incomplete_revalidate",
+        forceRefresh: false,
+        dedupTtlMs: INCOMPLETE_REVALIDATION_NEGATIVE_CACHE_TTL_MS,
+      },
+      ctx
+    ).catch(() => ({ enqueued: false, reason: "enqueue_error" }));
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(queueFollowup);
+    } else {
+      await queueFollowup;
+    }
+  }
   return buildAuthorJsonResponse(payload, "MISS");
 }
 

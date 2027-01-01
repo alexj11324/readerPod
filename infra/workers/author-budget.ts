@@ -8,6 +8,10 @@ export function authorDeadlineReached(deadline: number | null | undefined = budg
   return deadline != null && Date.now() >= deadline;
 }
 
+export function authorRemainingBudgetMs(deadline: number | null | undefined = budget.getStore()?.deadline): number {
+  return deadline == null ? Number.POSITIVE_INFINITY : Math.max(0, deadline - Date.now());
+}
+
 export async function withAuthorBudget<T>(deadline: number, work: () => Promise<T>, ledger: readonly string[] = []): Promise<T> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - Date.now()));
