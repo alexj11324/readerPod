@@ -83,7 +83,7 @@ ordinary protection. This continuation does not claim #1102 or release QA.
 ## Independent #1102 follow-up (new reviewed source)
 
 This separate one-job branch tests **only #1102 exact
-`3ad0a38d26ff4b5434b67a4121a55c03ab68056b`**, not the active #1103
+`6f7a888289e254b5e723862fe74ecf4f98b12b17`**, not the active #1103
 continuation. The independent test-only increment changed two existing test
 files and no production, project, package, or original test-plan bytes.
 Its original five SwiftTests, the independent locale/trait probe and the
@@ -97,6 +97,19 @@ assertions afterwards. A new `[ReaderLateRestore]` log captures estimated,
 measured, settled geometry, viewport insets/offset, visible indices, and
 the actual locator/progress. Require that diagnostic in the real native
 result; do not treat a precondition failure as a product verdict.
+
+The original branch name retains the superseded 3ad0a38 checkpoint,
+whose actual native run 53087767582 passed all five SwiftTests and the
+locale proof (including the P26 late-restore geometry), but failed the UI
+setup before reopen: 18 native gestures reached P11, not the required P15.
+This reviewed target changes only two test fixtures. It uses bounded actual
+collection gestures and observable paragraph/frame progress to establish the
+unchanged P15 minimum, and requires the `[ReaderContinuityScrollSetup] swipe`
+log in the actual native result. Every original reopen and swipe assertion
+remains in force. The separate temporary SQLite fixture now closes its
+own pool and records any cleanup failure before removing its own files.
+The previous failed run is retained; this is a new exact source checkpoint,
+not a retry of the previous run or an acceptance waiver.
 
 The same separately reviewed host proof, generated project and 12-package
 graph checks, two-field ephemeral plan overlay, generated FormatVersion2

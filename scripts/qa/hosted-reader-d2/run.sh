@@ -6,8 +6,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 qa_root="$(cd "$here/../../.." && pwd)"
 target="$qa_root/target"
 case "${QA_TARGET:-}:${QA_REVISION:-}" in
-  1102:3ad0a38d26ff4b5434b67a4121a55c03ab68056b)
-    expected_revision=3ad0a38d26ff4b5434b67a4121a55c03ab68056b
+  1102:6f7a888289e254b5e723862fe74ecf4f98b12b17)
+    expected_revision=6f7a888289e254b5e723862fe74ecf4f98b12b17
     app_tests=(
       'ReaderCollectionEngineTests/lateSavedRestoreCannotReplaceLiveViewport()'
       'ReaderToastAndBackgroundSyncStabilityTests/incompletePendingImportUsesSkeletonUntilBodyIsReady()'
@@ -214,5 +214,6 @@ python3 scripts/verify-focused-tests.py "${app_tests[@]}" < build/HostedReaderD2
 python3 scripts/verify-focused-tests.py --ui "${ui_tests[@]}" < build/HostedReaderD2-tests.json
 grep -Fq 'HostedD2ActualRuntimeIdentity:' build/HostedReaderD2.log
 grep -Fq '[ReaderLateRestore]' build/HostedReaderD2.log
+grep -Fq '[ReaderContinuityScrollSetup] swipe' build/HostedReaderD2.log
 
 verify_exact_generated_inputs
