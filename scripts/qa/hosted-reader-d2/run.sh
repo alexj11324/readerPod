@@ -6,8 +6,8 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 qa_root="$(cd "$here/../../.." && pwd)"
 target="$qa_root/target"
 case "${QA_TARGET:-}:${QA_REVISION:-}" in
-  1100:bea2f699024bd55b9e42cca770fcfd366b62d456)
-    expected_revision=bea2f699024bd55b9e42cca770fcfd366b62d456
+  1100:e83047583b3fc7c7ef25d5b43b0cac7e0f2cb583)
+    expected_revision=e83047583b3fc7c7ef25d5b43b0cac7e0f2cb583
     app_tests=(
       AudioAdmissionPresentationTests/testNoUpgradeForAuthoritativeNoHigherTierOrUnknownAccount
       AudioAdmissionPresentationTests/testExplicitHigherTierDenialRetainsPlanAction

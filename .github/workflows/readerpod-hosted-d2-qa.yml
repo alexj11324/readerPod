@@ -25,7 +25,7 @@ jobs:
       matrix:
         include:
           - target: "1100"
-            revision: bea2f699024bd55b9e42cca770fcfd366b62d456
+            revision: e83047583b3fc7c7ef25d5b43b0cac7e0f2cb583
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"

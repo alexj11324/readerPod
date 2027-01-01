@@ -1,8 +1,8 @@
 # Supplemental #1100 native audio admission QA
 
 This isolated one-job branch tests only the original independently reviewed
-formal #1100 commit bea2f699024bd55b9e42cca770fcfd366b62d456, tree
-b991816fc19f73c575c1012f44ab90e231f7e31f, separately checked out from this
+formal #1100 commit e83047583b3fc7c7ef25d5b43b0cac7e0f2cb583, tree
+f3969aec39e0d80ab8a62bc4e30dba08bc963d0a, separately checked out from this
 QA-only workflow. The original formal Draft parent and required workflows
 remain unchanged. One public standard macOS-26 runner, at most 35 minutes,
 one existing actual iPad with dark appearance, AX3, and zh-Hans/CN. No
@@ -53,3 +53,11 @@ required locale proof or any screenshot/receipt are not acceptance.
 
 The formal PR and final main must separately pass all required normal gates;
 this supplementary QA is not itself permission to mark Ready or release.
+
+The branch name retains the initial reviewed bea2f69 checkpoint. Before any
+hosted execution, the formal PR corrected one test-only localization oracle:
+the trial Frontier copy belongs to ReaderPodCore, not the default App bundle.
+The new formal source is e830475; all five original native test selectors
+are retained, including both trial assertions with their independent expected
+language values. Product, project, dependency lock and original plan bytes
+are unchanged, so the independently generated overlay hash remains exact.
