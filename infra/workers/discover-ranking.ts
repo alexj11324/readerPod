@@ -323,20 +323,25 @@ export const CALIBRATED_DOMAIN_EDITORIAL_PROFILES: Readonly<Record<string, Calib
 };
 
 const RANKING_HOST_CACHE_MAX = 4096;
+const RANKING_HOST_MAX_INPUT_LEN = 512;
 const rankingHostCache = new Map<string, string>();
 
 export function normalizeRankingHost(rawHost: string | null | undefined): string {
   if (!rawHost || typeof rawHost !== "string") return "";
-  const cached = rankingHostCache.get(rawHost);
-  if (cached !== undefined) return cached;
+  if (rawHost.length <= RANKING_HOST_MAX_INPUT_LEN) {
+    const cached = rankingHostCache.get(rawHost);
+    if (cached !== undefined) return cached;
+  }
   const canonical = canonicalDiscoverPublisherHost(rawHost);
   const resolved = !canonical
     ? ""
     : Object.hasOwn(RANKING_HOST_ALIASES, canonical)
       ? RANKING_HOST_ALIASES[canonical]
       : canonical;
-  if (rankingHostCache.size >= RANKING_HOST_CACHE_MAX) rankingHostCache.clear();
-  rankingHostCache.set(rawHost, resolved);
+  if (rawHost.length <= RANKING_HOST_MAX_INPUT_LEN) {
+    if (rankingHostCache.size >= RANKING_HOST_CACHE_MAX) rankingHostCache.clear();
+    rankingHostCache.set(rawHost, resolved);
+  }
   return resolved;
 }
 
@@ -634,7 +639,9 @@ export interface HomeInterleaveOptions {
   profile: UserSignalProfile | null;
   windowSize?: number;
   maxRegionalNichePerWindow?: number;
-  resolveItemSignals?: (item: DiscoverCatalogArticle) => PrecomputedRankingItemSignals & { publishedMs?: number };
+  resolveItemSignals?: (
+    item: DiscoverCatalogArticle,
+  ) => PrecomputedRankingItemSignals & { rawPublishedOrDiscoveredMs?: number };
 }
 
 interface PoolItem<T> {
@@ -824,8 +831,9 @@ export function interleaveDiscoverHomePools<
     const archive =
       item.acquisition_lane === "priority" || item.acquisition_lane === "archive"
         ? true
-        : signals?.publishedMs !== undefined
-          ? signals.publishedMs > 0 && options.nowMs - signals.publishedMs >= ARCHIVE_WINDOW_MS
+        : signals?.rawPublishedOrDiscoveredMs !== undefined
+          ? Number.isFinite(signals.rawPublishedOrDiscoveredMs) &&
+            options.nowMs - signals.rawPublishedOrDiscoveredMs >= ARCHIVE_WINDOW_MS
           : isArchiveAt(item, options.nowMs);
     const publisher = rankingHost || (item.source_domain || "").toLowerCase();
     const guardedRegionalNiche = reach === "regional_niche" && !hasAffinity;

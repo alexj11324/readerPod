@@ -10,6 +10,7 @@ import {
   handleDiscoverFeed,
   handleDiscoverSectionPage,
   hasPendingDiscoverCaptureCheckpoint,
+  hydrateDiscoverCardsWithPublisherBrandRegistry,
   mergeDiscoverSourceDirectories,
   parseApplePodcastsTopEpisodesJson,
   rankRelatedArticles,
@@ -18,7 +19,7 @@ import {
   sourceStateDigest,
   sourceStateDigestWithFeedKey,
 } from "../discover.ts";
-import { DISCOVER_CARD_CHROME_KEY } from "../discover-card-chrome.ts";
+import { DISCOVER_CARD_CHROME_KEY, loadDiscoverCardChrome } from "../discover-card-chrome.ts";
 import { buildDiscoverRecommendations } from "../discover-exposure.ts";
 import {
   buildPositiveSourceHostSet,
@@ -1110,7 +1111,7 @@ test("EditionIndex precomputed ranking signals & fatigue cache preserve exact sc
       topics: [topicsList[i % topicsList.length], topicsList[(i + 2) % topicsList.length]],
       detected_language: "en",
       reading_time_minutes: 3 + (i % 16),
-      published_at: ts,
+      published_at: i === 77 ? "invalid-date" : ts,
       discovered_at: ts,
       jev_assessed: true,
       jev_triage_action: i % 19 === 0 ? "downrank" : "pass",
@@ -1431,4 +1432,94 @@ test("handleDiscoverFeed overlaps warm card-chrome & Jev ledger R2 reads with Dj
   assert.equal(deferredTasks.length, 1, "expected SVG self-heal queued into deferredTasks");
   await Promise.all(deferredTasks.map((fn) => fn()));
   assert.ok(svgBucket.stats.getCalls >= 2, "running deferredTasks must execute SVG verification");
+
+  // Unverified unstyled SVG brand hydrated via hydrateDiscoverCardsWithPublisherBrandRegistry + deferredTasks
+  // must NOT poison card-chrome.json before healing completes, and must write only the healed verified record afterward.
+  resetDiscoverCacheForTests();
+  const healChromeBucket = createConditionalR2Bucket();
+  await healChromeBucket.put(
+    DISCOVER_CARD_CHROME_KEY,
+    JSON.stringify({ schema_version: 1, generated_at: new Date(now).toISOString(), authors: {}, brands: {} }),
+  );
+  await healChromeBucket.put(
+    "publishers/by-domain/broken-svg.example.json",
+    JSON.stringify({
+      schema_version: 1,
+      domain: "broken-svg.example",
+      site_name: "Broken SVG Pub",
+      brand_color_hex: "#123456",
+      brand_color_source: "brandfetch",
+      brand_colors: [],
+      logo_light_r2_key: "publishers/assets/broken-light.png",
+      logo_dark_r2_key: null,
+      logo_light_svg_r2_key: "publishers/assets/broken-light.svg",
+      logo_dark_svg_r2_key: null,
+      symbol_svg_r2_key: null,
+      icon_r2_key: null,
+      logo_source: "brandfetch",
+      status: "resolved",
+      firecrawl_used: false,
+      firecrawl_attempted_at: null,
+      svg_style_verified: false,
+      updated_at: new Date(now).toISOString(),
+    }),
+  );
+  await healChromeBucket.put(
+    "publishers/assets/broken-light.svg",
+    "<svg viewBox=\"0 0 100 20\"><path class=\"cls-1\" d=\"M0 0h10\"/><circle class=\"cls-2\" cx=\"5\" cy=\"5\" r=\"2\"/></svg>",
+  );
+  const waitUntilPromises = [];
+  const healCtx = {
+    waitUntil(p) {
+      waitUntilPromises.push(Promise.resolve(p));
+    },
+    passThroughOnException() {},
+  };
+  const cardDeferred = [];
+  const cardsToHydrate = [
+    {
+      canonical_url: "https://broken-svg.example/post-1",
+      source_domain: "broken-svg.example",
+      source_name: "Broken SVG Pub",
+      author_name: "Ada",
+      primary_author_id: null,
+      author_avatar_url: null,
+      authors: [{ name: "Ada" }],
+    },
+  ];
+  await hydrateDiscoverCardsWithPublisherBrandRegistry(
+    cardsToHydrate,
+    { CONTENT_BUCKET: healChromeBucket },
+    "https://getreaderpod.app/v1/discover/feed",
+    healCtx,
+    { deferredTasks: cardDeferred, requestCache: createDiscoverRequestProofCache() },
+  );
+  assert.equal(cardDeferred.length, 1, "expected only SVG heal in cardDeferred (never racing stale brand chrome write)");
+  await Promise.all(cardDeferred.map((fn) => fn()));
+  while (waitUntilPromises.length > 0) {
+    await Promise.all(waitUntilPromises.splice(0, waitUntilPromises.length));
+  }
+  const updatedChrome = JSON.parse(healChromeBucket.store.get(DISCOVER_CARD_CHROME_KEY).bytes);
+  const chromeEntry = updatedChrome.brands["broken-svg.example"];
+  assert.ok(chromeEntry, "healed verified brand must be written to card-chrome.json after deferred heal");
+  assert.equal(chromeEntry.svg_style_verified, true);
+  assert.equal(chromeEntry.logo_light_svg_r2_key, null, "unstyled SVG must be stripped in card-chrome.json");
+  assert.equal(chromeEntry.logo_light_r2_key, null);
+
+  // Conditional ETag 304 reuse & fresh snapshot reload when card-chrome.json changes in R2.
+  const loaded1 = await loadDiscoverCardChrome(healChromeBucket, createDiscoverRequestProofCache());
+  assert.ok(loaded1?.brands["broken-svg.example"]);
+  const beforeCalls = healChromeBucket.stats.fullBodyReads;
+  const loaded2 = await loadDiscoverCardChrome(healChromeBucket, createDiscoverRequestProofCache());
+  assert.equal(loaded2, loaded1);
+  assert.equal(healChromeBucket.stats.fullBodyReads, beforeCalls, "unchanged ETag must take conditional 304 path");
+  await healChromeBucket.put(
+    DISCOVER_CARD_CHROME_KEY,
+    JSON.stringify({
+      ...updatedChrome,
+      brands: { ...updatedChrome.brands, "newpub.example": { ...chromeEntry, domain: "newpub.example", site_name: "New Pub" } },
+    }),
+  );
+  const loaded3 = await loadDiscoverCardChrome(healChromeBucket, createDiscoverRequestProofCache());
+  assert.equal(loaded3?.brands["newpub.example"]?.site_name, "New Pub", "ETag change must reload updated card-chrome.json");
 });

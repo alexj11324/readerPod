@@ -1858,7 +1858,12 @@ export async function lookupPublisherBrandBatch(
   env: PublisherBrandEnv | undefined,
   domains: ReadonlyArray<string>,
   ctx?: ExecutionContext,
-  options?: { maxSvgHeals?: number; nowMs?: number; deferredTasks?: Array<() => Promise<unknown>> }
+  options?: {
+    maxSvgHeals?: number;
+    nowMs?: number;
+    deferredTasks?: Array<() => Promise<unknown>>;
+    onSvgHealed?: (healed: ReadonlyMap<string, PublisherBrandRecord>) => void;
+  }
 ): Promise<Map<string, PublisherBrandRecord>> {
   const out = new Map<string, PublisherBrandRecord>();
   const bucket = env?.CONTENT_BUCKET;
@@ -1928,10 +1933,22 @@ export async function lookupPublisherBrandBatch(
 
   if (toHeal.length > 0) {
     if (options?.deferredTasks) {
+      const onSvgHealed = options.onSvgHealed;
       options.deferredTasks.push(async () => {
-        await Promise.allSettled(
+        const results = await Promise.allSettled(
           toHeal.map((rec) => healUnstyledSvgLogosIfNeeded(env, rec, ctx))
         );
+        if (onSvgHealed) {
+          const healedMap = new Map<string, PublisherBrandRecord>();
+          for (const outcome of results) {
+            if (outcome.status === "fulfilled" && outcome.value.svg_style_verified) {
+              healedMap.set(outcome.value.domain, outcome.value);
+            }
+          }
+          if (healedMap.size > 0) {
+            onSvgHealed(healedMap);
+          }
+        }
       });
     } else {
       await Promise.all(

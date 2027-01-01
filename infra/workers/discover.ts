@@ -2964,6 +2964,7 @@ export interface EditionItemMeta {
   editorialDenied: boolean;
   inMemoryEligible: boolean;
   publishedMs: number;
+  rawPublishedOrDiscoveredMs: number;
   publishedOnlyMs: number;
   historicalLane: boolean;
   tieHash: number;
@@ -7154,10 +7155,14 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
           seedPublisherBrandsIntoCache(env.CONTENT_BUCKET, seeded, nowMs);
         }
       }
-      // 3. Per-key R2 fallback + non-blocking backfill for confirmed hits/misses only (never transient R2 errors).
+      // 3. Per-key R2 fallback + non-blocking backfill for confirmed hits/misses only (never transient R2 errors
+      // or unverified SVG records whose deferred heal has not yet completed).
       if (unresolvedDomains.length > 0) {
         const fetched = await lookupPublisherBrandBatch(env, unresolvedDomains, ctx, {
           deferredTasks: options.deferredTasks,
+          onSvgHealed: (healedBrands) => {
+            scheduleDiscoverCardChromeBackfill(env.CONTENT_BUCKET, ctx, { brands: healedBrands });
+          },
         });
         for (const [dom, rec] of fetched) {
           brandMap.set(dom, rec);
@@ -7166,11 +7171,21 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
         const confirmedMissDomains = unresolvedDomains.filter(
           (dom) => !fetched.has(dom) && postLookupCache.get(dom) === null
         );
-        if (fetched.size > 0 || confirmedMissDomains.length > 0) {
+        const verifiedBrandsForChrome = new Map<string, PublisherBrandRecord>();
+        for (const [dom, rec] of fetched) {
+          const pendingDeferredSvgHeal =
+            Boolean(options.deferredTasks) &&
+            !rec.svg_style_verified &&
+            Boolean(rec.logo_dark_svg_r2_key || rec.logo_light_svg_r2_key);
+          if (!pendingDeferredSvgHeal) {
+            verifiedBrandsForChrome.set(dom, rec);
+          }
+        }
+        if (verifiedBrandsForChrome.size > 0 || confirmedMissDomains.length > 0) {
           scheduleDiscoverCardChromeBackfill(
             env.CONTENT_BUCKET,
             ctx,
-            { brands: fetched, checkedBrandDomains: confirmedMissDomains },
+            { brands: verifiedBrandsForChrome, checkedBrandDomains: confirmedMissDomains },
             options.deferredTasks
           );
         }
@@ -7996,9 +8011,8 @@ export function getOrBuildEditionIndex(
     const exposureCeiling = identity?.ceiling ?? (topSet.has(exposurePublisher) ? topPct : normalPct);
     const inMemoryEligible = passesInMemoryReadingEligibility(env, snapshot, item);
     const publishedOnlyMs = item.published_at ? Date.parse(item.published_at) : Number.NaN;
-    const publishedMs = Number.isFinite(publishedOnlyMs)
-      ? publishedOnlyMs
-      : (item.discovered_at ? Date.parse(item.discovered_at) : 0) || 0;
+    const rawPublishedOrDiscoveredMs = Date.parse(item.published_at || item.discovered_at || "");
+    const publishedMs = rawPublishedOrDiscoveredMs || 0;
     const historicalLane = item.acquisition_lane === "priority" || item.acquisition_lane === "archive";
     const tieHash = deterministicTieBreakHash(item.canonical_url);
     const rankingSignals = precomputeRankingItemSignals(item);
@@ -8029,6 +8043,7 @@ export function getOrBuildEditionIndex(
       editorialDenied: !approved,
       inMemoryEligible,
       publishedMs,
+      rawPublishedOrDiscoveredMs,
       publishedOnlyMs,
       historicalLane,
       tieHash,
@@ -9573,13 +9588,13 @@ export async function handleDiscoverFeed(
       hydrateDiscoverCardsWithAuthorRegistry(finalVisibleCards, env, request.url, ctx, {
         enqueueMissing: canDeferEnrich,
         maxEnqueue: 8,
-        deferredTasks: deferredEnrichTasks,
+        deferredTasks: canDeferEnrich ? deferredEnrichTasks : undefined,
         requestCache,
       }),
       hydrateDiscoverCardsWithPublisherBrandRegistry(finalVisibleCards, env, request.url, ctx, {
         enqueueMissing: canDeferEnrich,
         maxEnqueue: 12,
-        deferredTasks: deferredEnrichTasks,
+        deferredTasks: canDeferEnrich ? deferredEnrichTasks : undefined,
         requestCache,
       }),
     ]));
@@ -9991,13 +10006,13 @@ export async function handleDiscoverSectionPage(
     hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
       enqueueMissing: canDeferSectionEnrich,
       maxEnqueue: 6,
-      deferredTasks: deferredSectionEnrichTasks,
+      deferredTasks: canDeferSectionEnrich ? deferredSectionEnrichTasks : undefined,
       requestCache,
     }),
     hydrateDiscoverCardsWithPublisherBrandRegistry(cards, env, request.url, ctx, {
       enqueueMissing: canDeferSectionEnrich,
       maxEnqueue: 8,
-      deferredTasks: deferredSectionEnrichTasks,
+      deferredTasks: canDeferSectionEnrich ? deferredSectionEnrichTasks : undefined,
       requestCache,
     }),
   ]);

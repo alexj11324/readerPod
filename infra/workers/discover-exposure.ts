@@ -41,12 +41,15 @@ const isBarePublicSuffix = (host: string) => {
   return labels.length < 2 || (labels.length === 2 && labels[1].length === 2 && SECOND_LEVEL_TLDS.has(labels[0]));
 };
 const HOST_KEY_CACHE_MAX = 4096;
+const HOST_KEY_MAX_INPUT_LEN = 512;
 const hostKeyCache = new Map<string, string>();
 
 function hostKey(rawHost: string): string {
   const trimmed = rawHost.trim().toLowerCase();
-  const cached = hostKeyCache.get(trimmed);
-  if (cached !== undefined) return cached;
+  if (trimmed.length <= HOST_KEY_MAX_INPUT_LEN) {
+    const cached = hostKeyCache.get(trimmed);
+    if (cached !== undefined) return cached;
+  }
   let host = trimmed.replace(/\.$/, "");
   while (true) {
     if (Object.hasOwn(ALIASES, host)) {
@@ -61,8 +64,10 @@ function hostKey(rawHost: string): string {
     host = rest;
   }
   const resolved = Object.hasOwn(ALIASES, host) ? ALIASES[host] : host;
-  if (hostKeyCache.size >= HOST_KEY_CACHE_MAX) hostKeyCache.clear();
-  hostKeyCache.set(trimmed, resolved);
+  if (trimmed.length <= HOST_KEY_MAX_INPUT_LEN) {
+    if (hostKeyCache.size >= HOST_KEY_CACHE_MAX) hostKeyCache.clear();
+    hostKeyCache.set(trimmed, resolved);
+  }
   return resolved;
 }
 const publisherHost = (host: string) => {
@@ -97,7 +102,7 @@ function policyOrdinaryPublishers(
 }
 
 const EXPOSURE_URL_CACHE_MAX = 8192;
-const normalizedExposureUrlCache = new Map<string, { key: string; host: string; pathname: string } | null>();
+const normalizedExposureUrlCache = new Map<string, Readonly<{ key: string; host: string; pathname: string }> | null>();
 
 function parseNormalizedExposureUrl(card: ExposureCard): { key: string; host: string; pathname: string } | null {
   const raw = typeof card.canonical_url === "string" && card.canonical_url.trim()
@@ -127,7 +132,7 @@ function parseNormalizedExposureUrl(card: ExposureCard): { key: string; host: st
   // Known equivalent article hosts (not a guessed roll-up of shared hosting).
   const host = publisherHost(url.hostname);
   url.hostname = host;
-  const parsed = { key: url.href, host, pathname: url.pathname };
+  const parsed = Object.freeze({ key: url.href, host, pathname: url.pathname });
   if (raw.length <= 2048) {
     if (normalizedExposureUrlCache.size >= EXPOSURE_URL_CACHE_MAX) normalizedExposureUrlCache.clear();
     normalizedExposureUrlCache.set(raw, parsed);

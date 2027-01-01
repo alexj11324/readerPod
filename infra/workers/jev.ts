@@ -1507,9 +1507,13 @@ export async function rerankCandidatesWithJev<T extends JevRerankItemInput>(
   const capUsd = resolveJevBudgetCapUsd(env);
   let preloadedLedger: JevBudgetLedger;
   try {
-    preloadedLedger = options?.preloadedLedgerPromise
+    const candidate = options?.preloadedLedgerPromise
       ? await options.preloadedLedgerPromise
-      : await readJevBudgetLedger(env, now);
+      : null;
+    preloadedLedger =
+      candidate && candidate.month === currentBudgetMonth(now)
+        ? candidate
+        : await readJevBudgetLedger(env, now);
   } catch (error) {
     console.error(
       JSON.stringify({
