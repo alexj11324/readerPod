@@ -1327,7 +1327,7 @@ test("handleDiscoverFeed overlaps warm card-chrome & Jev ledger R2 reads with Dj
       },
     },
   };
-  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  const ctx = { waitUntil() {} };
 
   // Request 1 warms card-chrome.json in isolate memory.
   const firstRes = await handleDiscoverFeed(
@@ -1473,7 +1473,6 @@ test("handleDiscoverFeed overlaps warm card-chrome & Jev ledger R2 reads with Dj
     waitUntil(p) {
       waitUntilPromises.push(Promise.resolve(p));
     },
-    passThroughOnException() {},
   };
   const cardDeferred = [];
   const cardsToHydrate = [
