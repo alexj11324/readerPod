@@ -4,9 +4,13 @@ import {
   DISCOVER_CAPTURE_CHECKPOINT_BATCH_SIZE,
   DISCOVER_CAPTURE_MAX_SUBREQUESTS,
   CURATED_DISCOVER_SOURCES,
+  buildExposureFatigueLookup,
+  buildSectionItems,
   getOrBuildEditionIndex,
+  handleDiscoverFeed,
   handleDiscoverSectionPage,
   hasPendingDiscoverCaptureCheckpoint,
+  hydrateDiscoverCardsWithPublisherBrandRegistry,
   mergeDiscoverSourceDirectories,
   parseApplePodcastsTopEpisodesJson,
   rankRelatedArticles,
@@ -15,6 +19,14 @@ import {
   sourceStateDigest,
   sourceStateDigestWithFeedKey,
 } from "../discover.ts";
+import { DISCOVER_CARD_CHROME_KEY, loadDiscoverCardChrome } from "../discover-card-chrome.ts";
+import { buildDiscoverRecommendations } from "../discover-exposure.ts";
+import {
+  buildPositiveSourceHostSet,
+  interleaveDiscoverHomePools,
+  precomputeRankingItemSignals,
+} from "../discover-ranking.ts";
+import { lookupPublisherBrandBatch } from "../publisher-brand.ts";
 import { publisherHost } from "../rss-only.ts";
 import {
   DJANGO_SYNC_BATCH_SIZE,
@@ -1065,4 +1077,448 @@ test("publisherHost fast-path, mergeDiscoverSourceDirectories memoization, and s
     sourceStateDigestWithFeedKey(alpha, "https://alpha.example.org/rss.xml"),
     sourceStateDigest(alpha),
   );
+});
+
+test("EditionIndex precomputed ranking signals & fatigue cache preserve exact score/interleave parity at 2,605-item scale", () => {
+  resetDiscoverCacheForTests();
+  const nowMs = Date.now();
+  const domains = [
+    "nytimes.com",
+    "arstechnica.com",
+    "nature.com",
+    "quantamagazine.org",
+    "blog.pragmaticengineer.com",
+    "make-it.cnbc.com",
+    "aeon.co",
+    "lwn.net",
+  ];
+  const topicsList = ["ai", "science", "tech", "economics", "policy"];
+  const items = [];
+  for (let i = 0; i < 2605; i += 1) {
+    const dom = domains[i % domains.length];
+    const ts = new Date(nowMs - (i % 96) * 3600_000).toISOString();
+    items.push({
+      id: `item-${i}`,
+      canonical_url: `https://${dom}/2026/12/01/story-${i}`,
+      title: `Technical deep dive ${i}`,
+      summary: `Summary excerpt for item ${i} with enough length to qualify as excerpt.`,
+      author: `Writer ${i % 25}`,
+      source_slug: dom,
+      source_name: dom,
+      source_domain: dom,
+      source_kind: "publisher",
+      quality_weight: 0.72 + ((i % 25) / 100),
+      topics: [topicsList[i % topicsList.length], topicsList[(i + 2) % topicsList.length]],
+      detected_language: "en",
+      reading_time_minutes: 3 + (i % 16),
+      published_at: i === 77 ? "invalid-date" : ts,
+      discovered_at: ts,
+      jev_assessed: true,
+      jev_triage_action: i % 19 === 0 ? "downrank" : "pass",
+      jev_content_format: "standalone_essay_or_report",
+      jev_timeliness_type: i % 5 === 0 ? "evergreen_deep" : "timely_discussion",
+      jev_composite_score: 0.55 + ((i % 40) / 100),
+      jev_assessed_at: ts,
+      approval_proof_cutoff_at: ts,
+      content_kind: "article",
+    });
+  }
+
+  const profile = {
+    user_id: "perf-user",
+    saved_urls: items.slice(0, 20).map((it) => it.canonical_url),
+    opened_urls: Object.fromEntries(
+      items.slice(5, 45).map((it, idx) => [it.canonical_url, new Date(nowMs - idx * 3600_000).toISOString()]),
+    ),
+    dismissed_urls: [items[2604].canonical_url],
+    topic_weights: { ai: 1.4, science: 0.9 },
+    source_weights: { "blog.pragmaticengineer.com": 0.6, "nytimes.com": 0.3 },
+    seen_impressions: Object.fromEntries(
+      items.slice(0, 120).map((it, idx) => [
+        it.canonical_url,
+        { count: (idx % 3) + 1, last_seen_at: new Date(nowMs - idx * 1800_000).toISOString() },
+      ]),
+    ),
+    recent_signals: [],
+    updated_at: new Date(nowMs).toISOString(),
+  };
+
+  const policy = { ...DEFAULT_DISCOVER_OPERATING_POLICY, digest: "parity-digest" };
+  const snapshot = {
+    schema_version: 2,
+    daily_run_date: new Date(nowMs).toISOString().slice(0, 10),
+    generated_at: new Date(nowMs).toISOString(),
+    run_completed_at: new Date(nowMs).toISOString(),
+    automated: true,
+    podcast_sources_checked: true,
+    items,
+  };
+  const env = { DISCOVER_PUBLIC_READING: "false" };
+  const editionIndex = getOrBuildEditionIndex(snapshot, env, policy);
+  const preferredTopics = new Set(["ai", "science", "tech"]);
+  const fatigueLookup = buildExposureFatigueLookup(profile, nowMs);
+  const positiveSourceHosts = buildPositiveSourceHostSet(profile);
+
+  for (const slug of ["top_picks", "for_you", "deep_reads", "five_min_reads", "rising"]) {
+    const baseline = buildSectionItems(slug, items, {
+      nowMs,
+      preferredTopics,
+      profile,
+      preFiltered: true,
+      applyExposureFatigue: true,
+    });
+    const indexed = buildSectionItems(slug, items, {
+      nowMs,
+      preferredTopics,
+      profile,
+      preFiltered: true,
+      applyExposureFatigue: true,
+      editionIndex,
+      fatigueLookup,
+      positiveSourceHosts,
+    });
+    assert.deepEqual(
+      indexed.map((r) => [r.item.canonical_url, r.score, r.rawScore, r.downrankFactor, r.reasonType, r.reasonLabel]),
+      baseline.map((r) => [r.item.canonical_url, r.score, r.rawScore, r.downrankFactor, r.reasonType, r.reasonLabel]),
+      `Section ${slug} indexed ranking must match unindexed baseline identically`,
+    );
+
+    if (slug === "top_picks") {
+      const baseInterleaved = interleaveDiscoverHomePools(baseline, {
+        nowMs,
+        preferredTopics,
+        profile,
+      });
+      const fastInterleaved = interleaveDiscoverHomePools(indexed, {
+        nowMs,
+        preferredTopics,
+        profile,
+        resolveItemSignals: (item) => editionIndex.itemMeta.get(item) ?? precomputeRankingItemSignals(item),
+      });
+      assert.deepEqual(
+        fastInterleaved.map((r) => r.item.canonical_url),
+        baseInterleaved.map((r) => r.item.canonical_url),
+        "interleaveDiscoverHomePools with precomputed EditionIndex signals must match baseline order 1:1",
+      );
+    }
+  }
+});
+
+test("handleDiscoverFeed overlaps warm card-chrome & Jev ledger R2 reads with Django and defers SVG heals", async () => {
+  resetDiscoverCacheForTests();
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const items = [];
+  for (let i = 0; i < 24; i += 1) {
+    const dom = `pub${i}.example`;
+    const url = `https://${dom}/2026/12/01/article-${i}`;
+    const summary = `Summary excerpt for overlap test article ${i} containing substantive detail.`;
+    const canonicalEvidence = JSON.stringify({
+      content_kind: "article",
+      domain: dom,
+      evidence_level: "excerpt",
+      excerpt: summary,
+      source: dom,
+      title: `Overlap Title ${i}`,
+    });
+    items.push({
+      id: `ov-${i}`,
+      canonical_url: url,
+      title: `Overlap Title ${i}`,
+      summary,
+      author: `Author ${i}`,
+      source_slug: dom,
+      source_name: dom,
+      source_domain: dom,
+      daily_feed_key: `feed:${dom}`,
+      source_kind: "publisher",
+      quality_weight: 0.9,
+      topics: ["ai", "tech"],
+      detected_language: "en",
+      reading_time_minutes: 6,
+      published_at: new Date(now - i * 3600_000).toISOString(),
+      discovered_at: new Date(now - i * 3600_000).toISOString(),
+      jev_assessed: true,
+      jev_triage_action: "pass",
+      jev_content_format: "standalone_essay_or_report",
+      jev_score: 0.85,
+      jev_quality_score: 0.85,
+      jev_assessed_at: new Date(now).toISOString(),
+      jev_evidence_level: "excerpt",
+      jev_evidence_hash: await sha256Hex(canonicalEvidence),
+      approval_proof_cutoff_at: new Date(now).toISOString(),
+      content_kind: "article",
+    });
+  }
+
+  const policy = { ...DEFAULT_DISCOVER_OPERATING_POLICY, digest: "ov-policy" };
+  const recs = buildDiscoverRecommendations(items, today, new Set(items.map((i) => i.source_domain)), undefined, policy);
+  const snapshot = {
+    schema_version: 2,
+    daily_run_date: today,
+    generated_at: new Date(now).toISOString(),
+    run_completed_at: new Date(now).toISOString(),
+    automated: true,
+    podcast_sources_checked: true,
+    items,
+    recommendations: recs,
+  };
+
+  const month = new Date(now).toISOString().slice(0, 7);
+  const jevKey = `discover/jev-budget/v1/${month}.json`;
+  const brands = {};
+  const authors = {};
+  for (let i = 0; i < 24; i += 1) {
+    const dom = `pub${i}.example`;
+    authors[`${dom}::author-${i}`] = {
+      author_id: `00000000-0000-5000-8000-${String(i).padStart(12, "0")}`,
+      avatar_r2_key: null,
+      avatar_source_url: null,
+      needs_revalidation: false,
+    };
+    brands[dom] = {
+      schema_version: 1,
+      domain: dom,
+      site_name: dom,
+      brand_color_hex: null,
+      brand_color_source: "none",
+      brand_colors: [],
+      logo_light_r2_key: null,
+      logo_dark_r2_key: null,
+      logo_light_svg_r2_key: null,
+      logo_dark_svg_r2_key: null,
+      symbol_svg_r2_key: null,
+      icon_r2_key: null,
+      logo_source: "none",
+      status: "resolved",
+      firecrawl_used: false,
+      firecrawl_attempted_at: null,
+      svg_style_verified: true,
+      updated_at: new Date(now).toISOString(),
+    };
+  }
+  const chromePayload = { schema_version: 1, generated_at: new Date(now).toISOString(), authors, brands };
+
+  const bucket = createConditionalR2Bucket();
+  await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snapshot));
+  await bucket.put("discover/operating-policy/current.json", JSON.stringify(policy));
+  await bucket.put(DISCOVER_CARD_CHROME_KEY, JSON.stringify(chromePayload));
+  await bucket.put(
+    jevKey,
+    JSON.stringify({
+      month,
+      monthly_budget_usd: 20,
+      estimated_cost_usd: 0.5,
+      calls: 5,
+      updated_at: new Date(now).toISOString(),
+      write_ids: [],
+    }),
+  );
+
+  const env = {
+    CONTENT_BUCKET: bucket,
+    DISCOVER_PUBLIC_READING: "true",
+    DISCOVER_AUTOMATIC_READING: "true",
+    DISCOVER_JEV_PERSONALIZED_RERANK: "true",
+    WORKER_SHARED_SECRET: "secret",
+    AI: {
+      async run() {
+        return { response: JSON.stringify({ answers: Array.from({ length: 12 }, () => ({ rel: 0.9 })) }) };
+      },
+    },
+  };
+  const ctx = { waitUntil() {} };
+
+  // Request 1 warms card-chrome.json in isolate memory.
+  const firstRes = await handleDiscoverFeed(
+    new Request("https://getreaderpod.app/v1/discover/feed?topics=ai%2Ctech&user_id=user-ov", {
+      headers: { Authorization: "Bearer tok" },
+    }),
+    env,
+    ctx,
+    async () =>
+      Response.json(
+        { personalization_state: "personalized", sections: [] },
+        { status: 200, headers: { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-" } },
+      ),
+  );
+  assert.equal(firstRes.status, 200);
+
+  // Request 2 (warm isolate): instrument R2 get timestamps vs Django projection resolve time.
+  const events = [];
+  const origGet = bucket.get.bind(bucket);
+  bucket.get = async (key, options) => {
+    events.push({ event: "r2_start", key, t: performance.now() });
+    if (key === jevKey) {
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const res = await origGet(key, options);
+    events.push({ event: "r2_end", key, t: performance.now() });
+    return res;
+  };
+  const slowProjection = async () => {
+    events.push({ event: "django_start", t: performance.now() });
+    await new Promise((r) => setTimeout(r, 110));
+    events.push({ event: "django_end", t: performance.now() });
+    return Response.json(
+      { personalization_state: "personalized", sections: [] },
+      { status: 200, headers: { "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-" } },
+    );
+  };
+
+  const secondRes = await handleDiscoverFeed(
+    new Request("https://getreaderpod.app/v1/discover/feed?topics=ai%2Ctech&user_id=user-ov2", {
+      headers: { Authorization: "Bearer tok" },
+    }),
+    env,
+    ctx,
+    slowProjection,
+  );
+  assert.equal(secondRes.status, 200);
+  const secondBody = await secondRes.json();
+  assert.ok(secondBody.sections.length > 0, "expected non-empty Discover sections in overlap test");
+
+  const djangoStart = events.find((e) => e.event === "django_start");
+  const djangoEnd = events.find((e) => e.event === "django_end");
+  const chromeStart = events.find((e) => e.event === "r2_start" && e.key === DISCOVER_CARD_CHROME_KEY);
+  const jevStarts = events.filter((e) => e.event === "r2_start" && e.key === jevKey);
+  assert.ok(djangoStart && djangoEnd && chromeStart, "expected django and warm card-chrome events");
+  assert.ok(
+    chromeStart.t < djangoEnd.t,
+    `warm card-chrome.json check must overlap before Django ends (chrome=${chromeStart.t}, djangoEnd=${djangoEnd.t})`,
+  );
+  assert.equal(jevStarts.length, 1, "Jev budget ledger must only be checked once per request");
+  assert.ok(
+    jevStarts[0].t <= djangoStart.t + 25,
+    `Jev budget ledger must start in parallel with Django instead of serially after (jev=${jevStarts[0].t}, djangoStart=${djangoStart.t})`,
+  );
+
+  // Verify deferredTasks keeps unverified SVG heals off the synchronous lookupPublisherBrandBatch path.
+  const svgBucket = createConditionalR2Bucket();
+  await svgBucket.put(
+    "publishers/by-domain/svgheal.example.json",
+    JSON.stringify({
+      schema_version: 1,
+      domain: "svgheal.example",
+      site_name: "SVG Heal",
+      brand_color_hex: null,
+      brand_color_source: "none",
+      brand_colors: [],
+      logo_light_r2_key: null,
+      logo_dark_r2_key: null,
+      logo_light_svg_r2_key: "publishers/assets/svgheal-light.svg",
+      logo_dark_svg_r2_key: null,
+      symbol_svg_r2_key: null,
+      icon_r2_key: null,
+      logo_source: "brandfetch",
+      status: "resolved",
+      firecrawl_used: false,
+      firecrawl_attempted_at: null,
+      svg_style_verified: false,
+      updated_at: new Date(now).toISOString(),
+    }),
+  );
+  await svgBucket.put("publishers/assets/svgheal-light.svg", "<svg><path fill=\"#000\"/></svg>");
+  const deferredTasks = [];
+  const brandRes = await lookupPublisherBrandBatch({ CONTENT_BUCKET: svgBucket }, ["svgheal.example"], undefined, {
+    deferredTasks,
+  });
+  assert.equal(brandRes.get("svgheal.example")?.domain, "svgheal.example");
+  assert.equal(
+    svgBucket.stats.getCalls,
+    1,
+    "synchronous lookupPublisherBrandBatch with deferredTasks must only read the brand JSON and defer SVG inspection",
+  );
+  assert.equal(deferredTasks.length, 1, "expected SVG self-heal queued into deferredTasks");
+  await Promise.all(deferredTasks.map((fn) => fn()));
+  assert.ok(svgBucket.stats.getCalls >= 2, "running deferredTasks must execute SVG verification");
+
+  // Unverified unstyled SVG brand hydrated via hydrateDiscoverCardsWithPublisherBrandRegistry + deferredTasks
+  // must NOT poison card-chrome.json before healing completes, and must write only the healed verified record afterward.
+  resetDiscoverCacheForTests();
+  const healChromeBucket = createConditionalR2Bucket();
+  await healChromeBucket.put(
+    DISCOVER_CARD_CHROME_KEY,
+    JSON.stringify({ schema_version: 1, generated_at: new Date(now).toISOString(), authors: {}, brands: {} }),
+  );
+  await healChromeBucket.put(
+    "publishers/by-domain/broken-svg.example.json",
+    JSON.stringify({
+      schema_version: 1,
+      domain: "broken-svg.example",
+      site_name: "Broken SVG Pub",
+      brand_color_hex: "#123456",
+      brand_color_source: "brandfetch",
+      brand_colors: [],
+      logo_light_r2_key: "publishers/assets/broken-light.png",
+      logo_dark_r2_key: null,
+      logo_light_svg_r2_key: "publishers/assets/broken-light.svg",
+      logo_dark_svg_r2_key: null,
+      symbol_svg_r2_key: null,
+      icon_r2_key: null,
+      logo_source: "brandfetch",
+      status: "resolved",
+      firecrawl_used: false,
+      firecrawl_attempted_at: null,
+      svg_style_verified: false,
+      updated_at: new Date(now).toISOString(),
+    }),
+  );
+  await healChromeBucket.put(
+    "publishers/assets/broken-light.svg",
+    "<svg viewBox=\"0 0 100 20\"><path class=\"cls-1\" d=\"M0 0h10\"/><circle class=\"cls-2\" cx=\"5\" cy=\"5\" r=\"2\"/></svg>",
+  );
+  const waitUntilPromises = [];
+  const healCtx = {
+    waitUntil(p) {
+      waitUntilPromises.push(Promise.resolve(p));
+    },
+  };
+  const cardDeferred = [];
+  const cardsToHydrate = [
+    {
+      canonical_url: "https://broken-svg.example/post-1",
+      source_domain: "broken-svg.example",
+      source_name: "Broken SVG Pub",
+      author_name: "Ada",
+      primary_author_id: null,
+      author_avatar_url: null,
+      authors: [{ name: "Ada" }],
+    },
+  ];
+  await hydrateDiscoverCardsWithPublisherBrandRegistry(
+    cardsToHydrate,
+    { CONTENT_BUCKET: healChromeBucket },
+    "https://getreaderpod.app/v1/discover/feed",
+    healCtx,
+    { deferredTasks: cardDeferred, requestCache: createDiscoverRequestProofCache() },
+  );
+  assert.equal(cardDeferred.length, 1, "expected only SVG heal in cardDeferred (never racing stale brand chrome write)");
+  await Promise.all(cardDeferred.map((fn) => fn()));
+  while (waitUntilPromises.length > 0) {
+    await Promise.all(waitUntilPromises.splice(0, waitUntilPromises.length));
+  }
+  const updatedChrome = JSON.parse(healChromeBucket.store.get(DISCOVER_CARD_CHROME_KEY).bytes);
+  const chromeEntry = updatedChrome.brands["broken-svg.example"];
+  assert.ok(chromeEntry, "healed verified brand must be written to card-chrome.json after deferred heal");
+  assert.equal(chromeEntry.svg_style_verified, true);
+  assert.equal(chromeEntry.logo_light_svg_r2_key, null, "unstyled SVG must be stripped in card-chrome.json");
+  assert.equal(chromeEntry.logo_light_r2_key, null);
+
+  // Conditional ETag 304 reuse & fresh snapshot reload when card-chrome.json changes in R2.
+  const loaded1 = await loadDiscoverCardChrome(healChromeBucket, createDiscoverRequestProofCache());
+  assert.ok(loaded1?.brands["broken-svg.example"]);
+  const beforeCalls = healChromeBucket.stats.fullBodyReads;
+  const loaded2 = await loadDiscoverCardChrome(healChromeBucket, createDiscoverRequestProofCache());
+  assert.equal(loaded2, loaded1);
+  assert.equal(healChromeBucket.stats.fullBodyReads, beforeCalls, "unchanged ETag must take conditional 304 path");
+  await healChromeBucket.put(
+    DISCOVER_CARD_CHROME_KEY,
+    JSON.stringify({
+      ...updatedChrome,
+      brands: { ...updatedChrome.brands, "newpub.example": { ...chromeEntry, domain: "newpub.example", site_name: "New Pub" } },
+    }),
+  );
+  const loaded3 = await loadDiscoverCardChrome(healChromeBucket, createDiscoverRequestProofCache());
+  assert.equal(loaded3?.brands["newpub.example"]?.site_name, "New Pub", "ETag change must reload updated card-chrome.json");
 });
