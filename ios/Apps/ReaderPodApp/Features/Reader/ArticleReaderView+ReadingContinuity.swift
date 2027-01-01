@@ -539,10 +539,25 @@ struct ReaderTranslationFailureNotice: View {
     var hasPartialTranslation: Bool = false
     let theme: ReaderTheme
     let onAction: (Action) -> Void
+    private let currentTime: @Sendable () -> Date
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.calendar) private var calendar
-    @State private var now = Date()
+    @State private var now: Date
+
+    init(
+        failure: ReaderTranslationFailure, isOfflineMode: Bool, hasPartialTranslation: Bool = false,
+        theme: ReaderTheme, currentTime: @escaping @Sendable () -> Date = { Date() },
+        onAction: @escaping (Action) -> Void
+    ) {
+        self.failure = failure
+        self.isOfflineMode = isOfflineMode
+        self.hasPartialTranslation = hasPartialTranslation
+        self.theme = theme
+        self.currentTime = currentTime
+        self.onAction = onAction
+        _now = State(initialValue: currentTime())
+    }
 
     var title: LocalizedStringResource {
         switch failure {
@@ -651,11 +666,11 @@ struct ReaderTranslationFailureNotice: View {
             in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
         )
         .task(id: failure.retryAt) {
-            now = Date()
+            now = currentTime()
             guard let retryAt = failure.retryAt, retryAt > now else { return }
             do {
                 try await Task.sleep(for: .seconds(retryAt.timeIntervalSince(now)))
-                now = Date()
+                now = currentTime()
             } catch is CancellationError {
                 return
             } catch {

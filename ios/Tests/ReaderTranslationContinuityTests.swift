@@ -6832,15 +6832,19 @@ struct ReaderTranslationAdmissionTests {
 
     @Test("Monthly, daily, burst, membership and transient notices render at Accessibility 3 in both launch languages")
     func refusalNoticeRendersWithLargeText() throws {
+        // The failed hosted image showed 15:07:18, including seconds. The image was
+        // captured near 15:06:17.797 UTC; preserve that fractional retry shape.
+        let renderNow = Date(timeIntervalSince1970: 1_798_815_977.25)
+        let monthlyReset = renderNow.addingTimeInterval(30 * 86_400)
         let monthly = EdgeQuotaError.quotaExceeded(
-            currentTier: .pro, recommendedUpgradeTier: nil, resetAt: Self.resetAt,
+            currentTier: .pro, recommendedUpgradeTier: nil, resetAt: monthlyReset,
             retryAfterSeconds: nil, code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
         )
         let freeMonthly = EdgeQuotaError.quotaExceeded(
-            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: Self.resetAt,
+            currentTier: .free, recommendedUpgradeTier: .plus, resetAt: monthlyReset,
             retryAfterSeconds: nil, code: "TRANSLATION_LIMIT_EXCEEDED", serverMessage: nil
         )
-        let dailyReset = Date().addingTimeInterval(86_400)
+        let dailyReset = renderNow.addingTimeInterval(86_400)
         let daily = EdgeQuotaError.quotaExceeded(
             currentTier: .free, recommendedUpgradeTier: .plus, resetAt: dailyReset,
             retryAfterSeconds: 86_400, code: "DAILY_QUOTA_EXCEEDED", serverMessage: nil
@@ -6848,46 +6852,79 @@ struct ReaderTranslationAdmissionTests {
         let burst = EdgeQuotaError.rateLimited(
             retryAfterSeconds: 60, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil
         )
+        let burstDeadline = renderNow.addingTimeInterval(60)
+        let burstFailure = ReaderTranslationFailure.admission(burst, retryAt: burstDeadline)
         let required = EdgeQuotaError.tierRequired(
             requiredTier: .plus, currentTier: .free, code: "TIER_REQUIRED", serverMessage: nil
         )
         let cases: [(String, ReaderTranslationFailure)] = [
-            ("Translation limit", .admission(monthly, retryAt: Self.resetAt)),
+            ("Translation limit", .admission(monthly, retryAt: monthlyReset)),
             ("Daily allowance", .admission(daily, retryAt: dailyReset)),
-            ("Burst rate limit", .admission(burst, retryAt: Date().addingTimeInterval(60))),
+            ("Burst rate limit", burstFailure),
             ("Membership required", .admission(required, retryAt: nil)),
             ("Membership check unavailable", .admission(.membershipUnavailable(serverMessage: nil), retryAt: nil)),
             ("Temporary outage", .unavailable)
         ]
+        let alternateTimes: [(String, Date)] = [
+            ("Burst rate limit previous second", renderNow.addingTimeInterval(-1)),
+            ("Burst rate limit next second", renderNow.addingTimeInterval(1)),
+            ("Burst rate limit minute boundary", Date(timeIntervalSince1970: 1_798_815_960))
+        ]
         for locale in ["en", "zh-Hans"] {
             // The reported 300 pt notice included partial text, a confirmed reset and a plans button.
             // Allow the reason and button to wrap, but catch a return to the 497/703 pt stack at AX3.
-            let free = ReaderTranslationFailure.admission(freeMonthly, retryAt: Self.resetAt)
+            let free = ReaderTranslationFailure.admission(freeMonthly, retryAt: monthlyReset)
             let label = "Free article limit with plans"
-            try checkTranslationNotice(free, label: label, locale: locale, maxHeight: 260)
-            try checkTranslationNotice(free, label: label, locale: locale, size: .large, maxHeight: 132)
+            try checkTranslationNotice(free, label: label, locale: locale, now: renderNow, maxHeight: 260)
+            try checkTranslationNotice(free, label: label, locale: locale, now: renderNow, size: .large, maxHeight: 132)
             for (label, failure) in cases {
-                try checkTranslationNotice(failure, label: label, locale: locale)
+                try checkTranslationNotice(failure, label: label, locale: locale, now: renderNow)
             }
+            for (label, now) in alternateTimes {
+                let failure = ReaderTranslationFailure.admission(burst, retryAt: now.addingTimeInterval(60))
+                try checkTranslationNotice(failure, label: label, locale: locale, now: now)
+            }
+            // Keep the Retry transition at the exact real deadline, not a replacement fixture.
+            let notice = ReaderTranslationFailureNotice(
+                failure: burstFailure, isOfflineMode: false, hasPartialTranslation: true,
+                theme: .paper, currentTime: { renderNow }, onAction: { _ in }
+            )
+            #expect(notice.pendingDeadline(at: renderNow) == burstDeadline)
+            #expect(notice.action(at: renderNow) == nil)
+            #expect(notice.pendingDeadline(at: burstDeadline) == nil)
+            #expect(notice.action(at: burstDeadline) == .retry)
+            try checkTranslationNotice(burstFailure, label: "Burst rate limit after deadline", locale: locale, now: burstDeadline)
         }
     }
 
     private func checkTranslationNotice(
-        _ failure: ReaderTranslationFailure, label: String, locale: String,
+        _ failure: ReaderTranslationFailure, label: String, locale: String, now: Date,
         size: DynamicTypeSize = .accessibility3, maxHeight: CGFloat? = nil
     ) throws {
+        let timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let renderLocale = Locale(identifier: locale)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        calendar.locale = renderLocale
         let notice = ReaderTranslationFailureNotice(
             failure: failure, isOfflineMode: false, hasPartialTranslation: failure != .unavailable,
-            theme: .paper, onAction: { _ in }
+            theme: .paper, currentTime: { now }, onAction: { _ in }
         )
-        .environment(\.locale, Locale(identifier: locale))
+        .environment(\.locale, renderLocale)
+        .environment(\.calendar, calendar)
+        .environment(\.timeZone, timeZone)
+        .environment(\.layoutDirection, .leftToRight)
         .environment(\.dynamicTypeSize, size)
         let width: CGFloat = 300
+        let sizeName = size == .accessibility3 ? "AX3" : "Default"
+        let caseName = "\(label) – \(locale) – \(sizeName)"
         let renderer = ImageRenderer(content: notice.frame(width: width))
-        let image = try #require(renderer.uiImage)
-        #expect(image.size.width == width)
-        #expect(image.size.height > 0)
-        if let maxHeight { #expect(image.size.height <= maxHeight) }
+        let image = try #require(renderer.uiImage, "\(caseName): image rendering failed")
+        #expect(image.size.width == width, "\(caseName): rendered width \(image.size.width) pt")
+        #expect(image.size.height > 0, "\(caseName): rendered height \(image.size.height) pt")
+        if let maxHeight {
+            #expect(image.size.height <= maxHeight, "\(caseName): rendered height \(image.size.height) pt, maximum \(maxHeight) pt")
+        }
 
         // Use the Reader's actual hosting cell and the same estimate passed by its collection layout.
         let cell = ReaderHostedSwiftUICell(frame: CGRect(x: 0, y: 0, width: width, height: 88))
@@ -6896,11 +6933,23 @@ struct ReaderTranslationAdmissionTests {
         let estimate = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: 0, section: 0))
         estimate.size = CGSize(width: width, height: 88)
         let fitted = cell.preferredLayoutAttributesFitting(estimate)
-        #expect(fitted.size.width == width)
+        #expect(fitted.size.width == width, "\(caseName): fitted width \(fitted.size.width) pt")
         // Short notices can fit below the estimate. The fitted cell must still match the full content.
-        #expect(abs(fitted.size.height - image.size.height) <= 1)
-        let sizeName = size == .accessibility3 ? "AX3" : "Default"
-        Attachment.record(image, named: "\(label) – \(locale) – \(sizeName)")
+        #expect(abs(fitted.size.height - image.size.height) <= 1,
+                "\(caseName): hosted \(fitted.size.height) pt, image \(image.size.height) pt")
+        Attachment.record(image, named: caseName)
+        // Capture the actual fitted hosting cell, not a second copy of the standalone rendering.
+        if label.hasPrefix("Burst rate limit"), fitted.size.height > 0 {
+            cell.frame.size = fitted.size
+            cell.setNeedsLayout()
+            cell.layoutIfNeeded()
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let hostedImage = UIGraphicsImageRenderer(size: cell.bounds.size, format: format).image { context in
+                cell.layer.render(in: context.cgContext)
+            }
+            Attachment.record(hostedImage, named: "\(caseName) – Hosted cell (\(Int(fitted.size.height)) pt)")
+        }
     }
 
     private static func quotaPayload(reason: String, code: String = "QUOTA_EXCEEDED") -> String {
