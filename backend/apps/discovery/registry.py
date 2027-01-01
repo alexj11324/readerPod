@@ -1765,7 +1765,7 @@ def upsert_author_articles(
         seen_hashes.add(url_hash)
 
         # source_domain ALWAYS reflects the article's OWN domain from canonical_url
-        source_domain = normalize_domain(canonical_url) or normalize_domain(raw.get("source_domain"))
+        source_domain = (normalize_domain(canonical_url) or normalize_domain(raw.get("source_domain")))[:255]
         source_name = str(raw.get("source_name") or "").strip()[:255]
         summary = str(raw.get("summary") or "").strip()[:1000]
         cover_image_url = str(raw.get("cover_image_url") or "").strip()

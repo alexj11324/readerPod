@@ -153,3 +153,7 @@ DISABLE_DJANGO_PUBLIC_WEB_SCRAPING = (
     os.environ.get("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "false").strip().lower()
     in {"1", "true", "yes"}
 )
+
+# Author registry upserts allow up to 5,000 persisted articles (~3.1 MB JSON);
+# keep Django's body limit above that ceiling while remaining bounded.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 16 * 1024 * 1024

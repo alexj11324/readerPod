@@ -16,7 +16,7 @@ import {
 import { runReadingJob, type ReadingJob } from "./discover-reading";
 import { runFirecrawlOperator, type FirecrawlOperatorJob } from "./firecrawl-recovery";
 import { runEditorialBackfill, type EditorialBackfillMessage } from "./editorial-backfill";
-import { replayDjangoAuthorSync, type AuthorSyncMessage } from "./author-registry";
+import { handleAuthorRegistrySyncQueueMessage, type AuthorSyncMessage } from "./author-registry";
 import { runAuthorJev, type AuthorJevMessage } from "./author-jev";
 import { runFreeRefresh, type FreeRefreshMessage, runJevRefresh, type JevRefreshMessage } from "./free-refresh";
 import { Container, getContainer } from "@cloudflare/containers";
@@ -9349,12 +9349,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     for (const message of batch.messages) {
       const body = message.body as { kind?: string } | null;
       if (body?.kind === "author_registry_sync") {
-        try {
-          await replayDjangoAuthorSync(env, (message.body as AuthorSyncMessage).authorId);
-          message.ack();
-        } catch {
-          message.retry({ delaySeconds: Math.min(900, 60 * message.attempts) });
-        }
+        await handleAuthorRegistrySyncQueueMessage(env, message as Message<AuthorSyncMessage>);
       } else if (body?.kind === "discover_cycle" || body?.kind === "discover_publish" || body?.kind === "discover_acquire" || body?.kind === "discover_author_feed") {
         try {
           await runDailyReading(env, message.body as DailyReadingJob, message.attempts);

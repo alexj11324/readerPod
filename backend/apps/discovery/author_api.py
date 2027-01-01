@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import time
 from datetime import datetime
 from typing import Any
@@ -706,6 +707,9 @@ def upsert_author_registry(request: Any, payload: AuthorUpsertRequestSchema):
             time.sleep(0.05 * attempt)
 
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
 def _apply_author_snapshot(payload: AuthorUpsertRequestSchema):
     clean_personal_website = (payload.personal_website or "").strip()[:1000]
     clean_profile_url = (payload.profile_url or "").strip()
@@ -718,7 +722,7 @@ def _apply_author_snapshot(payload: AuthorUpsertRequestSchema):
     norm_domain = normalize_domain(payload.domain or clean_personal_website or clean_profile_url)[:255]
     if clean_platform.lower() == "substack" or is_substack_host(norm_domain):
         clean_platform = "substack"
-    clean_display_name = payload.display_name.strip()[:255]
+    clean_display_name = _CONTROL_CHAR_RE.sub(" ", payload.display_name).strip()[:255]
     if not clean_display_name:
         return Status(
             400,
