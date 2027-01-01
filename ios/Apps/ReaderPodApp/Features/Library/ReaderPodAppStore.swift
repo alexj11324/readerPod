@@ -1417,7 +1417,7 @@ public final class ReaderPodAppStore {
                     // that already has a client-extracted full public body before background hydration finishes,
                     // preserve its readable body so an active Reader does not wipe back to skeleton.
                     if updated.blocks.isEmpty,
-                       existing.id != updated.id,
+                       (existing.id != updated.id || existing.articleID != updated.articleID || existing.sourceType != updated.sourceType),
                        (isArticleCurrentlyOpen(id: existing.id, articleID: existing.articleID, canonicalURL: existing.canonicalURL)
                            || !isSyncedCloudLibraryItemID(existing.id)),
                         !Self.isProtectedPrivateOrAuthorizedItem(existing),
@@ -1427,7 +1427,7 @@ public final class ReaderPodAppStore {
                             incomingProtected: Self.isProtectedPrivateOrAuthorizedItem(updated),
                             incomingSavedVia: updated.savedVia
                         ),
-                        existing.sourceType == .web,
+                        (existing.sourceType == .web || existing.sourceType == .xArticle),
                         existing.accessState == .publicFull,
                        updated.accessState == .publicFull,
                        Self.hasSubstantialExtractedBody(existing) {
@@ -3322,8 +3322,6 @@ public final class ReaderPodAppStore {
             switch extraction {
             case .success(let extracted) where !extracted.blocks.isEmpty || extracted.accessState == .paywallPreview || extracted.accessState == .fetchFailed:
                 let resolvedTargetID = itemIndex(matching: itemID).map { items[$0].id } ?? canonicalItemID(for: itemID)
-                guard let current = itemIndex(matching: resolvedTargetID).map({ items[$0] }),
-                      current.bodyCompleteness != .full || current.isTranscriptItem || item.bodyCompleteness == .full else { return }
                 applyExtractedWebArticle(extracted, targetID: resolvedTargetID, fallbackLocalID: itemID, showSavedBanner: false)
             case .success:
                 let resolvedTargetID = itemIndex(matching: itemID).map { items[$0].id } ?? canonicalItemID(for: itemID)
@@ -3430,6 +3428,7 @@ public final class ReaderPodAppStore {
             return
         }
         var updated = items[idx]
+        guard updated.bodyCompleteness != .full || updated.isTranscriptItem else { return }
         let reason = error.localizedDescription
         let hasOnlyPlaceholder = updated.blocks.isEmpty
             || (updated.blocks.count <= 1 && (updated.blocks.first?.plainText.hasPrefix("Queued for extraction") == true || updated.blocks.first?.plainText.hasPrefix("Extraction failed") == true))
@@ -3461,7 +3460,8 @@ public final class ReaderPodAppStore {
     }
 
     internal static func shouldAnonymouslyReExtractDuplicate(_ item: LibraryItemViewModel) -> Bool {
-        guard item.accessState != .authorizedFull else { return false }
+        guard item.accessState != .authorizedFull,
+              item.isTranscriptItem || !Self.hasSubstantialExtractedBody(item) else { return false }
         let existingTextBlocks = item.blocks.filter { $0.blockType != "image" }.count
         return item.accessState != .publicFull
             || existingTextBlocks < 2
@@ -3473,7 +3473,8 @@ public final class ReaderPodAppStore {
         backendTextCount: Int,
         backendHasCover: Bool
     ) -> Bool {
-        guard item.accessState != .authorizedFull else { return false }
+        guard item.accessState != .authorizedFull,
+              item.isTranscriptItem || !Self.hasSubstantialExtractedBody(item) else { return false }
         let syncedNeedsAccessUpgrade = item.accessState != .publicFull
         return backendTextCount < 2
             || syncedNeedsAccessUpgrade
@@ -3490,6 +3491,11 @@ public final class ReaderPodAppStore {
             return
         }
         let previousItemSnapshot = items[idx]
+        // A late anonymous extraction result can race the first accepted edition.
+        // Only the authoritative stored cloud edition path may replace that body.
+        if previousItemSnapshot.bodyCompleteness == .full && !previousItemSnapshot.isTranscriptItem {
+            return
+        }
         var updated = previousItemSnapshot
         // Constitution IV/V (Zone C): never allow an anonymous extraction (.paywallPreview, .fetchFailed,
         // .partialExtraction, or anonymous .publicFull) to strip/downgrade an existing .authorizedFull item

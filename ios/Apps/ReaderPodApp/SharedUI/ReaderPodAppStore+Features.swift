@@ -1542,10 +1542,8 @@ public extension ReaderPodAppStore {
               item.importStatus != "failed" else {
             return false
         }
-        if item.bodyCompleteness == .full {
-            return hasReadableNonPlaceholderBlock(item.blocks)
-        }
-        return hasSubstantialBlocks(item.blocks)
+        return Self.resolvedStoredOrInferredCompleteness(for: item) == .full
+            && hasReadableNonPlaceholderBlock(item.blocks)
     }
 
     /// Atomically reconciles every active Reader & store dependency when an item's local identity

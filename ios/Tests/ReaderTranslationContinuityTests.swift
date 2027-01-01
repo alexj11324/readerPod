@@ -3211,7 +3211,8 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         var localItem = makeExtractedXArticle(id: localID, articleID: articleID, canonicalURL: "https://example.com/reader-continuity", blockCount: 30)
         localItem.bodyCompleteness = .full
         localItem.contentVersion = 1
-        let store = ReaderPodAppStore(database: try .inMemory(), seedItems: [localItem], apiBaseURL: nil, overrideOnboardingCompleted: true)
+        let db = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(database: db, seedItems: [localItem], apiBaseURL: nil, overrideOnboardingCompleted: true)
         store.selectedArticleID = localID
         let session = store.selectedReaderSession?.id
         store.updateReadingProgress(itemID: localID, locatorID: localItem.blocks[26].locatorID, ratio: 0.9)
@@ -3231,6 +3232,36 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(result.synced.blocks == localItem.blocks)
         #expect(result.synced.contentVersion == localItem.contentVersion)
         #expect(store.item(for: remoteID)?.progressLocatorID == localItem.blocks[26].locatorID)
+        #expect(!ReaderPodAppStore.shouldAnonymouslyReExtractDuplicate(result.synced))
+        #expect(!ReaderPodAppStore.shouldAnonymouslySupplementSyncedItem(result.synced, backendTextCount: 0, backendHasCover: false))
+        let lateOrigin = ExtractedWebArticle(
+            title: "Late origin response", authors: ["Other"], summary: "Other body",
+            heroImageURL: nil, blocks: makeExtractedXArticle(id: "late", articleID: "late", blockCount: 35).blocks,
+            estimatedReadingMinutes: 5, audioStreamURL: nil, isPodcast: false
+        )
+        store.applyExtractedWebArticle(lateOrigin, targetID: remoteID, fallbackLocalID: localID)
+        #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
+        #expect(store.item(for: remoteID)?.contentVersion == 1)
+
+        // A genuinely published complete edition is accepted only as a whole, after the
+        // current reading session closes; the source retained its original version above.
+        let revisedMarkdown = (0..<30).map { "Reviewed paragraph \($0) in the corrected edition." }.joined(separator: "\n\n")
+        let revisedPayload = ArticleContentPayload(
+            articleID: remoteArticleID, contentVersion: 2, detectedLanguage: "en",
+            blocks: [], contentFormat: MarkdownBlockProjector.canonicalContentFormat,
+            markdownBody: revisedMarkdown, contentSha256: LocatorBuilder.sha256Hex(revisedMarkdown)
+        )
+        store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
+        #expect(store.item(for: remoteID)?.contentVersion == 1)
+        #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
+        store.selectedArticleID = nil
+        store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
+        let expected = MarkdownBlockProjector.resolveBlocks(from: revisedPayload, preferMarkdown: true).blocks
+        #expect(store.item(for: remoteID)?.contentVersion == 2)
+        #expect(store.item(for: remoteID)?.blocks == expected)
+        let persisted = try LibraryStore(database: db).fetchArticleDocument(articleID: remoteArticleID)
+        #expect(persisted?.contentVersion == 2)
+        #expect(persisted?.markdownBody == revisedMarkdown)
     }
 
     @Test("Cloud sync reconciling provisional local X-import preserves body, session identity, Folio, Audio, Summary cache, Annotations, and Reading State")
