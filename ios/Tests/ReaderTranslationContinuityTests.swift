@@ -6927,12 +6927,13 @@ struct ReaderTranslationAdmissionTests {
         }
 
         // ImageRenderer and UIHostingConfiguration can wrap the same localized Text
-        // differently. Keep the standalone image/cap evidence, but use an independent
-        // native hosting content view as the cell's strict height reference.
+        // differently. Keep the standalone image/cap evidence and an independent native
+        // reference cell with the Reader's same vertical safe-area contract.
         Attachment.record(image, named: caseName)
         let configuration = UIHostingConfiguration { notice }.margins(.all, 0).background(.clear)
-        let reference = configuration.makeContentView()
-        // Use the Reader's actual hosting cell and the same estimate passed by its collection layout.
+        let referenceCell = ReaderHostedSwiftUICell(frame: CGRect(x: 0, y: 0, width: width, height: 88))
+        referenceCell.contentConfiguration = configuration
+        // Use a separate actual hosting cell and the same estimate passed by its collection layout.
         let cell = ReaderHostedSwiftUICell(frame: CGRect(x: 0, y: 0, width: width, height: 88))
         cell.contentConfiguration = configuration
         cell.layoutIfNeeded()
@@ -6940,13 +6941,13 @@ struct ReaderTranslationAdmissionTests {
         estimate.size = CGSize(width: width, height: 88)
         let fitted = cell.preferredLayoutAttributesFitting(estimate)
         try checkNativeTranslationNoticeCell(
-            cell, reference: reference, estimate: estimate, fitted: fitted,
+            cell, referenceCell: referenceCell, estimate: estimate, fitted: fitted,
             maxHeight: maxHeight, caseName: caseName, captureReference: label.hasPrefix("Burst rate limit")
         )
     }
 
     private func checkNativeTranslationNoticeCell(
-        _ cell: ReaderHostedSwiftUICell, reference: UIView, estimate: UICollectionViewLayoutAttributes,
+        _ cell: ReaderHostedSwiftUICell, referenceCell: ReaderHostedSwiftUICell, estimate: UICollectionViewLayoutAttributes,
         fitted: UICollectionViewLayoutAttributes, maxHeight: CGFloat?, caseName: String, captureReference: Bool
     ) throws {
         let previousKeyWindow = UIApplication.shared.connectedScenes
@@ -6960,34 +6961,40 @@ struct ReaderTranslationAdmissionTests {
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer {
-            reference.removeFromSuperview()
+            referenceCell.removeFromSuperview()
             cell.removeFromSuperview()
             window.isHidden = true
             window.rootViewController = nil
             previousKeyWindow?.makeKey()
         }
         host.view.frame = windowFrame
-        host.view.addSubview(reference)
-        reference.frame = estimateFrame
+        host.view.addSubview(referenceCell)
+        referenceCell.frame = estimateFrame
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
-        reference.setNeedsLayout()
-        reference.layoutIfNeeded()
-        #expect(reference.window === window, "\(caseName): independent native reference must be attached")
-        let ideal = reference.systemLayoutSizeFitting(
+        referenceCell.setNeedsLayout()
+        referenceCell.layoutIfNeeded()
+        #expect(referenceCell.window === window, "\(caseName): independent native reference must be attached")
+        #expect(referenceCell.safeAreaInsets.top == 0 && referenceCell.safeAreaInsets.bottom == 0,
+                "\(caseName): native reference must match the Reader cell's vertical safe area")
+        #expect(referenceCell.contentView.bounds.width == width, "\(caseName): native reference viewport width \(referenceCell.contentView.bounds.width) pt")
+        // Measure the independent content view directly, not the production cell's preferred fitting override.
+        let ideal = referenceCell.contentView.systemLayoutSizeFitting(
             CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
             withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel
         )
         try #require(ideal.height.isFinite && ideal.height > 0, "\(caseName): invalid native reference height \(ideal.height) pt")
-        #expect(ideal.width == width, "\(caseName): native reference width \(ideal.width) pt")
         let referenceHeight = ceil(ideal.height)
+        referenceCell.frame.size = CGSize(width: width, height: referenceHeight)
+        referenceCell.setNeedsLayout()
+        referenceCell.layoutIfNeeded()
+        #expect(referenceCell.contentView.bounds.width == width, "\(caseName): laid-out native reference width \(referenceCell.contentView.bounds.width) pt")
+        #expect(referenceCell.contentView.bounds.height >= referenceHeight - 1,
+                "\(caseName): native reference viewport \(referenceCell.contentView.bounds.height) pt, ideal \(referenceHeight) pt")
         if captureReference {
-            reference.frame.size = CGSize(width: width, height: referenceHeight)
-            reference.setNeedsLayout()
-            reference.layoutIfNeeded()
-            try captureTranslationNoticeView(reference, caseName: "\(caseName) – Native reference (\(referenceHeight) pt)")
+            try captureTranslationNoticeView(referenceCell, caseName: "\(caseName) – Native reference (\(referenceHeight) pt)")
         }
-        reference.removeFromSuperview()
+        referenceCell.removeFromSuperview()
 
         // Attach the actual cell at the original estimate, never at the detached or reference answer.
         host.view.addSubview(cell)
@@ -6997,6 +7004,8 @@ struct ReaderTranslationAdmissionTests {
         cell.setNeedsLayout()
         cell.layoutIfNeeded()
         #expect(cell.window === window, "\(caseName): real hosting cell must be attached")
+        #expect(cell.safeAreaInsets.top == 0 && cell.safeAreaInsets.bottom == 0,
+                "\(caseName): tested cell must match the Reader vertical safe area")
         let attached = cell.preferredLayoutAttributesFitting(estimate)
         let measurements = "\(caseName): attached \(attached.size.height) pt, detached \(fitted.size.height) pt, native reference \(referenceHeight) pt"
         #expect(fitted.size.width == width, "\(caseName): detached width \(fitted.size.width) pt")
