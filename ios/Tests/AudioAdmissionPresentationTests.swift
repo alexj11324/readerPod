@@ -43,13 +43,26 @@ final class AudioAdmissionPresentationTests: XCTestCase {
         XCTAssertEqual(plus.preferredUpgradeTier, .pro)
     }
 
-    func testStoppedTrialFrontierPreviewIdentifiesTrialAllowance() {
+    func testStoppedTrialFrontierPreviewIdentifiesTrialAllowance() throws {
         let trial = frontierQuota(.trial, recommendation: .pro)
+        // Independent literal expectations for the supported ReaderPodCore
+        // localizations. The app bundle does not own this string key.
+        let expectedByLocalization = [
+            "en": "Trial Frontier allowance reached",
+            "es": "Límite de Frontier de prueba alcanzado",
+            "fr": "Limite Frontier de l’essai atteinte",
+            "ja": "試用中の Frontier 音声利用上限に達しました",
+            "ko": "체험판 Frontier 음성 한도 도달",
+            "zh-Hans": "试用 Frontier 音色额度已用完",
+            "zh-Hant": "試用 Frontier 音色額度已用完"
+        ]
+        let localization = try XCTUnwrap(Bundle.main.preferredLocalizations.first)
+        let expected = try XCTUnwrap(expectedByLocalization[localization], "Unexpected app localization: \(localization)")
         // A stopped trial preview reports the trial allowance specifically.
-        XCTAssertEqual(trial.compactMessage, String(localized: "Trial Frontier allowance reached"))
+        XCTAssertEqual(trial.compactMessage, expected)
         // The native stopped-preview alert should not promise that playback
         // continued or that another month's trial allowance will be available.
-        XCTAssertEqual(trial.message, String(localized: "Trial Frontier allowance reached"))
+        XCTAssertEqual(trial.message, expected)
     }
 
     func testFrontierQuotaOffersExistingStandardChoiceForEligibleTrialAndPro() {
