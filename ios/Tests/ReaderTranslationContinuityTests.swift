@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import os
 import ReaderPodCore
+import SQLite3
 import SwiftUI
 import Testing
 #if canImport(UIKit)
@@ -3264,7 +3265,24 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         var localItem = makeExtractedXArticle(id: localID, articleID: articleID, canonicalURL: "https://example.com/reader-continuity", blockCount: 30)
         localItem.bodyCompleteness = .full
         localItem.contentVersion = 1
-        let db = try ReaderPodDatabase.inMemory()
+        // The App test target uses the platform SQLite API for the failure injection,
+        // not GRDB's transitive symbols. A separate connection can only see an on-disk
+        // database, so create an isolated real WAL database for this fixture.
+        let databaseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("reader-edition-\(UUID().uuidString)", isDirectory: true)
+        let databasePath = databaseDirectory.appendingPathComponent("fixture.sqlite").path
+        let db = try ReaderPodDatabase.atPath(databasePath)
+        defer { try? FileManager.default.removeItem(at: databaseDirectory) }
+
+        func executeFixtureSQL(_ sql: String) throws {
+            var connection: OpaquePointer?
+            let openCode = sqlite3_open_v2(databasePath, &connection, SQLITE_OPEN_READWRITE, nil)
+            defer { if let connection { sqlite3_close(connection) } }
+            try #require(openCode == SQLITE_OK)
+            let opened = try #require(connection)
+            try #require(sqlite3_busy_timeout(opened, 5_000) == SQLITE_OK)
+            try #require(sqlite3_exec(opened, sql, nil, nil, nil) == SQLITE_OK)
+        }
         let store = ReaderPodAppStore(database: db, seedItems: [localItem], apiBaseURL: nil, overrideOnboardingCompleted: true)
         store.selectedArticleID = localID
         let session = store.selectedReaderSession?.id
@@ -3335,9 +3353,7 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
             contentSha256: nil, tables: [:], codeLanguages: [:]
         )
         let priorProjection = ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID)
-        try db.dbWriter.write { database in
-            try database.execute(sql: "CREATE TRIGGER fixture_reject_edition BEFORE INSERT ON local_content_blocks BEGIN SELECT RAISE(ABORT, 'fixture rejects persisted body'); END;")
-        }
+        try executeFixtureSQL("CREATE TRIGGER fixture_reject_edition BEFORE INSERT ON local_content_blocks BEGIN SELECT RAISE(ABORT, 'fixture rejects persisted body'); END;")
         store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
         #expect(store.item(for: remoteID)?.contentVersion == 1)
         #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
@@ -3351,9 +3367,7 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(failedSave.synced.contentVersion == 1)
         #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
         #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID) == priorProjection)
-        try db.dbWriter.write { database in
-            try database.execute(sql: "DROP TRIGGER fixture_reject_edition")
-        }
+        try executeFixtureSQL("DROP TRIGGER fixture_reject_edition")
 
         store.applyBackgroundHydratedContent(revisedPayload, for: dto, preferMarkdown: true)
         let expected = MarkdownBlockProjector.resolveBlocks(from: revisedPayload, preferMarkdown: true).blocks
