@@ -1539,12 +1539,11 @@ public extension ReaderPodAppStore {
 
     internal static func hasSubstantialExtractedBody(_ item: LibraryItemViewModel) -> Bool {
         guard item.accessState == .publicFull || item.accessState == .authorizedFull,
-              item.importStatus != "queued",
-              item.importStatus != "failed" else {
-            return false
-        }
+              hasReadableNonPlaceholderBlock(item.blocks) else { return false }
+        // The accepted body owns readiness. A later save status is not a body reset.
+        if item.bodyCompleteness == .full { return true }
+        guard item.importStatus != "queued", item.importStatus != "failed" else { return false }
         return Self.resolvedStoredOrInferredCompleteness(for: item) == .full
-            && hasReadableNonPlaceholderBlock(item.blocks)
     }
 
     /// Atomically reconciles every active Reader & store dependency when an item's local identity
@@ -1824,14 +1823,16 @@ public extension ReaderPodAppStore {
                     || backendBlocks.isEmpty
                     || Self.areContentBlocksEquivalent(bodySourceItem?.blocks ?? [], backendBlocks)
             )
-        let incomingOlderEdition = bodySourceItem.map {
+        let incomingOlderOrRepeatedEdition = bodySourceItem.map {
             $0.articleID == dto.articleID && $0.accessState == incomingAccess
-                && $0.contentVersion > dto.article.contentVersion && !$0.blocks.isEmpty
+                && ($0.contentVersion > dto.article.contentVersion
+                    || ($0.contentVersion == dto.article.contentVersion && Self.hasSubstantialExtractedBody($0)))
+                && !$0.blocks.isEmpty
         } ?? false
         let preferExistingBody = compatibleSameAccess
             || openPublicFullResistsServerDowngrade
             || publicFullResistsBackendFailure
-            || incomingOlderEdition
+            || incomingOlderOrRepeatedEdition
 
         let retainedBody: LibraryItemViewModel? = {
             if preferExistingBody, let bodySourceItem, !bodySourceItem.blocks.isEmpty {
@@ -1889,6 +1890,24 @@ public extension ReaderPodAppStore {
             synced.contentVersion = bodySourceItem.contentVersion
         }
 
+        // A save response may complete while a reader is on-screen. Commit the body/version
+        // pair first; identity aliases and cached projections are published only on success.
+        if !synced.blocks.isEmpty && !synced.isTranscriptItem {
+            do {
+                if let retainedBody {
+                    try persistRetainedBodyEdition(from: retainedBody.articleID, to: synced)
+                } else if let content, !backendBlocks.isEmpty {
+                    try persistSyncedWebEdition(synced, edition: content)
+                }
+            } catch {
+                return ImportedCloudApplyResult(
+                    synced: primaryExisting ?? fallbackItem, backendTextCount: backendTextCount,
+                    backendHasCover: backendHasCover, backendImageCount: backendImageCount,
+                    preservedExistingBody: true
+                )
+            }
+        }
+
         // Reconcile every prior identity (local provisional, fallback, and any merged remote/URL row).
         var reconciliationSources: [LibraryItemViewModel] = []
         if let localItem { reconciliationSources.append(localItem) }
@@ -1918,14 +1937,13 @@ public extension ReaderPodAppStore {
                 ArticleDocumentProjectionCache.shared.retainMatchingEdition(
                     articleID: synced.articleID, contentVersion: synced.contentVersion, blocks: synced.blocks
                 )
-                migrateOrClearPersistedArticleDocument(from: sourceArticleID, to: synced)
             }
         } else if let content, !backendBlocks.isEmpty {
             ArticleDocumentProjectionCache.shared.projectAndCache(
                 payload: content,
                 preferMarkdown: preferMarkdown
             )
-            persistArticleDocumentIfMarkdown(content)
+            if synced.isTranscriptItem { persistArticleDocumentIfMarkdown(content) }
         }
 
         if let localIdx, let remoteIdx, localIdx != remoteIdx {

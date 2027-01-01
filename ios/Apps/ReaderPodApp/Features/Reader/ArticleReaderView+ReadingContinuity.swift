@@ -41,6 +41,7 @@ extension ArticleReaderView {
         for item: LibraryItemViewModel,
         blocks: [ContentBlock]
     ) -> Bool {
+        if ReaderPodAppStore.hasSubstantialExtractedBody(item) { return false }
         let hasQueued = item.importStatus == "queued"
             || item.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") }
         let hasFailed = item.importStatus == "failed"

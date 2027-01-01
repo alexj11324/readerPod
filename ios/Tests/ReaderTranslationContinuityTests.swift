@@ -3175,6 +3175,10 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         item.bodyCompleteness = .full
         item.importStatus = "ready"
         #expect(!ArticleReaderView.resolveAwaitingExtraction(for: item, blocks: partial, isExtractingContent: true, hasCompletedExtractionCheck: false))
+        item.importStatus = "queued"
+        #expect(ReaderPodAppStore.hasSubstantialExtractedBody(item))
+        #expect(!ArticleReaderView.isPlaceholderOnlyBlocks(for: item, blocks: partial))
+        #expect(!ArticleReaderView.resolveAwaitingExtraction(for: item, blocks: partial, isExtractingContent: true, hasCompletedExtractionCheck: false))
         item.bodyCompleteness = .partial
         item.accessState = .paywallPreview
         #expect(!ArticleReaderView.resolveAwaitingExtraction(for: item, blocks: partial, isExtractingContent: false, hasCompletedExtractionCheck: true))
@@ -3285,6 +3289,11 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         store.applyBackgroundHydratedContent(replay, for: staleDTO, preferMarkdown: true)
         #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
         #expect(store.item(for: remoteID)?.contentVersion == 1)
+        let retained = try #require(store.item(for: remoteID))
+        let repeatedSave = store.applyImportedCloudLibraryItem(dto: staleDTO, content: replay, localID: remoteID, fallbackItem: retained, preferMarkdown: true)
+        #expect(repeatedSave.preservedExistingBody)
+        #expect(repeatedSave.synced.blocks == localItem.blocks)
+        #expect(repeatedSave.synced.contentVersion == 1)
 
         // Exercise the actual SQLite transaction with a deterministic local write
         // failure. The production cache/row must still represent the prior edition.
@@ -3302,6 +3311,13 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID) == priorProjection)
         #expect(try db.fetchItem(id: remoteID)?.contentVersion == 1)
         #expect(try db.fetchContentBlocks(articleID: remoteArticleID) == localItem.blocks)
+        // The ordinary import response is also prohibited from publishing a new
+        // edition/alias if the same real transaction fails.
+        let failedSave = store.applyImportedCloudLibraryItem(dto: dto, content: revisedPayload, localID: remoteID,
+            fallbackItem: try #require(store.item(for: remoteID)), preferMarkdown: true)
+        #expect(failedSave.synced.contentVersion == 1)
+        #expect(store.item(for: remoteID)?.blocks == localItem.blocks)
+        #expect(ArticleDocumentProjectionCache.shared.cachedDocument(for: remoteArticleID) == priorProjection)
         try db.dbWriter.write { database in
             try database.execute(sql: "DROP TRIGGER fixture_reject_edition")
         }

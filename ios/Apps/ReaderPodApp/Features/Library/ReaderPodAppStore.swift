@@ -880,6 +880,7 @@ public final class ReaderPodAppStore {
         reconciledItemIDAliases.removeAll()
         reconciledArticleIDAliases.removeAll()
         inFlightSaveURLKeys.removeAll()
+        activeSaveCount = 0
         clearAllProvisionalLocalItems()
         openReaderSessionsByLease.removeAll()
         userKindleEmail = ""
@@ -962,6 +963,7 @@ public final class ReaderPodAppStore {
         reconciledItemIDAliases.removeAll()
         reconciledArticleIDAliases.removeAll()
         inFlightSaveURLKeys.removeAll()
+        activeSaveCount = 0
         clearAllProvisionalLocalItems()
         openReaderSessionsByLease.removeAll()
         appearance = ReaderAppearanceSettings()
@@ -1485,6 +1487,12 @@ public final class ReaderPodAppStore {
                         continue
                     }
                 }
+                let retainedEdition = !updated.blocks.isEmpty && updated.blocks == existing.blocks
+                    && updated.contentVersion == existing.contentVersion
+                if retainedEdition && existing.articleID != updated.articleID {
+                    do { try persistRetainedBodyEdition(from: existing.articleID, to: updated) }
+                    catch { continue }
+                }
                 unmarkProvisionalLocalItem(updated.id)
                 if existing.id != updated.id || existing.articleID != updated.articleID || existing.canonicalURL != updated.canonicalURL {
                     reconcileItemIdentity(from: existing, to: &updated)
@@ -1493,15 +1501,11 @@ public final class ReaderPodAppStore {
                         replacedSpotlightCandidates.append(contentsOf: [existing.id, existing.articleID])
                     }
                 }
-                if !updated.blocks.isEmpty, updated.blocks == existing.blocks,
-                   updated.contentVersion == existing.contentVersion {
+                if retainedEdition {
                     ArticleDocumentProjectionCache.shared.rekeyArticle(from: existing.articleID, to: updated.articleID, overwrite: true)
                     ArticleDocumentProjectionCache.shared.retainMatchingEdition(
                         articleID: updated.articleID, contentVersion: updated.contentVersion, blocks: updated.blocks
                     )
-                    if existing.articleID != updated.articleID {
-                        migrateOrClearPersistedArticleDocument(from: existing.articleID, to: updated)
-                    }
                 }
                 merged[idx] = updated
                 if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id), let tagSyncClient {
@@ -1689,8 +1693,8 @@ public final class ReaderPodAppStore {
         }
     }
 
-    private func persistSyncedWebEdition(_ item: LibraryItemViewModel, edition: ArticleContentPayload) throws {
-        guard let store = libraryStore else { return }
+    internal func persistSyncedWebEdition(_ item: LibraryItemViewModel, edition: ArticleContentPayload) throws {
+        guard item.savedVia != .fileImport, let store = libraryStore else { return }
         let document: LocalArticleDocumentRecord?
         if edition.contentFormat == MarkdownBlockProjector.canonicalContentFormat, let markdown = edition.markdownBody,
            !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -2334,6 +2338,8 @@ public final class ReaderPodAppStore {
             return nil
         }
 
+        let account = LiveServicesManager.productReadLease
+        let incomingProtected = savedVia == .authorizedWeb || savedVia == .fileImport
         let normalizedURL = canonicalizeURLString(parsed)
         let normalizedURLKey = Self.normalizedCanonicalURLKey(normalizedURL)
         let cleanTags = tags
@@ -2343,6 +2349,7 @@ public final class ReaderPodAppStore {
 
         if let existingIndex = items.firstIndex(where: {
             !normalizedURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == normalizedURLKey
+                && Self.canMatchProtectedBoundary(existing: $0, incomingProtected: incomingProtected, incomingSavedVia: savedVia)
         }) {
             var updated = items[existingIndex]
             let wasInQueue = updated.state == .queue
@@ -2376,7 +2383,7 @@ public final class ReaderPodAppStore {
                 )
             }
             let isAlreadyInFlight = !normalizedURLKey.isEmpty && inFlightSaveURLKeys.contains(normalizedURLKey)
-            let needsReExtract = !isAlreadyInFlight && Self.shouldAnonymouslyReExtractDuplicate(updated)
+            let needsReExtract = !isAlreadyInFlight && !isAcceptedCloudTextEdition(updated) && Self.shouldAnonymouslyReExtractDuplicate(updated)
             if needsReExtract {
                 let targetID = updated.id
                 if !normalizedURLKey.isEmpty {
@@ -2385,11 +2392,13 @@ public final class ReaderPodAppStore {
                 Task { [weak self] in
                     guard let self else { return }
                     defer {
-                        if !normalizedURLKey.isEmpty {
+                        if LiveServicesManager.productReadLease == account, !normalizedURLKey.isEmpty {
                             self.inFlightSaveURLKeys.remove(normalizedURLKey)
                         }
                     }
-                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    let extraction = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                    guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
+                    switch extraction {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: targetID, fallbackLocalID: targetID, showSavedBanner: true)
                     case .failure(let error):
@@ -2467,9 +2476,9 @@ public final class ReaderPodAppStore {
             Task { [weak self] in
                 guard let self else { return }
                 defer {
-                    self.activeSaveCount = max(0, self.activeSaveCount - 1)
-                    if !normalizedURLKey.isEmpty {
-                        self.inFlightSaveURLKeys.remove(normalizedURLKey)
+                    if LiveServicesManager.productReadLease == account {
+                        self.activeSaveCount = max(0, self.activeSaveCount - 1)
+                        if !normalizedURLKey.isEmpty { self.inFlightSaveURLKeys.remove(normalizedURLKey) }
                     }
                 }
                 do {
@@ -2483,9 +2492,11 @@ public final class ReaderPodAppStore {
                         ),
                         idempotencyKey: "ios-save-\(UUID().uuidString)"
                     )
+                    guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
                     let dto = response.libraryItem
                     let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
                     let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
+                    guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
                     let applied = self.applyImportedCloudLibraryItem(
                         dto: dto,
                         content: content,
@@ -2496,12 +2507,15 @@ public final class ReaderPodAppStore {
                     let synced = applied.synced
                     let syncedNeedsAccessUpgrade = synced.accessState != .publicFull && synced.accessState != .authorizedFull
                     if !applied.preservedExistingBody,
+                       !self.isAcceptedCloudTextEdition(synced),
                        Self.shouldAnonymouslySupplementSyncedItem(
                            synced,
                            backendTextCount: applied.backendTextCount,
                            backendHasCover: applied.backendHasCover
                        ) {
-                        switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                        let extraction = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                        guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
+                        switch extraction {
                         case .success(let extracted):
                             let extractedHasCover = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                             let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
@@ -2518,6 +2532,7 @@ public final class ReaderPodAppStore {
                         }
                     }
                 } catch {
+                    guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
                     if let syncEngine = self.syncEngine {
                         _ = try? syncEngine.enqueueSave(
                             url: normalizedURL,
@@ -2528,7 +2543,9 @@ public final class ReaderPodAppStore {
                         )
                     }
                     // The native extractor separately checks the same active product account before any fallback.
-                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    let extraction = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                    guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
+                    switch extraction {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
                     case .failure(let error):
@@ -2549,12 +2566,14 @@ public final class ReaderPodAppStore {
             Task { [weak self] in
                 guard let self else { return }
                 defer {
-                    self.activeSaveCount = max(0, self.activeSaveCount - 1)
-                    if !normalizedURLKey.isEmpty {
-                        self.inFlightSaveURLKeys.remove(normalizedURLKey)
+                    if LiveServicesManager.productReadLease == account {
+                        self.activeSaveCount = max(0, self.activeSaveCount - 1)
+                        if !normalizedURLKey.isEmpty { self.inFlightSaveURLKeys.remove(normalizedURLKey) }
                     }
                 }
-                switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                let extraction = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
+                switch extraction {
                 case .success(let extracted):
                     self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
                 case .failure(let error):
@@ -5561,36 +5580,26 @@ public final class ReaderPodAppStore {
         )
     }
 
-    /// Migrates a preserved client markdown document from `sourceArticleID` to `synced.articleID`,
-    /// or clears any stale pre-existing markdown document under `synced.articleID` so preserved
-    /// client-extracted `content_blocks` are never shadowed on cold restart.
-    internal func migrateOrClearPersistedArticleDocument(
-        from sourceArticleID: String,
-        to synced: LibraryItemViewModel
-    ) {
-        guard let store = libraryStore,
-              !sourceArticleID.isEmpty,
-              !synced.articleID.isEmpty else {
-            return
-        }
-        if let existingDoc = try? store.fetchArticleDocument(articleID: sourceArticleID),
+    /// Commit the actual preserved body and its matching projection together.
+    /// A discarded or unverified markdown document must never shadow the retained
+    /// blocks on a cold restart.
+    internal func persistRetainedBodyEdition(
+        from sourceArticleID: String, to synced: LibraryItemViewModel
+    ) throws {
+        guard synced.savedVia != .fileImport, let store = libraryStore,
+              !sourceArticleID.isEmpty, !synced.articleID.isEmpty else { return }
+        let existingDoc = try store.fetchArticleDocument(articleID: sourceArticleID)
+        var document: LocalArticleDocumentRecord?
+        if var existingDoc,
            existingDoc.contentVersion == synced.contentVersion,
            existingDoc.contentFormat == MarkdownBlockProjector.canonicalContentFormat,
            let mdBody = existingDoc.markdownBody,
            !mdBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            MarkdownBlockProjector.project(markdown: mdBody, sidecar: existingDoc.decodedSidecar()).blocks == synced.blocks {
-            guard sourceArticleID != synced.articleID else { return }
-            try? store.saveArticleDocument(
-                articleID: synced.articleID,
-                contentVersion: synced.contentVersion,
-                contentFormat: existingDoc.contentFormat,
-                markdownBody: mdBody,
-                contentSha256: existingDoc.contentSha256,
-                sidecar: existingDoc.decodedSidecar()
-            )
-        } else {
-            try? store.database.saveLibraryEdition(synced.toLocalRecord, blocks: synced.blocks, document: nil)
+            existingDoc.articleID = synced.articleID
+            document = existingDoc
         }
+        try store.database.saveLibraryEdition(synced.toLocalRecord, blocks: synced.blocks, document: document)
     }
 
     internal func persistExtractedMarkdownDocument(

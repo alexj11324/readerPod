@@ -294,7 +294,6 @@ final class ReaderArticleCollectionCoordinator: NSObject,
 
     func capturePixelAnchorForUpcomingReflow(reason: ReaderAnchorLockReason) {
         guard let cv = collectionView else { return }
-        scrollMetrics.retireInitialRestore()
         let minOffsetY = -cv.adjustedContentInset.top
         guard (cv.contentOffset.y - minOffsetY) >= 48 else {
             pendingReflowAnchor = nil
@@ -313,6 +312,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         )
         pendingReflowAnchor = anchor
         if let anchor {
+            scrollMetrics.retireInitialRestore()
             scrollMetrics.anchorCoordinator.beginLock(
                 anchorLocatorID: anchor.itemID,
                 reason: reason,
