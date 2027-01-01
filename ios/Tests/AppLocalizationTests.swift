@@ -28,6 +28,36 @@ final class AppLocalizationTests: XCTestCase {
         }
     }
 
+    func testReaderAIRefusalAndRecoveryCopyInAllSevenCompiledBundles() throws {
+        // Keep new refusal copy and shared recovery labels honest in every shipped language.
+        let expected: [String: [String]] = [
+            "You’re back online": ["You’re back online", "网络已恢复", "網路已恢復", "Connexion rétablie", "接続が回復しました", "Conexión restablecida", "연결이 복구되었습니다"],
+            "Too many requests": ["Too many requests", "请求过于频繁", "要求過於頻繁", "Trop de requêtes", "リクエストが多すぎます", "Demasiadas solicitudes", "요청이 너무 많습니다"],
+            "Folio unavailable": ["Folio unavailable", "Folio 暂不可用", "Folio 暫時無法使用", "Folio indisponible", "Folio を利用できません", "Folio no disponible", "Folio를 사용할 수 없습니다"],
+            "Digest unavailable": ["Digest unavailable", "讨论摘要暂不可用", "討論摘要暫時無法使用", "Synthèse indisponible", "要約を利用できません", "Resumen no disponible", "토론 요약을 사용할 수 없습니다"],
+            "Monthly Folio limit reached": ["Monthly Folio limit reached", "本月 Folio 额度已用完", "本月 Folio 額度已用完", "Limite mensuelle de Folio atteinte", "今月のFolio利用上限に達しました", "Límite mensual de Folio alcanzado", "이번 달 Folio 한도 도달"],
+            "Sign-in required": ["Sign-in required", "请登录", "請登入", "Connexion requise", "ログインが必要です", "Inicia sesión", "로그인이 필요합니다"],
+            "Request declined": ["Request declined", "请求被拒绝", "要求遭拒", "Demande refusée", "リクエストが拒否されました", "Solicitud rechazada", "요청이 거부되었습니다"],
+            "Usage limit reached": ["Usage limit reached", "额度已用完", "額度已用完", "Limite d’utilisation atteinte", "利用上限に達しました", "Límite de uso alcanzado", "이용 한도 도달"],
+            "Pro required": ["Pro required", "需要 Pro", "需要 Pro", "Pro requis", "Pro が必要です", "Se requiere Pro", "Pro가 필요합니다"],
+            "Plus or Pro required": ["Plus or Pro required", "需要 Plus 或 Pro", "需要 Plus 或 Pro", "Plus ou Pro requis", "Plus または Pro が必要です", "Se requiere Plus o Pro", "Plus 또는 Pro가 필요합니다"],
+            "Monthly translation limit reached": ["Monthly translation limit reached", "本月翻译额度已用完", "本月翻譯額度已用完", "Limite mensuelle de traductions atteinte", "今月の翻訳上限に達しました", "Límite mensual de traducciones alcanzado", "이번 달 번역 한도 도달"],
+            "You’re offline": ["You’re offline", "当前离线", "目前離線", "Vous êtes hors ligne", "オフラインです", "Sin conexión", "오프라인 상태"],
+            "Can’t verify your membership": ["Can’t verify your membership", "暂时无法验证会员状态", "暫時無法確認會員資格", "Impossible de vérifier votre abonnement", "会員資格を確認できません", "No se pudo verificar tu suscripción", "구독 상태를 확인할 수 없음"],
+            "Retry": ["Retry", "重试", "重試", "Réessayer", "再試行", "Reintentar", "다시 시도"],
+            "View Plans": ["View Plans", "查看方案", "檢視方案", "Voir les forfaits", "プランを見る", "Ver planes", "요금제 보기"],
+            "Sign In Again": ["Sign In Again", "重新登录", "重新登入", "Se reconnecter", "再度サインイン", "Volver a iniciar sesión", "다시 로그인"],
+            "Sign In": ["Sign In", "登录", "登入", "Se connecter", "サインイン", "Iniciar sesión", "로그인"],
+        ]
+        for (index, locale) in Self.requiredLocales.enumerated() {
+            let bundle = try lprojBundle(for: locale)
+            for (key, values) in expected {
+                XCTAssertEqual(bundle.localizedString(forKey: key, value: "<missing>", table: "Localizable"),
+                               values[index], "Reader AI copy for \(locale): \(key)")
+            }
+        }
+    }
+
     func testCoreAppKeysResolveToDistinctNativeStringsAcrossAllLocales() throws {
         let probeKeys = [
             "Discover",
