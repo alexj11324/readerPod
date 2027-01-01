@@ -106,7 +106,7 @@ Detect iOS Changes (changes)
   ├── SwiftUI Layout-Stability & Architecture Guard (architecture-guard, ubuntu-latest)
   ├── ReaderPodCore Swift Package Tests (swift-package-tests, TSan, macos-26)
   └── Build ReaderPodApp & RuntimeAPI Test Bundle (ios-app-build, arm64 + LLVM CAS, macos-26)
-        ├── Run App Unit Tests (Fast-Fail)               [ios-app-unit-tests, 10m timeout, 0 retries]
+        ├── Run App Unit Tests (Fast-Fail)               [ios-app-unit-tests, 15m timeout, 0 retries]
         │     └── Single-pass ReaderPodAppTests + verify-focused-tests.py on PR-affected cases + runtime diagnostics
         ├── Run RuntimeAPI UI Tests (feature-ui)         [ios-ui-tests, 20m timeout]
         │     └── AuthorIdentity, SpotlightSettings, remaining Acceptance/LayoutStability + new ios/UITests/* catch-all

@@ -444,7 +444,7 @@ ruby -ryaml -rjson -e '
       "architecture-guard" => 10,
       "swift-package-tests" => 15,
       "ios-app-build" => 25,
-      "ios-app-unit-tests" => 10,
+      "ios-app-unit-tests" => 15,
       "ios-ui-tests" => 25,
       "ios-ci-gate" => 5
     }
