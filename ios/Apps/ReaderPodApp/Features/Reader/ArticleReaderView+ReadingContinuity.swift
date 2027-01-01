@@ -62,6 +62,7 @@ extension ArticleReaderView {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
                 && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
         }.count
+        let readableTextCount = item.isTranscriptItem || ReaderPodAppStore.hasReadableNonPlaceholderBlock(blocks) ? previewTextCount : 0
         let effectiveCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
             stored: item.bodyCompleteness,
             accessState: item.accessState,
@@ -73,8 +74,9 @@ extension ArticleReaderView {
             accessState: item.accessState,
             bodyCompleteness: effectiveCompleteness,
             importStatus: item.importStatus,
-            proseBlockCount: previewTextCount,
-            isTranscriptOrMedia: item.isTranscriptItem
+            proseBlockCount: readableTextCount,
+            isTranscriptOrMedia: item.isTranscriptItem,
+            transcriptSegmentCount: item.transcriptSegments.count
         )
     }
 
@@ -198,10 +200,16 @@ extension ArticleReaderView {
             return FrameZeroRestoreState(savedLocatorID: nil, savedIndex: nil, savedRatio: 0)
         }
         let savedRecord = store.savedReadingState(for: item)
-        let savedLocator = savedRecord == nil ? item.progressLocatorID : savedRecord?.progressLocatorID
-        let savedRatio = savedRecord?.progressRatio ?? item.progressRatio
-        guard let savedLocator,
-              let savedIdx = blocks.firstIndex(where: { $0.locatorID == savedLocator }),
+        let hasSavedPosition = savedRecord?.progressLocatorID != nil || (savedRecord?.progressRatio ?? 0) > 0
+        let candidateLocator = hasSavedPosition ? savedRecord?.progressLocatorID : item.progressLocatorID
+        let savedRatio = hasSavedPosition ? savedRecord?.progressRatio ?? item.progressRatio : item.progressRatio
+        let aliases = ArticleDocumentProjectionCache.shared.contentVersion(for: item.articleID) == item.contentVersion
+            ? ArticleDocumentProjectionCache.shared.locatorAliases(for: item.articleID) : nil
+        guard let originalLocator = candidateLocator else {
+            return FrameZeroRestoreState(savedLocatorID: nil, savedIndex: nil, savedRatio: savedRatio)
+        }
+        let savedLocator = LocatorBuilder.resolveLocator(originalLocator, aliases: aliases)
+        guard let savedIdx = blocks.firstIndex(where: { $0.locatorID == savedLocator }),
               ReaderScrollAnchorCoordinator.shouldRestoreProgressLocator(
                   locatorIndex: savedIdx,
                   totalBlockCount: blocks.count,

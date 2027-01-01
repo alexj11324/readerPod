@@ -1520,9 +1520,11 @@ public extension ReaderPodAppStore {
     internal static func hasReadableNonPlaceholderBlock(_ blocks: [ContentBlock]) -> Bool {
         blocks.contains { block in
             !["image", "video", "cover", "divider"].contains(block.blockType)
+                && block.locatorID != "blk_0001_summary"
                 && !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !block.plainText.hasPrefix("Queued for extraction")
                 && !block.plainText.hasPrefix("Extraction failed")
+                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate(block.plainText)
         }
     }
 

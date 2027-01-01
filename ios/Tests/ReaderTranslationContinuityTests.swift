@@ -3192,10 +3192,43 @@ struct ReaderToastAndBackgroundSyncStabilityTests {
         store.items.append(missingBody)
         #expect(!ReaderPodAppStore.hasSubstantialExtractedBody(missingBody))
         #expect(store.openExtractionPlan(for: missingBody.id)?.needsExtraction == true)
+        for placeholder in [
+            ContentBlock(locatorID: "queued", position: 0, blockType: "paragraph", plainText: "Queued for extraction from example.com."),
+            ContentBlock(locatorID: "blk_0001_summary", position: 0, blockType: "paragraph", plainText: "Only the teaser is cached."),
+        ] {
+            var incomplete = missingBody
+            incomplete.blocks = [placeholder]
+            #expect(!ReaderPodAppStore.hasSubstantialExtractedBody(incomplete))
+            #expect(ArticleReaderView.readerOpenAction(for: incomplete, blocks: incomplete.blocks) == .showSkeletonAndFetchFull)
+            #expect(!ArticleReaderView.canRunFullArticleFeatures(for: incomplete, blocks: incomplete.blocks))
+        }
         let first = ExtractedWebArticle(title: missingBody.title, authors: missingBody.authors, summary: "First complete capture",
             heroImageURL: nil, blocks: partial, estimatedReadingMinutes: 1, audioStreamURL: nil, isPodcast: false)
         store.applyExtractedWebArticle(first, targetID: missingBody.id, fallbackLocalID: missingBody.id)
         #expect(store.item(for: missingBody.id)?.blocks.isEmpty == false)
+
+        // Unlike a provisional item, a synced accepted UUID with missing local
+        // bytes cannot schedule an origin fetch. The stored-content hydration seam
+        // is the only route to publishing its body here.
+        let syncedID = UUID().uuidString
+        let syncedArticleID = UUID().uuidString
+        let syncedMissing = makeExtractedXArticle(id: syncedID, articleID: syncedArticleID,
+            canonicalURL: "https://example.com/stored-missing", blockCount: 0)
+        store.items.append(syncedMissing)
+        #expect(store.isSyncedCloudLibraryItemID(syncedID))
+        #expect(store.openExtractionPlan(for: syncedID)?.needsExtraction == false)
+        store.applyExtractedWebArticle(first, targetID: syncedID, fallbackLocalID: syncedID)
+        #expect(store.item(for: syncedID)?.blocks.isEmpty == true)
+        let acceptedDTO = LibraryItemDTO(
+            id: syncedID, articleID: syncedArticleID, state: .queue, savedVia: syncedMissing.savedVia,
+            article: ArticleSummaryDTO(id: syncedArticleID, sourceType: .web, canonicalURL: syncedMissing.canonicalURL,
+                sourceDomain: "example.com", title: syncedMissing.title, contentVersion: 1)
+        )
+        let storedPayload = ArticleContentPayload(articleID: syncedArticleID, contentVersion: 1,
+            detectedLanguage: "en", blocks: partial)
+        store.applyBackgroundHydratedContent(storedPayload, for: acceptedDTO, preferMarkdown: true)
+        #expect(store.item(for: syncedID)?.blocks == partial)
+        #expect(store.item(for: syncedID)?.contentVersion == 1)
     }
 
     @Test("Public and authorized editions of one URL have independent positions and language modes")
