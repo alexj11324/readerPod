@@ -26,6 +26,28 @@ private final class StubHTTPTransport: HTTPTransport, Sendable {
 @Suite("Spec 011 Cloud Feed Sync Core DTOs, APIs & Deterministic Dedup")
 struct CloudFeedSyncCoreTests {
 
+    @Test("Approved correction payload is decoded only from the reserved server origin")
+    func approvedCorrectionWire() throws {
+        let item = "30000000-0000-0000-0000-000000000091"
+        let article = "40000000-0000-0000-0000-000000000091"
+        let decoder = ReaderPodAPIClient.makeDecoder()
+        func wire(origin: String, version: Int) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "seq": 7, "entity_type": "library_item", "entity_id": item,
+                "operation": "upsert", "entity_version": 1,
+                "origin_device_id": origin, "created_at": "2026-01-01T00:00:00Z",
+                "payload": ["article_id": article, "approved_article_version": version]
+            ])
+        }
+        let approved = try decoder.decode(SyncPullChangeDTO.self, from: wire(origin: SyncPullChangeDTO.correctionOrigin, version: 2))
+        #expect(approved.approvedCorrection == ApprovedArticleCorrectionHint(articleID: article, contentVersion: 2))
+        let ordinary = try decoder.decode(SyncPullChangeDTO.self, from: wire(origin: "ios-client", version: 2))
+        #expect(ordinary.approvedCorrection == nil)
+        #expect(throws: DecodingError.self) {
+            try decoder.decode(SyncPullChangeDTO.self, from: wire(origin: SyncPullChangeDTO.correctionOrigin, version: 1))
+        }
+    }
+
     // MARK: - FeedSubscriptionDTO Decoding (Spec 011 & Legacy Pre-1A Compatibility)
 
     @Test("Decodes Spec 011 FeedSubscriptionDTO with all server health/sync fields and optional subscription_limit")

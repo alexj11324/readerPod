@@ -325,9 +325,11 @@ def pull_sync_deltas_endpoint(
     cursor: Annotated[int, Query(ge=0)],
     device_id: Annotated[str, Query(min_length=8, max_length=128)],
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    article_corrections: bool = False,
 ):
     user = _get_current_user(request)
-    res = pull_sync_deltas(user=user, cursor=cursor, device_id=device_id, limit=limit)
+    res = pull_sync_deltas(user=user, cursor=cursor, device_id=device_id, limit=limit,
+                           article_corrections=article_corrections)
     return Status(200, SyncPullResponseSchema(**res))
 
 

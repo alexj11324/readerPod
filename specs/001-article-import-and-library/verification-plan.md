@@ -77,3 +77,26 @@ With a still-active Clerk session, complete onboarding online and relaunch with 
 - A previously uncached public, non-bundled publisher loads the icon it advertises, alongside the same source row.
 - Reopening uses memory/disk without re-querying the publisher; failures keep the globe and briefly back off. Off-origin links/redirects, local hosts, oversized or non-image responses never yield icons.
 - Requests go to the publisher's root and icon (or the app's known public asset) without credentials, referrers or article URLs. Browsing Sources does not use Google, Brandfetch or Firecrawl.
+
+### Approved stored-edition delivery (#1101, #1098)
+
+Use the existing [stored article lifecycle](contracts/stored-article-lifecycle.md) and
+[versioned sync contract](../006-ios-ipados-sync-and-data-portability/contracts/sync-portability-api.yaml).
+On isolated PostgreSQL and synthetic stored objects, verify dry-run and rejected
+changes emit no hint; an explicitly authorized synthetic correction commits one
+new version and the server-owned hint to each still-eligible holder, with no hint
+for private, withdrawn, or unauthorized holders. Failure or a holder race must
+roll back the publication. Legacy pull ignores unsupported hints while
+correction-aware pull can replay retained hints through expiry and pagination;
+clients cannot manufacture the server-owned marker.
+
+Run the existing correction, sync, and library API suites, the Core wire decoding
+fixture, and Native `FeedReaderReliabilityTests/testApprovedCorrectionReplaysAcrossLegacyCursorAndWaitsForClosedReaderAndStoredBody`
+under the regular simulator gates. Confirm the old body, notes, locator and cursor
+remain intact while the reader is active and when the authorized stored endpoint
+is unavailable. On a controlled foreground retry after close, verify the actual
+persisted version/body updates atomically, without changing the note or locator.
+A no-pending close does not initiate acquisition; an idempotent replay makes no
+additional stored-body request. No publisher request, real administrative apply,
+production article change, new notification channel, or immediate delivery promise
+is part of acceptance.

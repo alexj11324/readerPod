@@ -2564,7 +2564,7 @@ final class FeedReaderReliabilityTests: XCTestCase {
         let r1 = await store.syncFeedsFromCloudDetailed(trigger: "cold_start")
         XCTAssertTrue(r1.succeeded)
         XCTAssertEqual(r1.newItemsCount, 1)
-        XCTAssertEqual(try db.fetchSyncCursor()?.lastSyncedCursor, 10)
+        XCTAssertEqual(try db.fetchSyncCursor(id: ReaderPodAppStore.articleCorrectionSyncCursorID)?.lastSyncedCursor, 10)
         let inboxCallsAfterPhase1 = transport.requests.filter { ($0.url?.path ?? "").hasSuffix("/library/items") }.count
         XCTAssertEqual(inboxCallsAfterPhase1, 1)
 
@@ -2581,18 +2581,18 @@ final class FeedReaderReliabilityTests: XCTestCase {
         let r3 = await store.syncFeedsFromCloudDetailed(trigger: "has_more_drain")
         XCTAssertTrue(r3.succeeded)
         XCTAssertEqual(r3.newItemsCount, 1)
-        XCTAssertEqual(try db.fetchSyncCursor()?.lastSyncedCursor, 12)
+        XCTAssertEqual(try db.fetchSyncCursor(id: ReaderPodAppStore.articleCorrectionSyncCursorID)?.lastSyncedCursor, 12)
         XCTAssertEqual(store.items.count, 2)
 
         // Phase 4: Stale cursor (< min_valid_cursor=50) triggers resyncRequired -> resets to cursor=0 -> converges to 55.
         try db.saveSyncCursor(
-            LocalSyncCursorRecord(id: "singleton", deviceID: "ios-test-device-1234", lastSyncedCursor: 2, minValidCursor: 1)
+            LocalSyncCursorRecord(id: ReaderPodAppStore.articleCorrectionSyncCursorID, deviceID: "ios-test-device-1234", lastSyncedCursor: 2, minValidCursor: 1)
         )
         scenario.withLock { $0 = 4 }
         let r4 = await store.syncFeedsFromCloudDetailed(trigger: "resync_recovery")
         XCTAssertTrue(r4.succeeded)
         XCTAssertEqual(r4.newItemsCount, 1)
-        let recovered = try XCTUnwrap(try db.fetchSyncCursor())
+        let recovered = try XCTUnwrap(try db.fetchSyncCursor(id: ReaderPodAppStore.articleCorrectionSyncCursorID))
         XCTAssertEqual(recovered.lastSyncedCursor, 55, "Cursor must advance past min_valid_cursor instead of looping on stale cursor")
         XCTAssertEqual(recovered.minValidCursor, 50)
         XCTAssertFalse(recovered.resyncRequired)
@@ -2655,6 +2655,135 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertFalse(outcome.succeeded)
         XCTAssertTrue(outcome.failed, "Partial inbox failure must report failed so UI never claims 'Up to date'")
         XCTAssertNil(store.lastFeedsCloudSyncedAt, "lastFeedsCloudSyncedAt MUST NOT advance when inbox fetch fails")
-        XCTAssertNil(try db.fetchSyncCursor(), "Sync cursor MUST NOT be persisted when inbox fetch fails")
+        XCTAssertNil(try db.fetchSyncCursor(id: ReaderPodAppStore.articleCorrectionSyncCursorID), "Sync cursor MUST NOT be persisted when inbox fetch fails")
     }
+
+    func testApprovedCorrectionReplaysAcrossLegacyCursorAndWaitsForClosedReaderAndStoredBody() async throws {
+        LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: true)
+        defer { LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: nil) }
+        let itemID = "30000000-0000-0000-0000-000000000091"
+        let articleID = "40000000-0000-0000-0000-000000000091"
+        let originalBlock = ContentBlock(locatorID: "retained-anchor", position: 0, blockType: "paragraph",
+                                         plainText: "Original retained readable paragraph.")
+        let newBlock = ContentBlock(locatorID: "approved-addition", position: 1, blockType: "paragraph",
+                                    plainText: "Reviewed correction adds previously missing information.")
+        func dto(_ version: Int) -> LibraryItemDTO {
+            LibraryItemDTO(id: itemID, articleID: articleID, state: .queue, isFavorite: true,
+                           tags: ["keep"], note: "Keep note", progressLocatorID: originalBlock.locatorID,
+                           progressRatio: 0.4, savedVia: .manual, importStatus: .ready,
+                           article: ArticleSummaryDTO(id: articleID, sourceType: .web,
+                            canonicalURL: "https://example.test/approved", sourceDomain: "example.test",
+                            title: "Reviewed example", accessState: .publicFull, contentVersion: version))
+        }
+        let db = try ReaderPodDatabase.inMemory()
+        // Use the same typed, atomically persisted row/body owner as ordinary
+        // library hydration, not a fabricated view-model completeness flag.
+        let initialRecord = LocalLibraryRecord(from: dto(1), cachedContentText: originalBlock.plainText)
+        try db.saveLibraryEdition(initialRecord, blocks: [originalBlock], document: nil)
+        XCTAssertEqual(try db.fetchItem(id: itemID)?.contentVersion, 1)
+        XCTAssertEqual(try db.fetchItem(id: itemID)?.bodyCompleteness, BodyCompleteness.full.rawValue)
+        XCTAssertEqual(try db.fetchContentBlocks(articleID: articleID), [originalBlock])
+        // An older binary already advanced its opaque singleton cursor past
+        // the correction; the upgraded consumer must replay the retained hint.
+        try db.saveSyncCursor(LocalSyncCursorRecord(id: "singleton", deviceID: "ios-legacy-fixture",
+                                                   lastSyncedCursor: 99))
+        let store = ReaderPodAppStore(database: db, seedItems: [], apiBaseURL: nil,
+                                      overrideOnboardingCompleted: true)
+        let installed = try XCTUnwrap(store.item(for: itemID))
+        XCTAssertEqual(installed.bodyCompleteness, .full)
+        XCTAssertEqual(installed.contentVersion, 1)
+        XCTAssertEqual(installed.blocks, [originalBlock])
+        let encoder = ReaderPodAPIClient.makeEncoder()
+        let subs = try encoder.encode(FeedSubscriptionListResponseDTO(subscriptions: []))
+        let updatedInbox = try encoder.encode(LibraryItemListResponseDTO(items: [dto(2)], nextCursor: nil))
+        let metadata = try encoder.encode(dto(2))
+        let corrected = try encoder.encode(ArticleContentPayload(articleID: articleID, contentVersion: 2,
+                                                                 detectedLanguage: "en", blocks: [originalBlock, newBlock]))
+        let earlier = SyncPullChangeDTO(seq: 7, entityType: .highlight, entityID: UUID().uuidString,
+                                       operation: .upsert, entityVersion: 1, originDeviceID: "other-device")
+        let hint = SyncPullChangeDTO(seq: 9, entityType: .libraryItem, entityID: itemID,
+                                    operation: .upsert, entityVersion: 1, originDeviceID: SyncPullChangeDTO.correctionOrigin,
+                                    approvedCorrection: ApprovedArticleCorrectionHint(articleID: articleID, contentVersion: 2))
+        let phase = OSAllocatedUnfairLock<Int>(initialState: 1)
+        let transport = Spec011StubTransport { request in
+            let path = request.url?.path ?? ""
+            let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let cursor = Int64(query.first(where: { $0.name == "cursor" })?.value ?? "0") ?? 0
+            let value: Data
+            var status = 200
+            switch path {
+            case "/v1/feeds/subscriptions": value = subs
+            case "/v1/sync/pull":
+                XCTAssertEqual(query.first(where: { $0.name == "article_corrections" })?.value, "true")
+                let changes = cursor >= 9 ? [] : (cursor >= 7 ? [hint] : [earlier, hint])
+                value = try encoder.encode(SyncPullResponseDTO(resyncRequired: false, minValidCursor: 0,
+                                                               nextCursor: 9, hasMore: false, changes: changes))
+            case "/v1/library/items": value = updatedInbox
+            case "/v1/library/items/"+itemID: value = metadata
+            case "/v1/library/items/"+itemID+"/content":
+                if phase.withLock({ $0 }) == 2 { status = 503; value = Data("{}".utf8) }
+                else { value = corrected }
+            default: XCTFail("Unexpected endpoint"); value = Data("{}".utf8); status = 404
+            }
+            return (value, HTTPURLResponse(url: request.url!, statusCode: status,
+                                          httpVersion: nil, headerFields: nil)!)
+        }
+        store.cloudFeedAPIClientOverride = ReaderPodAPIClient(baseURL: URL(string: "https://api.example.test/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "fixture-token"), transport: transport)
+        store.cloudFeedSessionAdmissionOverride = {
+            CloudFeedSessionAdmission(userID: "fixture-owner", isStillAdmitted: { true })
+        }
+        store.selectedArticleID = itemID
+        // The actual startup library metadata merge cannot initiate an eager
+        // stored-body request or stamp the old accepted text with v2.
+        var eager: [LibraryItemDTO] = []
+        _ = store.applyFetchedCloudLibraryDTOs([dto(2)], dtosNeedingBackgroundContent: &eager)
+        XCTAssertTrue(eager.isEmpty)
+        XCTAssertEqual(store.item(for: itemID)?.contentVersion, 1)
+        XCTAssertEqual(store.item(for: itemID)?.blocks, [originalBlock])
+        // The actual no-spinner lifecycle owner used by startup/foreground.
+        let startup = await store.syncCloudInboxAutomatically()
+        XCTAssertTrue(startup)
+        XCTAssertFalse(store.isRefreshingFeeds)
+        XCTAssertEqual(store.item(for: itemID)?.contentVersion, 1)
+        XCTAssertEqual(try db.fetchItem(id: itemID)?.contentVersion, 1)
+        XCTAssertEqual(try db.fetchContentBlocks(articleID: articleID), [originalBlock])
+        XCTAssertEqual(try db.fetchSyncCursor(id: ReaderPodAppStore.articleCorrectionSyncCursorID)?.lastSyncedCursor, 7)
+        XCTAssertEqual(try db.fetchSyncCursor()?.lastSyncedCursor, 99, "Old binary's cursor remains separate")
+        XCTAssertFalse(transport.requests.contains { $0.url?.path == "/v1/library/items/"+itemID+"/content" })
+
+        store.selectedArticleID = nil
+        phase.withLock { $0 = 2 }
+        // The root Reader-close callback enters the same owner only after
+        // the known deferred hint; a stored GET failure still retains it.
+        let closed = await store.syncCloudInboxAutomatically(afterReaderClose: true)
+        XCTAssertTrue(closed)
+        XCTAssertEqual(store.item(for: itemID)?.contentVersion, 1)
+        XCTAssertEqual(try db.fetchItem(id: itemID)?.contentVersion, 1)
+        XCTAssertEqual(try db.fetchContentBlocks(articleID: articleID), [originalBlock])
+        XCTAssertEqual(try db.fetchSyncCursor(id: ReaderPodAppStore.articleCorrectionSyncCursorID)?.lastSyncedCursor, 7)
+
+        phase.withLock { $0 = 3 }
+        let resumed = await store.syncCloudInboxAutomatically()
+        XCTAssertTrue(resumed)
+        XCTAssertEqual(store.item(for: itemID)?.contentVersion, 2)
+        XCTAssertEqual(store.item(for: itemID)?.blocks, [originalBlock, newBlock])
+        XCTAssertEqual(store.item(for: itemID)?.note, "Keep note")
+        XCTAssertEqual(store.item(for: itemID)?.progressLocatorID, originalBlock.locatorID)
+        let persisted = try XCTUnwrap(db.fetchItem(id: itemID))
+        XCTAssertEqual(persisted.contentVersion, 2)
+        XCTAssertEqual(persisted.note, "Keep note")
+        XCTAssertEqual(persisted.progressLocatorID, originalBlock.locatorID)
+        XCTAssertEqual(try db.fetchContentBlocks(articleID: articleID), [originalBlock, newBlock])
+        XCTAssertEqual(try db.fetchSyncCursor(id: ReaderPodAppStore.articleCorrectionSyncCursorID)?.lastSyncedCursor, 9)
+        let requests = transport.requests.filter { $0.url?.path == "/v1/library/items/"+itemID+"/content" }.count
+        let unnecessary = await store.syncCloudInboxAutomatically(afterReaderClose: true)
+        XCTAssertFalse(unnecessary, "Close without a pending correction makes no request")
+        let replayed = await store.syncCloudInboxAutomatically()
+        XCTAssertTrue(replayed)
+        XCTAssertFalse(transport.requests.contains { $0.url?.path == "/v1/feeds/subscriptions" })
+        XCTAssertEqual(transport.requests.filter { $0.url?.path == "/v1/library/items/"+itemID+"/content" }.count, requests)
+        XCTAssertFalse(transport.requests.contains { $0.url?.path.contains("extract") == true })
+    }
+
 }

@@ -219,6 +219,7 @@ struct ReaderPodApp: App {
                 updateIdleTimer()
                 if oldDepth > 0 && newDepth == 0 {
                     scheduleCalmGrowthEvaluation(delayMilliseconds: 900)
+                    Task { await store.syncCloudInboxAutomatically(afterReaderClose: true) }
                 } else if newDepth > 0 {
                     store.growthCoordinator.cancelScheduledEvaluation()
                 }
@@ -235,6 +236,7 @@ struct ReaderPodApp: App {
                     Task {
                         _ = await store.flushPendingImports()
                         await store.healIncompleteQueueItems()
+                        await store.syncCloudInboxAutomatically()
                         if store.subscriptionVerification != nil || store.isSubscriptionStatusUnavailable {
                             await store.refreshSubscriptionStatus()
                         }

@@ -315,6 +315,11 @@ public final class ReaderPodAppStore {
         }
     }
     public var isRefreshingFeeds: Bool = false
+    // One owner serializes pull, merge and cursor commit across manual and
+    // automatic cloud inbox opportunities. This is not the feed UI spinner.
+    @ObservationIgnored internal var cloudInboxDrainInFlight = false
+    @ObservationIgnored internal var deferredCorrectionAccountID: String? = nil
+    @ObservationIgnored internal var correctionCloseRetryRequested = false
     /// Timestamp of the latest successful pure cloud-sync Feeds pull (`syncFeedsFromCloud()`).
     public var lastFeedsCloudSyncedAt: Date? = nil
     public var undoSnapshot: LibraryUndoSnapshot?
@@ -1246,7 +1251,17 @@ public final class ReaderPodAppStore {
     public func refreshFromCloud() async {
         guard let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission() else { return }
         libraryRefreshCount += 1
-        defer { libraryRefreshCount -= 1 }
+        defer {
+            libraryRefreshCount -= 1
+            // Startup/sign-in use this same refresh owner. Correction replay
+            // is independent of metadata/body hydration and never blocks UI.
+            if LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled {
+                Task { [weak self] in
+                    guard LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }
+                    await self?.syncCloudInboxAutomatically()
+                }
+            }
+        }
         reconcilePrivateDocuments(with: fileOwnerLease)
         guard let listClient = interactiveAPIClient ?? apiClient,
               let contentClient = apiClient,
@@ -1367,7 +1382,18 @@ public final class ReaderPodAppStore {
             if existingHasHydratedBlocks, let existing {
                 blocks = existing.blocks
             } else {
-                if dtosNeedingBackgroundContent.count < Self.cloudRefreshMaxEagerContentFetches {
+                let acceptedPublicEdition = existing.map { previous in
+                    previous.id == dto.id && previous.articleID == dto.articleID &&
+                    previous.sourceType == .web && dto.article.sourceType == .web &&
+                    previous.accessState == .publicFull && dto.article.accessState == .publicFull &&
+                    previous.savedVia == dto.savedVia &&
+                    !Self.isProtectedPrivateOrAuthorizedItem(previous) &&
+                    Self.hasSubstantialExtractedBody(previous)
+                } ?? false
+                // A changed metadata version is not a correction approval.
+                // Existing accepted public editions are updated by the
+                // server-owned hint consumer, not eager body hydration.
+                if !acceptedPublicEdition && dtosNeedingBackgroundContent.count < Self.cloudRefreshMaxEagerContentFetches {
                     dtosNeedingBackgroundContent.append(dto)
                 }
                 blocks = (dto.article.sourceType != .web ? existing?.blocks : nil) ?? []

@@ -367,6 +367,12 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         )
     }
 
+    /// Exact owner-scoped metadata for a server-approved stored-edition hint.
+    public func getLibraryItem(itemID: String) async throws -> LibraryItemDTO {
+        let escaped = Self.escapePathComponent(itemID)
+        return try await sendJSON(method: "GET", path: "/library/items/\(escaped)", expectedStatuses: [200])
+    }
+
     public func getArticleContent(
         itemID: String,
         preferMarkdown: Bool = true
@@ -520,17 +526,20 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
     public func pullSyncChanges(
         cursor: Int64,
         deviceID: String,
-        limit: Int = 100
+        limit: Int = 100,
+        articleCorrections: Bool = false
     ) async throws -> SyncPullResponseDTO {
         let clampedLimit = min(max(limit, 1), 200)
+        var query = [
+            URLQueryItem(name: "cursor", value: String(max(0, cursor))),
+            URLQueryItem(name: "device_id", value: deviceID),
+            URLQueryItem(name: "limit", value: String(clampedLimit))
+        ]
+        if articleCorrections { query.append(URLQueryItem(name: "article_corrections", value: "true")) }
         return try await sendJSON(
             method: "GET",
             path: "/sync/pull",
-            queryItems: [
-                URLQueryItem(name: "cursor", value: String(max(0, cursor))),
-                URLQueryItem(name: "device_id", value: deviceID),
-                URLQueryItem(name: "limit", value: String(clampedLimit))
-            ],
+            queryItems: query,
             expectedStatuses: [200]
         )
     }
