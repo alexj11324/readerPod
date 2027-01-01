@@ -316,7 +316,7 @@ public final class AudioPlayerController: NSObject {
     private var previewSynthTask: Task<Void, Never>?
     private var previewAudioCache: [String: Data] = [:]
     private var activeSynthTask: Task<Void, Never>?
-    private typealias PrefetchedSpeech = Result<Data, EdgeQuotaError>
+    private typealias PrefetchedSpeech = Result<Data, AudioPlaybackFailure>
     private var prefetchedAudioTasks: [String: (
         lease: LiveServicesManager.ProductReadLease, task: Task<PrefetchedSpeech?, Never>
     )] = [:]
@@ -458,8 +458,9 @@ public final class AudioPlayerController: NSObject {
     ) {
         guard keepArticleSpeechInCurrentSession() else { return }
         let directStreamURL = Self.directAudioStreamURL(for: item)
-        if directStreamURL == nil, let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
-            store.openSubscriptionPaywall(preferredTier: .plus)
+        if directStreamURL == nil, let store = ReaderPodAppStore.current,
+           let failure = store.audioAdmission(for: .plus) {
+            presentAudioAdmissionFailure(failure)
             return
         }
         let previousMode = audioMode
@@ -537,6 +538,10 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func retryPlayback() {
+        if playbackFailure?.needsMembershipRefresh == true {
+            refreshAudioMembership()
+            return
+        }
         guard keepArticleSpeechInCurrentSession(), playbackFailure?.canRetry != false,
               let item = activeItem else { return }
         stopVoicePreview()
@@ -563,6 +568,10 @@ public final class AudioPlayerController: NSObject {
         if isPlaying {
             pause()
         } else {
+            if playbackFailure?.needsMembershipRefresh == true {
+                refreshAudioMembership()
+                return
+            }
             guard playbackFailure?.canRetry != false else { return }
             stopVoicePreview()
             wasPlayingBeforePreview = false
@@ -732,12 +741,16 @@ public final class AudioPlayerController: NSObject {
         let currentLanguage = activeSpokenLanguageCode
         let preferenceLanguage = TTSVoiceCatalog.normalizedLanguageCode(languageCode ?? currentLanguage)
         guard TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
-        if voice.provider.tier == .premium, ReaderPodAppStore.current?.hasFrontierTTSAccess != true {
-            presentTTSPaywall(preferredTier: .pro)
-            return
+        if voice.provider.tier == .premium {
+            guard let store = ReaderPodAppStore.current else { return }
+            if let failure = store.audioAdmission(for: .pro) {
+                presentAudioAdmissionFailure(failure)
+                return
+            }
         }
-        if voice.provider.tier == .enhanced, let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
-            presentTTSPaywall(preferredTier: .plus)
+        if voice.provider.tier == .enhanced, let store = ReaderPodAppStore.current,
+           let failure = store.audioAdmission(for: .plus) {
+            presentAudioAdmissionFailure(failure)
             return
         }
         // Persist against the signed-in account when available, or fall back to local preference storage
@@ -796,23 +809,16 @@ public final class AudioPlayerController: NSObject {
         previewSynthTask = Task { @MainActor [weak self] in
             guard let self else { return }
             guard !Task.isCancelled, self.previewState == .loading(voice.id) else { return }
-            if let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
-                let isFrontier = voice.provider.tier == .premium
-                self.previewState = .failed(
-                    voice.id,
-                    .admission(
-                        .tierRequired(
-                            requiredTier: isFrontier ? .pro : .plus,
-                            currentTier: .free,
-                            code: isFrontier ? "FRONTIER_TTS_REQUIRES_PRO" : "STANDARD_TTS_REQUIRES_PLUS",
-                            serverMessage: nil
-                        )
-                    )
-                )
+            if let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess,
+               let failure = store.audioAdmission(for: voice.provider.tier == .premium ? .pro : .plus) {
+                self.previewState = .failed(voice.id, failure)
+                if failure == .membershipChecking {
+                    await store.refreshSubscriptionStatus()
+                }
                 return
             }
             guard let lease = LiveServicesManager.productReadLease else {
-                self.previewState = .failed(voice.id, .retryable(String(localized: "Sign in to preview this voice.")))
+                self.previewState = .failed(voice.id, .signInRequired(reauthenticate: false))
                 return
             }
             self.configureAudioSession()
@@ -851,7 +857,8 @@ public final class AudioPlayerController: NSObject {
                 request = authorized
             } catch {
                 if self.previewState == .loading(voice.id), !Task.isCancelled {
-                    self.previewState = .failed(voice.id, .retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
+                    self.previewState = .failed(voice.id, LiveServicesManager.productReadLease == nil
+                        ? .signInRequired(reauthenticate: false) : .sessionVerificationFailed)
                 }
                 return
             }
@@ -889,7 +896,9 @@ public final class AudioPlayerController: NSObject {
                     ])
                     if self.previewState == .loading(voice.id) || self.previewState == .playing(voice.id) {
                         let resolvedFailure: AudioPlaybackFailure
-                        if let quotaError = error as? EdgeQuotaError {
+                        if let refusal = Self.audioHTTPRefusal(error) {
+                            resolvedFailure = refusal
+                        } else if let quotaError = error as? EdgeQuotaError {
                             resolvedFailure = .admission(quotaError)
                         } else {
                             let errCategory = AppNetworkErrorCategory.classify(
@@ -901,8 +910,6 @@ public final class AudioPlayerController: NSObject {
                                 String(localized: "You're offline. Connect to the internet to preview \(voice.displayName).")
                             case .timedOut:
                                 String(localized: "Preview for \(voice.displayName) timed out. Tap to try again.")
-                            case .unauthorized:
-                                String(localized: "Your session expired. Sign in again to preview voices.")
                             default:
                                 String(localized: "Unable to load preview for \(voice.displayName) right now. Please try again.")
                             }
@@ -1665,7 +1672,25 @@ public final class AudioPlayerController: NSObject {
         return blockDurations.prefix(min(index, blockDurations.count)).reduce(0, +)
     }
 
+    private nonisolated static func audioHTTPRefusal(_ error: any Error) -> AudioPlaybackFailure? {
+        if let failure = error as? AudioPlaybackFailure { return failure }
+        if let mp3 = error as? StreamingMP3Error, case .httpStatus(let status) = mp3 {
+            return AudioPlaybackFailure.httpRefusal(statusCode: status)
+        }
+        if let http = error as? ResilientHTTPClientError, case .httpStatus(let status, let body) = http {
+            if let admission = EdgeQuotaError.parseAudioAdmission(statusCode: status, data: Data(body.utf8)) {
+                return .admission(admission)
+            }
+            return AudioPlaybackFailure.httpRefusal(statusCode: status)
+        }
+        return nil
+    }
+
     private nonisolated static func cloudTTSFailureCategory(_ error: any Error) -> String {
+        if let refusal = audioHTTPRefusal(error) {
+            if refusal.signInAction != nil { return "http_401" }
+            if refusal == .voiceRequestDeclined { return "voice_request_declined" }
+        }
         if let quota = error as? EdgeQuotaError {
             switch quota {
             case .tierRequired: return "tier_required"
@@ -1794,8 +1819,9 @@ public final class AudioPlayerController: NSObject {
                             text: text,
                             startOffset: safeStartOffset
                         )
-                    case .failure(let quotaError):
-                        if self.tryFallbackToStandardVoiceAfterFrontierQuota(
+                    case .failure(let failure):
+                        if case .admission(let quotaError) = failure,
+                           self.tryFallbackToStandardVoiceAfterFrontierQuota(
                             quotaError,
                             requestedVoice: selectedVoice,
                             text: text,
@@ -1804,7 +1830,7 @@ public final class AudioPlayerController: NSObject {
                         ) {
                             return
                         }
-                        self.finishCloudTTSFailure(.admission(quotaError))
+                        self.finishCloudTTSFailure(failure)
                     case nil:
                         self.startStreamingBlock(
                             text: text, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, attempt: 1
@@ -1872,7 +1898,7 @@ public final class AudioPlayerController: NSObject {
     ) {
         guard isPlaying, currentBlockIndex == blockIdx, keepArticleSpeechInCurrentSession() else { return }
         guard let expectedLease = articleSpeechLease ?? LiveServicesManager.productReadLease else {
-            finishCloudTTSFailure(.retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
+            finishCloudTTSFailure(.signInRequired(reauthenticate: false))
             return
         }
         articleSpeechLease = expectedLease
@@ -1892,7 +1918,7 @@ public final class AudioPlayerController: NSObject {
             } catch {
                 guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 if LiveServicesManager.productReadLease == expectedLease {
-                    self.finishCloudTTSFailure(.retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
+                    self.finishCloudTTSFailure(.sessionVerificationFailed)
                 }
             }
         }
@@ -1935,7 +1961,12 @@ public final class AudioPlayerController: NSObject {
             },
             onError: { [weak self] error in
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
-                let quotaError = error as? EdgeQuotaError
+                let refusal = Self.audioHTTPRefusal(error)
+                let quotaError: EdgeQuotaError? = {
+                    if let error = error as? EdgeQuotaError { return error }
+                    if case .admission(let quota)? = refusal { return quota }
+                    return nil
+                }()
                 let errorCategory = AppNetworkErrorCategory.classify(
                     error,
                     isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
@@ -1955,6 +1986,10 @@ public final class AudioPlayerController: NSObject {
                 // structured quota/membership refusals (402/429/503 MEMBERSHIP_UNAVAILABLE),
                 // genuine offline errors, auth refusals, or cancellations, and NEVER silently
                 // degrade to a different voice or Apple local AVSpeechSynthesizer.
+                if let refusal, quotaError == nil {
+                    self.finishCloudTTSFailure(refusal)
+                    return
+                }
                 let shouldSkipRetry = quotaError != nil
                     || errorCategory == .offline
                     || errorCategory == .unauthorized
@@ -1993,8 +2028,6 @@ public final class AudioPlayerController: NSObject {
                     String(localized: "You're offline. Connect to the internet to play \(voice.displayName).")
                 case .timedOut:
                     String(localized: "\(voice.displayName) timed out while loading. Tap to retry.")
-                case .unauthorized:
-                    String(localized: "Your session expired. Sign in again to play audio.")
                 default:
                     String(localized: "Couldn't load \(voice.displayName) right now. Tap to retry.")
                 }
@@ -2056,8 +2089,13 @@ public final class AudioPlayerController: NSObject {
                 Self.logger.warning("\(rejectedReason, privacy: .public)")
                 return nil
             }
-            if http.mimeType == "application/json", let quotaError = EdgeQuotaError.parse(response: http, data: data) {
-                return .failure(quotaError)
+            if let quotaError = EdgeQuotaError.parseAudioAdmission(
+                response: http, data: http.mimeType == "application/json" ? data : nil
+            ) {
+                return .failure(.admission(quotaError))
+            }
+            if let refusal = AudioPlaybackFailure.httpRefusal(statusCode: http.statusCode) {
+                return .failure(refusal)
             }
             guard (200...299).contains(http.statusCode), data.count > 256 else {
                 Self.logger.warning(
@@ -2071,6 +2109,7 @@ public final class AudioPlayerController: NSObject {
         } catch let urlError as URLError where urlError.code == .cancelled {
             return nil
         } catch {
+            if let refusal = Self.audioHTTPRefusal(error) { return .failure(refusal) }
             Self.logger.warning(
                 "Cloud TTS prefetch error for voice \(voice.id, privacy: .public): \(String(describing: error), privacy: .public)"
             )
@@ -2181,6 +2220,46 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
+    func refreshAudioMembership() {
+        guard let store = ReaderPodAppStore.current, let lease = LiveServicesManager.productReadLease else { return }
+        let itemID = activeItem?.id
+        let originalFailure = playbackFailure
+        Task { @MainActor [weak self] in
+            await store.refreshSubscriptionStatus(for: lease)
+            guard let self, LiveServicesManager.productReadLease == lease,
+                  self.activeItem?.id == itemID, self.playbackFailure == originalFailure,
+                  self.playbackFailure?.needsMembershipRefresh == true else { return }
+            if let failure = store.audioAdmission(for: .plus) {
+                self.playbackFailure = failure
+                self.presentedPlaybackAlert = failure
+            } else {
+                // Verification is complete; let the user explicitly resume.
+                self.playbackFailure = nil
+                self.presentedPlaybackAlert = nil
+            }
+        }
+    }
+
+    func presentAudioAdmissionFailure(_ failure: AudioPlaybackFailure) {
+        if let tier = failure.preferredUpgradeTier {
+            presentTTSPaywall(preferredTier: tier)
+        } else if let reauthenticate = failure.signInAction {
+            AudioPlaybackFailure.presentAudioSignIn(reauthenticate: reauthenticate)
+        } else {
+            presentedPlaybackAlert = failure
+            if failure == .membershipChecking {
+                Task { await ReaderPodAppStore.current?.refreshSubscriptionStatus() }
+            }
+        }
+    }
+
+    func presentVoiceSelectionFailure(_ failure: AudioPlaybackFailure, voiceID: String) {
+        previewState = .failed(voiceID, failure)
+        if failure == .membershipChecking {
+            Task { await ReaderPodAppStore.current?.refreshSubscriptionStatus() }
+        }
+    }
+
     private func presentTTSPaywall(preferredTier: SubscriptionTier) {
         guard let store = ReaderPodAppStore.current else { return }
         let hadRootAudioSheet = store.isPresentingRootAudioSheet
@@ -2275,6 +2354,10 @@ public final class AudioPlayerController: NSObject {
     ) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
         let store = ReaderPodAppStore.current
         let frontierAllowed = (store?.hasFrontierTTSAccess == true) && !isUsingTransientFrontierQuotaFallback(for: accountID)
+        if let store, !store.hasStandardTTSAccess, !frontierAllowed,
+           let failure = store.audioAdmission(for: .plus) {
+            return .failure(failure)
+        }
         return TTSVoiceCatalog.playbackVoice(
             forLanguageCode: language,
             accountID: accountID,

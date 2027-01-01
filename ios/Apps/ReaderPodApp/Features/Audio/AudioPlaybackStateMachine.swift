@@ -176,6 +176,10 @@ public enum AudioSeekPlanner {
 extension AudioPlaybackFailure {
     public var alertTitle: String {
         switch self {
+        case .signInRequired:
+            return String(localized: "Sign In Required")
+        case .membershipChecking, .membershipCheckUnavailable, .voiceRequestDeclined:
+            return message
         case .unavailable:
             return String(localized: "Voice Unavailable")
         case .retryable:
@@ -197,22 +201,40 @@ extension AudioPlaybackFailure {
 
     public var showsChooseVoiceAction: Bool {
         switch self {
-        case .unavailable, .retryable, .admission(.membershipUnavailable):
+        case .unavailable, .retryable:
             return true
         case .admission(.tierRequired(let requiredTier, let currentTier, _, _)):
-            return requiredTier == .pro && currentTier != .free
-        case .admission(.quotaExceeded), .admission(.rateLimited):
+            return requiredTier == .pro && (currentTier == .trial || currentTier == .plus || currentTier == .pro)
+        case .admission(.quotaExceeded):
+            return isFrontierAllowanceExhausted
+        case .admission(.rateLimited), .admission(.membershipUnavailable), .signInRequired, .membershipChecking, .membershipCheckUnavailable, .voiceRequestDeclined:
             return false
         }
     }
 
+    @MainActor
+    static func presentAudioSignIn(reauthenticate: Bool) {
+        NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"),
+                                        object: nil, userInfo: ["reauthenticate": reauthenticate])
+    }
+
     public var showsUpgradeAction: Bool {
-        switch self {
-        case .admission(.tierRequired), .admission(.quotaExceeded):
-            return true
-        case .unavailable, .retryable, .admission(.rateLimited), .admission(.membershipUnavailable):
-            return false
-        }
+        preferredUpgradeTier != nil
+    }
+}
+
+extension ReaderPodAppStore {
+    /// Account-scoped presentation result. Never interprets the display fallback
+    /// `paidSubscriptionTier == .free` as verified free.
+    func audioAdmission(for requiredTier: SubscriptionTier) -> AudioPlaybackFailure? {
+        AudioPlaybackFailure.localAdmission(
+            requiredTier: requiredTier,
+            hasAccess: requiredTier == .pro ? hasFrontierTTSAccess : hasStandardTTSAccess,
+            signedIn: LiveServicesManager.productReadLease != nil,
+            confirmedFree: isConfirmedFree,
+            verifiedPaidTier: subscriptionVerification?.tier,
+            verificationUnavailable: isSubscriptionStatusUnavailable
+        )
     }
 }
 
@@ -240,7 +262,17 @@ struct AudioPlaybackFailureAlertModifier: ViewModifier {
                     isPresented: isPresented,
                     presenting: controller.presentedPlaybackAlert
                 ) { failure in
-                    if failure.canRetry {
+                    if let reauthenticate = failure.signInAction {
+                        Button("Sign In") {
+                            controller.dismissPlaybackAlert()
+                            AudioPlaybackFailure.presentAudioSignIn(reauthenticate: reauthenticate)
+                        }
+                    } else if failure.needsMembershipRefresh {
+                        Button("Try Again") {
+                            controller.dismissPlaybackAlert()
+                            controller.refreshAudioMembership()
+                        }
+                    } else if failure.canRetry {
                         Button("Try Again") {
                             controller.dismissPlaybackAlert()
                             controller.retryPlayback()
@@ -249,8 +281,9 @@ struct AudioPlaybackFailureAlertModifier: ViewModifier {
                     if showChooseVoiceButton
                         && !controller.isPlayingRemoteStream
                         && failure.showsChooseVoiceAction
-                        && (ReaderPodAppStore.current?.hasStandardTTSAccess ?? true) {
+                        && (ReaderPodAppStore.current?.hasStandardTTSAccess == true) {
                         let label: LocalizedStringKey = {
+                            if failure.isFrontierAllowanceExhausted { return "Choose Standard Voice" }
                             if case .admission(.tierRequired(.pro, let currentTier, _, _)) = failure,
                                currentTier != .free {
                                 return "Choose Standard Voice"
@@ -262,9 +295,8 @@ struct AudioPlaybackFailureAlertModifier: ViewModifier {
                             onChooseVoice()
                         }
                     }
-                    if failure.showsUpgradeAction && ReaderPodAppStore.current?.paidSubscriptionTier != .pro {
+                    if let targetTier = failure.preferredUpgradeTier, ReaderPodAppStore.current?.paidSubscriptionTier != .pro {
                         Button("Upgrade") {
-                            let targetTier = failure.preferredUpgradeTier
                             controller.dismissPlaybackAlert()
                             onUpgrade(targetTier)
                         }

@@ -140,3 +140,14 @@ As a user who alternates between reading and listening (commuting, walking with 
 - The mini-player shows the playing article's Discover cover when available, otherwise its reader artwork, with the existing site mark as the final fallback. Moving between articles does not change the mini-player's identity.
 - The expanded article player offers “Open Article” on iPhone and iPad. It opens the playing article in ReaderPod without changing playback or requiring a saved item. The existing paragraph jump remains a separate action.
 - The author page uses a left-aligned name, site and bio, a trailing portrait and a text-first works list with per-article source, year and reading time. Saving and following remain independent actions.
+
+## Audio admission presentation (#1100)
+
+This is a client-only follow-up to the existing audio contract, using the strict reader-admission parsing foundation from #1099. The backend entitlement, quota, voice synthesis/provider, caching, account isolation and playback contracts remain unchanged.
+
+- Starting narration, selecting a voice, and previewing a voice must distinguish confirmed Free/Plus from unknown account status, unavailable verification, and missing sign-in. Only a verified lower tier may offer the corresponding subscription action; missing verification must not send the user to checkout. Direct audio stream playback remains unaffected.
+- Audio 401 requires the existing sign-in action; 403 (including unknown SKU) and opaque, malformed or contradictory 402 are request refusals, not proof of subscription deficiency or expired login. Retryable session lookup failure remains distinct. A definitive refusal must not cause an immediate repeated request or a different provider.
+- Preserve actual Frontier, monthly and daily quota reasons and rate pacing. A trial Frontier limit is a trial allowance, while Pro Frontier is monthly. A stopped attempt must not claim playback continued or that a trial renews monthly. Offer a higher plan only for an explicit compatible recommendation and an existing Standard voice choice only when the account has verified access. Preserve existing legitimate Standard fallback.
+- Every state must use concise, understandable copy in all seven supported locales. Membership refresh must preserve account and item identity and must not resume speech automatically. Actual iPhone and iPad failure/normal routes, an accessible sign-in action and correct subscription choices are required verification.
+
+The observable wire interpretation and verification details are in [audio-admission-presentation.md](contracts/audio-admission-presentation.md) and [audio-admission-verification.md](audio-admission-verification.md). Acceptance is pending, not assumed from source.
