@@ -10,13 +10,18 @@ API, Clerk, RevenueCat and PostHog configuration; the test requires the
 product network endpoint to be disabled and no product admission.
 
 The sole intentional external data request is one normal anonymous GET,
-no cookies, credential storage, redirect or retry, for the US National
-Archives public-domain transcription of the 1787 Constitution:
-https://www.archives.gov/founding-docs/constitution-transcript .
-The preliminary read-only verification received HTTP 200, 70,555 bytes
-text/html and confirmed actual public-domain prose. The simulator test
-must independently receive HTTP 200 and readable substantive prose, not
-reuse that preliminary result or a fabricated document.
+no cookies, credential storage, redirect or retry, for Project Gutenberg's
+public-domain transcription of the same 1787 US Constitution:
+https://www.gutenberg.org/files/5/5-h/5-h.htm .
+The preliminary normal GET received HTTP 200, exact URL, text/html,
+30,175 bytes (SHA-256 8ec462865152ca95aa1ac41a1eccc3ffcf502e527dc1a1634daa2a044c517425).
+The actual HTML contains 112 paragraphs, 4,822 words including its title
+and markup text, all three historical anchors, and no image, cover,
+picture, audio, video, iframe, embed, object, SVG or corresponding media
+metadata. The actual product extractor recognizes paragraphs and media;
+the no-media guard still runs on the result. The simulator must
+independently retrieve the webpage and substantive prose, not reuse the
+preliminary response or fabricate a document.
 
 It passes the actual received HTML into the shipping anonymous
 capture extractor, checks original body and public access, imports its
@@ -56,3 +61,14 @@ only). All twelve real graph versions and checkout commits are checked, the
 actual generated diff is retained, and all other tracked source stays exact.
 This does not claim running against the stale tracked pin or fix the separate
 lock ownership issue.
+
+The second hosted attempt (53084682046), using the National Archives
+transcript, built the actual app and tests, verified the twelve dependencies
+and exact generated inputs, retrieved HTTP 200 and extracted the body and
+all historical anchors. The real extractor then returned a media block
+and the existing isolation assertion correctly failed before import,
+scrolling or screenshots. The current sole source substitution is the
+same public-domain Constitution on the official Project Gutenberg site;
+the media guard and all downstream assertions are unchanged. No content
+blocks are removed, and the actual hosted test still performs only one
+normal GET. The failed attempt is not counted as roundtrip acceptance.

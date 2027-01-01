@@ -36,7 +36,7 @@ final class HostedPublicPageD2Tests: XCTestCase {
             XCTFail("Hosted local QA must disable product network configuration and account admission.")
             return
         }
-        let url = try XCTUnwrap(URL(string: "https://www.archives.gov/founding-docs/constitution-transcript"))
+        let url = try XCTUnwrap(URL(string: "https://www.gutenberg.org/files/5/5-h/5-h.htm"))
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.urlCredentialStorage = nil
@@ -65,7 +65,7 @@ final class HostedPublicPageD2Tests: XCTestCase {
         let prose = article.blocks.map(\.plainText).joined(separator: " ")
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         XCTAssertTrue(article.title.contains("Constitution"))
-        XCTAssertTrue(prose.contains("We the People of the United States"))
+        XCTAssertTrue(prose.contains("We the people of the United States"))
         XCTAssertTrue(prose.contains("All legislative Powers herein granted"))
         XCTAssertTrue(prose.contains("The executive Power shall be vested"))
         XCTAssertGreaterThan(prose.split(whereSeparator: \.isWhitespace).count, 1_000)
@@ -83,7 +83,7 @@ final class HostedPublicPageD2Tests: XCTestCase {
                                       overrideOnboardingCompleted: true)
         store.isOfflineMode = true
         let entry = ImportedLibraryEntry(
-            title: article.title, author: article.authors.first, domain: "archives.gov",
+            title: article.title, author: article.authors.first, domain: "gutenberg.org",
             sourceURL: url.absoluteString, blocks: article.blocks, canonicalMarkdown: article.markdownBody
         )
         let imported = store.importParsedEntries([entry])
