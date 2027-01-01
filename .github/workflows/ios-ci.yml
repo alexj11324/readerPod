@@ -353,7 +353,7 @@ jobs:
     runs-on: macos-26
     needs: [changes, architecture-guard, ios-app-build]
     if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Resolve & Start Booting iPhone Simulator (Overlapped with Download)
         id: sim
