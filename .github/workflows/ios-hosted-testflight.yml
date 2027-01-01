@@ -1,0 +1,136 @@
+name: ReaderPod owner-only signed TestFlight release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_sha:
+        description: Exact current protected main commit SHA
+        required: true
+        type: string
+      ios_ci_run_id:
+        description: Successful full iOS CI main-push run ID for that exact SHA
+        required: true
+        type: string
+      marketing_version:
+        description: Exact owner-authorized marketing version (x.y.z)
+        required: true
+        type: string
+      build_number:
+        description: Exact owner-authorized positive build number
+        required: true
+        type: string
+      crash_free_rate:
+        description: Verified production ReaderPod 24h crash-free rate (percent, at least 99.8)
+        required: true
+        type: string
+      crash_checked_at_utc:
+        description: UTC measurement timestamp YYYY-MM-DDTHH:mm:ssZ (fresh within 2h)
+        required: true
+        type: string
+      crash_evidence_confirmed:
+        description: Owner confirms genuine measured 24h production crash evidence (not unsigned preflight)
+        required: true
+        default: false
+        type: boolean
+      signing_assets_approved:
+        description: Owner authorizes Apple automatic signing resource creation/update if needed for ReaderPod
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readerpod-ios-production-testflight
+  cancel-in-progress: false
+
+env:
+  RELEASE_SHA: ${{ inputs.release_sha }}
+  IOS_CI_RUN_ID: ${{ inputs.ios_ci_run_id }}
+  RELEASE_MARKETING_VERSION: ${{ inputs.marketing_version }}
+  RELEASE_BUILD_NUMBER: ${{ inputs.build_number }}
+  CRASH_FREE_RATE: ${{ inputs.crash_free_rate }}
+  CRASH_CHECKED_AT_UTC: ${{ inputs.crash_checked_at_utc }}
+  CRASH_EVIDENCE_CONFIRMED: ${{ inputs.crash_evidence_confirmed }}
+  SIGNING_ASSETS_APPROVED: ${{ inputs.signing_assets_approved }}
+  RELEASE_ACTOR_ID: ${{ github.actor_id }}
+  RELEASE_OWNER_ID: ${{ github.repository_owner_id }}
+
+jobs:
+  preflight:
+    name: Verify owner, exact protected main, full CI and crash evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Refuse non-owner, non-main or replay before checkout
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == alexj11324/readerPod && "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ]]
+          [[ -n "$RELEASE_ACTOR_ID" && "$RELEASE_ACTOR_ID" == "$RELEASE_OWNER_ID" && "$GITHUB_ACTOR" == "$GITHUB_TRIGGERING_ACTOR" && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$RELEASE_SHA" =~ ^[a-f0-9]{40}$ && "$RELEASE_SHA" == "$GITHUB_SHA" && "$SIGNING_ASSETS_APPROVED" == true ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 verified official commit
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify permanent fail-closed fixtures
+        run: python3 -B scripts/__tests__/test_ios_hosted_release.py
+      - name: Verify exact current full main runs and measured stability
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ios-hosted-release-gate.py
+
+  signed-testflight:
+    name: Signed archive, safety audit and verified internal TestFlight
+    needs: preflight
+    if: github.repository == 'alexj11324/readerPod' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.triggering_actor && github.run_attempt == 1 && inputs.signing_assets_approved
+    # This separate environment MUST be configured for exact main, no tags or
+    # PRs, independent approval/no administrative bypass, before storing secrets.
+    environment: ios-app-store-release
+    runs-on: macos-26
+    timeout-minutes: 50
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 verified official commit
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Recheck exact main and measured stability after environment approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/ios-hosted-release-gate.py
+      - name: Install hash-pinned existing release tools from maintained official releases
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
+          tools="$RUNNER_TEMP/readerpod-release-tools"
+          mkdir -m 700 "$tools"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --output "$tools/asc" https://github.com/rorkai/App-Store-Connect-CLI/releases/download/7.13.0/asc_7.13.0_macOS_arm64
+          printf '%s  %s\n' eb655dfcc75deb6afe47f23bfd7c11e4d3e69c6869691a6995d7ac13c1603a08 "$tools/asc" | shasum -a 256 -c
+          chmod 700 "$tools/asc"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --output "$tools/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip
+          printf '%s  %s\n' ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53 "$tools/xcodegen.zip" | shasum -a 256 -c
+          unzip -q "$tools/xcodegen.zip" -d "$tools"
+          test -x "$tools/xcodegen/bin/xcodegen"
+          DO_NOT_TRACK=1 "$tools/asc" version | grep -Eq '^7\.13\.0( |$)'
+          "$tools/xcodegen/bin/xcodegen" --version | grep -Fx 'Version: 2.49.0'
+          printf '%s\n%s\n' "$tools" "$tools/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Run existing release owner with ephemeral team key and verified ASC result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOSTED_RELEASE_ENV_READY: ${{ vars.HOSTED_RELEASE_ENV_READY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_TEAM_PRIVATE_KEY_P8: ${{ secrets.ASC_TEAM_PRIVATE_KEY_P8 }}
+          READERPOD_PROD_CLERK_PUBLISHABLE_KEY: ${{ secrets.READERPOD_PROD_CLERK_PUBLISHABLE_KEY }}
+          READERPOD_PROD_POSTHOG_PROJECT_TOKEN: ${{ secrets.READERPOD_PROD_POSTHOG_PROJECT_TOKEN }}
+          READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY: ${{ secrets.READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY }}
+        run: bash scripts/ios-hosted-testflight.sh
+      - name: Remove pinned release tools (no archive, key or log artifacts)
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/readerpod-release-tools"
