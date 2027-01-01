@@ -38,8 +38,11 @@ runtime assertion cannot be replaced by a trait or metadata assertion.
 
 The standard real graph uses 12 exact upstream versions and actual checkout
 commits, including Nuke 13.2.3 rather than tracked 14.0.2. Before build, only
-the unchanged original tracked lock or previously observed exact normalized
-lock is allowed; verify all graph rows and checkouts against the independently
+the unchanged original tracked lock or either of two previously observed
+exact normalized locks is allowed; the second derives from actual
+combined run 53092540975 and differs from the first only in originHash
+and swift-cmark's GitHub URL .git suffix, with identical 12 pins.
+No other resolved lock bytes are allowed. verify all graph rows and checkouts against the independently
 reviewed expected lock. The actual generated project, plan and post-build
 lock must satisfy full file hashes and exact changed path counts. Record
 bounded pre/post diagnostics; do not publish complete build settings or

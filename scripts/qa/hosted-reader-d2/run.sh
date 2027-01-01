@@ -192,6 +192,7 @@ PYGRAPH
 cd "$target"
 expected_lock="$here/expected-app-lock.json"
 test "$(hashfile "$expected_lock")" = fb584f2ca71b9e47e751b83b4b7753c078be52ace1baf569dc4dcff36b3b9365
+test "$(hashfile "$here/observed-app-lock.json")" = 01cc70e16097de7b07ba69873be2b15a56411a8a6fdc6fbdbab227851bfbe4f5
 record_app_inputs() {
   local stage="$1"
   {
@@ -213,7 +214,10 @@ verify_exact_generated_inputs() {
   if [[ "$stage" == prebuild && "$actual_lock" == 47403b049bdc144e7fc803f5f6541668c1447aafd19736709083c9ca950f14d8 ]]; then
     test "$changed" = "$(printf '%s\n%s' "$project" "$plan")"
   else
-    test "$actual_lock" = fb584f2ca71b9e47e751b83b4b7753c078be52ace1baf569dc4dcff36b3b9365
+    # The only two complete observed normalized results differ in originHash
+    # and the GitHub swift-cmark .git suffix; all actual 12 commits still match.
+    [[ "$actual_lock" == fb584f2ca71b9e47e751b83b4b7753c078be52ace1baf569dc4dcff36b3b9365 ||
+       "$actual_lock" == 01cc70e16097de7b07ba69873be2b15a56411a8a6fdc6fbdbab227851bfbe4f5 ]]
     test "$changed" = "$(printf '%s\n%s\n%s' "$lock" "$project" "$plan")"
   fi
   test "$(git ls-files --others --exclude-standard -- "${source_scope[@]}")" = "$proof"
