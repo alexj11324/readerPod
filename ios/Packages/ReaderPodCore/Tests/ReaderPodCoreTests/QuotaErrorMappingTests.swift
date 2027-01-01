@@ -568,6 +568,97 @@ struct QuotaErrorMappingTests {
         assertCalmUserCopy(errFromHeader)
     }
 
+    @Test("HN digest preserves the real Folio admission reason, tier and reset")
+    func hnDigestPreservesFolioDenial() async throws {
+        let endpoint = try #require(URL(string: "https://readerpod.invalid/v1"))
+        let transport = MockHTTPTransport { request in
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(
+                url: url, statusCode: 402, httpVersion: nil, headerFields: nil
+            ))
+            let body = Data(#"{"code":"QUOTA_EXCEEDED","reason":"FOLIO_LIMIT_EXCEEDED","message":"opaque diagnostic","current_tier":"plus","required_tier":"pro","reset_at":"2099-01-01T00:00:00Z"}"#.utf8)
+            return (body, response)
+        }
+        let api = ReaderPodAPIClient(baseURL: endpoint, tokenProvider: StaticAuthTokenProvider(token: "fixture"), transport: transport)
+        do {
+            _ = try await api.fetchHNDiscussionDigest(hnID: 1, targetLang: "en")
+            Issue.record("Expected an admission refusal")
+        } catch {
+            let quota = try #require(error as? EdgeQuotaError)
+            guard case .quotaExceeded(let tier, _, let reset, _, let code, _) = quota else {
+                Issue.record("Expected actual quota, not assumed tier requirement"); return
+            }
+            #expect(tier == .plus)
+            #expect(reset != nil)
+            #expect(code == "FOLIO_LIMIT_EXCEEDED")
+        }
+    }
+
+    @Test("Strict reader AI parser shares real reasons, rejects opaque or contradictory paid tiers, and preserves legacy callers")
+    func strictReaderAIAdmission() throws {
+        let response = try makeHTTPResponse(statusCode: 402)
+        for reason in ["FOLIO_LIMIT_EXCEEDED", "TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED"] {
+            let payload = Data("{\"code\":\"QUOTA_EXCEEDED\",\"reason\":\"\(reason)\",\"current_tier\":\"trial\",\"reset_at\":\"2099-01-01T00:00:00Z\"}".utf8)
+            let quota = try #require(EdgeQuotaError.parseReaderAIAdmission(response: response, data: payload))
+            guard case .quotaExceeded(let current, _, _, _, let actual, _) = quota else { Issue.record("quota expected"); return }
+            #expect(current == .trial)
+            #expect(actual == reason)
+            #expect(quota.resetAt != nil)
+            #expect(EdgeQuotaError.parse(response: response, data: payload)?.errorCode == "QUOTA_EXCEEDED")
+        }
+        for payload in ["", "not-json", #"{"code":"TIER_REQUIRED"}"#,
+                        #"{"code":"TIER_REQUIRED","required_tier":"plus","current_tier":"plus"}"#,
+                        #"{"code":"TIER_REQUIRED","required_tier":"pro","current_tier":"trial"}"#,
+                        #"{"code":"TIER_REQUIRED","required_tier":"bogus"}"#] {
+            #expect(EdgeQuotaError.parseReaderAIAdmission(response: response, data: Data(payload.utf8)) == nil)
+            #expect(EdgeQuotaError.parse(response: response, data: Data(payload.utf8)) != nil)
+        }
+        let tier = try #require(EdgeQuotaError.parseReaderAIAdmission(
+            response: response, data: Data(#"{"code":"TIER_REQUIRED","required_tier":"plus","current_tier":"free"}"#.utf8)
+        ))
+        #expect(tier.upgradeTier == .plus)
+        let pacing = try makeHTTPResponse(statusCode: 429, headers: ["Retry-After": "30"])
+        let daily = try #require(EdgeQuotaError.parseReaderAIAdmission(response: pacing,
+            data: Data(#"{"code":"RATE_LIMITED","reason":"DAILY_QUOTA_EXCEEDED"}"#.utf8)))
+        #expect(daily.errorCode == "DAILY_QUOTA_EXCEEDED")
+        #expect(daily.retryAfterSeconds == 30)
+        let burst = try #require(EdgeQuotaError.parseReaderAIAdmission(response: pacing,
+            data: Data(#"{"code":"RATE_LIMIT_EXCEEDED"}"#.utf8)))
+        #expect(burst == .rateLimited(retryAfterSeconds: 30, code: "RATE_LIMIT_EXCEEDED", serverMessage: nil))
+        let header = try makeHTTPResponse(statusCode: 503, headers: ["X-ReaderPod-Error-Code": "MEMBERSHIP_UNAVAILABLE"])
+        #expect(EdgeQuotaError.parseReaderAIAdmission(response: header, data: nil) == .membershipUnavailable(serverMessage: nil))
+        let unavailable = try makeHTTPResponse(statusCode: 503)
+        #expect(EdgeQuotaError.parseReaderAIAdmission(response: unavailable, data: Data(#"{"code":"MEMBERSHIP_UNAVAILABLE"}"#.utf8))
+                == .membershipUnavailable(serverMessage: nil))
+        #expect(EdgeQuotaError.parseReaderAIAdmission(response: unavailable, data: nil) == nil)
+    }
+
+    @Test("HN opted-in admission returns definitive 429/503 once, retains actual metadata",
+          arguments: [429, 503])
+    func hnAdmissionIsNotReplayed(status: Int) async throws {
+        let endpoint = try #require(URL(string: "https://readerpod.invalid/v1"))
+        let count = OSAllocatedUnfairLock(initialState: 0)
+        let transport = MockHTTPTransport { request in
+            count.withLock { $0 += 1 }
+            let url = try #require(request.url)
+            let headers = status == 429 ? ["Retry-After": "30"] : ["X-ReaderPod-Error-Code": "MEMBERSHIP_UNAVAILABLE"]
+            let response = try #require(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers))
+            let body = status == 429 ? Data(#"{"code":"RATE_LIMITED","reason":"DAILY_QUOTA_EXCEEDED"}"#.utf8) : Data()
+            return (body, response)
+        }
+        let resilient = ResilientHTTPClient(configuration: .init(maxRetries: 2), transport: transport, sleeper: { _ in })
+        let api = ReaderPodAPIClient(baseURL: endpoint, tokenProvider: StaticAuthTokenProvider(token: "fixture"), transport: resilient)
+        do {
+            _ = try await api.translateHNComments(hnID: 1, commentIDs: [2], targetLang: "en")
+            Issue.record("Expected typed refusal")
+        } catch {
+            let quota = try #require(error as? EdgeQuotaError)
+            #expect(quota.errorCode == (status == 429 ? "DAILY_QUOTA_EXCEEDED" : "MEMBERSHIP_UNAVAILABLE"))
+            if status == 429 { #expect(quota.retryAfterSeconds == 30) }
+            #expect(count.withLock { $0 } == 1)
+        }
+    }
+
     // MARK: - Malformed / Adversarial Payload Safety
 
     @Test("Never exposes raw JSON, HTML, or tracebacks and never crashes on malformed 402/429 payloads")
@@ -894,4 +985,70 @@ struct QuotaErrorMappingTests {
             try await group.waitForAll()
         }
     }
+
+    @Test("Audio 402 does not infer a paid plan or a higher recommendation")
+    func strictAudio402RequiresActualWireEvidence() throws {
+        let rejected = [
+            "",
+            "{}",
+            "not JSON",
+            #"{"code":"UNKNOWN_SKU","current_tier":"free","required_tier":"plus"}"#,
+            #"{"code":"TIER_REQUIRED","current_tier":"free"}"#,
+            #"{"code":"TIER_REQUIRED","required_tier":"pro"}"#,
+            #"{"code":"TIER_REQUIRED","current_tier":"unknown","required_tier":"plus"}"#,
+            #"{"code":"TIER_REQUIRED","current_tier":"trial","required_tier":"pro"}"#,
+            #"{"code":"TIER_REQUIRED","current_tier":"pro","required_tier":"pro"}"#,
+            #"{"code":"TIER_REQUIRED","reason":"STANDARD_TTS_REQUIRES_PLUS","current_tier":"free","required_tier":"pro"}"#,
+            #"{"code":"FRONTIER_TTS_DURATION_EXCEEDED","reason":"MONTHLY_QUOTA_EXCEEDED","current_tier":"trial"}"#,
+            #"{"code":"QUOTA_EXCEEDED","reason":"UNKNOWN_LIMIT","current_tier":"free"}"#
+        ]
+        for body in rejected {
+            #expect(EdgeQuotaError.parseAudioAdmission(statusCode: 402, data: Data(body.utf8)) == nil,
+                    "Opaque or contradictory audio response must remain a refusal")
+        }
+        // The generic legacy parser is unchanged for its existing non-opt-in consumers.
+        #expect(EdgeQuotaError.parse(statusCode: 402, data: Data("{}".utf8)) != nil)
+        let explicit = try #require(EdgeQuotaError.parseAudioAdmission(statusCode: 402, data: Data(
+            #"{"code":"TIER_REQUIRED","reason":"STANDARD_TTS_REQUIRES_PLUS","current_tier":"free","required_tier":"plus"}"#.utf8)))
+        #expect(AudioPlaybackFailure.admission(explicit).preferredUpgradeTier == .plus)
+        let frontier = try #require(EdgeQuotaError.parseAudioAdmission(statusCode: 402, data: Data(
+            #"{"code":"TIER_REQUIRED","reason":"FRONTIER_TTS_REQUIRES_PRO","current_tier":"plus","required_tier":"pro"}"#.utf8)))
+        #expect(AudioPlaybackFailure.admission(frontier).preferredUpgradeTier == .pro)
+        let opaqueQuota = try #require(EdgeQuotaError.parseAudioAdmission(statusCode: 402, data: Data(
+            #"{"code":"QUOTA_EXCEEDED","current_tier":"free","required_tier":null}"#.utf8)))
+        #expect(opaqueQuota.upgradeTier == nil)
+        #expect(AudioPlaybackFailure.admission(opaqueQuota).preferredUpgradeTier == nil)
+    }
+
+    @Test("Audio admission retains true Frontier, daily, monthly, pacing and membership distinctions")
+    func strictAudioRetainsGenuineQuotaReasons() throws {
+        let trial = try #require(EdgeQuotaError.parseAudioAdmission(statusCode: 402, data: Data(
+            #"{"code":"QUOTA_EXCEEDED","reason":"FRONTIER_TTS_DURATION_EXCEEDED","current_tier":"trial","required_tier":"pro","reset_at":"2027-02-01T00:00:00Z"}"#.utf8)))
+        #expect(trial.errorCode == "FRONTIER_TTS_DURATION_EXCEEDED")
+        #expect(AudioPlaybackFailure.admission(trial).preferredUpgradeTier == .pro)
+        #expect(AudioPlaybackFailure.admission(trial).isFrontierAllowanceExhausted)
+        let pro = try #require(EdgeQuotaError.parseAudioAdmission(statusCode: 402, data: Data(
+            #"{"code":"QUOTA_EXCEEDED","reason":"FRONTIER_TTS_DURATION_EXCEEDED","current_tier":"pro","required_tier":null}"#.utf8)))
+        #expect(pro.errorCode == trial.errorCode)
+        #expect(AudioPlaybackFailure.admission(pro).preferredUpgradeTier == nil)
+        #expect(AudioPlaybackFailure.admission(pro).message != AudioPlaybackFailure.admission(trial).message)
+        let monthly = try #require(EdgeQuotaError.parseAudioAdmission(statusCode: 402, data: Data(
+            #"{"code":"QUOTA_EXCEEDED","reason":"MONTHLY_QUOTA_EXCEEDED","current_tier":"plus","required_tier":"pro"}"#.utf8)))
+        #expect(monthly.errorCode == "MONTHLY_QUOTA_EXCEEDED")
+        let daily = try #require(EdgeQuotaError.parseAudioAdmission(statusCode: 429, data: Data(
+            #"{"code":"RATE_LIMITED","reason":"DAILY_QUOTA_EXCEEDED","current_tier":"pro"}"#.utf8),
+            retryAfterHeader: "120"))
+        #expect(daily.errorCode == "DAILY_QUOTA_EXCEEDED")
+        #expect(daily.retryAfterSeconds == 120)
+        let burst = try #require(EdgeQuotaError.parseAudioAdmission(statusCode: 429,
+            data: Data(#"{"code":"RATE_LIMIT_EXCEEDED"}"#.utf8), retryAfterHeader: "30"))
+        guard case .rateLimited = burst else { Issue.record("Burst must not become quota or plan"); return }
+        #expect(burst.retryAfterSeconds == 30)
+        let header = try makeHTTPResponse(statusCode: 503, headers: ["X-ReaderPod-Error-Code": "MEMBERSHIP_UNAVAILABLE"])
+        #expect(EdgeQuotaError.parseAudioAdmission(response: header, data: nil) == .membershipUnavailable(serverMessage: nil))
+        #expect(EdgeQuotaError.parseAudioAdmission(statusCode: 503, data: Data(#"{"code":"MEMBERSHIP_UNAVAILABLE"}"#.utf8))
+            == .membershipUnavailable(serverMessage: nil))
+        #expect(EdgeQuotaError.parseAudioAdmission(statusCode: 503, data: nil) == nil)
+    }
+
 }

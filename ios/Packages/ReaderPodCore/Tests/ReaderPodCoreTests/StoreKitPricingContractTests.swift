@@ -651,7 +651,28 @@ struct StoreKitPricingContractTests {
         #expect(voiceCatalogSrc.contains("hasFrontierTTSAccess"))
         #expect(audioControllerSrc.contains("hasStandardTTSAccess"))
         #expect(audioControllerSrc.contains("tryFallbackToStandardVoiceAfterFrontierQuota"))
-        #expect(readerBodySrc.contains("hasStandardTTSAccess"))
+        // Reader's actual start gate delegates to the shared audio admission
+        // owner. Preserve the old Standard access contract and prove the
+        // denial returns before the synthesis entry, with direct media exempt.
+        let readerStart = try #require(extractSwiftFunctionBody(named: "startAudio", in: readerBodySrc))
+        let direct = try #require(readerStart.range(of: "if AudioPlayerController.directAudioStreamURL(for: liveItem) == nil,"))
+        let gate = try #require(readerStart.range(of: "let failure = store.audioAdmission(for: .plus)"))
+        let start = try #require(readerStart.range(of: "store.audioPlayer.startListening("))
+        try #require(direct.lowerBound < gate.lowerBound && gate.lowerBound < start.lowerBound)
+        let denied = readerStart[gate.upperBound..<start.lowerBound]
+        #expect(denied.contains("failure.preferredUpgradeTier"))
+        #expect(denied.contains("failure.signInAction"))
+        #expect(denied.contains("return\n        }"))
+        let audioPolicySrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Audio/AudioPlaybackStateMachine.swift"), encoding: .utf8)
+        let policy = try #require(extractSwiftFunctionBody(named: "audioAdmission", in: audioPolicySrc))
+        #expect(policy.contains("AudioPlaybackFailure.localAdmission("))
+        #expect(policy.contains("hasAccess: requiredTier == .pro ? hasFrontierTTSAccess : hasStandardTTSAccess"))
+        #expect(policy.contains("signedIn: LiveServicesManager.productReadLease != nil"))
+        #expect(policy.contains("confirmedFree: isConfirmedFree"))
+        #expect(policy.contains("verifiedPaidTier: subscriptionVerification?.tier"))
+        let accountSrc = try String(contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift"), encoding: .utf8)
+        #expect(accountSrc.contains("var hasStandardTTSAccess: Bool {\n        hasPlusAccess"))
+        #expect(accountSrc.contains("var hasPlusAccess: Bool {\n        paidSubscriptionTier >= .plus || isReverseTrialActive"))
 
         // Must keep Restore Purchases + Privacy + Terms via canonical ReaderPodLegalURLs (App Store Guidelines 3.1.1 / 3.1.2)
         #expect(src.contains("Restore Purchases"))

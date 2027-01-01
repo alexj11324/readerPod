@@ -550,10 +550,11 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
         )
 
         // Enable Bilingual mode so tall (~300pt) bilingual blocks populate above the viewport.
-        let translateButton = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS[c] 'Translate' OR label CONTAINS[c] 'Bilingual' OR identifier CONTAINS[c] 'translate'")
-        ).firstMatch
+        // Use the real toolbar control's stable identifier instead of scanning
+        // the entire accessibility tree for an English label on zh-Hans / AX3.
+        let translateButton = app.navigationBars.firstMatch.buttons["reader.toolbar.translate"].firstMatch
         XCTAssertTrue(translateButton.waitForExistence(timeout: 6), "Translate button must exist.")
+        XCTAssertTrue(translateButton.wait(for: \.isHittable, toEqual: true, timeout: 5))
         translateButton.tap()
 
         let firstZh = app.textViews.matching(NSPredicate(format: "value CONTAINS '[Z00]'")).firstMatch

@@ -135,14 +135,47 @@ public final class HackerNewsDiscussionStore {
 
     public var digest: HNDiscussionDigestDTO? = nil
     public var isLoadingDigest: Bool = false
-    public var digestErrorMessage: String? = nil
-    public var digestErrorCategory: AppNetworkErrorCategory? = nil
+    private struct AdmissionContext: Equatable {
+        let storyID: Int
+        let language: String
+        let account: LiveServicesManager.ProductReadLease?
+    }
+
+    private var digestFailureContext: AdmissionContext?
+    private var digestRequestContext: AdmissionContext?
+    private var digestRequestID: UUID?
+    private var activeDigestTargetLang: String?
+    var digestFailure: FolioError?
+    public var digestErrorCategory: AppNetworkErrorCategory? { digestFailure?.toAppNetworkErrorCategory(isDeviceOffline: false) }
+    public var digestErrorMessage: String? {
+        guard let failure = digestFailure, digestFailureContext?.storyID == story?.id,
+              digestFailureContext?.account == LiveServicesManager.productReadLease,
+              digestFailureContext?.language == activeDigestTargetLang else { return nil }
+        switch failure {
+        case .serverError:
+            return String(localized: "Digest unavailable")
+        default: return failure.noticeText
+        }
+    }
 
     public var translationsByCommentID: [Int: String] = [:]
     public var activeTranslationTargetLang: String? = nil
     public var isTranslatingComments: Bool = false
-    public var translationErrorMessage: String? = nil
-    public var translationErrorCategory: AppNetworkErrorCategory? = nil
+    private var translationFailureContext: AdmissionContext?
+    private var translationRequestContext: AdmissionContext?
+    private var translationRequestID: UUID?
+    var translationFailure: FolioError?
+    public var translationErrorCategory: AppNetworkErrorCategory? { translationFailure?.toAppNetworkErrorCategory(isDeviceOffline: false) }
+    public var translationErrorMessage: String? {
+        guard let failure = translationFailure, translationFailureContext?.storyID == story?.id,
+              translationFailureContext?.account == LiveServicesManager.productReadLease,
+              translationFailureContext?.language == activeTranslationTargetLang else { return nil }
+        switch failure {
+        case .serverError:
+            return String(localized: "Translation unavailable")
+        default: return failure.noticeText
+        }
+    }
 
     public var collapsedCommentIDs: Set<Int> = []
     public var highlightedCommentID: Int? = nil
@@ -194,6 +227,16 @@ public final class HackerNewsDiscussionStore {
         return max(story.numComments, comments.count)
     }
 
+    func noteConnectivityRestored() {
+        if digestErrorMessage != nil, digestFailure == .offline { digestFailure = .connectivityRestored }
+        if translationErrorMessage != nil, translationFailure == .offline { translationFailure = .connectivityRestored }
+    }
+
+    func notePlanChanged() {
+        if digestFailure?.requiresExplicitRecovery == true { digestFailure = .planChanged }
+        if translationFailure?.requiresExplicitRecovery == true { translationFailure = .planChanged }
+    }
+
     public func resetForNewArticle() {
         highlightClearTask?.cancel()
         highlightClearTask = nil
@@ -205,13 +248,18 @@ public final class HackerNewsDiscussionStore {
         isLookingUp = false
         digest = nil
         isLoadingDigest = false
-        digestErrorMessage = nil
-        digestErrorCategory = nil
+        digestFailure = nil
+        digestFailureContext = nil
+        digestRequestContext = nil
+        digestRequestID = nil
+        activeDigestTargetLang = nil
         translationsByCommentID = [:]
         activeTranslationTargetLang = nil
         isTranslatingComments = false
-        translationErrorMessage = nil
-        translationErrorCategory = nil
+        translationFailure = nil
+        translationFailureContext = nil
+        translationRequestContext = nil
+        translationRequestID = nil
         collapsedCommentIDs = []
         highlightedCommentID = nil
         pendingScrollCommentID = nil
@@ -277,6 +325,14 @@ public final class HackerNewsDiscussionStore {
         isOffline: Bool
     ) async {
         guard let story else { return }
+        let context = AdmissionContext(storyID: story.id, language: targetLang, account: LiveServicesManager.productReadLease)
+        activeDigestTargetLang = targetLang
+        if digestRequestContext != context {
+            digestRequestID = nil
+            digestRequestContext = nil
+            isLoadingDigest = false
+        }
+        if digestFailureContext != context { digestFailure = nil; digestFailureContext = nil }
         if !force,
            let current = digest,
            current.hnID == story.id,
@@ -286,21 +342,32 @@ public final class HackerNewsDiscussionStore {
         if !force,
            let cached = HackerNewsMemoryCache.shared.cachedDigest(hnID: story.id, targetLang: targetLang) {
             digest = cached
-            digestErrorMessage = nil
-            digestErrorCategory = nil
+            digestFailure = nil
+            digestFailureContext = nil
             return
         }
+        if let failure = digestFailure, failure.requiresExplicitRecovery,
+           !force || failure.recoveryAction(at: Date(), isOffline: isOffline) != .retry { return }
         guard !isOffline else {
-            digestErrorCategory = .offline
-            digestErrorMessage = String(localized: "Connect to the internet to load the Hacker News digest.")
+            digestFailure = .offline
+            digestFailureContext = context
             return
         }
         guard !isLoadingDigest else { return }
 
+        let requestID = UUID()
+        digestRequestID = requestID
+        digestRequestContext = context
         isLoadingDigest = true
-        digestErrorMessage = nil
-        digestErrorCategory = nil
-        defer { isLoadingDigest = false }
+        digestFailure = nil
+        digestFailureContext = nil
+        defer {
+            if digestRequestID == requestID {
+                digestRequestID = nil
+                digestRequestContext = nil
+                isLoadingDigest = false
+            }
+        }
 
         let client = apiClientFactory()
         do {
@@ -309,7 +376,9 @@ public final class HackerNewsDiscussionStore {
                 targetLang: targetLang,
                 forceRefresh: force
             )
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, digestRequestID == requestID,
+                  self.story?.id == context.storyID, activeDigestTargetLang == context.language,
+                  LiveServicesManager.productReadLease == context.account else { return }
             digest = fetched
             HackerNewsMemoryCache.shared.storeDigest(fetched)
         } catch {
@@ -318,13 +387,11 @@ public final class HackerNewsDiscussionStore {
             }
             let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isOffline)
             guard category.shouldPresentToUser else { return }
-            HackerNewsHTTP.logger.warning("HN digest failed: \(String(describing: error), privacy: .public)")
-            digestErrorCategory = category
-            digestErrorMessage = userFacingErrorMessage(
-                for: error,
-                category: category,
-                fallback: String(localized: "Could not generate discussion digest right now.")
-            )
+            guard digestRequestID == requestID, self.story?.id == context.storyID,
+                  activeDigestTargetLang == context.language, LiveServicesManager.productReadLease == context.account else { return }
+            HackerNewsHTTP.logger.warning("HN digest request failed")
+            digestFailure = FolioLiveClient.mapError(error)
+            digestFailureContext = context
         }
     }
 
@@ -335,16 +402,23 @@ public final class HackerNewsDiscussionStore {
         isOffline: Bool
     ) async {
         commentLanguageMode = mode
-        translationErrorMessage = nil
         guard mode == .bilingual else { return }
         await translateLoadedCommentsIfNeeded(targetLang: targetLang, isOffline: isOffline)
     }
 
     public func translateLoadedCommentsIfNeeded(
         targetLang: String,
-        isOffline: Bool
+        isOffline: Bool,
+        retry: Bool = false
     ) async {
         guard let story, !comments.isEmpty else { return }
+        let context = AdmissionContext(storyID: story.id, language: targetLang, account: LiveServicesManager.productReadLease)
+        if translationRequestContext != context {
+            translationRequestID = nil
+            translationRequestContext = nil
+            isTranslatingComments = false
+        }
+        if translationFailureContext != context { translationFailure = nil; translationFailureContext = nil }
 
         if activeTranslationTargetLang != targetLang {
             activeTranslationTargetLang = targetLang
@@ -359,28 +433,41 @@ public final class HackerNewsDiscussionStore {
             .filter { translationsByCommentID[$0] == nil }
 
         guard !missingIDs.isEmpty else {
-            translationErrorMessage = nil
-            translationErrorCategory = nil
+            translationFailure = nil
+            translationFailureContext = nil
             return
         }
+        if let failure = translationFailure, failure.requiresExplicitRecovery,
+           !retry || failure.recoveryAction(at: Date(), isOffline: isOffline) != .retry { return }
         guard !isOffline else {
-            translationErrorCategory = .offline
-            translationErrorMessage = String(localized: "Connect to the internet to translate comments.")
+            translationFailure = .offline
+            translationFailureContext = context
             return
         }
         guard !isTranslatingComments else { return }
 
+        let requestID = UUID()
+        translationRequestID = requestID
+        translationRequestContext = context
         isTranslatingComments = true
-        translationErrorMessage = nil
-        translationErrorCategory = nil
-        defer { isTranslatingComments = false }
+        translationFailure = nil
+        translationFailureContext = nil
+        defer {
+            if translationRequestID == requestID {
+                translationRequestID = nil
+                translationRequestContext = nil
+                isTranslatingComments = false
+            }
+        }
 
         let client = apiClientFactory()
         let batchSize = 25
         var startIndex = 0
 
         while startIndex < missingIDs.count {
-            guard !Task.isCancelled, commentLanguageMode == .bilingual else { return }
+            guard !Task.isCancelled, translationRequestID == requestID, commentLanguageMode == .bilingual,
+                  self.story?.id == context.storyID, activeTranslationTargetLang == context.language,
+                  LiveServicesManager.productReadLease == context.account else { return }
             let endIndex = min(startIndex + batchSize, missingIDs.count)
             let batchIDs = Array(missingIDs[startIndex..<endIndex])
             do {
@@ -389,7 +476,9 @@ public final class HackerNewsDiscussionStore {
                     commentIDs: batchIDs,
                     targetLang: targetLang
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, translationRequestID == requestID, self.story?.id == context.storyID,
+                      activeTranslationTargetLang == context.language,
+                      LiveServicesManager.productReadLease == context.account else { return }
                 var newlyDecoded: [Int: String] = [:]
                 for commentID in batchIDs {
                     if let translated = response.translatedText(for: commentID) {
@@ -410,13 +499,11 @@ public final class HackerNewsDiscussionStore {
                 }
                 let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isOffline)
                 guard category.shouldPresentToUser else { return }
-                HackerNewsHTTP.logger.warning("HN comment translation failed: \(String(describing: error), privacy: .public)")
-                translationErrorCategory = category
-                translationErrorMessage = userFacingErrorMessage(
-                    for: error,
-                    category: category,
-                    fallback: String(localized: "Could not translate comments right now.")
-                )
+                guard translationRequestID == requestID, self.story?.id == context.storyID, activeTranslationTargetLang == context.language,
+                      LiveServicesManager.productReadLease == context.account else { return }
+                HackerNewsHTTP.logger.warning("HN comment translation request failed")
+                translationFailure = FolioLiveClient.mapError(error)
+                translationFailureContext = context
                 return
             }
             startIndex = endIndex
@@ -451,28 +538,4 @@ public final class HackerNewsDiscussionStore {
         }
     }
 
-    private func userFacingErrorMessage(
-        for error: Error,
-        category: AppNetworkErrorCategory,
-        fallback: String
-    ) -> String {
-        if let apiError = error as? ReaderPodAPIError {
-            switch apiError {
-            case .serverError(let statusCode, _) where statusCode == 429:
-                return String(localized: "Too many requests. Please try again in a moment.")
-            case .serverError(let statusCode, _) where statusCode == 402:
-                return String(localized: "Upgrade to continue using AI discussion tools.")
-            case .missingAuthToken:
-                return String(localized: "Sign in to load AI discussion insights.")
-            default:
-                break
-            }
-        }
-        switch category {
-        case .offline, .timedOut, .rateLimited, .unauthorized, .membershipUnavailable, .connectionInterrupted:
-            return category.presentation(context: .hackerNews).message
-        case .serverUnavailable, .decodeFailed, .cancelled:
-            return fallback
-        }
-    }
 }

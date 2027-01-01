@@ -41,6 +41,7 @@ extension ArticleReaderView {
         for item: LibraryItemViewModel,
         blocks: [ContentBlock]
     ) -> Bool {
+        if ReaderPodAppStore.hasSubstantialExtractedBody(item) { return false }
         let hasQueued = item.importStatus == "queued"
             || item.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") }
         let hasFailed = item.importStatus == "failed"
@@ -52,27 +53,16 @@ extension ArticleReaderView {
         for item: LibraryItemViewModel,
         blocks: [ContentBlock]
     ) -> Bool {
-        guard item.accessState != .paywallPreview,
-              item.accessState != .fetchFailed,
-              item.accessState != .unsupportedFormat else {
-            return false
-        }
-        return blocks.contains {
-            !["image", "cover", "video", "divider"].contains($0.blockType)
-                && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-        }
+        let action = readerOpenAction(for: item, blocks: blocks)
+        return action == .renderCachedFull || action == .renderVerifiedFullFeed
     }
 
-    static func resolveAwaitingExtraction(
-        for item: LibraryItemViewModel,
-        blocks: [ContentBlock],
-        isExtractingContent: Bool,
-        hasCompletedExtractionCheck: Bool
-    ) -> Bool {
+    static func readerOpenAction(for item: LibraryItemViewModel, blocks: [ContentBlock]) -> ReaderOpenAction {
         let previewTextCount = blocks.filter {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
                 && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
         }.count
+        let readableTextCount = item.isTranscriptItem || ReaderPodAppStore.hasReadableNonPlaceholderBlock(blocks) ? previewTextCount : 0
         let effectiveCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
             stored: item.bodyCompleteness,
             accessState: item.accessState,
@@ -80,14 +70,26 @@ extension ArticleReaderView {
             blocks: blocks,
             savedVia: item.savedVia.rawValue
         )
-        let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
+        return BodyCompletenessPolicy.decideReaderOpenAction(
             accessState: item.accessState,
             bodyCompleteness: effectiveCompleteness,
             importStatus: item.importStatus,
-            proseBlockCount: previewTextCount,
-            isTranscriptOrMedia: item.isTranscriptItem
+            proseBlockCount: readableTextCount,
+            isTranscriptOrMedia: item.isTranscriptItem,
+            transcriptSegmentCount: item.transcriptSegments.count
         )
-        return openAction == .showSkeletonAndFetchFull && (isExtractingContent || !hasCompletedExtractionCheck)
+    }
+
+    static func resolveAwaitingExtraction(
+        for item: LibraryItemViewModel,
+        blocks: [ContentBlock],
+        isExtractingContent: Bool,
+        hasCompletedExtractionCheck: Bool,
+        isOffline: Bool = false
+    ) -> Bool {
+        guard readerOpenAction(for: item, blocks: blocks) == .showSkeletonAndFetchFull else { return false }
+        let importInFlight = !isOffline && (item.importStatus == ImportStatus.queued.rawValue || item.importStatus == ImportStatus.processing.rawValue)
+        return importInFlight || isExtractingContent || !hasCompletedExtractionCheck
     }
 
     static func resolveFrameZeroLanguageState(
@@ -198,10 +200,16 @@ extension ArticleReaderView {
             return FrameZeroRestoreState(savedLocatorID: nil, savedIndex: nil, savedRatio: 0)
         }
         let savedRecord = store.savedReadingState(for: item)
-        let savedLocator = item.progressLocatorID ?? savedRecord?.progressLocatorID
-        let savedRatio = max(item.progressRatio, savedRecord?.progressRatio ?? 0)
-        guard let savedLocator,
-              let savedIdx = blocks.firstIndex(where: { $0.locatorID == savedLocator }),
+        let hasSavedPosition = savedRecord?.progressLocatorID != nil || (savedRecord?.progressRatio ?? 0) > 0
+        let candidateLocator = hasSavedPosition ? savedRecord?.progressLocatorID : item.progressLocatorID
+        let savedRatio = hasSavedPosition ? savedRecord?.progressRatio ?? item.progressRatio : item.progressRatio
+        let aliases = ArticleDocumentProjectionCache.shared.contentVersion(for: item.articleID) == item.contentVersion
+            ? ArticleDocumentProjectionCache.shared.locatorAliases(for: item.articleID) : nil
+        guard let originalLocator = candidateLocator else {
+            return FrameZeroRestoreState(savedLocatorID: nil, savedIndex: nil, savedRatio: savedRatio)
+        }
+        let savedLocator = LocatorBuilder.resolveLocator(originalLocator, aliases: aliases)
+        guard let savedIdx = blocks.firstIndex(where: { $0.locatorID == savedLocator }),
               ReaderScrollAnchorCoordinator.shouldRestoreProgressLocator(
                   locatorIndex: savedIdx,
                   totalBlockCount: blocks.count,
@@ -338,43 +346,32 @@ extension ArticleReaderView {
         blocks precomputedBlocks: [ContentBlock]? = nil,
         isAwaitingExtraction: Bool = false
     ) {
-        guard !hasRestoredSavedPosition, !isAwaitingExtraction, store.pendingJumpLocatorID == nil else { return }
-        if isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID {
-            hasRestoredSavedPosition = true
-            scrollMetrics.activeLocatorID = activeID
-            #if canImport(UIKit)
-            scrollController.restoreSavedLocator(activeID)
-            #endif
-            return
-        }
+        guard scrollMetrics.canRequestInitialRestore, !isAwaitingExtraction,
+              store.pendingJumpLocatorID == nil else { return }
         let currentItem = liveItem
         let blocks = precomputedBlocks ?? displayBlocks
         guard !blocks.isEmpty, !Self.isPlaceholderOnlyBlocks(for: currentItem, blocks: blocks) else { return }
-        hasRestoredSavedPosition = true
-        let restore = Self.resolveFrameZeroRestoreState(
-            item: currentItem,
-            store: store,
-            blocks: blocks,
-            isAwaitingExtraction: false
-        )
-        guard let savedLocator = restore.savedLocatorID else {
-            return
+        let locator: String?
+        let ratio: Double?
+        if isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID {
+            locator = activeID
+            ratio = nil
+        } else {
+            let restore = Self.resolveFrameZeroRestoreState(
+                item: currentItem, store: store, blocks: blocks, isAwaitingExtraction: false
+            )
+            locator = restore.savedLocatorID
+            ratio = restore.savedRatio
         }
-        initialRestoreLocatorID = savedLocator
-        scrollMetrics.activeLocatorID = savedLocator
-        scrollMetrics.firstVisibleLocatorID = savedLocator
-        scrollMetrics.centeredLocatorID = savedLocator
-        scrollMetrics.scrollOffsetY = 64
-        scrollMetrics.lastPersistedProgressRatio = restore.savedRatio
-        scrollMetrics.anchorCoordinator.beginLock(
-            anchorLocatorID: savedLocator,
-            reason: .initialRestore,
-            now: ProcessInfo.processInfo.systemUptime
-        )
-        isScrolledPastMasthead = true
+        guard let locator else { return }
         #if canImport(UIKit)
-        scrollController.restoreSavedLocator(savedLocator)
+        // The collection/metrics owner arbitrates a real viewport, never overwrite it
+        // with a synthetic offset just because a persisted save result arrived.
+        if scrollController.restoreSavedLocator(locator, ratio: ratio, metrics: scrollMetrics) {
+            initialRestoreLocatorID = locator
+        }
         #endif
+
     }
 
     func toggleOrStopTranslation() {
