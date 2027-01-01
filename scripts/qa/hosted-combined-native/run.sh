@@ -7,8 +7,12 @@ cd "$root"
    "${GITHUB_REPOSITORY:-}" == alexj11324/readerPod &&
    "${GITHUB_REF:-}" == refs/heads/qa/readerpod-combined-correction-inputs-20270101 &&
    "${GITHUB_EVENT_NAME:-}" == push && "$(uname -m)" == arm64 ]] || exit 2
-test "$(git rev-parse HEAD^)" = 77607fe98633d32095d14d591496abc69a35acf5
-test "$(git rev-parse HEAD^^{tree})" = a171e504f75885c42b65babcd5bbc1e68f015d01
+# This fast-forward QA-only revision retains both previously reviewed
+# QA parent and the original immutable business/source parent.
+source_revision=77607fe98633d32095d14d591496abc69a35acf5
+test "$(git rev-parse HEAD^)" = e5cbb8c1014e3d7c830e40a0b612c096a8d33642
+test "$(git rev-parse HEAD^^)" = "$source_revision"
+test "$(git rev-parse "$source_revision^{tree}")" = a171e504f75885c42b65babcd5bbc1e68f015d01
 git diff --exit-code HEAD
 source_scope=(ios/Apps ios/Tests ios/UITests ios/Packages ios/project.yml ios/TestPlans ios/Config)
 if [[ "${1:-}" == preflight ]]; then
@@ -26,8 +30,8 @@ elif [[ "${1:-}" == app ]]; then
 else
   exit 2
 fi
-expected_qa="$(printf '%s\n' .github/workflows/readerpod-hosted-combined-native-qa.yml scripts/qa/hosted-combined-native/{README.md,expected-app-lock.json,run.sh,verify-app-graph.py,verify-core-graph.py})"
-test "$(git diff --name-only HEAD^ HEAD)" = "$expected_qa"
+expected_qa="$(printf '%s\n' .github/workflows/readerpod-hosted-combined-native-qa.yml scripts/qa/hosted-combined-native/{README.md,expected-app-lock.json,observed-app-lock.json,run.sh,verify-app-graph.py,verify-core-graph.py})"
+test "$(git diff --name-only "$source_revision" HEAD)" = "$expected_qa"
 hashfile(){ shasum -a 256 "$1" | awk '{print $1}'; }
 project=ios/ReaderPod.xcodeproj/project.pbxproj
 lock=ios/Packages/ReaderPodCore/Package.resolved
@@ -42,7 +46,7 @@ mkdir -p build
 identity="$root/build/CombinedNative-${1:-invalid}-identity.txt"
 {
   git show --no-patch --format='qa_revision=%H%nqa_tree=%T'
-  git show --no-patch --format='combined_source=%H%ncombined_tree=%T' HEAD^
+  git show --no-patch --format='combined_source=%H%ncombined_tree=%T' "$source_revision"
   swift --version
   xcodebuild -version
   shasum -a 256 "$project" "$lock"
@@ -165,7 +169,21 @@ PYGRAPH
   fi
   cd "$root"
   expected_lock="$root/scripts/qa/hosted-combined-native/expected-app-lock.json"
-  test "$(hashfile "$expected_lock")" = fb584f2ca71b9e47e751b83b4b7753c078be52ace1baf569dc4dcff36b3b9365
+  observed_lock="$root/scripts/qa/hosted-combined-native/observed-app-lock.json"
+  expected_hash=fb584f2ca71b9e47e751b83b4b7753c078be52ace1baf569dc4dcff36b3b9365
+  observed_hash=01cc70e16097de7b07ba69873be2b15a56411a8a6fdc6fbdbab227851bfbe4f5
+  test "$(hashfile "$expected_lock")" = "$expected_hash"
+  test "$(hashfile "$observed_lock")" = "$observed_hash"
+  # Select the corresponding whole-file pinned observation. If an unknown
+  # actual state occurs, retain diagnostics against the known baseline graph;
+  # the strict hash guard still rejects that unrecognized lock.
+  graph_lock(){
+    if [[ "$(hashfile "$lock")" == "$observed_hash" ]]; then
+      printf '%s\n' "$observed_lock"
+    else
+      printf '%s\n' "$expected_lock"
+    fi
+  }
   # Always retain the limited, exact input evidence BEFORE any assertion.
   record_app_inputs(){
     local stage="$1"
@@ -192,7 +210,7 @@ PYGRAPH
       # Allow ONLY byte-identical original as a transitional prebuild state.
       test -z "$changed" || { echo 'input_guard_failed: prebuild original lock but tracked diff'; return 1; }
     else
-      test "$actual_lock" = fb584f2ca71b9e47e751b83b4b7753c078be52ace1baf569dc4dcff36b3b9365 || {
+      [[ "$actual_lock" == "$expected_hash" || "$actual_lock" == "$observed_hash" ]] || {
         echo "input_guard_failed: generated_lock_hash ($stage)"; return 1;
       }
       test "$changed" = "$lock" || {
@@ -203,7 +221,7 @@ PYGRAPH
   # Record actual graph versions AND checkouts even when a lock assertion
   # will fail, against the exact prior reviewed generated app graph.
   record_app_inputs prebuild-observed
-  python3 scripts/qa/hosted-combined-native/verify-app-graph.py "$expected_lock" "$graph_log" "$root/ios/Packages/ReaderPodCore" "$root/ios/.spm-cache/checkouts" | tee -a "$identity"
+  python3 scripts/qa/hosted-combined-native/verify-app-graph.py "$(graph_lock)" "$graph_log" "$root/ios/Packages/ReaderPodCore" "$root/ios/.spm-cache/checkouts" | tee -a "$identity"
   verify_app_inputs prebuild
   cd ios
   mkdir -p "$root/.ci-xcode-cas"
@@ -216,7 +234,7 @@ PYGRAPH
     CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$root/build/CombinedNative-app-build.log"
   cd "$root"
   record_app_inputs postbuild-observed
-  python3 scripts/qa/hosted-combined-native/verify-app-graph.py "$expected_lock" "$root/build/CombinedNative-app-build.log" "$root/ios/Packages/ReaderPodCore" "$root/ios/.spm-cache/checkouts" | tee -a "$identity"
+  python3 scripts/qa/hosted-combined-native/verify-app-graph.py "$(graph_lock)" "$root/build/CombinedNative-app-build.log" "$root/ios/Packages/ReaderPodCore" "$root/ios/.spm-cache/checkouts" | tee -a "$identity"
   verify_app_inputs postbuild
   git diff HEAD -- "$lock" | tee build/CombinedNative-app-lock-diff.txt
   tests=(
@@ -246,6 +264,7 @@ PYGRAPH
   xcrun xcresulttool get test-results tests --path build/CombinedNative-app.xcresult >build/CombinedNative-app-tests.json
   python3 scripts/verify-focused-tests.py "${tests[@]}" <build/CombinedNative-app-tests.json
   verify_app_inputs posttest
+  python3 scripts/qa/hosted-combined-native/verify-app-graph.py "$(graph_lock)" "$root/build/CombinedNative-app-build.log" "$root/ios/Packages/ReaderPodCore" "$root/ios/.spm-cache/checkouts" | tee -a "$identity"
   ;;
 *) exit 2 ;;
 esac

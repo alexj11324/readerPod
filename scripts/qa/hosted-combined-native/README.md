@@ -10,7 +10,7 @@ reviewed source patches #1102 (3ad0a38d26ff4b5434b67a4121a55c03ab68056b),
 and correction sync
 (0c4df65824665ca01ab5f2836c8856400cd93948f0893c4e6cb3e11ddb025198),
 in that order. The QA child adds only one narrowly triggered workflow and the
-five QA files. It performs no production operation, uses no external account
+six QA files. It performs no production operation, uses no external account
 credentials or business payload, cannot upload a release or enter a merge
 queue, and is not a combined PR or a required-check replacement.
 
@@ -23,7 +23,7 @@ file. Prior App job 164392598182 failed test compilation (exit 65) because a
 fixture used LibraryItemDTO in a LocalLibraryRecord initializer. Current fixture
 uses actual atomic SQLite saveLibraryEdition and hydrate; state and cursor
 assertions are unchanged and actual persistent body/version/anchor assertions
-are stronger. No production source or Core test changes. The previous fixture repair run 53090083237 built the real native test bundle successfully but stopped at a silent exact input guard before tests. This QA-only revision records exact limited input hashes/diffs and actual dependency graph and checkout SHA before the expensive build and repeats the same final strict guard afterward. Only byte-identical original lock is accepted temporarily before build, never as final app input. The older cache gate
+are stronger. No production source or Core test changes. The previous fixture repair run 53090083237 built the real native test bundle successfully but stopped at a silent exact input guard before tests. This QA-only revision records exact limited input hashes/diffs and actual dependency graph and checkout SHA before the expensive build and repeats the same final strict guard afterward. Only byte-identical original lock is accepted temporarily before build, never as final app input. The actual diagnostic run 53092540975 independently proved project SHA unchanged, sole lock diff and both native graph blocks/all twelve checkout revisions. Its generated lock SHA 01cc70e16097de7b07ba69873be2b15a56411a8a6fdc6fbdbab227851bfbe4f5 differs from the earlier approved whole lock only by the observed originHash value and the same Swift cmark repository URL without its .git suffix. The complete observed lock bytes are restored from the exact diff and matched to the provider SHA; this QA guard accepts either of those two exact generated hashes only, not arbitrary normalized lock content. No real tracked lock is altered. The older cache gate
 failure is retained as evidence; source preflight occurs before restore and
 only the exact restored ios/.spm-cache root is accepted afterward.
 One standard macOS-26 job, no retries, 35 minutes for one existing iPhone simulator native
