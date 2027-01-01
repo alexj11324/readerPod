@@ -6926,61 +6926,109 @@ struct ReaderTranslationAdmissionTests {
             #expect(image.size.height <= maxHeight, "\(caseName): rendered height \(image.size.height) pt, maximum \(maxHeight) pt")
         }
 
+        // ImageRenderer and UIHostingConfiguration can wrap the same localized Text
+        // differently. Keep the standalone image/cap evidence, but use an independent
+        // native hosting content view as the cell's strict height reference.
+        Attachment.record(image, named: caseName)
+        let configuration = UIHostingConfiguration { notice }.margins(.all, 0).background(.clear)
+        let reference = configuration.makeContentView()
         // Use the Reader's actual hosting cell and the same estimate passed by its collection layout.
         let cell = ReaderHostedSwiftUICell(frame: CGRect(x: 0, y: 0, width: width, height: 88))
-        cell.contentConfiguration = UIHostingConfiguration { notice }.margins(.all, 0).background(.clear)
+        cell.contentConfiguration = configuration
         cell.layoutIfNeeded()
         let estimate = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: 0, section: 0))
         estimate.size = CGSize(width: width, height: 88)
         let fitted = cell.preferredLayoutAttributesFitting(estimate)
-        #expect(fitted.size.width == width, "\(caseName): fitted width \(fitted.size.width) pt")
-        // Short notices can fit below the estimate. The fitted cell must still match the full content.
-        #expect(abs(fitted.size.height - image.size.height) <= 1,
-                "\(caseName): hosted \(fitted.size.height) pt, image \(image.size.height) pt")
-        Attachment.record(image, named: caseName)
-        // Measure detached exactly as before. Attach that same cell only for actual visual evidence.
-        if label.hasPrefix("Burst rate limit"), fitted.size.height > 0 {
-            try captureTranslationNoticeCell(cell, estimate: estimate, fitted: fitted, image: image, caseName: caseName)
-        }
+        try checkNativeTranslationNoticeCell(
+            cell, reference: reference, estimate: estimate, fitted: fitted,
+            maxHeight: maxHeight, caseName: caseName, captureReference: label.hasPrefix("Burst rate limit")
+        )
     }
 
-    private func captureTranslationNoticeCell(
-        _ cell: ReaderHostedSwiftUICell, estimate: UICollectionViewLayoutAttributes,
-        fitted: UICollectionViewLayoutAttributes, image: UIImage, caseName: String
+    private func checkNativeTranslationNoticeCell(
+        _ cell: ReaderHostedSwiftUICell, reference: UIView, estimate: UICollectionViewLayoutAttributes,
+        fitted: UICollectionViewLayoutAttributes, maxHeight: CGFloat?, caseName: String, captureReference: Bool
     ) throws {
         let previousKeyWindow = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }.compactMap(\.keyWindow).first
-        let frame = CGRect(origin: .zero, size: fitted.size)
+        let width = estimate.size.width
+        let estimateFrame = CGRect(origin: .zero, size: estimate.size)
+        // The reference has room to measure its own ideal native size, independent of either renderer's result.
+        let windowFrame = CGRect(x: 0, y: 0, width: width, height: 600)
         let host = UIViewController()
-        let window = UIWindow(frame: frame)
+        let window = UIWindow(frame: windowFrame)
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer {
+            reference.removeFromSuperview()
             cell.removeFromSuperview()
             window.isHidden = true
             window.rootViewController = nil
             previousKeyWindow?.makeKey()
         }
-        host.view.frame = frame
+        host.view.frame = windowFrame
+        host.view.addSubview(reference)
+        reference.frame = estimateFrame
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        reference.setNeedsLayout()
+        reference.layoutIfNeeded()
+        #expect(reference.window === window, "\(caseName): independent native reference must be attached")
+        let ideal = reference.systemLayoutSizeFitting(
+            CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+            withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel
+        )
+        try #require(ideal.height.isFinite && ideal.height > 0, "\(caseName): invalid native reference height \(ideal.height) pt")
+        #expect(ideal.width == width, "\(caseName): native reference width \(ideal.width) pt")
+        let referenceHeight = ceil(ideal.height)
+        if captureReference {
+            reference.frame.size = CGSize(width: width, height: referenceHeight)
+            reference.setNeedsLayout()
+            reference.layoutIfNeeded()
+            try captureTranslationNoticeView(reference, caseName: "\(caseName) – Native reference (\(referenceHeight) pt)")
+        }
+        reference.removeFromSuperview()
+
+        // Attach the actual cell at the original estimate, never at the detached or reference answer.
         host.view.addSubview(cell)
-        cell.frame = frame
+        cell.frame = estimateFrame
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
         cell.setNeedsLayout()
         cell.layoutIfNeeded()
         #expect(cell.window === window, "\(caseName): real hosting cell must be attached")
         let attached = cell.preferredLayoutAttributesFitting(estimate)
-        #expect(attached.size.width == image.size.width, "\(caseName): attached width \(attached.size.width) pt")
-        #expect(abs(attached.size.height - image.size.height) <= 1,
-                "\(caseName): attached \(attached.size.height) pt, detached \(fitted.size.height) pt, image \(image.size.height) pt")
+        let measurements = "\(caseName): attached \(attached.size.height) pt, detached \(fitted.size.height) pt, native reference \(referenceHeight) pt"
+        #expect(fitted.size.width == width, "\(caseName): detached width \(fitted.size.width) pt")
+        #expect(attached.size.width == width, "\(caseName): attached width \(attached.size.width) pt")
+        try #require(fitted.size.height.isFinite && fitted.size.height > 0, "\(measurements): invalid detached height")
+        try #require(attached.size.height.isFinite && attached.size.height > 0, "\(measurements): invalid attached height")
+        // Preserve the original one-point tolerance for equivalent native renderers, not a heterogeneous image oracle.
+        #expect(abs(fitted.size.height - referenceHeight) <= 1, "\(measurements)")
+        #expect(abs(attached.size.height - referenceHeight) <= 1, "\(measurements)")
+        #expect(abs(attached.size.height - fitted.size.height) <= 1, "\(measurements)")
+        if let maxHeight {
+            #expect(referenceHeight <= maxHeight, "\(measurements): maximum \(maxHeight) pt")
+            #expect(fitted.size.height <= maxHeight, "\(measurements): maximum \(maxHeight) pt")
+            #expect(attached.size.height <= maxHeight, "\(measurements): maximum \(maxHeight) pt")
+        }
+        cell.frame.size = attached.size
+        cell.setNeedsLayout()
+        cell.layoutIfNeeded()
+        #expect(cell.contentView.bounds.width == width, "\(caseName): laid-out content width \(cell.contentView.bounds.width) pt")
+        #expect(cell.contentView.bounds.height >= referenceHeight - 1, "\(measurements): content viewport \(cell.contentView.bounds.height) pt")
+        try captureTranslationNoticeView(cell, caseName: "\(caseName) – Hosted cell (\(attached.size.height) pt; detached \(fitted.size.height), reference \(referenceHeight))")
+    }
+
+    private func captureTranslationNoticeView(_ view: UIView, caseName: String) throws {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         var didDraw = false
-        let hostedImage = UIGraphicsImageRenderer(size: cell.bounds.size, format: format).image { _ in
-            didDraw = cell.drawHierarchy(in: cell.bounds, afterScreenUpdates: true)
+        let hostedImage = UIGraphicsImageRenderer(size: view.bounds.size, format: format).image { _ in
+            didDraw = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
         }
         #expect(didDraw, "\(caseName): actual attached UIKit hierarchy must render")
-        Attachment.record(hostedImage, named: "\(caseName) – Hosted cell (\(Int(fitted.size.height)) pt)")
+        Attachment.record(hostedImage, named: caseName)
         // Exclude the warning icon and card edges: a blank host previously produced an all-black PNG.
         let raster = try #require(hostedImage.cgImage)
         let stride = raster.width * 4

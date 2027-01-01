@@ -654,7 +654,6 @@ struct ReaderTranslationFailureNotice: View {
                 } else if let deadline {
                     timeCue(deadline)
                         .font(.footnote)
-                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityLabel(timeCue(deadline, detailed: true))
                 }
             }
