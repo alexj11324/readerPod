@@ -37,7 +37,14 @@ public struct FolioSheetView: View {
     @State private var activeSendTask: Task<Void, Never>? = nil
     @State private var activeRequestID: UUID? = nil
     @State private var activeBackendThreadID: String? = nil
-    @State private var errorMessage: String? = nil
+    @State private var failure: FolioError? = nil
+    @State private var failureLease: LiveServicesManager.ProductReadLease?
+    @State private var failureTier: SubscriptionTier?
+    private var displayedFailure: FolioError? {
+        guard let failure, failureLease == LiveServicesManager.productReadLease else { return nil }
+        return failureTier == store.paidSubscriptionTier ? failure : .planChanged
+    }
+    private var errorMessage: String? { displayedFailure?.noticeText }
     @State private var failedPrompt: String? = nil
 
     public init(
@@ -231,7 +238,7 @@ public struct FolioSheetView: View {
                !didDispatchInitialPrompt {
                 didDispatchInitialPrompt = true
                 if store.isOfflineMode {
-                    errorMessage = String(localized: "You're offline. Connect to the internet to ask Folio about this article.")
+                    setFailure(.offline)
                     failedPrompt = initialPrompt
                 } else {
                     submit(initialPrompt)
@@ -249,7 +256,7 @@ public struct FolioSheetView: View {
                 cancelActiveSend()
                 store.clearFolioThread(for: item.id)
                 activeBackendThreadID = nil
-                errorMessage = nil
+                failure = nil
                 failedPrompt = nil
             }
             Button("Cancel", role: .cancel) {}
@@ -395,20 +402,21 @@ public struct FolioSheetView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    if failedPrompt != nil, !store.isOfflineMode {
-                        Button {
-                            retryFailedPrompt()
-                        } label: {
-                            Text("Retry")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(Color(uiColor: .systemBlue))
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                                .background(Color(uiColor: .secondarySystemBackground), in: Capsule())
-                                .contentShape(Capsule())
+                    if failedPrompt != nil, let failure = displayedFailure {
+                        ReaderAIRecoveryButton(
+                            failure: failure, isOffline: store.isOfflineMode,
+                            color: Color(uiColor: .systemBlue), identifier: "folio-question"
+                        ) { action in
+                            switch action {
+                            case .retry: retryFailedPrompt()
+                            case .viewPlans(let tier):
+                                dismiss()
+                                store.openSubscriptionPaywall(preferredTier: tier)
+                            case .signIn:
+                                dismiss()
+                                NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Retry question")
                     }
                 }
                 .padding(12)
@@ -753,11 +761,19 @@ public struct FolioSheetView: View {
 
     // MARK: - Live Q&A Submission & Retry
 
+    private func setFailure(_ error: FolioError) {
+        failure = error
+        failureLease = LiveServicesManager.productReadLease
+        failureTier = store.paidSubscriptionTier
+    }
+
     private func submit(_ text: String) {
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, !store.isOfflineMode, !isSending else { return }
+        if let failure = displayedFailure, failure.requiresExplicitRecovery,
+           failure.recoveryAction(at: Date(), isOffline: false) != .retry { return }
         promptText = ""
-        errorMessage = nil
+        failure = nil
         failedPrompt = nil
 
         let submittedBlock = activeSelectedBlock
@@ -780,8 +796,9 @@ public struct FolioSheetView: View {
     }
 
     private func retryFailedPrompt() {
-        guard let prompt = failedPrompt, !store.isOfflineMode, !isSending else { return }
-        errorMessage = nil
+        guard let prompt = failedPrompt, !store.isOfflineMode, !isSending,
+              displayedFailure?.recoveryAction(at: Date(), isOffline: false) == .retry else { return }
+        failure = nil
         failedPrompt = nil
         let existing = store.folioMessages(for: item.id)
         let priorHistory = existing.last?.isUser == true ? Array(existing.dropLast()) : existing
@@ -804,7 +821,7 @@ public struct FolioSheetView: View {
         }
         streamingMessageID = nil
         isSending = false
-        errorMessage = nil
+        failure = nil
         failedPrompt = nil
     }
 
@@ -822,6 +839,8 @@ public struct FolioSheetView: View {
         let targetBlock = selectedBlock
         let responseLanguage = targetLanguage
         let existingThreadID = activeBackendThreadID
+        let requestLease = LiveServicesManager.productReadLease
+        let requestTier = store.paidSubscriptionTier
 
         activeSendTask = Task { @MainActor in
             let result = await FolioLiveClient.sendPrompt(
@@ -905,8 +924,9 @@ public struct FolioSheetView: View {
                         store.setFolioMessages(updated, for: targetItem.id)
                     }
                 }
-                if error != .cancelled {
-                    errorMessage = error.userFacingMessage
+                if error != .cancelled, LiveServicesManager.productReadLease == requestLease,
+                   store.paidSubscriptionTier == requestTier, targetLanguage == responseLanguage {
+                    setFailure(error)
                     failedPrompt = prompt
                 }
             }
@@ -914,6 +934,45 @@ public struct FolioSheetView: View {
             streamingMessageID = nil
             isSending = false
             activeSendTask = nil
+        }
+    }
+}
+
+/// Uses the same action labels as the article translation notice. A deadline only
+/// updates the local affordance; it never sends or schedules another network request.
+struct ReaderAIRecoveryButton: View {
+    let failure: FolioError
+    let isOffline: Bool
+    let color: Color
+    let identifier: String
+    let onAction: (ReaderTranslationFailureNotice.Action) -> Void
+
+    var body: some View {
+        let now = Date()
+        let deadlines = [now] + [failure.retryAt].compactMap { $0 }.filter { $0 > now }
+        TimelineView(.explicit(deadlines)) { context in
+            if let action = failure.recoveryAction(at: max(context.date, Date()), isOffline: isOffline) {
+                Button {
+                    guard failure.recoveryAction(at: Date(), isOffline: isOffline) == action else { return }
+                    onAction(action)
+                } label: {
+                    Text(action.title)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(color)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(identifier + "-" + suffix(action))
+            }
+        }
+    }
+
+    private func suffix(_ action: ReaderTranslationFailureNotice.Action) -> String {
+        switch action {
+        case .retry: "retry"
+        case .viewPlans: "view-plans"
+        case .signIn: "sign-in"
         }
     }
 }

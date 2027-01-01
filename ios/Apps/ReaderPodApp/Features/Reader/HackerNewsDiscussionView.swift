@@ -15,6 +15,7 @@ struct HackerNewsDiscussionView: View {
     let appearance: ReaderAppearanceSettings
     let isOffline: Bool
     let onOpenHNURL: (URL) -> Void
+    let onViewPlans: (SubscriptionTier) -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -49,7 +50,8 @@ struct HackerNewsDiscussionView: View {
                             targetLanguage: targetLanguage,
                             theme: theme,
                             effectiveColorScheme: effectiveColorScheme,
-                            isOffline: isOffline
+                            isOffline: isOffline,
+                            onViewPlans: onViewPlans
                         )
                     case .comments:
                         HackerNewsCommentsSectionView(
@@ -57,7 +59,8 @@ struct HackerNewsDiscussionView: View {
                             targetLanguage: targetLanguage,
                             appearance: appearance,
                             effectiveColorScheme: effectiveColorScheme,
-                            isOffline: isOffline
+                            isOffline: isOffline,
+                            onViewPlans: onViewPlans
                         )
                     }
                 }
@@ -178,6 +181,7 @@ private struct HackerNewsDigestSectionView: View {
     let theme: ReaderTheme
     let effectiveColorScheme: ColorScheme
     let isOffline: Bool
+    let onViewPlans: (SubscriptionTier) -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -202,25 +206,28 @@ private struct HackerNewsDigestSectionView: View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
             if hnStore.isLoadingDigest {
                 digestLoadingSkeleton
-            } else if let errorMessage = hnStore.digestErrorMessage {
-                errorCard(message: errorMessage)
-            } else if let digest = hnStore.digest {
-                if digest.consensus.isEmpty && digest.debates.isEmpty && digest.notableInsights.isEmpty && hnStore.comments.isEmpty {
-                    emptyDiscussionCard
-                } else {
-                    overviewCard(digest.overview)
-                    if !digest.consensus.isEmpty {
-                        consensusCard(digest.consensus)
-                    }
-                    if !digest.debates.isEmpty {
-                        debatesSection(digest.debates)
-                    }
-                    if !digest.notableInsights.isEmpty {
-                        notableInsightsSection(digest.notableInsights)
-                    }
-                }
             } else {
-                digestLoadingSkeleton
+                if let errorMessage = hnStore.digestErrorMessage {
+                    errorCard(message: errorMessage)
+                }
+                if let digest = hnStore.digest, digest.targetLang == targetLanguage.rawValue {
+                    if digest.consensus.isEmpty && digest.debates.isEmpty && digest.notableInsights.isEmpty && hnStore.comments.isEmpty {
+                        emptyDiscussionCard
+                    } else {
+                        overviewCard(digest.overview)
+                        if !digest.consensus.isEmpty {
+                            consensusCard(digest.consensus)
+                        }
+                        if !digest.debates.isEmpty {
+                            debatesSection(digest.debates)
+                        }
+                        if !digest.notableInsights.isEmpty {
+                            notableInsightsSection(digest.notableInsights)
+                        }
+                    }
+                } else if hnStore.digestErrorMessage == nil {
+                    digestLoadingSkeleton
+                }
             }
         }
         .task(id: digestTaskKey) {
@@ -276,23 +283,20 @@ private struct HackerNewsDigestSectionView: View {
 
                 Spacer(minLength: DesignTokens.Spacing.sm)
 
-                Button {
-                    Task {
-                        await hnStore.loadDigestIfNeeded(
-                            targetLang: targetLanguage.rawValue,
-                            force: true,
-                            isOffline: isOffline
-                        )
+                if let failure = hnStore.digestFailure {
+                    ReaderAIRecoveryButton(failure: failure, isOffline: isOffline,
+                                           color: DesignTokens.Colors.readableLink(for: effectiveColorScheme),
+                                           identifier: "hn-digest") { action in
+                        switch action {
+                        case .retry:
+                            Task {
+                                await hnStore.loadDigestIfNeeded(targetLang: targetLanguage.rawValue, force: true, isOffline: isOffline)
+                            }
+                        case .viewPlans(let tier): onViewPlans(tier)
+                        case .signIn: NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+                        }
                     }
-                } label: {
-                    Text("Retry")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(DesignTokens.Colors.readableLink(for: effectiveColorScheme))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .disabled(isOffline)
             }
         }
     }
@@ -516,6 +520,7 @@ private struct HackerNewsCommentsSectionView: View {
     let appearance: ReaderAppearanceSettings
     let effectiveColorScheme: ColorScheme
     let isOffline: Bool
+    let onViewPlans: (SubscriptionTier) -> Void
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -549,22 +554,20 @@ private struct HackerNewsCommentsSectionView: View {
 
                     Spacer(minLength: DesignTokens.Spacing.xs)
 
-                    Button {
-                        Task {
-                            await hnStore.translateLoadedCommentsIfNeeded(
-                                targetLang: targetLanguage.rawValue,
-                                isOffline: isOffline
-                            )
+                    if let failure = hnStore.translationFailure {
+                        ReaderAIRecoveryButton(failure: failure, isOffline: isOffline,
+                                               color: DesignTokens.Colors.readableLink(for: effectiveColorScheme),
+                                               identifier: "hn-comments") { action in
+                            switch action {
+                            case .retry:
+                                Task {
+                                    await hnStore.translateLoadedCommentsIfNeeded(targetLang: targetLanguage.rawValue, isOffline: isOffline, retry: true)
+                                }
+                            case .viewPlans(let tier): onViewPlans(tier)
+                            case .signIn: NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
+                            }
                         }
-                    } label: {
-                        Text("Retry")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(DesignTokens.Colors.readableLink(for: effectiveColorScheme))
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isOffline)
                 }
                 .padding(.horizontal, DesignTokens.Spacing.md)
                 .padding(.vertical, DesignTokens.Spacing.xs)

@@ -1,0 +1,5 @@
+# Existing-owner research
+- Existing `EdgeQuotaError.RawErrorPayload` already understands legacy/canonical JSON names, real reset_at and Retry-After, bounded 64KB, and safe diagnostics. The generic parser intentionally infers TTS upgrade tiers and therefore must remain unchanged for legacy callers. Reuse its strict translation mode with explicit reader-AI policy rather than a new JSON decoder.
+- HN's two explicit generation methods pass through `ReaderPodAPIClient.sendJSON`; preserve structured quota at the raw HTTP response before generic APIErrorResponse drops fields. Reuse existing reader-owned admission backoff option rather than introducing a new transport.
+- Folio streaming non-2xx must inspect bounded real response bytes before fallback. Existing `revertCircuitBreakerFailure` supports body-only verification refusals as already used by article translation. No duplicated circuit-breaker state.
+- Existing `ReaderTranslationFailureNotice.Action`, subscription paywall and sign-in notification are reused. No dependency/provider/server/auth change or new persistence.

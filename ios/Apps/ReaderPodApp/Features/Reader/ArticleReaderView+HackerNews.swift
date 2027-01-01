@@ -100,8 +100,10 @@ extension ArticleReaderView {
             isOffline: store.isOfflineMode,
             onOpenHNURL: { url in
                 activeSheet = .safari(url)
-            }
+            },
+            onViewPlans: { store.openSubscriptionPaywall(preferredTier: $0) }
         )
         .safeAreaPadding(.top, hnStore.hasDiscussion ? 48 : 0)
+        .onChange(of: store.paidSubscriptionTier) { _, _ in hnStore.notePlanChanged() }
     }
 }
