@@ -6938,18 +6938,72 @@ struct ReaderTranslationAdmissionTests {
         #expect(abs(fitted.size.height - image.size.height) <= 1,
                 "\(caseName): hosted \(fitted.size.height) pt, image \(image.size.height) pt")
         Attachment.record(image, named: caseName)
-        // Capture the actual fitted hosting cell, not a second copy of the standalone rendering.
+        // Measure detached exactly as before. Attach that same cell only for actual visual evidence.
         if label.hasPrefix("Burst rate limit"), fitted.size.height > 0 {
-            cell.frame.size = fitted.size
-            cell.setNeedsLayout()
-            cell.layoutIfNeeded()
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1
-            let hostedImage = UIGraphicsImageRenderer(size: cell.bounds.size, format: format).image { context in
-                cell.layer.render(in: context.cgContext)
-            }
-            Attachment.record(hostedImage, named: "\(caseName) – Hosted cell (\(Int(fitted.size.height)) pt)")
+            try captureTranslationNoticeCell(cell, estimate: estimate, fitted: fitted, image: image, caseName: caseName)
         }
+    }
+
+    private func captureTranslationNoticeCell(
+        _ cell: ReaderHostedSwiftUICell, estimate: UICollectionViewLayoutAttributes,
+        fitted: UICollectionViewLayoutAttributes, image: UIImage, caseName: String
+    ) throws {
+        let previousKeyWindow = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }.compactMap(\.keyWindow).first
+        let frame = CGRect(origin: .zero, size: fitted.size)
+        let host = UIViewController()
+        let window = UIWindow(frame: frame)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            cell.removeFromSuperview()
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+        host.view.frame = frame
+        host.view.addSubview(cell)
+        cell.frame = frame
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        cell.setNeedsLayout()
+        cell.layoutIfNeeded()
+        #expect(cell.window === window, "\(caseName): real hosting cell must be attached")
+        let attached = cell.preferredLayoutAttributesFitting(estimate)
+        #expect(attached.size.width == image.size.width, "\(caseName): attached width \(attached.size.width) pt")
+        #expect(abs(attached.size.height - image.size.height) <= 1,
+                "\(caseName): attached \(attached.size.height) pt, detached \(fitted.size.height) pt, image \(image.size.height) pt")
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        var didDraw = false
+        let hostedImage = UIGraphicsImageRenderer(size: cell.bounds.size, format: format).image { _ in
+            didDraw = cell.drawHierarchy(in: cell.bounds, afterScreenUpdates: true)
+        }
+        #expect(didDraw, "\(caseName): actual attached UIKit hierarchy must render")
+        Attachment.record(hostedImage, named: "\(caseName) – Hosted cell (\(Int(fitted.size.height)) pt)")
+        // Exclude the warning icon and card edges: a blank host previously produced an all-black PNG.
+        let raster = try #require(hostedImage.cgImage)
+        let stride = raster.width * 4
+        var pixels = [UInt8](repeating: 0, count: stride * raster.height)
+        try pixels.withUnsafeMutableBytes { buffer in
+            let context = try #require(CGContext(
+                data: buffer.baseAddress, width: raster.width, height: raster.height,
+                bitsPerComponent: 8, bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(raster, in: CGRect(x: 0, y: 0, width: raster.width, height: raster.height))
+        }
+        var darkest = 255
+        var lightest = 0
+        for y in 12..<max(12, raster.height - 12) {
+            for x in (raster.width / 4)..<max(raster.width / 4, raster.width - 12) {
+                let offset = y * stride + x * 4
+                let brightness = (Int(pixels[offset]) + Int(pixels[offset + 1]) + Int(pixels[offset + 2])) / 3
+                darkest = min(darkest, brightness)
+                lightest = max(lightest, brightness)
+            }
+        }
+        #expect(lightest - darkest > 24, "\(caseName): actual hosted text region must not be blank")
     }
 
     private static func quotaPayload(reason: String, code: String = "QUOTA_EXCEEDED") -> String {
