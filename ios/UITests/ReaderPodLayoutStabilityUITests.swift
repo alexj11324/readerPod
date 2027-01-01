@@ -607,8 +607,8 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
                 continue
             }
             NSLog("[ReaderContinuityScrollSetup] swipe %d %@ %@ -> %@ %@",
-                  attempt, previous.tag, NSStringFromCGRect(previous.frame),
-                  current.tag, NSStringFromCGRect(current.frame))
+                  attempt, previous.tag, NSCoder.string(for: previous.frame),
+                  current.tag, NSCoder.string(for: current.frame))
             if current.order < previous.order ||
                 (current.order == previous.order && current.frame.minY - previous.frame.minY >= 10) {
                 XCTFail("Upward native swipe moved the reader backward from \(previous.tag) to \(current.tag).")
