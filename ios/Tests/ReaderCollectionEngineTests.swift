@@ -837,12 +837,31 @@ struct ReaderCollectionEngineTests {
 
     @Test("Late saved position cannot override a user-settled live viewport")
     func lateSavedRestoreCannotReplaceLiveViewport() throws {
-        let (vc, coordinator) = makeRestoredReader(db: try .inMemory(), index: 2, width: 393)
+        var flushed: [String?] = []
+        let (vc, coordinator) = makeRestoredReader(
+            db: try .inMemory(), index: 2, width: 393, onFlush: { flushed.append($0) }
+        )
         let cv = vc.collectionView
         let layout = coordinator.layout
         let blocks = coordinator.snapshot.blocks
         let live = blocks[26].locatorID
         let stale = blocks[2].locatorID
+        let estimatedFrame = try #require(layout.frame(forItemID: live))
+
+        // A far-away frame initially uses a typography estimate. At AX3, merely
+        // setting that offset can reveal P25 when TextKit measures P26. Exercise
+        // the real UICollectionView prefetch path in its six-prose-item batches
+        // to establish the same measured prefix a reader has after scrolling.
+        let prefixPaths = try blocks.prefix(33).map { block in
+            IndexPath(item: try #require(layout.index(forItemID: block.locatorID)), section: 0)
+        }
+        for start in stride(from: 0, to: prefixPaths.count, by: 6) {
+            coordinator.collectionView(
+                cv, prefetchItemsAt: Array(prefixPaths[start..<min(start + 6, prefixPaths.count)])
+            )
+            cv.layoutIfNeeded()
+        }
+
         let center = (cv.bounds.height + cv.adjustedContentInset.top - cv.adjustedContentInset.bottom) / 2
         let frame = try #require(layout.frame(forItemID: live))
         coordinator.scrollViewWillBeginDragging(cv)
@@ -851,16 +870,33 @@ struct ReaderCollectionEngineTests {
         coordinator.scrollViewDidScroll(cv)
         coordinator.scrollViewDidEndDragging(cv, willDecelerate: false)
         let visibleIndex = try #require(layout.index(forItemID: live))
-        try #require(cv.indexPathsForVisibleItems.contains(IndexPath(item: visibleIndex, section: 0)))
+        let livePath = IndexPath(item: visibleIndex, section: 0)
+        let settledFrame = try #require(layout.frame(forItemID: live))
+        let metrics = coordinator.scrollMetrics
+        print(
+            "[ReaderLateRestore] estimated=\(estimatedFrame) prefetched=\(frame) settled=\(settledFrame) "
+            + "offset=\(cv.contentOffset) inset=\(cv.adjustedContentInset) "
+            + "visible=\(cv.indexPathsForVisibleItems.map(\.item).sorted()) "
+            + "centered=\(metrics.centeredLocatorID ?? "none") pending=\(metrics.pendingProgressBlock?.locatorID ?? "none")"
+        )
+        try #require(cv.indexPathsForVisibleItems.contains(livePath))
+        let liveCell = try #require(cv.cellForItem(at: livePath) as? ReaderParagraphCollectionCell)
+        try #require(liveCell.primaryTextViewForTesting.text == blocks[26].plainText)
+        try #require(metrics.centeredLocatorID == live)
+        try #require(metrics.pendingProgressBlock?.locatorID == live)
+        try #require(flushed == [live])
         let priorOffset = cv.contentOffset.y
 
         // Delayed save/reconciliation provides the initial persisted locator after the
         // reader has already moved. This is the production imperative restoration entry.
-        coordinator.restoreSavedLocator(stale)
+        #expect(!coordinator.restoreSavedLocator(stale))
         cv.layoutIfNeeded()
 
         #expect(abs(cv.contentOffset.y - priorOffset) < 0.5)
-        #expect(cv.indexPathsForVisibleItems.contains(IndexPath(item: visibleIndex, section: 0)))
+        #expect(cv.indexPathsForVisibleItems.contains(livePath))
+        #expect(metrics.centeredLocatorID == live)
+        #expect(metrics.pendingProgressBlock?.locatorID == live)
+        #expect(flushed == [live])
     }
 
     @Test("ReaderArticleCollectionLayout breaks oscillating preferredLayoutAttributes bursts and returns isolated attribute copies")
