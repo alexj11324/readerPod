@@ -486,7 +486,7 @@ extension RemoteVoiceCatalogTests {
         }
     }
 
-    func testFreeUserStartListeningGatesBeforeMutatingSessionState() throws {
+    func testSignedOutUserStartListeningGatesBeforeMutatingSessionState() throws {
         let previousStore = ReaderPodAppStore.current
         let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
         store.isDebugProOverrideEnabled = false
@@ -496,6 +496,10 @@ extension RemoteVoiceCatalogTests {
             ReaderPodAppStore.current = previousStore
         }
 
+        // A fresh store is signed out, not a verified Free membership.
+        XCTAssertNil(LiveServicesManager.productReadLease)
+        XCTAssertNil(store.subscriptionVerification)
+        XCTAssertFalse(store.isConfirmedFree)
         XCTAssertFalse(store.hasStandardTTSAccess)
         let controller = store.audioPlayer
 
@@ -508,15 +512,29 @@ extension RemoteVoiceCatalogTests {
 
         let initialMode = controller.audioMode
         let initialTarget = controller.targetLanguage
+        let initialTier = store.paywallPreferredTier
+        XCTAssertFalse(store.isPresentingProPaywall)
+
+        func signInExpectation() -> XCTNSNotificationExpectation {
+            let expectation = XCTNSNotificationExpectation(
+                name: Notification.Name("app.readerpod.presentSignIn")
+            )
+            expectation.handler = { notification in
+                (notification.userInfo?["reauthenticate"] as? Bool) == false
+            }
+            return expectation
+        }
+        let firstSignIn = signInExpectation()
         controller.startListening(item: article, mode: .translated, targetLanguage: .zhHans)
 
-        XCTAssertFalse(controller.hasActiveSession, "Free TTS gate must not spawn a ghost mini-player session")
+        wait(for: [firstSignIn], timeout: 1)
+        XCTAssertFalse(controller.hasActiveSession, "Signed-out TTS gate must not spawn a ghost mini-player session")
         XCTAssertNil(controller.activeItem)
         XCTAssertFalse(controller.isPlaying)
         XCTAssertEqual(controller.audioMode, initialMode)
         XCTAssertEqual(controller.targetLanguage, initialTarget)
-        XCTAssertTrue(store.isPresentingProPaywall)
-        XCTAssertEqual(store.paywallPreferredTier, .plus)
+        XCTAssertFalse(store.isPresentingProPaywall)
+        XCTAssertEqual(store.paywallPreferredTier, initialTier)
 
         // Gating an article must also never overwrite or corrupt an existing podcast/direct-audio session.
         var podcast = ReaderNativeAcceptanceSeed.makeSeedItem()
@@ -525,11 +543,51 @@ extension RemoteVoiceCatalogTests {
         controller.activeItem = podcast
         store.isPresentingProPaywall = false
 
+        let secondSignIn = signInExpectation()
         controller.startListening(item: article, mode: .translated, targetLanguage: .ja)
 
-        XCTAssertEqual(controller.activeItem?.id, podcast.id, "Free TTS gate must preserve an existing active podcast session")
+        wait(for: [secondSignIn], timeout: 1)
+        XCTAssertEqual(controller.activeItem?.id, podcast.id, "Signed-out TTS gate must preserve an existing active podcast session")
+        XCTAssertEqual(controller.audioMode, initialMode)
+        XCTAssertEqual(controller.targetLanguage, initialTarget)
+        XCTAssertFalse(store.isPresentingProPaywall)
+        XCTAssertEqual(store.paywallPreferredTier, initialTier)
+    }
+
+    func testAudioAdmissionPresentsCheckoutOnlyWithConfirmedMembershipEvidence() throws {
+        let previousStore = ReaderPodAppStore.current
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        store.isDebugProOverrideEnabled = false
+        ReaderPodAppStore.current = store
+        let controller = store.audioPlayer
+        defer {
+            controller.stop()
+            ReaderPodAppStore.current = previousStore
+        }
+
+        // Exercise the real typed policy and App presenter without fabricating
+        // a Clerk session or writing a test-only membership into the store.
+        let initialTier = store.paywallPreferredTier
+        let unknown = try XCTUnwrap(AudioPlaybackFailure.localAdmission(
+            requiredTier: .plus, hasAccess: false, signedIn: true,
+            confirmedFree: false, verifiedPaidTier: nil, verificationUnavailable: true
+        ))
+        XCTAssertEqual(unknown, .membershipCheckUnavailable)
+        controller.presentAudioAdmissionFailure(unknown)
+        XCTAssertEqual(controller.presentedPlaybackAlert, .membershipCheckUnavailable)
+        XCTAssertFalse(store.isPresentingProPaywall)
+        XCTAssertEqual(store.paywallPreferredTier, initialTier)
+        controller.dismissPlaybackAlert()
+
+        let confirmedFree = try XCTUnwrap(AudioPlaybackFailure.localAdmission(
+            requiredTier: .plus, hasAccess: false, signedIn: true,
+            confirmedFree: true, verifiedPaidTier: .free, verificationUnavailable: false
+        ))
+        XCTAssertEqual(confirmedFree.preferredUpgradeTier, .plus)
+        controller.presentAudioAdmissionFailure(confirmedFree)
         XCTAssertTrue(store.isPresentingProPaywall)
         XCTAssertEqual(store.paywallPreferredTier, .plus)
+        XCTAssertNil(controller.presentedPlaybackAlert)
     }
 
     func testFrontierQuotaExhaustionFallsBackToStandardAcrossSubsequentBlocksWithoutClobberingPreference() throws {
