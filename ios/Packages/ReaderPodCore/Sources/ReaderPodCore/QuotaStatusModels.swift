@@ -888,6 +888,23 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         parse(statusCode: statusCode, data: data, retryAfterHeader: retryAfterHeader, isTranslation: false, isReaderAI: true)
     }
 
+    /// Audio uses the same wire decoder, but never guesses paid access from
+    /// opaque or contradictory 402s. Preserve the exact Frontier exhaustion reason.
+    public static func parseAudioAdmission(response: HTTPURLResponse, data: Data?) -> EdgeQuotaError? {
+        if response.statusCode == 503, hasMembershipUnavailableHeader(response) {
+            return .membershipUnavailable(serverMessage: nil)
+        }
+        return parseAudioAdmission(statusCode: response.statusCode, data: data,
+                                   retryAfterHeader: response.value(forHTTPHeaderField: "Retry-After"))
+    }
+
+    public static func parseAudioAdmission(
+        statusCode: Int, data: Data?, retryAfterHeader: String? = nil
+    ) -> EdgeQuotaError? {
+        parse(statusCode: statusCode, data: data, retryAfterHeader: retryAfterHeader,
+              isTranslation: false, isAudio: true)
+    }
+
     /// Read a structured Edge error code without using its diagnostic message as UI copy.
     public static func responseCode(from data: Data?) -> String? {
         decodePayloadSafely(from: data)?.normalizedCode
@@ -900,7 +917,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
     }
 
     private static func parse(
-        statusCode: Int, data: Data?, retryAfterHeader: String?, isTranslation: Bool, isReaderAI: Bool = false
+        statusCode: Int, data: Data?, retryAfterHeader: String?, isTranslation: Bool, isReaderAI: Bool = false, isAudio: Bool = false
     ) -> EdgeQuotaError? {
         if statusCode == 503 {
             guard let payload = decodePayloadSafely(from: data) else {
@@ -933,7 +950,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         // codes for legacy reasons (`FRONTIER_TTS_REQUIRES_PRO`, `MONTHLY_QUOTA_EXCEEDED`).
         // checkEdgeRateLimit uses RATE_LIMIT_EXCEEDED for brief bursts. The shared
         // quota matcher also accepts *_LIMIT_EXCEEDED, so exclude this route code.
-        let translationBurst = (isTranslation || isReaderAI) && statusCode == 429 && normalizedCode == "RATE_LIMIT_EXCEEDED"
+        let translationBurst = (isTranslation || isReaderAI || isAudio) && statusCode == 429 && normalizedCode == "RATE_LIMIT_EXCEEDED"
         let quotaCode: String = {
             if statusCode == 429 && (normalizedCode == "RATE_LIMITED" || translationBurst)
                 && (normalizedReason == "DAILY_QUOTA_EXCEEDED" || normalizedReason == "MCP_DAILY_LIMIT_EXCEEDED") {
@@ -942,17 +959,36 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
             if isQuotaExceededCode(normalizedCode),
                normalizedReason == "FRONTIER_TTS_DURATION_EXCEEDED"
                 || ((isTranslation || isReaderAI) && ["TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED"].contains(normalizedReason))
+                || (isAudio && normalizedReason == "MONTHLY_QUOTA_EXCEEDED")
                 || (isReaderAI && normalizedReason == "FOLIO_LIMIT_EXCEEDED") {
                 return normalizedReason
             }
             return normalizedCode
         }()
         let knownAIQuota = ["FOLIO_LIMIT_EXCEEDED", "TRANSLATION_LIMIT_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED", "DAILY_QUOTA_EXCEEDED", "QUOTA_EXCEEDED"].contains(quotaCode)
-        if isQuotaExceededCode(quotaCode), !translationBurst || quotaCode != normalizedCode, !isReaderAI || knownAIQuota {
-            let recommended = resolveUpgradeTierForQuotaExceeded(
-                explicitRequired: explicitRequiredTier,
-                currentTier: currentTier
-            )
+        let knownAudioQuota: Bool = {
+            if statusCode == 402 {
+                let exactReasons = ["MONTHLY_QUOTA_EXCEEDED", "FRONTIER_TTS_DURATION_EXCEEDED"]
+                if normalizedCode == "QUOTA_EXCEEDED" {
+                    return normalizedReason.isEmpty || exactReasons.contains(normalizedReason)
+                }
+                return exactReasons.contains(normalizedCode)
+                    && (normalizedReason.isEmpty || normalizedReason == normalizedCode)
+            }
+            if quotaCode == "DAILY_QUOTA_EXCEEDED" {
+                return (normalizedCode == quotaCode && (normalizedReason.isEmpty || normalizedReason == quotaCode))
+                    || (["RATE_LIMITED", "RATE_LIMIT_EXCEEDED"].contains(normalizedCode) && normalizedReason == quotaCode)
+            }
+            return false
+        }()
+        if isQuotaExceededCode(quotaCode), !translationBurst || quotaCode != normalizedCode,
+           !isReaderAI || knownAIQuota, !isAudio || knownAudioQuota {
+            // Audio only offers the upgrade recommendation actually supplied on
+            // the wire. The presentation owner additionally checks it is higher.
+            let recommended = isAudio ? explicitRequiredTier.flatMap { $0.isPaid ? $0 : nil }
+                : resolveUpgradeTierForQuotaExceeded(
+                    explicitRequired: explicitRequiredTier, currentTier: currentTier
+                )
             return .quotaExceeded(
                 currentTier: currentTier,
                 recommendedUpgradeTier: recommended,
@@ -964,6 +1000,17 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         }
 
         if statusCode == 402 {
+            if isAudio {
+                guard normalizedCode == "TIER_REQUIRED", let required = explicitRequiredTier,
+                      required.isPaid, let currentTier, let paid = currentTier.paidTierEquivalent,
+                      paid < required else { return nil }
+                // The deployed TTS contract includes these reasons. A missing
+                // reason can still identify a plan when both tiers are explicit.
+                if !normalizedReason.isEmpty {
+                    guard (normalizedReason == "STANDARD_TTS_REQUIRES_PLUS" && required == .plus)
+                        || (normalizedReason == "FRONTIER_TTS_REQUIRES_PRO" && required == .pro) else { return nil }
+                }
+            }
             if isTranslation || isReaderAI {
                 guard normalizedCode == "TIER_REQUIRED", let required = explicitRequiredTier, required.isPaid else { return nil }
                 if isReaderAI, let currentTier {

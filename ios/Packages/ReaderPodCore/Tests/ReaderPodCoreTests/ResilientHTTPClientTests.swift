@@ -75,6 +75,68 @@ struct ResilientHTTPClientTests {
         let message: String
     }
 
+    @Test("Audio stream 401, opaque 402 and 403 preserve distinct actionable refusals",
+          .timeLimit(.minutes(1)), arguments: ["401", "402-opaque", "402-unknown", "402-conflict", "403"])
+    @MainActor
+    func audioStreamAuthRefusal(_ fixture: String) async throws {
+        let statusCode = fixture.hasPrefix("402") ? 402 : (fixture == "401" ? 401 : 403)
+        let host = "audio-refusal-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/reader-audio/audio/synthesize"))
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        StubURLProtocol.register(host: host) { _ in
+            attempts.withLock { $0 += 1 }
+            let body: String = switch fixture {
+            case "401": #"{"code":"TOKEN_EXPIRED"}"#
+            case "402-opaque": #"{"code":"TIER_REQUIRED","current_tier":"free"}"#
+            case "402-unknown": #"{"code":"QUOTA_EXCEEDED","reason":"UNKNOWN_ALLOWANCE","current_tier":"free","required_tier":"plus"}"#
+            case "402-conflict": #"{"code":"MONTHLY_QUOTA_EXCEEDED","reason":"FRONTIER_TTS_DURATION_EXCEEDED","current_tier":"trial","required_tier":"pro"}"#
+            default: #"{"code":"UNKNOWN_SKU","reason":"UNKNOWN_SKU","current_tier":"plus"}"#
+            }
+            return (makeHTTPResponse(url: url, statusCode: statusCode), Data(body.utf8))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+        let client = ResilientHTTPClient(streamingSession: makeStubSession())
+        let player = StreamingMP3AudioPlayer()
+        defer { player.stop() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        let failure: AudioPlaybackFailure? = await withCheckedContinuation { end in
+            player.playStream(request: request, rate: 1, httpClient: client,
+                onComplete: { _, _ in end.resume(returning: nil) },
+                onError: { end.resume(returning: $0 as? AudioPlaybackFailure) })
+        }
+        #expect(failure == (statusCode == 401 ? .signInRequired(reauthenticate: true) : .voiceRequestDeclined))
+        #expect(failure?.canRetry == false)
+        #expect(failure?.preferredUpgradeTier == nil)
+        #expect(attempts.withLock { $0 } == 1)
+        #expect(!player.isPlaying)
+    }
+
+    @Test("Recognized Frontier quota from the actual byte stream remains typed", .timeLimit(.minutes(1)))
+    @MainActor
+    func streamRetainsExplicitFrontierTrialQuota() async throws {
+        let host = "audio-frontier-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/reader-audio/audio/synthesize"))
+        StubURLProtocol.register(host: host) { _ in
+            let body = #"{"code":"QUOTA_EXCEEDED","reason":"FRONTIER_TTS_DURATION_EXCEEDED","current_tier":"trial","required_tier":"pro"}"#
+            return (makeHTTPResponse(url: url, statusCode: 402), Data(body.utf8))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+        let player = StreamingMP3AudioPlayer()
+        defer { player.stop() }
+        let client = ResilientHTTPClient(streamingSession: makeStubSession())
+        let error: EdgeQuotaError? = await withCheckedContinuation { end in
+            player.playStream(request: URLRequest(url: url), rate: 1, httpClient: client,
+                onComplete: { _, _ in end.resume(returning: nil) },
+                onError: { end.resume(returning: $0 as? EdgeQuotaError) })
+        }
+        let quota = try #require(error)
+        #expect(quota.errorCode == "FRONTIER_TTS_DURATION_EXCEEDED")
+        #expect(AudioPlaybackFailure.admission(quota).preferredUpgradeTier == .pro)
+        #expect(AudioPlaybackFailure.admission(quota).isFrontierAllowanceExhausted)
+        #expect(!player.isPlaying)
+    }
+
     @Test("A byte stream flushes its last fragment and cannot turn an incomplete MP3 into playback",
           arguments: [1, 1023, 1024, 1025, 4097, 5121])
     @MainActor
@@ -150,7 +212,7 @@ struct ResilientHTTPClientTests {
     }
 
     @Test("Article audio stream preserves the Edge's Nova admission reason",
-          arguments: ["TIER_REQUIRED", "QUOTA_EXCEEDED", "DAILY_QUOTA_EXCEEDED"])
+          arguments: ["TIER_REQUIRED", "QUOTA_EXCEEDED", "MONTHLY_QUOTA_EXCEEDED", "DAILY_QUOTA_EXCEEDED", "FRONTIER_TTS_DURATION_EXCEEDED"])
     @MainActor
     func articleAudioKeepsQuotaError(_ code: String) async throws {
         let host = "nova-\(UUID().uuidString.lowercased()).readerpod.test"
@@ -167,9 +229,20 @@ struct ResilientHTTPClientTests {
             case "DAILY_QUOTA_EXCEEDED":
                 status = 429
                 body = #"{"code":"RATE_LIMITED","reason":"DAILY_QUOTA_EXCEEDED","required_tier":"pro","current_tier":"trial","reset_at":"2027-01-01T00:00:00.000Z","retry_after_seconds":120}"#
-            default:
+            case "QUOTA_EXCEEDED":
+                // Legacy generic quota has no authoritative reason to promote.
+                status = 402
+                body = #"{"code":"QUOTA_EXCEEDED","required_tier":null,"current_tier":"pro","reset_at":"2027-01-01T00:00:00.000Z"}"#
+            case "MONTHLY_QUOTA_EXCEEDED":
+                // The deployed ledger sends a generic outer code AND a typed
+                // reason. Retain the latter without guessing a new plan.
                 status = 402
                 body = #"{"code":"QUOTA_EXCEEDED","reason":"MONTHLY_QUOTA_EXCEEDED","required_tier":null,"current_tier":"pro","reset_at":"2027-01-01T00:00:00.000Z"}"#
+            case "FRONTIER_TTS_DURATION_EXCEEDED":
+                status = 402
+                body = #"{"code":"QUOTA_EXCEEDED","reason":"FRONTIER_TTS_DURATION_EXCEEDED","required_tier":"pro","current_tier":"trial","reset_at":"2027-01-01T00:00:00.000Z"}"#
+            default:
+                return (makeHTTPResponse(url: request.url ?? url, statusCode: 500), Data())
             }
             return (makeHTTPResponse(url: request.url ?? url, statusCode: status), Data(body.utf8))
         }
@@ -178,8 +251,10 @@ struct ResilientHTTPClientTests {
         request.httpMethod = "POST"
         let client = ResilientHTTPClient(streamingSession: makeStubSession())
         let player = StreamingMP3AudioPlayer()
+        defer { player.stop() }
         let error: EdgeQuotaError? = await withCheckedContinuation { continuation in
             player.playStream(request: request, rate: 1, httpClient: client,
+                              onComplete: { _, _ in continuation.resume(returning: nil) },
                               onError: { continuation.resume(returning: $0 as? EdgeQuotaError) })
         }
         let quotaError = try #require(error)
@@ -188,26 +263,39 @@ struct ResilientHTTPClientTests {
         let feedback = AudioPlaybackFailure.admission(quotaError)
         #expect(!feedback.canRetry)
         #expect(!feedback.compactMessage.contains("retry"))
+        #expect(!player.isPlaying)
+        #expect(!player.isStreaming)
         switch quotaError {
         case .tierRequired(let requiredTier, let currentTier, _, _):
             #expect(code == "TIER_REQUIRED")
             #expect(requiredTier == .pro)
             #expect(currentTier == .plus)
             #expect(feedback.compactMessage == "ReaderPod Pro required")
-        case .quotaExceeded(let currentTier, let upgradeTier, let resetAt, let retryAfter, _, _):
+        case .quotaExceeded(let currentTier, let upgradeTier, let resetAt, let retryAfter, let typedCode, _):
+            #expect(typedCode == code)
             if code == "DAILY_QUOTA_EXCEEDED" {
                 #expect(currentTier == .trial)
                 #expect(upgradeTier == .pro)
                 #expect(retryAfter == 120)
                 #expect(quotaError.userMessage.contains("daily allowance"))
                 #expect(feedback.compactMessage == "Daily allowance reached")
+            } else if code == "FRONTIER_TTS_DURATION_EXCEEDED" {
+                #expect(currentTier == .trial)
+                #expect(upgradeTier == .pro)
+                #expect(retryAfter == nil)
+                #expect(feedback.preferredUpgradeTier == .pro)
+                #expect(feedback.compactMessage == "Trial Frontier allowance reached")
+                #expect(feedback.isFrontierAllowanceExhausted)
             } else {
-                #expect(code == "QUOTA_EXCEEDED")
+                #expect(code == "QUOTA_EXCEEDED" || code == "MONTHLY_QUOTA_EXCEEDED")
                 #expect(currentTier == .pro)
                 #expect(upgradeTier == nil)
+                #expect(retryAfter == nil)
+                #expect(feedback.preferredUpgradeTier == nil)
                 #expect(feedback.compactMessage == "Usage limit reached")
+                #expect(!feedback.isFrontierAllowanceExhausted)
             }
-            #expect(resetAt != nil)
+            #expect(resetAt == Date(timeIntervalSince1970: 1_798_761_600))
         case .rateLimited:
             Issue.record("An exhausted allowance must not be classified as burst pacing")
         case .membershipUnavailable:
