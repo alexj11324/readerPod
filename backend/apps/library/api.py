@@ -56,6 +56,7 @@ from apps.library.import_processing import (
     matching_import_items,
     record_bodyless_web_verdict,
     reserve_import_job,
+    stored_body_matches_article_edition,
 )
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import (
@@ -74,6 +75,7 @@ from apps.library.storage import (
     content_store,
     effective_article_metadata,
     is_failed_fetch,
+    is_storage_read_error,
 )
 from apps.sync.service import (
     append_direct_progress,
@@ -1589,7 +1591,7 @@ def reextract_library_item(
     payload: ReextractLibraryItemRequestSchema,
     format: str | None = Query(default=None),
 ):
-    """Persist an explicit user-initiated Edge re-extraction as a new immutable R2 + PG edition."""
+    """Reuse an accepted edition; only complete an unaccepted first capture."""
     user = _get_current_user(request)
     if not _has_manual_reextract_attestation(request):
         return Status(
@@ -1619,253 +1621,287 @@ def reextract_library_item(
     except TenantIsolationError:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 
-    eligibility_error = _check_reextract_eligibility(item, article)
-    if eligibility_error is not None:
-        return Status(422, ErrorResponseSchema(code=eligibility_error[0], message=eligibility_error[1]))
-
-    preextracted = payload.preextracted_content
-    if preextracted is None:
-        return Status(
-            422,
-            ErrorResponseSchema(
-                code="reextract_invalid_content",
-                message="Pre-extracted article content is required.",
-            ),
-        )
-    if preextracted.access_state != CanonicalArticle.AccessState.PUBLIC_FULL:
-        error_code = (
-            "reextract_withheld"
-            if preextracted.access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW
-            else "reextract_invalid_content"
-        )
-        return Status(
-            422,
-            ErrorResponseSchema(
-                code=error_code,
-                message="Only full public extracted content may replace a stored edition.",
-            ),
-        )
-
-    if preextracted.canonical_url is not None and preextracted.canonical_url.strip():
+    proposed_hero = None
+    with transaction.atomic():
+        # All writers serialize on the canonical article. Lock the requesting owner's
+        # still-present item before any storage mutation, then recheck rights and scope.
+        locked_article = CanonicalArticle.objects.select_for_update().filter(id=article.id).first()
+        if locked_article is None:
+            return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+        locked_item = LibraryItem.objects.select_for_update().filter(
+            id=item.id, user=user, article_id=locked_article.id
+        ).first()
+        if locked_item is None:
+            return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+        locked_item.article = locked_article
         try:
-            safe_preextracted_url = validate_safe_public_url(
-                preextracted.canonical_url.strip(), resolve_dns=False
+            assert_can_read_article(
+                visibility_zone=locked_article.visibility_zone,
+                owner_user_id=locked_article.owner_user_id,
+                requesting_user_id=user.id,
             )
-        except UnsafeURLError:
-            return Status(
-                422,
-                ErrorResponseSchema(
-                    code="reextract_not_eligible",
-                    message="Re-extracted canonical URL is not a safe public HTTP(S) URL.",
-                ),
-            )
-        resolved_policy = evaluate_extraction_policy(safe_preextracted_url)
-        if resolved_policy.is_blocklisted or discover_owner_paywall_held(safe_preextracted_url):
-            return Status(
-                422,
-                ErrorResponseSchema(
-                    code="reextract_withheld",
-                    message="Re-extracted publication is excluded from public re-extraction.",
-                ),
-            )
+        except TenantIsolationError:
+            return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+        eligibility_error = _check_reextract_eligibility(locked_item, locked_article)
+        if eligibility_error is not None:
+            return Status(422, ErrorResponseSchema(code=eligibility_error[0], message=eligibility_error[1]))
 
-    use_markdown = (
-        preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
-        or preextracted.markdown_body is not None
-    )
-    parsed_doc: dict[str, Any] | None = None
-    parsed_blocks: list[dict[str, Any]]
-    if use_markdown:
-        if preextracted.markdown_body is None or not preextracted.markdown_body.strip():
-            return Status(
-                422,
-                ErrorResponseSchema(
-                    code="reextract_invalid_content",
-                    message="Re-extracted markdown body is empty.",
-                ),
-            )
-        normalized_md = preextracted.markdown_body.replace("\r\n", "\n").replace("\r", "\n")
-        if preextracted.content_sha256 is not None:
-            expected_sha = preextracted.content_sha256.strip().lower()
-            if not expected_sha or sha256_text(normalized_md) != expected_sha:
+        has_stored_content = article_has_stored_content(locked_article)
+        accepted = locked_article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL and (
+            has_stored_content or locked_item.import_status == LibraryItem.ImportStatus.READY
+        )
+        if not accepted:
+            preextracted = payload.preextracted_content
+            if preextracted is None:
                 return Status(
                     422,
                     ErrorResponseSchema(
-                        code="reextract_checksum_mismatch",
-                        message="Re-extracted markdown SHA-256 checksum did not match.",
+                        code="reextract_first_capture_required",
+                        message="This article does not have an accepted edition yet.",
                     ),
                 )
-        try:
-            parsed_doc = parse_markdown_to_canonical_document(
-                preextracted.markdown_body,
-                sidecar=preextracted.sidecar,
-            )
-        except (ValueError, TypeError):
-            return Status(
-                422,
-                ErrorResponseSchema(
-                    code="reextract_invalid_content",
-                    message="Re-extracted markdown or sidecar payload is malformed.",
-                ),
-            )
-        parsed_blocks = parsed_doc["blocks"]
-    else:
-        if preextracted.content_sha256 is not None:
-            return Status(
-                422,
-                ErrorResponseSchema(
-                    code="reextract_invalid_content",
-                    message="content_sha256 requires a markdown_body payload.",
-                ),
-            )
-        parsed_blocks = _extract_reextract_blocks(preextracted)
+            if preextracted.access_state != CanonicalArticle.AccessState.PUBLIC_FULL:
+                error_code = (
+                    "reextract_withheld"
+                    if preextracted.access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW
+                    else "reextract_invalid_content"
+                )
+                return Status(
+                    422,
+                    ErrorResponseSchema(
+                        code=error_code,
+                        message="Only full public extracted content may complete the first edition.",
+                    ),
+                )
 
-    if not has_readable_text_blocks(parsed_blocks):
-        return Status(
-            422,
-            ErrorResponseSchema(
-                code="reextract_invalid_content",
-                message="Re-extracted content did not contain readable text blocks.",
-            ),
-        )
+            if preextracted.canonical_url is not None and preextracted.canonical_url.strip():
+                try:
+                    safe_preextracted_url = validate_safe_public_url(
+                        preextracted.canonical_url.strip(), resolve_dns=False
+                    )
+                except UnsafeURLError:
+                    return Status(
+                        422,
+                        ErrorResponseSchema(
+                            code="reextract_not_eligible",
+                            message="Re-extracted canonical URL is not a safe public HTTP(S) URL.",
+                        ),
+                    )
+                resolved_policy = evaluate_extraction_policy(safe_preextracted_url)
+                if resolved_policy.is_blocklisted or discover_owner_paywall_held(safe_preextracted_url):
+                    return Status(
+                        422,
+                        ErrorResponseSchema(
+                            code="reextract_withheld",
+                            message="Re-extracted publication is excluded from public re-extraction.",
+                        ),
+                    )
 
-    with transaction.atomic():
-        locked_article = (
-            CanonicalArticle.objects.select_for_update()
-            .filter(id=article.id)
-            .first()
-        )
-        if locked_article is None:
-            return Status(
-                404, ErrorResponseSchema(code="not_found", message="Library item not found.")
+            use_markdown = (
+                preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
+                or preextracted.markdown_body is not None
             )
-        item.article = locked_article
-
-        locked_error = _check_reextract_eligibility(item, locked_article)
-        if locked_error is not None:
-            return Status(422, ErrorResponseSchema(code=locked_error[0], message=locked_error[1]))
-
-        detected_lang_pre = (
-            preextracted.detected_language.strip()
-            if preextracted.detected_language and preextracted.detected_language.strip()
-            else infer_language_from_blocks(
-                parsed_blocks, preextracted.title or locked_article.title
-            )
-        )
-
-        locked_article.content_version = max(1, int(locked_article.content_version or 1)) + 1
-        try:
+            parsed_doc: dict[str, Any] | None = None
+            parsed_blocks: list[dict[str, Any]]
             if use_markdown:
-                written = article_content_repo.write_article_content(
-                    locked_article,
-                    parsed_doc=parsed_doc,
-                    detected_language=detected_lang_pre,
-                    save_article=False,
-                )
+                if preextracted.markdown_body is None or not preextracted.markdown_body.strip():
+                    return Status(
+                        422,
+                        ErrorResponseSchema(
+                            code="reextract_invalid_content",
+                            message="Re-extracted markdown body is empty.",
+                        ),
+                    )
+                normalized_md = preextracted.markdown_body.replace("\r\n", "\n").replace("\r", "\n")
+                if preextracted.content_sha256 is not None:
+                    expected_sha = preextracted.content_sha256.strip().lower()
+                    if not expected_sha or sha256_text(normalized_md) != expected_sha:
+                        return Status(
+                            422,
+                            ErrorResponseSchema(
+                                code="reextract_checksum_mismatch",
+                                message="Re-extracted markdown SHA-256 checksum did not match.",
+                            ),
+                        )
+                try:
+                    parsed_doc = parse_markdown_to_canonical_document(
+                        preextracted.markdown_body,
+                        sidecar=preextracted.sidecar,
+                    )
+                except (ValueError, TypeError):
+                    return Status(
+                        422,
+                        ErrorResponseSchema(
+                            code="reextract_invalid_content",
+                            message="Re-extracted markdown or sidecar payload is malformed.",
+                        ),
+                    )
+                parsed_blocks = parsed_doc["blocks"]
             else:
-                written = article_content_repo.write_article_content(
-                    locked_article,
-                    blocks=parsed_blocks,
-                    detected_language=detected_lang_pre,
-                    save_article=False,
+                if preextracted.content_sha256 is not None:
+                    return Status(
+                        422,
+                        ErrorResponseSchema(
+                            code="reextract_invalid_content",
+                            message="content_sha256 requires a markdown_body payload.",
+                        ),
+                    )
+                parsed_blocks = _extract_reextract_blocks(preextracted)
+
+            if not has_readable_text_blocks(parsed_blocks):
+                return Status(
+                    422,
+                    ErrorResponseSchema(
+                        code="reextract_invalid_content",
+                        message="Re-extracted content did not contain readable text blocks.",
+                    ),
                 )
-        except Exception:
-            transaction.set_rollback(True)
-            return Status(
-                502,
-                ErrorResponseSchema(
-                    code="reextract_storage_failed",
-                    message="Failed to persist re-extracted article content.",
-                ),
-            )
 
-        serialized_blocks = written["blocks"]
-        detected_language = (
-            preextracted.detected_language.strip()
-            if preextracted.detected_language and preextracted.detected_language.strip()
-            else infer_language_from_blocks(
-                serialized_blocks, preextracted.title or locked_article.title
-            )
-        )
-        word_count = (
-            int(preextracted.word_count)
-            if preextracted.word_count is not None and preextracted.word_count >= 0
-            else compute_word_count_from_blocks(serialized_blocks)
-        )
+            with transaction.atomic():
+                locked_error = _check_reextract_eligibility(locked_item, locked_article)
+                if locked_error is not None:
+                    return Status(422, ErrorResponseSchema(code=locked_error[0], message=locked_error[1]))
 
-        new_title = (preextracted.title or "").strip()
-        if new_title:
-            locked_article.title = new_title
-        new_authors = _normalize_authors(preextracted.authors)
-        if new_authors:
-            locked_article.authors = new_authors
-        if preextracted.published_at is not None:
-            locked_article.published_at = preextracted.published_at
-        locked_article.word_count = word_count
-        locked_article.detected_language = detected_language
-        locked_article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
-        locked_article.fallback_reason = None
-        if isinstance(locked_article.content_json, dict):
-            locked_article.content_json["detected_language"] = detected_language
-        locked_article.save(
-            update_fields=[
-                "content_version",
-                "title",
-                "authors",
-                "published_at",
-                "word_count",
-                "detected_language",
-                "access_state",
-                "fallback_reason",
-                "r2_content_key",
-                "content_json",
-                "content_format",
-                "r2_markdown_key",
-                "r2_sidecar_key",
-                "content_sha256",
-                "updated_at",
-            ]
-        )
+                detected_lang_pre = (
+                    preextracted.detected_language.strip()
+                    if preextracted.detected_language and preextracted.detected_language.strip()
+                    else infer_language_from_blocks(
+                        parsed_blocks, preextracted.title or locked_article.title
+                    )
+                )
 
-        locked_item = (
-            LibraryItem.objects.select_for_update()
-            .filter(id=item.id, user=user, article_id=locked_article.id)
-            .first()
-        )
-        if locked_item is None:
-            transaction.set_rollback(True)
-            return Status(
-                404, ErrorResponseSchema(code="not_found", message="Library item not found.")
-            )
-        locked_item.article = locked_article
-        if (
-            locked_item.saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
-            or locked_item.client_saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
-        ):
-            transaction.set_rollback(True)
-            return Status(
-                422,
-                ErrorResponseSchema(
-                    code="reextract_not_eligible",
-                    message="This library item is not eligible for public web re-extraction.",
-                ),
-            )
-        locked_item.import_status = LibraryItem.ImportStatus.READY
-        locked_item.save(update_fields=["import_status"])
+                # Only old unaccepted stored artifacts need a new storage version.
+                if has_stored_content:
+                    locked_article.content_version = max(1, int(locked_article.content_version or 1)) + 1
+                try:
+                    if use_markdown:
+                        written = article_content_repo.write_article_content(
+                            locked_article,
+                            parsed_doc=parsed_doc,
+                            detected_language=detected_lang_pre,
+                            save_article=False,
+                        )
+                    else:
+                        written = article_content_repo.write_article_content(
+                            locked_article,
+                            blocks=parsed_blocks,
+                            detected_language=detected_lang_pre,
+                            save_article=False,
+                        )
+                except Exception:
+                    transaction.set_rollback(True)
+                    return Status(
+                        502,
+                        ErrorResponseSchema(
+                            code="reextract_storage_failed",
+                            message="Failed to persist re-extracted article content.",
+                        ),
+                    )
 
-    raw_payload = article_content_repo.read_article_content(
-        locked_article, requesting_user_id=user.id
-    )
-    if raw_payload is None:
-        return Status(
-            502,
-            ErrorResponseSchema(
-                code="reextract_storage_failed",
-                message="Re-extracted article content could not be read back.",
-            ),
-        )
+                serialized_blocks = written["blocks"]
+                detected_language = (
+                    preextracted.detected_language.strip()
+                    if preextracted.detected_language and preextracted.detected_language.strip()
+                    else infer_language_from_blocks(
+                        serialized_blocks, preextracted.title or locked_article.title
+                    )
+                )
+                word_count = (
+                    int(preextracted.word_count)
+                    if preextracted.word_count is not None and preextracted.word_count >= 0
+                    else compute_word_count_from_blocks(serialized_blocks)
+                )
 
-    hero_image_url = _sanitize_media_url(preextracted.hero_image_url)
+                new_title = (preextracted.title or "").strip()
+                if new_title:
+                    locked_article.title = new_title
+                new_authors = _normalize_authors(preextracted.authors)
+                if new_authors:
+                    locked_article.authors = new_authors
+                if preextracted.published_at is not None:
+                    locked_article.published_at = preextracted.published_at
+                locked_article.word_count = word_count
+                locked_article.detected_language = detected_language
+                locked_article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
+                locked_article.fallback_reason = None
+                if isinstance(locked_article.content_json, dict):
+                    locked_article.content_json["detected_language"] = detected_language
+                locked_article.save(
+                    update_fields=[
+                        "content_version",
+                        "title",
+                        "authors",
+                        "published_at",
+                        "word_count",
+                        "detected_language",
+                        "access_state",
+                        "fallback_reason",
+                        "r2_content_key",
+                        "content_json",
+                        "content_format",
+                        "r2_markdown_key",
+                        "r2_sidecar_key",
+                        "content_sha256",
+                        "updated_at",
+                    ]
+                )
+
+                locked_item = (
+                    LibraryItem.objects.select_for_update()
+                    .filter(id=item.id, user=user, article_id=locked_article.id)
+                    .first()
+                )
+                if locked_item is None:
+                    transaction.set_rollback(True)
+                    return Status(
+                        404, ErrorResponseSchema(code="not_found", message="Library item not found.")
+                    )
+                locked_item.article = locked_article
+                if (
+                    locked_item.saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
+                    or locked_item.client_saved_via in _REEXTRACT_INELIGIBLE_SAVED_VIA
+                ):
+                    transaction.set_rollback(True)
+                    return Status(
+                        422,
+                        ErrorResponseSchema(
+                            code="reextract_not_eligible",
+                            message="This library item is not eligible for public web re-extraction.",
+                        ),
+                    )
+                locked_item.import_status = LibraryItem.ImportStatus.READY
+                locked_item.save(update_fields=["import_status"])
+
+            proposed_hero = preextracted.hero_image_url
+
+    # Read the immutable edition outside the database transaction. An accepted
+    # orphan is not permission to acquire content again. If a reviewed correction,
+    # withdrawal or owner change races this read, fail closed on the final check.
+    try:
+        raw_payload = article_content_repo.read_article_content(
+            locked_article, requesting_user_id=user.id
+        ) if not accepted or has_stored_content else None
+    except TenantIsolationError:
+        return Status(404, ErrorResponseSchema(code="not_found", message="Article content not found."))
+    except Exception as exc:
+        if not is_storage_read_error(exc):
+            raise
+        raw_payload = None
+    if (
+        raw_payload is None
+        or not stored_body_matches_article_edition(locked_article, raw_payload)
+        or (
+            raw_payload.get("content_format") == CONTENT_FORMAT_MARKDOWN_V1
+            and locked_article.content_sha256
+            and raw_payload.get("content_sha256") != locked_article.content_sha256
+        )
+        or not has_readable_text_blocks(raw_payload.get("blocks") or [])
+    ):
+        return Status(502, ErrorResponseSchema(
+            code="reextract_storage_failed", message="Stored article content is unavailable."
+        ))
+
+    hero_image_url = _sanitize_media_url(proposed_hero)
     if hero_image_url is None:
         for blk in raw_payload.get("blocks", []):
             if blk.get("block_type") == "cover" and blk.get("media_ref"):
@@ -1873,17 +1909,51 @@ def reextract_library_item(
                 if hero_image_url is not None:
                     break
 
-    content_payload = _build_article_content_payload(
-        request, locked_article, user, raw_payload, format
-    )
-    return Status(
-        200,
-        LibraryItemReextractResponseSchema(
-            library_item=_serialize_library_item(locked_item),
-            content=content_payload,
-            hero_image_url=hero_image_url,
-        ),
-    )
+    # The payload builder also reads stored transcripts. Keep that I/O outside
+    # both lock windows, and serialize fresh library metadata after revalidation.
+    content_payload = _build_article_content_payload(request, locked_article, user, raw_payload, format)
+
+    with transaction.atomic():
+        current_article = CanonicalArticle.objects.select_for_update().filter(id=locked_article.id).first()
+        if current_article is None:
+            return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+        current_item = LibraryItem.objects.select_for_update().filter(
+            id=item_id, user=user, article_id=current_article.id
+        ).first()
+        if current_item is None:
+            return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+        current_item.article = current_article
+        try:
+            assert_can_read_article(
+                visibility_zone=current_article.visibility_zone,
+                owner_user_id=current_article.owner_user_id,
+                requesting_user_id=user.id,
+            )
+        except TenantIsolationError:
+            return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
+        eligibility_error = _check_reextract_eligibility(current_item, current_article)
+        if eligibility_error is not None:
+            return Status(422, ErrorResponseSchema(code=eligibility_error[0], message=eligibility_error[1]))
+        if any(
+            getattr(current_article, name) != getattr(locked_article, name)
+            for name in (
+                "content_version", "updated_at", "visibility_zone", "owner_user_id",
+                "access_state", "fallback_reason", "canonical_url", "source_type", "source_domain",
+                "content_format", "r2_content_key", "r2_markdown_key", "r2_sidecar_key",
+                "content_sha256", "content_json",
+            )
+        ):
+            return Status(502, ErrorResponseSchema(
+                code="reextract_edition_changed", message="The stored article edition changed; please retry."
+            ))
+        return Status(
+            200,
+            LibraryItemReextractResponseSchema(
+                library_item=_serialize_library_item(current_item),
+                content=content_payload,
+                hero_image_url=hero_image_url,
+            ),
+        )
 
 
 @router.get(

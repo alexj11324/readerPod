@@ -49,7 +49,7 @@ function makeLibraryItemResponse(overrides = {}) {
       article_id: ARTICLE_UUID,
       state: "queue",
       saved_via: overrides.saved_via ?? "manual",
-      import_status: "ready",
+      import_status: overrides.import_status ?? "fallback",
       article: {
         id: ARTICLE_UUID,
         source_type: articleOverrides.source_type ?? "web",
@@ -59,7 +59,7 @@ function makeLibraryItemResponse(overrides = {}) {
         title: "Old Corrupted Title",
         authors: [],
         detected_language: "en",
-        access_state: articleOverrides.access_state ?? "public_full",
+        access_state: articleOverrides.access_state ?? "partial_extraction",
         word_count: 10,
         content_version: 1,
       },
@@ -67,6 +67,16 @@ function makeLibraryItemResponse(overrides = {}) {
     { status: 200 }
   );
 }
+
+async function firstCaptureAdmission(req) {
+  if (req.method !== "POST") return null;
+  assert.equal(req.headers.get("X-ReaderPod-Manual-Reextract"), "1");
+  const body = await req.clone().json();
+  if (Object.keys(body).length !== 0) return null;
+  return Response.json({ code: "reextract_first_capture_required" }, { status: 422 });
+}
+
+const LOOKUP_AND_ADMISSION = [`GET /v1/library/items/${ITEM_UUID}`, `POST /v1/library/items/${ITEM_UUID}/reextract`];
 
 describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id}/reextract)", () => {
   it("intercepts reextract, strips spoofed client input, force-refreshes past R2 cache, and forwards trusted payload to Django", async () => {
@@ -152,8 +162,9 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
         parsedUrl.pathname === `/v1/library/items/${ITEM_UUID}/reextract`
       ) {
         const body = JSON.parse(await req.text());
+        const admission = Object.keys(body).length === 0 ? Response.json({ code: "reextract_first_capture_required" }, { status: 422 }) : null;
         containerCalls.push({
-          step: "reextract",
+          step: admission ? "admission" : "reextract",
           method: req.method,
           pathname: parsedUrl.pathname,
           search: parsedUrl.search,
@@ -162,6 +173,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
           manualReextractHeader: req.headers.get("X-ReaderPod-Manual-Reextract"),
           body,
         });
+        if (admission) return admission;
         return Response.json(
           {
             library_item: { id: ITEM_UUID, article: { content_version: 2 } },
@@ -202,7 +214,10 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       );
       assert.equal(resp.status, 200);
       assert.equal(originFetches, 1, "force_refresh must bypass stale R2 cache and fetch origin once");
-      assert.equal(containerCalls.length, 2);
+      assert.equal(containerCalls.length, 3);
+      assert.equal(containerCalls[1].step, "admission");
+      assert.deepEqual(containerCalls[1].body, {});
+      assert.equal(containerCalls[1].manualReextractHeader, "1");
 
       // Step A: Authoritative lookup
       const lookup = containerCalls[0];
@@ -214,7 +229,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       assert.equal(lookup.manualReextractHeader, null);
 
       // Step C: Trusted forward to Django reextract
-      const forwarded = containerCalls[1];
+      const forwarded = containerCalls[2];
       assert.equal(forwarded.step, "reextract");
       assert.equal(forwarded.method, "POST");
       assert.equal(forwarded.search, "?format=markdown_v1");
@@ -372,7 +387,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
     }
   });
 
-  it("returns 422 reextract_withheld for paywalled, owner-excluded, blocklisted, or Discover-withheld articles without calling Django reextract", async () => {
+  it("returns 422 reextract_withheld for paywalled, owner-excluded, blocklisted, or Discover-withheld articles without submitting a replacement payload", async () => {
     const originalFetch = globalThis.fetch;
 
     // 1. Owner paywall domain (ft.com) -> 422 without even touching origin
@@ -447,6 +462,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       const calls = [];
       setContainerFetchForTests(async (req) => {
         calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if (req.method === "POST") return await firstCaptureAdmission(req) ?? assert.fail("Unexpected payload write");
         return makeLibraryItemResponse({
           article: { canonical_url: "https://www.economist.com/leaders/2026/12/23/sample-story" },
         });
@@ -463,7 +479,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
         );
         assert.equal(resp.status, 422);
         assert.equal((await resp.json()).code, "reextract_withheld");
-        assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+        assert.deepEqual(calls, LOOKUP_AND_ADMISSION);
       } finally {
         setContainerFetchForTests(null);
         globalThis.fetch = originalFetch;
@@ -478,6 +494,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       const calls = [];
       setContainerFetchForTests(async (req) => {
         calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if (req.method === "POST") return await firstCaptureAdmission(req) ?? assert.fail("Unexpected payload write");
         return makeLibraryItemResponse({
           article: { canonical_url: "https://blocked.example.org/essay" },
         });
@@ -497,7 +514,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
         );
         assert.equal(resp.status, 422);
         assert.equal((await resp.json()).code, "reextract_withheld");
-        assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+        assert.deepEqual(calls, LOOKUP_AND_ADMISSION);
       } finally {
         setContainerFetchForTests(null);
         globalThis.fetch = originalFetch;
@@ -523,6 +540,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       const calls = [];
       setContainerFetchForTests(async (req) => {
         calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if (req.method === "POST") return await firstCaptureAdmission(req) ?? assert.fail("Unexpected payload write");
         return makeLibraryItemResponse({ article: { canonical_url: withdrawnUrl } });
       });
       try {
@@ -542,7 +560,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
         );
         assert.equal(resp.status, 422);
         assert.equal((await resp.json()).code, "reextract_withheld");
-        assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+        assert.deepEqual(calls, LOOKUP_AND_ADMISSION);
       } finally {
         setContainerFetchForTests(null);
         globalThis.fetch = originalFetch;
@@ -550,7 +568,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
     }
   });
 
-  it("returns 502 reextract_failed on upstream 503 or empty extraction without calling Django reextract", async () => {
+  it("returns 502 reextract_failed on upstream 503 or empty extraction without submitting a replacement payload", async () => {
     const originalFetch = globalThis.fetch;
 
     for (const scenario of ["upstream_503", "empty_body"]) {
@@ -567,6 +585,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       const calls = [];
       setContainerFetchForTests(async (req) => {
         calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if (req.method === "POST") return await firstCaptureAdmission(req) ?? assert.fail("Unexpected payload write");
         return makeLibraryItemResponse({
           article: { canonical_url: `https://flaky.example.org/${scenario}` },
         });
@@ -584,7 +603,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
         );
         assert.equal(resp.status, 502, scenario);
         assert.equal((await resp.json()).code, "reextract_failed", scenario);
-        assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`], scenario);
+        assert.deepEqual(calls, LOOKUP_AND_ADMISSION, scenario);
       } finally {
         setContainerFetchForTests(null);
         globalThis.fetch = originalFetch;
@@ -592,7 +611,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
     }
   });
 
-  it("returns 502 reextract_failed on Edge extraction timeout without calling Django reextract", async () => {
+  it("returns 502 reextract_failed on Edge extraction timeout without submitting a replacement payload", async () => {
     const originalFetch = globalThis.fetch;
     const originalSetTimeout = globalThis.setTimeout;
     let triggerReextractTimeout;
@@ -622,6 +641,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
     const calls = [];
     setContainerFetchForTests(async (req) => {
       calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if (req.method === "POST") return await firstCaptureAdmission(req) ?? assert.fail("Unexpected payload write");
       return makeLibraryItemResponse({
         article: { canonical_url: "https://slow-publisher.example.org/long-article" },
       });
@@ -644,7 +664,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       const resp = await pending;
       assert.equal(resp.status, 502);
       assert.equal((await resp.json()).code, "reextract_failed");
-      assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+      assert.deepEqual(calls, LOOKUP_AND_ADMISSION);
     } finally {
       releaseOrigin();
       setContainerFetchForTests(null);
@@ -747,13 +767,14 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
             req.method === "POST" &&
             parsedUrl.pathname === `/v1/library/items/${ITEM_UUID}/reextract`
           ) {
+            const admission = await firstCaptureAdmission(req);
             containerCalls.push({
-              step: "reextract",
+              step: admission ? "admission" : "reextract",
               manualReextractHeader: req.headers.get("X-ReaderPod-Manual-Reextract"),
               workerSecret: req.headers.get("X-Worker-Secret"),
               body: JSON.parse(await req.text()),
             });
-            return Response.json({ ok: true }, { status: 200 });
+            return admission ?? Response.json({ ok: true }, { status: 200 });
           }
           throw new Error(`Bypassed reextract handler! Unexpected call: ${req.method} ${req.url}`);
         });
@@ -780,13 +801,15 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
           { waitUntil() {} }
         );
         assert.equal(resp.status, 200, path);
-        assert.equal(containerCalls.length, 2, path);
+        assert.equal(containerCalls.length, 3, path);
+        assert.equal(containerCalls[1].step, "admission", path);
+        assert.deepEqual(containerCalls[1].body, {}, path);
         assert.equal(containerCalls[0].step, "lookup", path);
         assert.equal(containerCalls[0].manualReextractHeader, null, path);
-        assert.equal(containerCalls[1].step, "reextract", path);
-        assert.equal(containerCalls[1].manualReextractHeader, "1", path);
-        assert.equal(containerCalls[1].workerSecret, "real-edge-secret-999", path);
-        assert.equal(containerCalls[1].body.preextracted_content.title, "Authoritative Origin Essay", path);
+        assert.equal(containerCalls[2].step, "reextract", path);
+        assert.equal(containerCalls[2].manualReextractHeader, "1", path);
+        assert.equal(containerCalls[2].workerSecret, "real-edge-secret-999", path);
+        assert.equal(containerCalls[2].body.preextracted_content.title, "Authoritative Origin Essay", path);
       }
 
       // Malformed percent-encoding fails closed with 400
@@ -834,6 +857,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
     const calls = [];
     setContainerFetchForTests(async (req) => {
       calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if (req.method === "POST") return await firstCaptureAdmission(req) ?? assert.fail("Unexpected payload write");
       return makeLibraryItemResponse({ article: { canonical_url: sourceUrl } });
     });
 
@@ -852,7 +876,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       );
       assert.equal(resp.status, 422);
       assert.equal((await resp.json()).code, "reextract_withheld");
-      assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+      assert.deepEqual(calls, LOOKUP_AND_ADMISSION);
     } finally {
       setContainerFetchForTests(null);
       globalThis.fetch = originalFetch;
@@ -908,7 +932,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
           article: { canonical_url: "https://rate-limit.example.org/story" },
         });
       }
-      return Response.json({ ok: true }, { status: 200 });
+      return await firstCaptureAdmission(req) ?? Response.json({ ok: true }, { status: 200 });
     });
 
     const env = {
@@ -954,6 +978,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       const calls = [];
       setContainerFetchForTests(async (req) => {
         calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if (req.method === "POST") return await firstCaptureAdmission(req) ?? assert.fail("Unexpected payload write");
         return makeLibraryItemResponse({
           article: { canonical_url: "https://research.example.org/outage-essay" },
         });
@@ -975,7 +1000,7 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
         );
         assert.equal(resp.status, 503);
         assert.equal((await resp.json()).code, "reextract_failed");
-        assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`]);
+        assert.deepEqual(calls, LOOKUP_AND_ADMISSION);
       } finally {
         setContainerFetchForTests(null);
       }
@@ -994,6 +1019,8 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
             article: { canonical_url: "https://step-c-failure.example.org/essay" },
           });
         }
+        const admission = await firstCaptureAdmission(req);
+        if (admission) return admission;
         throw new Error("Container socket reset");
       });
       try {
@@ -1015,4 +1042,91 @@ describe("Manual Article Re-Extraction Edge Pipeline (POST /v1/library/items/{id
       }
     }
   });
+});
+
+it("accepted edition preflight returns current stored response without asking origin or writing cache", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  const bucket = createMemoryBucket();
+  let originFetches = 0;
+  const stored = {
+    library_item: { id: ITEM_UUID, article: { content_version: 1 } },
+    content: { article_id: ARTICLE_UUID, content_version: 1, content_format: "markdown_v1", blocks: [{ plain_text: "First accepted edition" }] },
+    hero_image_url: null,
+  };
+  globalThis.fetch = async () => { originFetches += 1; throw new Error("Accepted edition cannot refetch origin"); };
+  setContainerFetchForTests(async (req) => {
+    const url = new URL(req.url);
+    calls.push(`${req.method} ${url.pathname}`);
+    if (req.method === "GET") return makeLibraryItemResponse({ import_status: "ready", article: { access_state: "public_full" } });
+    assert.equal(req.headers.get("X-ReaderPod-Manual-Reextract"), "1");
+    assert.equal(req.headers.get("X-Worker-Secret"), "fixture-secret");
+    assert.equal(url.search, "?format=markdown_v1");
+    assert.deepEqual(await req.json(), {});
+    return Response.json(stored);
+  });
+  try {
+    const resp = await handleLibraryItemReextract(
+      new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract?format=markdown_v1`, {method: "POST", headers: {Authorization: "Bearer fixture-jwt"}, body: JSON.stringify({url:"https://attacker.invalid/",preextracted_content:{title:"Forged"}})}),
+      ITEM_UUID, {WORKER_SHARED_SECRET:"fixture-secret",CONTENT_BUCKET:bucket}, {waitUntil() {}}, "fixture-owner",
+    );
+    assert.equal(resp.status, 200);
+    assert.deepEqual(await resp.json(), stored);
+    assert.equal(originFetches, 0);
+    assert.equal(bucket.store.size, 0);
+    assert.deepEqual(calls, [`GET /v1/library/items/${ITEM_UUID}`, `POST /v1/library/items/${ITEM_UUID}/reextract`]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    setContainerFetchForTests(null);
+  }
+});
+
+it("accepted reuse still respects stored publication withdrawal, indeterminate authority and blocklist without origin", async () => {
+  const originalFetch = globalThis.fetch;
+  let originFetches = 0;
+  globalThis.fetch = async () => { originFetches++; throw new Error("Stored-only authority never fetches origin"); };
+  const canonical = "https://research.example.org/withdrawn-essay";
+  const bucket = createMemoryBucket();
+  await bucket.put(PUBLISHED_READING_KEY, JSON.stringify({
+    automated: true, daily_run_date: "2026-12-22", items: [], withdrawn_article_digests: [readingDigest(canonical)],
+  }));
+  const outage = { async get() { throw new Error("Local synthetic publication outage"); }, async put() { assert.fail("Unexpected write"); } };
+  const cases = [
+    {label:"withdrawn",env:{DISCOVER_PUBLIC_READING:"true",DISCOVER_AUTOMATIC_READING:"true",CONTENT_BUCKET:bucket},status:422,code:"reextract_withheld"},
+    {label:"authority outage",env:{DISCOVER_PUBLIC_READING:"true",DISCOVER_AUTOMATIC_READING:"true",CONTENT_BUCKET:outage},status:503,code:"reextract_failed"},
+    {label:"blocklisted",env:{EXTRACTION_DOMAIN_BLOCKLIST:"research.example.org"},status:422,code:"reextract_withheld"},
+  ];
+  try {
+    for (const scenario of cases) {
+      const calls=[];
+      setContainerFetchForTests(async req=>{
+        calls.push(`${req.method} ${new URL(req.url).pathname}`);
+        if(req.method==="GET")return makeLibraryItemResponse({import_status:"ready",article:{access_state:"public_full",canonical_url:canonical}});
+        assert.deepEqual(await req.json(),{});
+        return Response.json({library_item:{id:ITEM_UUID},content:{content_version:1,blocks:[]}});
+      });
+      const response=await handleLibraryItemReextract(new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract`, {method:"POST",headers:{Authorization:"Bearer fixture-jwt"}}), ITEM_UUID, {WORKER_SHARED_SECRET:"fixture-secret",...scenario.env}, {waitUntil(){}}, "fixture-owner");
+      assert.equal(response.status,scenario.status,scenario.label);assert.equal((await response.json()).code,scenario.code);assert.equal(originFetches,0);assert.deepEqual(calls,LOOKUP_AND_ADMISSION);
+    }
+  }finally{globalThis.fetch=originalFetch;setContainerFetchForTests(null);}
+});
+
+it("malformed or unexpected authority reply cannot authorize origin acquisition", async () => {
+  const originalFetch=globalThis.fetch;let originFetches=0;
+  globalThis.fetch=async()=>{originFetches++;throw new Error("No affirmative first-capture decision");};
+  const variants=[
+    ()=>new Response("not-json",{status:422}),
+    ()=>Response.json({code:"reextract_invalid_content"},{status:422}),
+    ()=>Response.json({code:"reextract_first_capture_required"},{status:503}),
+    ()=>Response.json({code:"reextract_storage_failed"},{status:502}),
+  ];
+  try{
+    for(const variant of variants){const calls=[];setContainerFetchForTests(async req=>{
+      calls.push(`${req.method} ${new URL(req.url).pathname}`);
+      if(req.method==="GET")return makeLibraryItemResponse();
+      assert.deepEqual(await req.json(),{});return variant();
+    });
+    const expect=variant();const response=await handleLibraryItemReextract(new Request(`https://api.getreaderpod.app/v1/library/items/${ITEM_UUID}/reextract`,{method:"POST",headers:{Authorization:"Bearer fixture-jwt"}}),ITEM_UUID,{WORKER_SHARED_SECRET:"fixture-secret"},{waitUntil(){}},"fixture-owner");
+    assert.equal(response.status,expect.status);assert.equal(await response.text(),await expect.text());assert.equal(originFetches,0);assert.deepEqual(calls,LOOKUP_AND_ADMISSION);}
+  }finally{globalThis.fetch=originalFetch;setContainerFetchForTests(null);}
 });

@@ -269,7 +269,7 @@ def test_read_article_content_parallelizes_r2_markdown_and_sidecar_fetches(monke
 
 @pytest.mark.django_db
 def test_preextracted_import_and_reextract_parse_markdown_ast_only_once(
-    perf_client, monkeypatch
+    perf_client, perf_user, monkeypatch
 ):
     monkeypatch.setenv("WORKER_SHARED_SECRET", "ast-once-secret")
     md_body = "# Single Parse\n\nParse Markdown AST once per write."
@@ -314,7 +314,7 @@ def test_preextracted_import_and_reextract_parse_markdown_ast_only_once(
     assert resp.status_code == 201
     assert parsed_calls == 1
 
-    # Re-extract also parses once during write (1 parse for validation/write + 1 parse on readback)
+    # Re-extract of an accepted edition must parse only the installed body.
     item_id = resp.json()["library_item"]["id"]
     parsed_calls = 0
     re_md = "# Single Parse v2\n\nUpdated edition parsed once during write."
@@ -339,8 +339,35 @@ def test_preextracted_import_and_reextract_parse_markdown_ast_only_once(
         ),
     )
     assert re_resp.status_code == 200
-    # 1 parse before write_article_content + 1 parse in post-write read_article_content = 2 (was 3)
+    assert parsed_calls == 1
+    assert re_resp.json()["content"]["content_version"] == 1
+    assert re_resp.json()["content"]["markdown_body"].strip() == md_body
+
+    # Preserve the original single-validation-parse performance property for a
+    # genuinely unaccepted first capture, not an ordinary accepted overwrite.
+    missing_url = "https://example.org/first-missing-ast-parse"
+    missing = CanonicalArticle.objects.create(
+        canonical_url=missing_url, url_hash=hashlib.sha256(missing_url.encode()).hexdigest(),
+        source_domain="example.org", title="Missing capture", access_state=CanonicalArticle.AccessState.FETCH_FAILED,
+    )
+    missing_item = LibraryItem.objects.create(
+        user=perf_user, article=missing, import_status=LibraryItem.ImportStatus.FAILED,
+    )
+    parsed_calls = 0
+    repaired = perf_client.post(
+        f"/library/items/{missing_item.id}/reextract",
+        json={"preextracted_content": {
+            "title": "First capture", "authors": ["Ada"], "detected_language": "en",
+            "access_state": "public_full", "content_format": CONTENT_FORMAT_MARKDOWN_V1,
+            "markdown_body": re_md, "content_sha256": sha256_text(re_md),
+        }},
+        headers=_auth_headers(**{"X-Worker-Secret": "ast-once-secret", "X-ReaderPod-Manual-Reextract": "1"}),
+    )
+    assert repaired.status_code == 200
+    # One validation/write parse and one readback parse (formerly three).
     assert parsed_calls == 2
+    assert repaired.json()["content"]["markdown_body"].strip() == re_md
+    assert repaired.json()["content"]["content_version"] == 1
     assert hasattr(import_processing, "apply_preextracted_content")
 
 

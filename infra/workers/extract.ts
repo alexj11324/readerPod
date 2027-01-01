@@ -6159,7 +6159,8 @@ export async function handleWebExtract(
   env?: ExtractEnv,
   ctx?: ExecutionContext,
   existingImport?: (url: string) => Promise<Response | null>,
-  didImportFallbackStart?: () => boolean
+  didImportFallbackStart?: () => boolean,
+  storedOnly = false
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -6259,6 +6260,9 @@ export async function handleWebExtract(
 
     const prior = await storedResponse(rawUrl);
     if (prior) return prior;
+    // Internal rights-only probe: absent publication evidence is not permission
+    // to resolve redirects, scrape, consult providers, or write extraction cache.
+    if (storedOnly) return new Response(null, { status: 204 });
     let redirected: Response | null = null;
     const checked = new Set([effectiveUrl]);
     const stopAtStoredTarget = async (target: string) => {
