@@ -436,7 +436,12 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertEqual(listen.label, "Listen to article")
         XCTAssertEqual(listen.value as? String, "Paused")
-        XCTAssertTrue(miniPlayer.exists)
+        // Denial keeps the same paused item but exposes its actual failure in
+        // the mini-player's accessible label rather than the previous default.
+        let deniedMiniPlayer = app.buttons[
+            "Treat your to-read pile like a river, not a bucket. Sign In Required"
+        ].firstMatch
+        XCTAssertTrue(deniedMiniPlayer.exists)
         XCTAssertTrue(bilingualText.exists)
         XCTAssertFalse(app.buttons["paywall.close_button"].exists)
     }
