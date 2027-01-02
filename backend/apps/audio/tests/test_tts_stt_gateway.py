@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -25,6 +26,23 @@ def _configure_gateway_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CF_AIG_TOKEN", "gw-token-xyz")
 
 
+def _set_billing_clock(monkeypatch: pytest.MonkeyPatch, when: datetime) -> None:
+    """Set only provider governance's wall clock, leaving all retry/timeout clocks real."""
+    from apps.core import provider_governance
+
+    class BillingClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return when.astimezone(tz) if tz is not None else when.replace(tzinfo=None)
+
+    monkeypatch.setattr(provider_governance, "datetime", BillingClock)
+
+
+@pytest.fixture
+def historical_fish_promo(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_billing_clock(monkeypatch, datetime(2027, 1, 1, 7, 59, 59, 999999, tzinfo=timezone.utc))
+
+
 def test_unified_tts_routes_exclusively_via_cloudflare_ai_gateway(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -43,6 +61,7 @@ def test_unified_tts_routes_exclusively_via_cloudflare_ai_gateway(
     assert "Authorization" not in headers
 
 
+@pytest.mark.usefixtures("historical_fish_promo")
 def test_unified_tts_stream_fish_audio_and_mimo_yield_chunks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -227,6 +246,7 @@ def test_fish_stt_language_normalization_and_auto_omission() -> None:
     assert len(FishAudioSTTService._sanitize_keyterms([f"term-{i}" for i in range(200)])) == 128
 
 
+@pytest.mark.usefixtures("historical_fish_promo")
 def test_fish_stt_retry_policy_retries_429_and_5xx_never_400_or_413(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -426,6 +446,7 @@ def test_transcribe_endpoint_sse_streaming_and_json_errors(
     assert err_events[-1]["code"] == "audio_too_long"
 
 
+@pytest.mark.usefixtures("historical_fish_promo")
 def test_stream_fish_audio_retries_429_before_first_byte_releases_slot_during_sleep_and_never_retries_400(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -508,6 +529,7 @@ def test_stream_fish_audio_retries_429_before_first_byte_releases_slot_during_sl
     assert FISH_SHARED_CONCURRENCY_POOL._active_total == 0
 
 
+@pytest.mark.usefixtures("historical_fish_promo")
 def test_stream_fish_audio_and_edge_tts_cancel_cleanly_without_leaking_slots_or_threads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -619,6 +641,7 @@ def test_synthesize_speech_clip_maps_billing_concurrency_and_429_cleanly(
 
 @pytest.mark.parametrize("prefix", [0, 1, 2, 8])
 @pytest.mark.parametrize("temporary", [429, 502, 503, 504, "timeout"])
+@pytest.mark.usefixtures("historical_fish_promo")
 def test_stream_retries_before_audio_and_never_replays_audible_bytes(monkeypatch, prefix, temporary):
     from apps.core.provider_governance import FISH_SHARED_CONCURRENCY_POOL
 
@@ -664,6 +687,7 @@ def test_stream_retries_before_audio_and_never_replays_audible_bytes(monkeypatch
 
 @pytest.mark.parametrize("temporary", [429, 500, 502, 503, 504])
 @pytest.mark.parametrize("final", [200, 400, 401, 402, 403, 404, 413, 415, 422, 503])
+@pytest.mark.usefixtures("historical_fish_promo")
 def test_transcription_stops_at_permanent_failure_or_retry_limit(monkeypatch, temporary, final):
     _configure_gateway_env(monkeypatch)
     attempts = []
@@ -690,3 +714,31 @@ def test_transcription_stops_at_permanent_failure_or_retry_limit(monkeypatch, te
         assert exc.value.status_code == final
     assert attempts == [temporary, final] + ([final] if final == 503 else [])
     assert pauses == [8.0] * (len(attempts) - 1)
+
+
+@pytest.mark.parametrize(
+    "when",
+    [datetime(2027, 1, 1, 8, tzinfo=timezone.utc), datetime(2027, 1, 2, tzinfo=timezone.utc)],
+)
+def test_fish_tts_and_stt_expiry_rejects_before_transport(monkeypatch, when):
+    from apps.core.provider_governance import BudgetAdmissionError, BudgetRejectionReason
+
+    _configure_gateway_env(monkeypatch)
+    _set_billing_clock(monkeypatch, when)
+    outbound_calls = []
+
+    def unexpected_transport(*args, **kwargs):
+        outbound_calls.append(args)
+        raise AssertionError("Expired promotion must not call the provider")
+
+    monkeypatch.setattr(httpx, "stream", unexpected_transport)
+    monkeypatch.setattr(httpx, "post", unexpected_transport)
+    with pytest.raises(BudgetAdmissionError) as tts_error:
+        list(UnifiedTTSService().stream_fish_audio("Sample", reference_id="ref", allow_paid_fallback=False))
+    assert tts_error.value.reason is BudgetRejectionReason.PROMO_EXPIRED
+    assert tts_error.value.http_status == 403
+    with pytest.raises(BudgetAdmissionError) as stt_error:
+        FishAudioSTTService().transcribe_bytes(b"sample", allow_paid_fallback=False)
+    assert stt_error.value.reason is BudgetRejectionReason.PROMO_EXPIRED
+    assert stt_error.value.http_status == 403
+    assert outbound_calls == []
