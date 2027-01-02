@@ -65,7 +65,6 @@ commands_restrictions:
 merge_queue:
   mode: parallel
   max_parallel_checks: 5
-  skip_intermediate_results: true
 
 scopes:
   source:
