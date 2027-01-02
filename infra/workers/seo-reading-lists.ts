@@ -52,6 +52,32 @@ export const READING_LISTS: readonly ReadingList[] = [
     ],
     readingAdvice:"Keep paid subscriptions and creator-specific audio in Substack when appropriate. Its official help describes offline downloads and listening for eligible content. ReaderPod does not unlock a paid post, transfer a subscription, or guarantee an import. The posts listed here were publicly readable when checked; access may change.",
   },
+  {
+    slug: "james-clear", title:"James Clear Habits Reading List", heading:"James Clear Essays: Build a Reading Habit",
+    description:"Three public James Clear essays and a practical reading plan for making time to read without turning your saved articles into another obligation.",
+    lead:"If you keep saving articles but rarely open them, another long list may not help. This independent sequence uses three public essays from James Clear to design a small reading routine, make it easy to start, and recover after a break. It is not a ranking or a substitute for his book.",
+    lastModified:"2027-01-02",
+    sourceLinks:[{title:"James Clear’s habits guide and article index",url:"https://jamesclear.com/habits"}],
+    picks:[
+      {title:"Habit Stacking: How to Build New Habits by Taking Advantage of Old Ones",url:"https://jamesclear.com/habit-stacking",source:"James Clear",note:"Read this first and choose one existing daily pause that could accommodate a few pages. Write the cue in your own words before adding more articles."},
+      {title:"Motivation is Overvalued. Environment Often Matters More.",url:"https://jamesclear.com/power-of-environment",source:"James Clear",note:"Next, inspect the friction around your reading setup. Try keeping a single saved article easy to reach and removing one distraction for your next session."},
+      {title:"Avoid the Second Mistake",url:"https://jamesclear.com/second-mistake",source:"James Clear",note:"Save this as the fallback for a busy week. Decide what a realistic restart would look like, instead of trying to clear your entire queue after missing a day."},
+    ],
+    readingAdvice:"Try one article on three separate days, not all three at once. Save the original links, jot one short personal experiment after each session, and archive an article when you are finished with it. The goal is a routine you will actually use, not a bigger backlog. The original essays remain on James Clear’s website; ReaderPod is independent and does not include his books or paid products.",
+  },
+  {
+    slug:"farnam-street", title:"Farnam Street Mental Models Reading List", heading:"Farnam Street Essays: Three Mental Models for Better Decisions",
+    description:"Read three public Farnam Street essays in a practical order, taking notes on assumptions, downstream consequences and avoidable mistakes.",
+    lead:"Farnam Street publishes a broad collection of writing on decision-making and mental models. Instead of trying to remember a long catalogue of terms, use this independent three-essay path to work through one decision you are facing. These are public original links, not a membership collection or a summary of the books.",
+    lastModified:"2027-01-02",
+    sourceLinks:[{title:"Farnam Street editorial introduction",url:"https://fs.blog/start/"},{title:"Farnam Street mental models archive",url:"https://fs.blog/tag/mental-models/"}],
+    picks:[
+      {title:"First Principles Thinking",url:"https://fs.blog/first-principles/",source:"Farnam Street",note:"Begin by splitting your decision into things you have verified and things you are merely assuming. Keep those in two separate notes before considering a solution."},
+      {title:"Second-Order Thinking: What Smart People Use to Outperform",url:"https://fs.blog/second-order-thinking/",source:"Farnam Street",note:"After naming your options, read this essay and write down what each option might change a month later. Flag uncertainty rather than treating every consequence as certain."},
+      {title:"Inversion: The Power of Avoiding Stupidity",url:"https://fs.blog/inversion/",source:"Farnam Street",note:"Finish by describing one preventable failure for your preferred option. Keep that alongside the original decision so you can revisit your reasoning later."},
+    ],
+    readingAdvice:"Pick a real, low-stakes decision and keep the three notes together in your own reading routine. Revisit your original assumptions once you have seen the outcome. If you want member-only resources or the complete books, use Farnam Street’s services directly; saving public links in ReaderPod does not grant membership access.",
+  },
 ];
 
 // Text and URLs are authored data rather than trusted HTML. The links must be HTTPS.
