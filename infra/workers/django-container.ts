@@ -221,6 +221,11 @@ export interface FetchDjangoWithCapacityFallbackOptions {
   makeFallbackRequest?: () => Request;
   getStub: (instanceName: string) => ContainerStubLike;
   allowNonCapacityGetFallback?: boolean;
+  /**
+   * Opt-in failover on mid-flight TCP proxy disconnects (`Container suddenly disconnected`) for
+   * explicitly idempotent POST endpoints (such as keyed catalog upserts / read-only POST queries).
+   */
+  allowIdempotentTransientProxyFallback?: boolean;
   isTimeoutError?: (error: unknown) => boolean;
 }
 
@@ -231,6 +236,7 @@ export async function fetchDjangoWithCapacityFallback({
   makeFallbackRequest,
   getStub,
   allowNonCapacityGetFallback = false,
+  allowIdempotentTransientProxyFallback = false,
   isTimeoutError = () => false,
 }: FetchDjangoWithCapacityFallbackOptions): Promise<Response> {
   const canFallback = Boolean(fallbackInstance && fallbackInstance !== primaryInstance);
@@ -239,6 +245,8 @@ export async function fetchDjangoWithCapacityFallback({
     !makeFallbackRequest && canFallback && !firstRequest.bodyUsed ? firstRequest.clone() : null;
   const method = (clonedFallback?.method || firstRequest.method).toUpperCase();
   const isSafeMethod = method === "GET" || method === "HEAD";
+  const allowTransientProxyFallback =
+    (allowNonCapacityGetFallback && isSafeMethod) || allowIdempotentTransientProxyFallback;
 
   try {
     const response = await getStub(primaryInstance).fetch(firstRequest);
@@ -246,7 +254,7 @@ export async function fetchDjangoWithCapacityFallback({
       const failureKind = await classifyNonJsonContainerFailure(response);
       if (
         failureKind === "capacity" ||
-        (failureKind === "transient_proxy" && allowNonCapacityGetFallback && isSafeMethod)
+        (failureKind === "transient_proxy" && allowTransientProxyFallback)
       ) {
         await response.body?.cancel().catch(() => {});
         const retryRequest = makeFallbackRequest ? makeFallbackRequest() : clonedFallback!;
@@ -258,7 +266,7 @@ export async function fetchDjangoWithCapacityFallback({
     if (!canFallback || !fallbackInstance || (!makeFallbackRequest && !clonedFallback) || isTimeoutError(error)) {
       throw error;
     }
-    if ((allowNonCapacityGetFallback && isSafeMethod) || isContainerCapacityError(error)) {
+    if (allowTransientProxyFallback || isContainerCapacityError(error)) {
       const retryRequest = makeFallbackRequest ? makeFallbackRequest() : clonedFallback!;
       return getStub(fallbackInstance).fetch(retryRequest);
     }

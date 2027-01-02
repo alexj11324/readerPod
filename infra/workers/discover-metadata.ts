@@ -3,6 +3,7 @@ import { publisherAddress } from "./article-address";
 import { fetchOriginMetadata, type ExtractEnv } from "./extract";
 import { enqueueDiscoverCatalogPgSync, isDiscoverCatalogPgSyncConfigured } from "./discover-catalog-sync";
 import { sha256Hex } from "./r2-cache";
+import { streamCatalogSnapshot } from "./r2-catalog-stream";
 import { rssOnly, rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import {
@@ -350,10 +351,52 @@ interface BatchCatalogPatchResult {
   capturedByUrl: Map<string, DiscoverCatalogArticle> | null;
 }
 
+async function tryPatchCatalogAttempt(
+  bucket: R2Bucket,
+  updatesByUrl: ReadonlyMap<string, ReadonlyArray<(item: DiscoverCatalogArticle) => void>>,
+  captureUrls: ReadonlySet<string>
+): Promise<{ status: "done"; result: BatchCatalogPatchResult } | { status: "retry" }> {
+  const read = await readJsonObject<DiscoverCatalogSnapshot>(bucket, DISCOVER_CATALOG_R2_KEY);
+  const snapshot = read.value;
+  if (!snapshot || !Array.isArray(snapshot.items)) {
+    return { status: "done", result: { patchedUrls: new Set(), capturedByUrl: null } };
+  }
+
+  const patchedUrls = new Set<string>();
+  const capturedByUrl = captureUrls.size > 0 ? new Map<string, DiscoverCatalogArticle>() : null;
+  for (const item of snapshot.items) {
+    const mutators = updatesByUrl.get(item.canonical_url);
+    if (mutators && mutators.length > 0) {
+      for (const mutate of mutators) mutate(item);
+      patchedUrls.add(item.canonical_url);
+    }
+    if (capturedByUrl && captureUrls.has(item.canonical_url)) {
+      capturedByUrl.set(item.canonical_url, structuredClone(item));
+    }
+  }
+  if (patchedUrls.size === 0) {
+    return { status: "done", result: { patchedUrls, capturedByUrl } };
+  }
+  snapshot.generated_at = new Date().toISOString();
+  try {
+    const result = await bucket.put(
+      DISCOVER_CATALOG_R2_KEY,
+      JSON.stringify(snapshot),
+      conditionalWriteOptions(read.object)
+    );
+    if (!writeDidLoseRace(result)) {
+      return { status: "done", result: { patchedUrls, capturedByUrl } };
+    }
+  } catch {
+    // Conditional-write conflict or transient R2 failure; retry with a fresh object/ETag.
+  }
+  return { status: "retry" };
+}
+
 /**
  * Coalesce all metadata updates and PG-sync snapshots for a queue invocation into a single R2
- * conditional CAS read-modify-write on `discover/catalog_v1.json` (plus at most one read-only scan
- * when zero updates are staged but PG outbox capture is needed).
+ * conditional CAS read-modify-write on `discover/catalog_v1.json` (plus a streaming read-only
+ * scan when zero updates are staged so PG outbox capture never retains an 11 MB graph in heap).
  */
 async function patchCatalogItems(
   env: DiscoverMetadataEnv,
@@ -365,46 +408,31 @@ async function patchCatalogItems(
 
   if (updatesByUrl.size === 0) {
     if (captureUrls.size === 0) return { patchedUrls: new Set(), capturedByUrl: null };
-    const read = await readJsonObject<DiscoverCatalogSnapshot>(bucket, DISCOVER_CATALOG_R2_KEY);
-    const snapshot = read.value;
-    if (!snapshot || !Array.isArray(snapshot.items)) return { patchedUrls: new Set(), capturedByUrl: null };
+    const object = await bucket.get(DISCOVER_CATALOG_R2_KEY);
+    if (!object) return { patchedUrls: new Set(), capturedByUrl: null };
     const capturedByUrl = new Map<string, DiscoverCatalogArticle>();
-    for (const item of snapshot.items) {
-      if (captureUrls.has(item.canonical_url)) {
-        capturedByUrl.set(item.canonical_url, structuredClone(item));
+    try {
+      const streamed = await streamCatalogSnapshot<DiscoverCatalogArticle>(object, {
+        expectedKey: DISCOVER_CATALOG_R2_KEY,
+        onItem: (item) => {
+          if (item && typeof item.canonical_url === "string" && captureUrls.has(item.canonical_url)) {
+            capturedByUrl.set(item.canonical_url, item);
+          }
+        },
+      });
+      if (!streamed.header || !Array.isArray((streamed.header as { items?: unknown }).items)) {
+        return { patchedUrls: new Set(), capturedByUrl: null };
       }
+      return { patchedUrls: new Set(), capturedByUrl };
+    } catch {
+      return { patchedUrls: new Set(), capturedByUrl: null };
     }
-    return { patchedUrls: new Set(), capturedByUrl };
   }
 
   for (let attempt = 0; attempt < DISCOVER_METADATA_CAS_MAX_ATTEMPTS; attempt += 1) {
     if (attempt > 0) await sleepMs(casRetryBackoffMs(attempt));
-    const read = await readJsonObject<DiscoverCatalogSnapshot>(bucket, DISCOVER_CATALOG_R2_KEY);
-    const snapshot = read.value;
-    if (!snapshot || !Array.isArray(snapshot.items)) return { patchedUrls: new Set(), capturedByUrl: null };
-
-    const patchedUrls = new Set<string>();
-    const capturedByUrl = captureUrls.size > 0 ? new Map<string, DiscoverCatalogArticle>() : null;
-    for (const item of snapshot.items) {
-      const mutators = updatesByUrl.get(item.canonical_url);
-      if (mutators && mutators.length > 0) {
-        for (const mutate of mutators) mutate(item);
-        patchedUrls.add(item.canonical_url);
-      }
-      if (capturedByUrl && captureUrls.has(item.canonical_url)) {
-        capturedByUrl.set(item.canonical_url, structuredClone(item));
-      }
-    }
-    if (patchedUrls.size === 0) {
-      return { patchedUrls, capturedByUrl };
-    }
-    snapshot.generated_at = new Date().toISOString();
-    try {
-      const result = await bucket.put(DISCOVER_CATALOG_R2_KEY, JSON.stringify(snapshot), conditionalWriteOptions(read.object));
-      if (!writeDidLoseRace(result)) return { patchedUrls, capturedByUrl };
-    } catch {
-      // Conditional-write conflict or transient R2 failure; retry with a fresh object/ETag.
-    }
+    const outcome = await tryPatchCatalogAttempt(bucket, updatesByUrl, captureUrls);
+    if (outcome.status === "done") return outcome.result;
   }
   return { patchedUrls: new Set(), capturedByUrl: null };
 }

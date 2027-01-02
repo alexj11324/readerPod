@@ -2211,4 +2211,130 @@ describe("Catalog sync & author-arrivals container pool distribution and DB conn
     await postBatchToDjango(stagingEnv, { sync_key: "pool-sync-1", run_date: "2026-12-24", run: {}, items: [] });
     assert.deepEqual(stagingCalls, ["primary", "primary"]);
   });
+
+  it("recovers idempotent POST container proxy disconnects across pool instances and bounds readerpod-import-jobs consumer concurrency", async (t) => {
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    const attemptLog = [];
+    const seenSignals = [];
+    const syncTimers = [];
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const activeSyncHandles = new Set();
+    const timerMock = t.mock.method(globalThis, "setTimeout", (cb, ms, ...args) => {
+      const handle = origSetTimeout(cb, ms, ...args);
+      if (ms === 300_000) {
+        syncTimers.push({ handle, cb });
+        activeSyncHandles.add(handle);
+      }
+      return handle;
+    });
+    const clearMock = t.mock.method(globalThis, "clearTimeout", (handle) => {
+      activeSyncHandles.delete(handle);
+      return origClearTimeout(handle);
+    });
+    const idempotentEnv = {
+      WORKER_SHARED_SECRET: "worker-secret-idempotent-proxy",
+      DJANGO_BACKEND: {
+        __getContainer(instanceName) {
+          return {
+            async fetch(req) {
+              const pathname = new URL(req.url).pathname;
+              const bodyText = await req.text();
+              attemptLog.push({ instanceName, pathname, bodyLen: bodyText.length });
+              seenSignals.push(req.signal);
+              if (instanceName === "primary") {
+                return new Response("Container suddenly disconnected, try again", { status: 500 });
+              }
+              if (pathname.endsWith("/upsert-batch")) {
+                return Response.json({
+                  ok: true,
+                  sync_key: "sync-proxy-retry-1",
+                  run_date: "2027-01-02",
+                  skipped_items: 0,
+                  items_upserted: 0,
+                  blocked_items: 0,
+                });
+              }
+              return Response.json({ items: [], scanned: 0, next_cursor: "" });
+            },
+          };
+        },
+      },
+    };
+
+    try {
+      const batchOutcome = await postBatchToDjango(idempotentEnv, {
+        sync_key: "sync-proxy-retry-1",
+        run_date: "2027-01-02",
+        run: {},
+        items: [],
+      });
+      assert.equal(batchOutcome, "replicated");
+      assert.equal(syncTimers.length, 2, "Expected fresh per-attempt timeout timer on failover");
+      assert.equal(activeSyncHandles.size, 0, "Expected all per-attempt timers cleared cleanly");
+      syncTimers[0].cb();
+      assert.equal(seenSignals[0].aborted, true);
+      assert.equal(seenSignals[1].aborted, false, "Attempt 1 timeout must not abort Attempt 2 signal");
+
+      resetWorkflowDjangoContainerPoolCursorForTests();
+      const readingResp = await postReadingCatalog(idempotentEnv, "reading-candidates", {
+        lane: "recent",
+        cursor: "",
+        limit: 5,
+      });
+      assert.equal(readingResp.status, 200);
+      assert.deepEqual(
+        attemptLog.map((c) => [c.instanceName, c.pathname]),
+        [
+          ["primary", "/v1/discover/catalog/upsert-batch"],
+          ["replica-1", "/v1/discover/catalog/upsert-batch"],
+          ["primary", "/v1/discover/catalog/reading-candidates"],
+          ["replica-1", "/v1/discover/catalog/reading-candidates"],
+        ]
+      );
+      assert.notEqual(seenSignals[0], seenSignals[1]);
+      assert.notEqual(seenSignals[2], seenSignals[3]);
+      assert.equal(seenSignals[2].aborted, false);
+      assert.equal(seenSignals[3].aborted, false);
+      assert.equal(attemptLog[0].bodyLen, attemptLog[1].bodyLen);
+    } finally {
+      timerMock.mock.restore();
+      clearMock.mock.restore();
+    }
+
+    // Non-500-proxy JSON 500 from Django must still fail closed rather than silently succeeding
+    resetWorkflowDjangoContainerPoolCursorForTests();
+    const json500Env = {
+      WORKER_SHARED_SECRET: "worker-secret-json-500",
+      DJANGO_BACKEND: {
+        __getContainer() {
+          return {
+            async fetch() {
+              return Response.json({ detail: "Internal Server Error" }, { status: 500 });
+            },
+          };
+        },
+      },
+    };
+    await assert.rejects(
+      () => postBatchToDjango(json500Env, { sync_key: "s1", run_date: "2027-01-02", run: {}, items: [] }),
+      /django_catalog_sync_http_500/
+    );
+
+    // Queue consumer configuration must bound batch size & max_concurrency to prevent 128 MB isolate OOM spikes
+    const wranglerRaw = fs.readFileSync(path.resolve(import.meta.dirname, "../../wrangler.jsonc"), "utf8");
+    const wranglerParsed = JSON.parse(wranglerRaw.replace(/^\s*\/\/.*$/gm, ""));
+    const importConsumer = wranglerParsed?.queues?.consumers?.find((c) => c.queue === "readerpod-import-jobs");
+    assert.ok(importConsumer, "readerpod-import-jobs consumer must exist in infra/wrangler.jsonc");
+    assert.ok(
+      Number.isInteger(importConsumer.max_batch_size) && importConsumer.max_batch_size <= 4,
+      `Expected bounded readerpod-import-jobs max_batch_size <= 4, got ${importConsumer.max_batch_size}`
+    );
+    assert.ok(
+      Number.isInteger(importConsumer.max_concurrency) &&
+        importConsumer.max_concurrency >= 1 &&
+        importConsumer.max_concurrency <= 4,
+      `Expected explicit bounded readerpod-import-jobs max_concurrency in [1..4], got ${importConsumer.max_concurrency}`
+    );
+  });
 });

@@ -2757,6 +2757,76 @@ export function resetAuthorCardCacheForTests(): void {
   fullInvalidatedUntilByBucket = new WeakMap();
 }
 
+async function readSingleAuthorSummaryObject(
+  bucket: R2Bucket,
+  summaryKey: string,
+  cleanDomain: string,
+  cleanName: string
+): Promise<{ ok: true; summary: AuthorCardSummary | null } | { ok: false }> {
+  try {
+    const obj = await bucket.get(summaryKey);
+    if (!obj) return { ok: true, summary: null };
+    const parsed = (await obj.json()) as Partial<AuthorCardSummaryObject>;
+    if (!parsed || typeof parsed.author_id !== "string" || !parsed.author_id) {
+      return { ok: true, summary: null };
+    }
+    const parsedCleanName = parsed.display_name
+      ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
+      : "";
+    if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
+      return { ok: true, summary: null };
+    }
+    return {
+      ok: true,
+      summary: {
+        author_id: parsed.author_id,
+        avatar_r2_key: parsed.avatar_r2_key ?? null,
+        avatar_source_url: parsed.avatar_source_url ?? null,
+        needs_revalidation: Boolean(parsed.needs_revalidation),
+      },
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function readSingleAuthorCompositeSummary(
+  bucket: R2Bucket,
+  key: string,
+  cleanDomain: string,
+  cleanName: string,
+  computeNeedsRevalidation?: (record: AuthorRegistryRecord) => boolean
+): Promise<{ ok: true; summary: AuthorCardSummary | null } | { ok: false }> {
+  try {
+    const obj = await bucket.get(key);
+    if (!obj) return { ok: true, summary: null };
+    const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
+    if (!parsed || typeof parsed.author_id !== "string") {
+      return { ok: true, summary: null };
+    }
+    const parsedCleanName = parsed.display_name
+      ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
+      : "";
+    if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
+      return { ok: true, summary: null };
+    }
+    const needsRevalidation = computeNeedsRevalidation
+      ? computeNeedsRevalidation(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord))
+      : shouldRevalidateIncompleteAuthorRecord(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord));
+    return {
+      ok: true,
+      summary: {
+        author_id: parsed.author_id,
+        avatar_r2_key: parsed.avatar_r2_key ?? null,
+        avatar_source_url: parsed.avatar_source_url ?? null,
+        needs_revalidation: needsRevalidation,
+      },
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function readAuthorCardSummaryFromR2(
   bucket: R2Bucket,
   domain: string,
@@ -2785,68 +2855,30 @@ async function readAuthorCardSummaryFromR2(
 
   let sawReadError = false;
   // 1. Fast path: tiny ~200B `authors/by-summary/*` object (zero `articles[]` parsing).
-  const summaryResults = await Promise.all(
-    summaryCandidates.map(async (summaryKey): Promise<AuthorCardSummary | null> => {
-      try {
-        const obj = await bucket.get(summaryKey);
-        if (!obj) return null;
-        const parsed = (await obj.json()) as Partial<AuthorCardSummaryObject>;
-        if (!parsed || typeof parsed.author_id !== "string" || !parsed.author_id) return null;
-        const parsedCleanName = parsed.display_name
-          ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
-          : "";
-        if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
-          return null;
-        }
-        return {
-          author_id: parsed.author_id,
-          avatar_r2_key: parsed.avatar_r2_key ?? null,
-          avatar_source_url: parsed.avatar_source_url ?? null,
-          needs_revalidation: Boolean(parsed.needs_revalidation),
-        };
-      } catch {
-        sawReadError = true;
-        return null;
-      }
-    })
-  );
-  const firstSummaryHit = summaryResults.find((summary): summary is AuthorCardSummary => summary !== null);
-  if (firstSummaryHit) {
-    return { status: "ok", result: { hit: true, summary: firstSummaryHit } };
+  for (const summaryKey of summaryCandidates) {
+    const res = await readSingleAuthorSummaryObject(bucket, summaryKey, cleanDomain, cleanName);
+    if (!res.ok) {
+      sawReadError = true;
+    } else if (res.summary) {
+      return { status: "ok", result: { hit: true, summary: res.summary } };
+    }
   }
 
-  // 2. Legacy fallback: read `authors/by-key/*` directly without rebuilding all `articles[]`.
-  const compositeResults = await Promise.all(
-    compositeCandidates.map(async (key): Promise<AuthorCardSummary | null> => {
-      try {
-        const obj = await bucket.get(key);
-        if (!obj) return null;
-        const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
-        if (!parsed || typeof parsed.author_id !== "string") return null;
-        const parsedCleanName = parsed.display_name
-          ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
-          : "";
-        if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
-          return null;
-        }
-        const needsRevalidation = computeNeedsRevalidation
-          ? computeNeedsRevalidation(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord))
-          : shouldRevalidateIncompleteAuthorRecord(stripRetiredSubstackLinksForSummary(parsed as AuthorRegistryRecord));
-        return {
-          author_id: parsed.author_id,
-          avatar_r2_key: parsed.avatar_r2_key ?? null,
-          avatar_source_url: parsed.avatar_source_url ?? null,
-          needs_revalidation: needsRevalidation,
-        };
-      } catch {
-        sawReadError = true;
-        return null;
-      }
-    })
-  );
-  const firstCompositeHit = compositeResults.find((summary): summary is AuthorCardSummary => summary !== null);
-  if (firstCompositeHit) {
-    return { status: "ok", result: { hit: true, summary: firstCompositeHit } };
+  // 2. Legacy fallback: read `authors/by-key/*` one candidate at a time in its own frame
+  // so large `articles[]` payloads become eligible for GC immediately after summary projection.
+  for (const key of compositeCandidates) {
+    const res = await readSingleAuthorCompositeSummary(
+      bucket,
+      key,
+      cleanDomain,
+      cleanName,
+      computeNeedsRevalidation
+    );
+    if (!res.ok) {
+      sawReadError = true;
+    } else if (res.summary) {
+      return { status: "ok", result: { hit: true, summary: res.summary } };
+    }
   }
   if (sawReadError) {
     return { status: "error" };
@@ -2893,7 +2925,7 @@ export async function lookupAuthorCardSummariesBatch(
 
   if (uncached.length === 0) return results;
 
-  const CONCURRENCY = 16;
+  const CONCURRENCY = 6;
   let next = 0;
   async function drain() {
     while (next < uncached.length) {

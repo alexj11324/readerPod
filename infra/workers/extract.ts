@@ -3805,6 +3805,88 @@ export class PublicArticleShortfall extends Error {
   }
 }
 
+interface ExtractedDomPassResult {
+  articleHtml: string;
+  prewalkedBlocks: RawBlock[] | null;
+  title: string | null;
+  byline: string | null;
+  excerpt: string | null;
+}
+
+function extractDefuddleHtmlPass(
+  reusableOrigDoc: Document | null,
+  rawHtml: string,
+  effectiveUrl: string,
+  origFigureCaptions: Map<string, FigureCaptionEntry>,
+  isWeChat: boolean
+): ExtractedDomPassResult | null {
+  const defuddleDoc = reusableOrigDoc ?? parseHTML(rawHtml).document;
+  normalizeLazyImagesAndStripNoise(defuddleDoc, effectiveUrl);
+  try {
+    const defParsed = new Defuddle(defuddleDoc, {
+      url: effectiveUrl,
+      useAsync: false,
+    }).parse();
+    if (!defParsed?.content) return null;
+    const { document: defContentDoc } = parseHTML(
+      `<!doctype html><html><body>${defParsed.content}</body></html>`
+    );
+    normalizeLazyImagesAndStripNoise(defContentDoc, effectiveUrl);
+    const defHtml = defContentDoc.body ? defContentDoc.body.innerHTML : defParsed.content;
+    const defBlocks = convertArticleHtmlToFilteredBlocks(
+      defHtml,
+      effectiveUrl,
+      origFigureCaptions,
+      isWeChat
+    );
+    if (!hasSufficientExtractedProse(defBlocks)) return null;
+    return {
+      articleHtml: defHtml,
+      prewalkedBlocks: defBlocks,
+      title: defParsed.title ? cleanTextWhitespace(defParsed.title) : null,
+      byline: defParsed.author ? cleanTextWhitespace(defParsed.author) : null,
+      excerpt: defParsed.description ? cleanTextWhitespace(defParsed.description) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractReadabilityHtmlPass(rawHtml: string, effectiveUrl: string): ExtractedDomPassResult | null {
+  const { document: readDoc } = parseHTML(rawHtml);
+  normalizeLazyImagesAndStripNoise(readDoc, effectiveUrl);
+  try {
+    const reader = new Readability(readDoc, {
+      charThreshold: 120,
+      keepClasses: false,
+    });
+    const parsed = reader.parse();
+    if (!parsed?.content) return null;
+    const { document: contentDoc } = parseHTML(`<!doctype html><html><body>${parsed.content}</body></html>`);
+    normalizeLazyImagesAndStripNoise(contentDoc, effectiveUrl);
+    return {
+      articleHtml: contentDoc.body ? contentDoc.body.innerHTML : parsed.content,
+      prewalkedBlocks: null,
+      title: parsed.title ? cleanTextWhitespace(parsed.title) : null,
+      byline: parsed.byline ? cleanTextWhitespace(parsed.byline) : null,
+      excerpt: parsed.excerpt ? cleanTextWhitespace(parsed.excerpt) : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function extractSemanticFallbackHtmlPass(rawHtml: string, effectiveUrl: string): string {
+  const { document: fallbackDoc } = parseHTML(rawHtml);
+  normalizeLazyImagesAndStripNoise(fallbackDoc, effectiveUrl);
+  const fallbackRoot =
+    fallbackDoc.querySelector("article") ||
+    fallbackDoc.querySelector("main") ||
+    fallbackDoc.querySelector('[role="main"]') ||
+    fallbackDoc.body;
+  return fallbackRoot ? fallbackRoot.innerHTML : "";
+}
+
 export async function extractArticleFromHtml(
   rawHtml: string,
   effectiveUrl: string,
@@ -3838,7 +3920,7 @@ export async function extractArticleFromHtml(
     };
   }
 
-  const { document: origDoc } = parseHTML(rawHtml);
+  let origDoc: Document | null = parseHTML(rawHtml).document;
   const canonicalUrl = canonicalDocumentUrl(origDoc, effectiveUrl);
 
   // 1. Metadata & untouched-DOM media extraction (pre-Defuddle)
@@ -3850,8 +3932,8 @@ export async function extractArticleFromHtml(
 
   const ogTitle = getMetaContent(origDoc, ["og:title", "twitter:title"]);
   const docTitle = origDoc.title ? cleanTextWhitespace(origDoc.title) : null;
-  const h1El = origDoc.querySelector("h1");
-  const h1Title = h1El?.textContent ? cleanTextWhitespace(h1El.textContent) : null;
+  const h1RawText = origDoc.querySelector("h1")?.textContent;
+  const h1Title = h1RawText ? cleanTextWhitespace(h1RawText) : null;
 
   const metaDescription = getMetaContent(origDoc, ["og:description", "description", "twitter:description"]);
   const rawHero = getMetaContent(origDoc, ["og:image", "og:image:secure_url", "twitter:image"]);
@@ -3914,7 +3996,6 @@ export async function extractArticleFromHtml(
   const heroVideo = extractPrimaryHeroVideo(origDoc, effectiveUrl, jsonLd.videoObject, effectiveHeroImageUrl);
 
   // Published date
-  const timeEl = origDoc.querySelector("time[datetime]");
   const publishedAt =
     wechatMeta.publishedAt ||
     jsonLd.publishedAt ||
@@ -3928,7 +4009,7 @@ export async function extractArticleFromHtml(
         "date",
       ])
     ) ||
-    parseIsoDate(timeEl?.getAttribute("datetime"));
+    parseIsoDate(origDoc.querySelector("time[datetime]")?.getAttribute("datetime"));
 
   // 2. Isolate primary article HTML and convert via Defuddle official Markdown + markdown-it
   let articleHtml: string | null = null;
@@ -3938,7 +4019,7 @@ export async function extractArticleFromHtml(
   let readabilityByline: string | null = null;
   let readabilityExcerpt: string | null = null;
 
-  if (isWeChat) {
+  if (isWeChat && origDoc) {
     const wechatContent = origDoc.querySelector("#js_content");
     if (wechatContent) {
       normalizeLazyImagesAndStripNoise(wechatContent, effectiveUrl);
@@ -3951,77 +4032,43 @@ export async function extractArticleFromHtml(
       );
       usedProvider = "dom_readability";
     }
+    origDoc = null;
   }
 
   if (!articleHtml) {
     // Tier 1: Defuddle (`defuddle/full`, `useAsync: false`) on a pre-normalized DOM.
     // Reuse `origDoc` directly whenever post-Defuddle author DOM queries will not inspect `origDoc`.
-    const defuddleDoc = needsUntouchedOrigDocForAuthors ? parseHTML(rawHtml).document : origDoc;
-    normalizeLazyImagesAndStripNoise(defuddleDoc, effectiveUrl);
-    try {
-      const defParsed = new Defuddle(defuddleDoc, {
-        url: effectiveUrl,
-        useAsync: false,
-      }).parse();
-      if (defParsed?.content) {
-        const { document: defContentDoc } = parseHTML(
-          `<!doctype html><html><body>${defParsed.content}</body></html>`
-        );
-        normalizeLazyImagesAndStripNoise(defContentDoc, effectiveUrl);
-        const defHtml = defContentDoc.body ? defContentDoc.body.innerHTML : defParsed.content;
-        const defBlocks = convertArticleHtmlToFilteredBlocks(
-          defHtml,
-          effectiveUrl,
-          origFigureCaptions,
-          isWeChat
-        );
-        if (hasSufficientExtractedProse(defBlocks)) {
-          articleHtml = defHtml;
-          prewalkedBlocks = defBlocks;
-          usedProvider = "dom_defuddle";
-          readabilityTitle = defParsed.title ? cleanTextWhitespace(defParsed.title) : null;
-          readabilityByline = defParsed.author ? cleanTextWhitespace(defParsed.author) : null;
-          readabilityExcerpt = defParsed.description ? cleanTextWhitespace(defParsed.description) : null;
-        }
-      }
-    } catch {
-      // Fall through cleanly to Tier-2 @mozilla/readability safety fallback
+    const defResult = extractDefuddleHtmlPass(
+      needsUntouchedOrigDocForAuthors ? null : origDoc,
+      rawHtml,
+      effectiveUrl,
+      origFigureCaptions,
+      isWeChat
+    );
+    if (defResult) {
+      articleHtml = defResult.articleHtml;
+      prewalkedBlocks = defResult.prewalkedBlocks;
+      usedProvider = "dom_defuddle";
+      readabilityTitle = defResult.title;
+      readabilityByline = defResult.byline;
+      readabilityExcerpt = defResult.excerpt;
+    }
+    if (!needsUntouchedOrigDocForAuthors) {
+      origDoc = null;
     }
   }
 
   if (!articleHtml) {
     // Tier 2: @mozilla/readability safety fallback -> Defuddle createMarkdownContent
-    const { document: readDoc } = parseHTML(rawHtml);
-    normalizeLazyImagesAndStripNoise(readDoc, effectiveUrl);
-
-    try {
-      const reader = new Readability(readDoc, {
-        charThreshold: 120,
-        keepClasses: false,
-      });
-      const parsed = reader.parse();
-      if (parsed?.content) {
-        readabilityTitle = parsed.title ? cleanTextWhitespace(parsed.title) : null;
-        readabilityByline = parsed.byline ? cleanTextWhitespace(parsed.byline) : null;
-        readabilityExcerpt = parsed.excerpt ? cleanTextWhitespace(parsed.excerpt) : null;
-        const { document: contentDoc } = parseHTML(`<!doctype html><html><body>${parsed.content}</body></html>`);
-        normalizeLazyImagesAndStripNoise(contentDoc, effectiveUrl);
-        articleHtml = contentDoc.body ? contentDoc.body.innerHTML : parsed.content;
-        usedProvider = "dom_readability";
-      }
-    } catch {
-      // Fall back to semantic container below
-    }
-
-    if (!articleHtml) {
-      const { document: fallbackDoc } = parseHTML(rawHtml);
-      normalizeLazyImagesAndStripNoise(fallbackDoc, effectiveUrl);
-      const fallbackRoot =
-        fallbackDoc.querySelector("article") ||
-        fallbackDoc.querySelector("main") ||
-        fallbackDoc.querySelector('[role="main"]') ||
-        fallbackDoc.body;
-      articleHtml = fallbackRoot ? fallbackRoot.innerHTML : "";
+    const readResult = extractReadabilityHtmlPass(rawHtml, effectiveUrl);
+    if (readResult) {
+      readabilityTitle = readResult.title;
+      readabilityByline = readResult.byline;
+      readabilityExcerpt = readResult.excerpt;
+      articleHtml = readResult.articleHtml;
+      usedProvider = "dom_readability";
+    } else {
+      articleHtml = extractSemanticFallbackHtmlPass(rawHtml, effectiveUrl);
       usedProvider = "dom_readability";
     }
   }
@@ -4043,14 +4090,15 @@ export async function extractArticleFromHtml(
     authors = jsonLd.authorNames;
   } else if (preDefuddleMetaAuthors.length > 0) {
     authors = preDefuddleMetaAuthors;
-  } else if (readabilityByline) {
+  } else if (readabilityByline && origDoc) {
     const parsedByline = splitOriginAuthors(readabilityByline).filter(
-      (name) => !isDefuddleBylineBackedOnlyByExcludedOrProseLink(name, origDoc, effectiveUrl)
+      (name) => !isDefuddleBylineBackedOnlyByExcludedOrProseLink(name, origDoc!, effectiveUrl)
     );
     authors = deprioritizePublicationDeskAuthors(parsedByline, effectiveUrl, authorContext);
   }
 
   if (
+    origDoc &&
     !isWeChat &&
     (authors.length === 0 || areAllPublicationBoilerplateAuthors(authors, effectiveUrl, authorContext))
   ) {
@@ -4068,6 +4116,7 @@ export async function extractArticleFromHtml(
       }
     }
   }
+  origDoc = null;
 
   if (authors.length === 0) {
     if (siteName) {

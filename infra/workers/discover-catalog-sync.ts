@@ -905,15 +905,18 @@ export interface DiscoverCatalogSourceLifecycleState {
 function fetchDjangoCatalogContainer(
   env: DiscoverCatalogPgSyncEnv,
   makeRequest: () => Request,
-  allowNonCapacityGetFallback = false
+  allowNonCapacityGetFallback = false,
+  allowIdempotentTransientProxyFallback = false
 ): Promise<Response> {
   const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
   return fetchDjangoWithCapacityFallback({
     primaryInstance,
     fallbackInstance,
     makeRequest,
+    makeFallbackRequest: makeRequest,
     getStub: (name) => getDjangoContainerStub(env.DJANGO_BACKEND!, name),
     allowNonCapacityGetFallback,
+    allowIdempotentTransientProxyFallback,
     isTimeoutError: isUpstreamTimeoutError,
   });
 }
@@ -1165,17 +1168,22 @@ export async function postBatchToDjango(
   };
   headers["X-Worker-Secret"] = workerSecret;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DJANGO_CATALOG_SYNC_TIMEOUT_MS);
+  const encodedBody = JSON.stringify(payload);
+  const timers: Array<ReturnType<typeof setTimeout>> = [];
+  const createAttemptSignal = (): AbortSignal => {
+    const controller = new AbortController();
+    timers.push(setTimeout(() => controller.abort(), DJANGO_CATALOG_SYNC_TIMEOUT_MS));
+    return controller.signal;
+  };
   try {
     let resp: Response;
     const backendOrigin = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "");
     if (backendOrigin) {
       resp = await fetch(`${backendOrigin}/v1/discover/catalog/upsert-batch`, {
         method: "POST",
-        signal: controller.signal,
+        signal: createAttemptSignal(),
         headers,
-        body: JSON.stringify(payload),
+        body: encodedBody,
       });
     } else if (env.DJANGO_BACKEND) {
       resp = await fetchDjangoCatalogContainer(
@@ -1183,10 +1191,12 @@ export async function postBatchToDjango(
         () =>
           new Request("https://django.readerpod.internal/v1/discover/catalog/upsert-batch", {
             method: "POST",
-            signal: controller.signal,
+            signal: createAttemptSignal(),
             headers,
-            body: JSON.stringify(payload),
-          })
+            body: encodedBody,
+          }),
+        false,
+        true
       );
     } else {
       return "replicated";
@@ -1238,7 +1248,9 @@ export async function postBatchToDjango(
     }
     return "replicated";
   } finally {
-    clearTimeout(timer);
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
   }
 }
 

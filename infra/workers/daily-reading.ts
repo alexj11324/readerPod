@@ -656,15 +656,13 @@ async function publish(
     unproved_prior_approvals: previous?.unproved_prior_approvals,
     withdrawn_article_digests: previous?.withdrawn_article_digests,
   };
-  const written = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify(released), {
-    ...objectOptions, onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
-  });
-  if (!written) throw new Error("publication_changed");
-  // Keep the day witness for outstanding, unpublished work during rollover.
-  if (catalog.daily_run_date === day && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
-    await env.CONTENT_BUCKET.put(discoverCatalogWitnessKey(day), JSON.stringify(catalog), createOnce).catch(() => {});
-  }
-  await buildAndWriteDiscoverCardChrome({ CONTENT_BUCKET: env.CONTENT_BUCKET }, stored).catch(() => null);
+  await persistReleasedSnapshot(env, day, catalog, released, current);
+  // Project only lightweight author/domain pairs and drop large snapshot references before chrome build.
+  const chromeInputs = stored.map((item) => ({
+    source_domain: item.source_domain,
+    author_name: item.author_name,
+  }));
+  await buildAndWriteDiscoverCardChrome({ CONTENT_BUCKET: env.CONTENT_BUCKET }, chromeInputs).catch(() => null);
   if (!supplemental) throw new Error("catalog_verification_unavailable");
   return {
     articles: articles.length, podcasts: podcasts.length,
@@ -675,6 +673,23 @@ async function publish(
     archive_articles: articles.filter(isArchive).length,
     excluded_at_release: candidates.length - additions.length,
   };
+}
+
+async function persistReleasedSnapshot(
+  env: DailyEnv,
+  day: string,
+  catalog: DiscoverCatalogSnapshot,
+  released: DiscoverCatalogSnapshot,
+  current: R2Object | null | undefined,
+): Promise<void> {
+  const written = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify(released), {
+    ...objectOptions, onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
+  });
+  if (!written) throw new Error("publication_changed");
+  // Keep the day witness for outstanding, unpublished work during rollover.
+  if (catalog.daily_run_date === day && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    await env.CONTENT_BUCKET.put(discoverCatalogWitnessKey(day), JSON.stringify(catalog), createOnce).catch(() => {});
+  }
 }
 
 // Expire only private work shards. Public article bodies have no age limit.
