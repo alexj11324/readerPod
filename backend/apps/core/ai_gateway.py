@@ -16,7 +16,6 @@ from django.conf import settings
 logger = logging.getLogger(__name__)
 
 DEFAULT_AI_GATEWAY_MODEL = "google-ai-studio/gemini-2.5-flash"
-DEFAULT_VERTEX_PROJECT_ID = "crucial-robot-487704-q4"
 DEFAULT_VERTEX_LOCATION = "global"
 DEFAULT_VERTEX_GEMINI_MODEL = "gemini-3.8-flash"
 _ORIGINAL_URLOPEN = urllib.request.urlopen
@@ -181,10 +180,7 @@ class CloudflareAIGatewayClient:
         self.vertex_project_id = (
             vertex_project_id.strip()
             if vertex_project_id is not None
-            else (
-                _read_config("VERTEX_PROJECT_ID", default=DEFAULT_VERTEX_PROJECT_ID)
-                or DEFAULT_VERTEX_PROJECT_ID
-            )
+            else _read_config("VERTEX_PROJECT_ID")
         )
         self.vertex_location = (
             vertex_location.strip()
@@ -381,7 +377,7 @@ class CloudflareAIGatewayClient:
 
     def vertex_endpoint_url(self, *, model: str | None = None) -> str:
         """Build Cloudflare AI Gateway native Google Vertex AI generateContent URL."""
-        if not self.account_id or not self.gateway_id:
+        if not self.account_id or not self.gateway_id or not self.vertex_project_id:
             return ""
         target_model = (model or self.vertex_model).strip() or DEFAULT_VERTEX_GEMINI_MODEL
         return (

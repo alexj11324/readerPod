@@ -106,6 +106,13 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     assert.equal(debugContainer.envVars.DJANGO_DEBUG, "true");
   });
 
+  it("passes only the current deployment's native Vertex project to Django", () => {
+    const isolated = new DjangoBackendContainer({}, {});
+    const configured = new DjangoBackendContainer({}, { VERTEX_PROJECT_ID: "isolated-vertex-project" });
+    assert.equal(isolated.envVars.VERTEX_PROJECT_ID, undefined);
+    assert.equal(configured.envVars.VERTEX_PROJECT_ID, "isolated-vertex-project");
+  });
+
   it("DjangoBackendContainer forwards DJANGO_SECRET_KEY when configured", () => {
     const container = new DjangoBackendContainer({}, { DJANGO_SECRET_KEY: "test-django-secret" });
     assert.equal(container.envVars.DJANGO_SECRET_KEY, "test-django-secret");
