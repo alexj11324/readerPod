@@ -401,3 +401,164 @@ it("previously queued author and cover enrichment cannot fetch an accepted artic
   await backfillMissingArticleCovers(articles,{bucket});
   assert.deepEqual(calls,[fresh]);
 });
+
+it("handleAuthorResolve enforces interactive wall-clock budget, persists R2 partial snapshot, skips stalled Firecrawl, and queues incomplete_revalidate", async (t) => {
+  const { handleAuthorResolve } = await import("../authors.ts");
+  const { lookupAuthorRegistry } = await import("../author-registry.ts");
+  const bucket = createCasMemoryR2();
+  const queue = captureQueue();
+  const ctx = createWaitUntilCtx();
+  let firecrawlCalls = 0;
+
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("custom-firecrawl") || url.includes("api.firecrawl.dev")) {
+      firecrawlCalls += 1;
+      return new Response(JSON.stringify({ success: true, data: [] }), { status: 200 });
+    }
+    if (url === "https://slow-publisher.example/news/story-1") {
+      return new Response(
+        `<!doctype html><html><head><meta name="author" content="Nadine Example" /></head><body><article>Story</article></body></html>`,
+        { status: 200, headers: { "Content-Type": "text/html" } }
+      );
+    }
+    if (url.startsWith("https://news.google.com/rss/search")) {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 400);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      });
+      return new Response("", { status: 504 });
+    }
+    return new Response("Not Found", { status: 404 });
+  });
+
+  const startedAt = Date.now();
+  const resp = await handleAuthorResolve(
+    new Request("https://api.readerpod.example/v1/authors/resolve?domain=slow-publisher.example&author=Nadine+Example&url=https://slow-publisher.example/news/story-1"),
+    ctx,
+    { CONTENT_BUCKET: bucket, IMPORT_QUEUE: queue, FIRECRAWL_API_KEY: "fc-test-key" },
+    { interactiveBudgetMs: 90 }
+  );
+  await Promise.all(ctx.promises);
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(resp.status, 200);
+  assert.ok(elapsedMs < 300, `Expected interactive deadline return well below 300ms, got ${elapsedMs}ms`);
+  assert.equal(firecrawlCalls, 0, "Stalled interactive request must not start paid Firecrawl after budget drop");
+  const body = await resp.json();
+  assert.equal(body.display_name, "Nadine Example");
+  assert.equal(body.enrichment_status, "partial");
+
+  const stored = await lookupAuthorRegistry({ CONTENT_BUCKET: bucket }, { authorId: body.author_id });
+  assert.equal(stored.hit, true, "Partial author snapshot must still be persisted to R2");
+  assert.equal(queue.sent.length, 1, "Deferred deep enrichment must enqueue incomplete_revalidate");
+  assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+  assert.equal(queue.sent[0].authorId, body.author_id);
+});
+
+it("enrichMultiAuthorWriter executes targeted, broad, and articles Google News RSS queries concurrently", async (t) => {
+  const { handleAuthorResolve } = await import("../authors.ts");
+  const rssStartTimes = [];
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith("https://news.google.com/rss/search")) {
+      rssStartTimes.push(Date.now());
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return new Response("<rss><channel></channel></rss>", { status: 200, headers: { "Content-Type": "application/rss+xml" } });
+    }
+    return new Response("Not Found", { status: 404 });
+  });
+
+  const resp = await handleAuthorResolve(
+    new Request("https://api.readerpod.example/v1/authors/resolve?domain=concurrent-news.example&author=Jane+Reporter&url=https://concurrent-news.example/p/1"),
+    createWaitUntilCtx(),
+    { CONTENT_BUCKET: createCasMemoryR2() },
+    { interactiveBudgetMs: 5000 }
+  );
+  assert.equal(resp.status, 200);
+  assert.equal(rssStartTimes.length, 3, `Expected 3 Google News queries, saw ${rssStartTimes.length}`);
+  const spreadMs = Math.max(...rssStartTimes) - Math.min(...rssStartTimes);
+  assert.ok(spreadMs < 40, `Expected targeted/broad/articles queries to launch concurrently (<40ms spread), got ${spreadMs}ms`);
+});
+
+it("firecrawlFetchJson enforces active withAuthorBudget deadline without spending credits once expired", async (t) => {
+  const { firecrawlFetchJson } = await import("../author-firecrawl.ts");
+  let networkCalls = 0;
+  t.mock.method(globalThis, "fetch", async (_input, init) => {
+    networkCalls += 1;
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 400);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+    });
+    return Response.json({ ok: true });
+  });
+
+  const expiredRes = await withAuthorBudget(Date.now() - 10, () =>
+    firecrawlFetchJson({ mode: "direct_cloud", baseUrl: "https://api.firecrawl.dev/v2", headers: {} }, "/search", { body: { query: "test" } })
+  );
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.error, "author_deadline");
+  assert.equal(networkCalls, 0);
+
+  const startedAt = Date.now();
+  const abortedRes = await withAuthorBudget(Date.now() + 45, () =>
+    firecrawlFetchJson({ mode: "direct_cloud", baseUrl: "https://api.firecrawl.dev/v2", headers: {} }, "/map", {
+      timeoutMs: 10_000,
+      body: { url: "https://slow.example" },
+    })
+  );
+  assert.equal(abortedRes.ok, false);
+  assert.ok(Date.now() - startedAt < 200, "In-flight Firecrawl call must abort on invocation budget");
+});
+
+it("personal-site handleAuthorResolve respects interactive budget and avoids stalled late stages", async (t) => {
+  const { handleAuthorResolve } = await import("../authors.ts");
+  const queue = captureQueue();
+  const ctx = createWaitUntilCtx();
+  let firecrawlCalls = 0;
+
+  t.mock.method(globalThis, "fetch", async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("firecrawl")) {
+      firecrawlCalls += 1;
+      return new Response(JSON.stringify({ success: true, data: [] }), { status: 200 });
+    }
+    if (url === "https://personal-slow.example/" || url === "https://www.personal-slow.example/") {
+      return new Response(
+        `<!doctype html><html><head><title>Alex Essayist</title><meta name="description" content="Previously at Example Review."></head><body><p>Hello</p></body></html>`,
+        { status: 200, headers: { "Content-Type": "text/html" } }
+      );
+    }
+    if (url.startsWith("https://news.google.com/rss/search") || url.includes("/about") || url.includes("/bio")) {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 400);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      });
+      return new Response("", { status: 504 });
+    }
+    return new Response("Not Found", { status: 404 });
+  });
+
+  const startedAt = Date.now();
+  const resp = await handleAuthorResolve(
+    new Request("https://api.readerpod.example/v1/authors/resolve?domain=personal-slow.example&author=Alex+Essayist"),
+    ctx,
+    { CONTENT_BUCKET: createCasMemoryR2(), IMPORT_QUEUE: queue, FIRECRAWL_API_KEY: "fc-test-key" },
+    { interactiveBudgetMs: 70 }
+  );
+  await Promise.all(ctx.promises);
+  assert.equal(resp.status, 200);
+  assert.ok(Date.now() - startedAt < 300);
+  assert.equal(firecrawlCalls, 0);
+  assert.equal(queue.sent.length, 1);
+  assert.equal(queue.sent[0].trigger, "incomplete_revalidate");
+});
