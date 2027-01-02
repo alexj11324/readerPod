@@ -390,7 +390,7 @@ jobs:
           echo "Selected iOS Simulator UDID: ${SIM_UDID} (booting in background)"
           xcrun simctl boot "${SIM_UDID}" >/dev/null 2>&1 || true
       - name: Download Shared RuntimeAPI Test Products
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ReaderPod-RuntimeAPI-xctestproducts
           path: build
@@ -551,7 +551,7 @@ jobs:
           echo "Selected iOS Simulator UDID: ${SIM_UDID} (booting in background)"
           xcrun simctl boot "${SIM_UDID}" >/dev/null 2>&1 || true
       - name: Download Shared RuntimeAPI Test Products
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: ReaderPod-RuntimeAPI-xctestproducts
           path: build
