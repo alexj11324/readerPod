@@ -61,7 +61,9 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
     resetFishNativeConcurrencyForTests();
   });
 
-  it("TTFB fast path: streams chunk 0 immediately before upstream EOF and launches zero Vercel hedge when fast", async () => {
+  it("TTFB fast path: streams chunk 0 immediately before upstream EOF and launches zero Vercel hedge when fast", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2027-01-01T07:59:59.999Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -127,7 +129,9 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
     }
   });
 
-  it("Long-article continuous playback: 12 mixed EN/ZH-Hans paragraphs keep exact order, same voice, and 0 synthesis on replay", async () => {
+  it("Long-article continuous playback: 12 mixed EN/ZH-Hans paragraphs keep exact order, same voice, and 0 synthesis on replay", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -210,7 +214,9 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
     }
   });
 
-  it("Cancellation mid-stream aborts upstream fetch immediately, releases Fish concurrency slot, and caches ZERO partial garbage", async () => {
+  it("Cancellation mid-stream aborts upstream fetch immediately, releases Fish concurrency slot, and caches ZERO partial garbage", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -264,7 +270,9 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
     }
   });
 
-  it("Pre-TTFB request cancellation aborts both Fish native and Vercel hedge without leaking slots or R2 writes", async t => {
+  it("Pre-TTFB request cancellation aborts both Fish native and Vercel hedge without leaking slots or R2 writes", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const bucket = createInMemoryR2Bucket();
     const env = { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, FISH_TTS_HEDGE_DELAY_MS: "15" };
     for (const [id, voice, text] of [
@@ -303,7 +311,9 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
     }
   });
 
-  it("Mid-stream upstream error discards partial bytes and never poisons R2 cache", async () => {
+  it("Mid-stream upstream error discards partial bytes and never poisons R2 cache", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -344,7 +354,9 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
     }
   });
 
-  it("Fish 5-slot concurrency cap routes 6th concurrent call to same-voice Vercel Fish without hammering native, and recovers on release", async () => {
+  it("Fish 5-slot concurrency cap routes 6th concurrent call to same-voice Vercel Fish without hammering native, and recovers on release", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const controllers = [];
@@ -408,7 +420,9 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
     }
   });
 
-  it("429 & Retry-After: retries transient 429 on Vercel Fish, never retries 400, and surfaces HTTP 429 + Retry-After when all routes rate-limited", async () => {
+  it("429 & Retry-After: retries transient 429 on Vercel Fish, never retries 400, and surfaces HTTP 429 + Retry-After when all routes rate-limited", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const okAudio = new Uint8Array([0xff, 0xfb, 0x90, 0xc4, 0x99]);
@@ -511,18 +525,23 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
       assert.equal(killMimo.status, 503);
       assert.equal((await killMimo.json()).code, "KILL_SWITCH_ACTIVE");
 
-      // 3. Post-promo expiry (after 2027-01-01T08:00:00Z) fails closed with 403 promo_expired
-      const postPromo = await handleCachedTtsSynthesize(
-        makeTtsRequest({ text: "Post promo test", provider: "fish_audio", voice_id: "933563129e564b19a115bedd57b7406a" }),
-        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
-        undefined,
-        spyUpstream,
-        { nowMs: Date.parse("2027-01-02T00:00:00Z") }
-      );
-      assert.equal(postPromo.status, 403);
-      const postPromoBody = await postPromo.json();
-      assert.equal(postPromoBody.code, "TTS_BILLING_NOT_APPROVED");
-      assert.equal(postPromoBody.reason, "promo_expired");
+      // 3. At and after expiry (2027-01-01T08:00:00Z), fail closed before provider fetch or cache write.
+      for (const nowMs of [Date.parse("2027-01-01T08:00:00Z"), Date.parse("2027-01-02T00:00:00Z")]) {
+        const postPromo = await handleCachedTtsSynthesize(
+          makeTtsRequest({ text: "Post promo test", provider: "fish_audio", voice_id: "933563129e564b19a115bedd57b7406a" }),
+          { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+          undefined,
+          spyUpstream,
+          { nowMs }
+        );
+        assert.equal(postPromo.status, 403);
+        const postPromoBody = await postPromo.json();
+        assert.equal(postPromoBody.code, "TTS_BILLING_NOT_APPROVED");
+        assert.equal(postPromoBody.reason, "promo_expired");
+        assert.equal(bucket.store.size, 0);
+        assert.equal(fetchCalls, 0);
+        assert.equal(upstreamCalls, 0);
+      }
 
       // 4. Unapproved xiaomi_mimo:mimo-v2.6-tts fails closed by default with 403 unapproved_sku
       const unapprovedMimo = await handleCachedTtsSynthesize(

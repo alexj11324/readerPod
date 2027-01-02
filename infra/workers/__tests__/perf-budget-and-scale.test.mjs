@@ -398,7 +398,9 @@ describe("Pillar 1 + Pillar 2: Worker Counting-Mock Budgets & 10x Scale-Shape Te
     assert.equal(fetchCalls, 0, "Warm isolate cache hit must perform 0 network fetches");
   });
 
-  it("TTS R2 cache hit performs 0 RevenueCat calls, 0 upstream TTS fetches, and 1 R2 GET", async () => {
+  it("TTS R2 cache hit performs 0 RevenueCat calls, 0 upstream TTS fetches, and 1 R2 GET", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createCountingR2Bucket();
     const bg = [];
