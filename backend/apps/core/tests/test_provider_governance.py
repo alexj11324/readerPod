@@ -13,6 +13,20 @@ from apps.core.provider_governance import (
 )
 
 
+@pytest.fixture
+def historical_fish_promo(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the historical free-route contract without freezing application or OS clocks."""
+    from apps.core import provider_governance
+
+    class BillingClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            when = datetime(2027, 1, 1, 7, 59, 59, 999999, tzinfo=timezone.utc)
+            return when.astimezone(tz) if tz is not None else when.replace(tzinfo=None)
+
+    monkeypatch.setattr(provider_governance, "datetime", BillingClock)
+
+
 def test_promo_expiration_automatically_downgrades_to_paid_and_blocks_without_approval() -> None:
     # Before 2027-01-01 08:00 UTC -> time_limited_free allowed
     before_expiry = datetime(2026, 12, 15, 0, 0, 0, tzinfo=timezone.utc)
@@ -259,6 +273,7 @@ def test_vercel_ai_gateway_fish_stt_allowed_free_before_promo_expiry_and_routes_
     assert tts.provider_status()["vercel_ai_gateway"] is True
 
 
+@pytest.mark.usefixtures("historical_fish_promo")
 def test_fish_stt_transcribe_bytes_parses_vercel_v4_transcription_segments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -335,6 +350,7 @@ def test_fish_stt_transcribe_bytes_parses_vercel_v4_transcription_segments(
     ]
 
 
+@pytest.mark.usefixtures("historical_fish_promo")
 def test_fish_stt_falls_back_to_direct_fish_only_when_paid_fallback_enabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

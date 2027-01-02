@@ -1434,7 +1434,9 @@ ${normalizeCacheText(sourceText)}`);
     assert.deepEqual(new Uint8Array(await resp2.arrayBuffer()), fakeAudio);
   });
 
-  it("handleCachedTtsSynthesize streams fish_audio via primary Fish Audio HTTP chunked endpoint with full unsplit paragraph and caches in R2", async () => {
+  it("handleCachedTtsSynthesize streams fish_audio via primary Fish Audio HTTP chunked endpoint with full unsplit paragraph and caches in R2", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -1541,7 +1543,9 @@ ${normalizeCacheText(sourceText)}`);
     }
   });
 
-  it("handleCachedTtsSynthesize falls back ONLY to same-voice Vercel Fish s3-pro (unsplit) when Fish native stream fails and caches in R2", async () => {
+  it("handleCachedTtsSynthesize falls back ONLY to same-voice Vercel Fish s3-pro (unsplit) when Fish native stream fails and caches in R2", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -1629,7 +1633,9 @@ ${normalizeCacheText(sourceText)}`);
     }
   });
 
-  it("handleCachedTtsSynthesize returns 503 with zero cross-voice fallback and zero R2 writes when both Fish native stream and Vercel Fish s3-pro fail", async () => {
+  it("handleCachedTtsSynthesize returns 503 with zero cross-voice fallback and zero R2 writes when both Fish native stream and Vercel Fish s3-pro fail", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -1739,7 +1745,9 @@ ${normalizeCacheText(sourceText)}`);
     }
   });
 
-  it("handleCachedTtsSynthesize auto-heals previously poisoned edge_tts_fallback R2 cache entries under fish_audio keys", async () => {
+  it("handleCachedTtsSynthesize auto-heals previously poisoned edge_tts_fallback R2 cache entries under fish_audio keys", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -3106,7 +3114,9 @@ ${normalizeCacheText(cachedSrc)}`);
     }
   });
 
-  it("handleCachedTtsSynthesize parallel-hedges same-voice Vercel Fish s3-pro when Fish native stream stalls and aborts the stalled native fetch", async () => {
+  it("handleCachedTtsSynthesize parallel-hedges same-voice Vercel Fish s3-pro when Fish native stream stalls and aborts the stalled native fetch", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
@@ -3173,7 +3183,9 @@ ${normalizeCacheText(cachedSrc)}`);
     }
   });
 
-  it("handleCachedTtsSynthesize lets Fish native stream win over an in-flight Vercel hedge and aborts the losing Vercel request", async () => {
+  it("handleCachedTtsSynthesize lets Fish native stream win over an in-flight Vercel hedge and aborts the losing Vercel request", async (t) => {
+    // Exercise the historical approved free window only; real delays and aborts are not mocked.
+    t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-31T12:00:00Z") });
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const bg = [];
