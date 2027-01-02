@@ -10,3 +10,7 @@ Status: proposed for review, 2026-12-31. Scope: public marketing website only.
 
 ## Measurable checks
 Three new lists with at least three directly verified article links each; one registry-derived hub; zero duplicate paths, links or placeholder content; escaped HTML; canonical/sitemap/llms exactly once per page; GET/HEAD/trailing slash and legitimate 404; existing registered paths intact. Run focused and applicable whole Worker/type/contract/governance tests and local render inspection before independent blind review.
+
+## 2027-01-02 editorial increment
+- Add two independently useful public reading sequences: James Clear's habit essays for a repeatable reading routine and Farnam Street's mental-model essays for working through a decision. Three directly checked original links per list, original editorial exercises, source index, truthful app workflow, no copied article body or affiliation.
+- Keep the public sitemap and single shared marketing artifact derived from the registry. Only the new records and hub change editorial dates; older lists, homepage metadata, login, pricing, and app stay unchanged. Prior publication feedback is checked before expanding. No numerical demand claim from search discovery.

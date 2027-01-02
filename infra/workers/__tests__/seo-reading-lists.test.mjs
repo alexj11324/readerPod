@@ -109,3 +109,27 @@ test("tenfold in-memory registry growth remains linear and does not publish synt
   // Observational fixture only: no timing threshold based on developer hardware.
   console.log(`in-memory directory size=${synthetic.length}; elapsedMs=${(performance.now()-start).toFixed(2)}`);
 });
+
+test("January 2 editorial increment has distinct original reading sequences and preserves previous dates", async () => {
+  const expected = {
+    "james-clear": ["https://jamesclear.com/habit-stacking", "https://jamesclear.com/power-of-environment", "https://jamesclear.com/second-mistake"],
+    "farnam-street": ["https://fs.blog/first-principles/", "https://fs.blog/second-order-thinking/", "https://fs.blog/inversion/"],
+  };
+  for (const [slug, links] of Object.entries(expected)) {
+    const record = READING_LISTS.find(list => list.slug === slug);
+    assert.ok(record, `${slug} missing`);
+    assert.equal(record.lastModified, "2027-01-02");
+    assert.deepEqual(record.picks.map(pick => pick.url), links);
+    const entry = READING_LIST_SEO_PAGES.find(page => page.path === `/reading-lists/${slug}`);
+    assert.equal(entry.lang,"en");
+    assert.deepEqual(entry.alternates,[]);
+    const document = parseHTML(await handleSeoContentRoute(entry.path).text()).document;
+    const bodyLinks = [...document.querySelectorAll("ol li h3 a")].map(a => a.getAttribute("href"));
+    assert.deepEqual(bodyLinks, links);
+    assert.match(document.body.textContent, /independent/i);
+  }
+  for (const slug of ["hacker-news", "paul-graham", "substack"]) {
+    assert.equal(READING_LISTS.find(list => list.slug === slug).lastModified, "2026-12-31");
+  }
+  assert.equal(READING_LIST_SEO_PAGES.find(page => page.path === "/reading-lists").lastModified, "2027-01-02");
+});
