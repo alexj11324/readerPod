@@ -1,0 +1,163 @@
+diff --git a/ios/Apps/ReaderPodApp/Features/Audio/AudioPlayerController.swift b/ios/Apps/ReaderPodApp/Features/Audio/AudioPlayerController.swift
+index 1d47dcc..1935b77 100644
+--- a/ios/Apps/ReaderPodApp/Features/Audio/AudioPlayerController.swift
++++ b/ios/Apps/ReaderPodApp/Features/Audio/AudioPlayerController.swift
+@@ -1139,7 +1139,9 @@ public final class AudioPlayerController: NSObject {
+     }
+ 
+     public func generateTranscriptForActiveItem() {
+-        guard !isGeneratingTranscript, let targetItem = activeItem else { return }
++        guard !isGeneratingTranscript,
++              let targetItem = activeItem,
++              targetItem.transcriptSegments.isEmpty else { return }
+         transcriptGenerationError = nil
+         isActiveItemUntranscribable = false
+         activeTranscriptTask?.cancel()
+@@ -1151,6 +1153,7 @@ public final class AudioPlayerController: NSObject {
+     }
+ 
+     private func performTranscriptGeneration(for item: LibraryItemViewModel) async {
++        guard item.transcriptSegments.isEmpty else { return }
+         let rawURLString = item.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+         guard let parsedURL = URL(string: rawURLString),
+               let scheme = parsedURL.scheme?.lowercased(),
+diff --git a/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift b/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift
+index 355a264..33b2d02 100644
+--- a/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift
++++ b/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift
+@@ -1887,11 +1887,13 @@ public final class ReaderPodAppStore {
+             proseBlockCount: proseBlockCount,
+             isTranscriptOrMedia: refreshedItemForCheck.isTranscriptItem
+         )
++        let hasCompletedTranscript = (refreshedItemForCheck.sourceType == .podcast || refreshedItemForCheck.sourceType == .youtube || refreshedItemForCheck.isTranscriptItem)
++            && !refreshedItemForCheck.transcriptSegments.isEmpty
+         let needsPodcastTranscript = (refreshedItemForCheck.sourceType == .podcast || refreshedItemForCheck.sourceType == .youtube)
+             && refreshedItemForCheck.transcriptSegments.isEmpty
+             && !hasSubstantialContent
+-        // Issue #49: NEVER trigger full-article refetch solely because an inline image failed or is missing.
+-        let needsExtraction = !isReadyPaywallHandoff && (
++        // Issue #7 & #49: NEVER refetch origin for completed transcripts or solely for missing inline images.
++        let needsExtraction = !isReadyPaywallHandoff && !hasCompletedTranscript && (
+             openAction == .showSkeletonAndFetchFull
+                 || isLegacyPaywallNeedingHeal
+                 || isLegacyXScrape
+@@ -2260,7 +2262,8 @@ public final class ReaderPodAppStore {
+                 )
+             }
+         }
+-        if updated.sourceType == .youtube || updated.sourceType == .podcast || extracted.isPodcast {
++        if (updated.sourceType == .youtube || updated.sourceType == .podcast || extracted.isPodcast),
++           updated.transcriptSegments.isEmpty {
+             let parsedSegments = Self.parseTranscriptSegments(from: extracted.blocks)
+             if !parsedSegments.isEmpty {
+                 updated.transcriptSegments = parsedSegments
+diff --git a/ios/Apps/ReaderPodApp/SharedUI/TranscriptReaderView.swift b/ios/Apps/ReaderPodApp/SharedUI/TranscriptReaderView.swift
+index 6175fe1..a331da5 100644
+--- a/ios/Apps/ReaderPodApp/SharedUI/TranscriptReaderView.swift
++++ b/ios/Apps/ReaderPodApp/SharedUI/TranscriptReaderView.swift
+@@ -22,7 +22,6 @@ public struct TranscriptReaderView: View {
+     @State private var isSourceUntranscribable: Bool = false
+     @State private var untranscribableReason: String? = nil
+     @State private var transcriptionTask: Task<Void, Never>? = nil
+-    @State private var isConfirmingRetranscribe: Bool = false
+     @State private var isConfirmingDelete: Bool = false
+     @State private var toastState: TranscriptToastState? = nil
+ 
+@@ -412,18 +411,6 @@ public struct TranscriptReaderView: View {
+         } message: { alert in
+             Text(alert.message)
+         }
+-        .confirmationDialog(
+-            "Replace transcript?",
+-            isPresented: $isConfirmingRetranscribe,
+-            titleVisibility: .visible
+-        ) {
+-            Button("Transcribe Again", role: .destructive) {
+-                startTranscription()
+-            }
+-            Button("Cancel", role: .cancel) {}
+-        } message: {
+-            Text("This replaces the current transcript with a new transcription.")
+-        }
+         .confirmationDialog(
+             "Delete item?",
+             isPresented: $isConfirmingDelete,
+@@ -560,29 +547,23 @@ public struct TranscriptReaderView: View {
+                     .accessibilityLabel(captionText)
+             }
+ 
+-            if hasDirectAudioStream || !displayedSegments.isEmpty {
++            if hasDirectAudioStream {
+                 HStack(spacing: 10) {
+-                    if hasDirectAudioStream {
+-                        Button {
+-                            toggleAudioPlayback()
+-                        } label: {
+-                            contentCapsuleStyle(prominent: isPlayingThisAudioItem) {
+-                                Label(
+-                                    isPlayingThisAudioItem ? "Pause Audio" : "Play Audio",
+-                                    systemImage: isPlayingThisAudioItem ? "pause.fill" : "play.fill"
+-                                )
+-                                .font(.subheadline.weight(.semibold))
+-                                .padding(.horizontal, 14)
+-                                .frame(minHeight: 44)
+-                            }
+-                            .contentShape(Capsule())
++                    Button {
++                        toggleAudioPlayback()
++                    } label: {
++                        contentCapsuleStyle(prominent: isPlayingThisAudioItem) {
++                            Label(
++                                isPlayingThisAudioItem ? "Pause Audio" : "Play Audio",
++                                systemImage: isPlayingThisAudioItem ? "pause.fill" : "play.fill"
++                            )
++                            .font(.subheadline.weight(.semibold))
++                            .padding(.horizontal, 14)
++                            .frame(minHeight: 44)
+                         }
+-                        .buttonStyle(.plain)
+-                    }
+-
+-                    if !displayedSegments.isEmpty {
+-                        transcribeButton(title: "Transcribe Again", prominent: false, requiresConfirmation: true)
++                        .contentShape(Capsule())
+                     }
++                    .buttonStyle(.plain)
+                 }
+                 .padding(.top, 4)
+             }
+@@ -593,14 +574,10 @@ public struct TranscriptReaderView: View {
+     }
+ 
+     @ViewBuilder
+-    private func transcribeButton(title: String, prominent: Bool, requiresConfirmation: Bool = false) -> some View {
++    private func transcribeButton(title: String, prominent: Bool) -> some View {
+         HStack(spacing: 8) {
+             Button {
+-                if requiresConfirmation {
+-                    isConfirmingRetranscribe = true
+-                } else {
+-                    startTranscription()
+-                }
++                startTranscription()
+             } label: {
+                 contentCapsuleStyle(prominent: prominent) {
+                     HStack(spacing: 8) {
+@@ -659,7 +636,7 @@ public struct TranscriptReaderView: View {
+     }
+ 
+     private func startTranscription() {
+-        guard !isTranscribing else { return }
++        guard !isTranscribing, displayedSegments.isEmpty else { return }
+         transcriptionTask?.cancel()
+         transcriptionTask = Task { @MainActor in
+             await transcribeWithCloudSTT()
+@@ -739,7 +716,7 @@ public struct TranscriptReaderView: View {
+ 
+     @MainActor
+     private func transcribeWithCloudSTT() async {
+-        guard !isTranscribing else { return }
++        guard !isTranscribing, displayedSegments.isEmpty else { return }
+         let rawURLString = liveItem.canonicalURL.trimmingCharacters(in: .whitespacesAndNewlines)
+         guard let parsedURL = URL(string: rawURLString),
+               let scheme = parsedURL.scheme?.lowercased(),
