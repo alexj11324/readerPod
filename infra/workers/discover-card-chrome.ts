@@ -302,20 +302,20 @@ export async function buildAndWriteDiscoverCardChrome(
   }
 
   const domains = Array.from(domainSet);
-  const [authorResults, brandResults, existingChrome] = await Promise.all([
-    authorPairs.length > 0
-      ? lookupAuthorCardSummariesBatch(env, authorPairs, {
-          nowMs,
-          computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
-        })
-      : Promise.resolve(new Map<string, AuthorCardSummaryLookupResult>()),
-    domains.length > 0
-      ? lookupPublisherBrandBatch(env, domains, undefined, { nowMs, maxSvgHeals: 0 })
-      : Promise.resolve(new Map<string, PublisherBrandRecord>()),
-    typeof bucket.get === "function"
-      ? loadDiscoverCardChrome(bucket).catch(() => null)
-      : Promise.resolve(null),
-  ]);
+  // Load sequentially inside 128 MB queue isolates so fallback `authors/by-key/*` blobs,
+  // publisher brand SVG records, and existing chrome JSON do not peak concurrently in heap.
+  const authorResults = authorPairs.length > 0
+    ? await lookupAuthorCardSummariesBatch(env, authorPairs, {
+        nowMs,
+        computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
+      })
+    : new Map<string, AuthorCardSummaryLookupResult>();
+  const brandResults = domains.length > 0
+    ? await lookupPublisherBrandBatch(env, domains, undefined, { nowMs, maxSvgHeals: 0 })
+    : new Map<string, PublisherBrandRecord>();
+  const existingChrome = typeof bucket.get === "function"
+    ? await loadDiscoverCardChrome(bucket).catch(() => null)
+    : null;
 
   const postBrandCache = domains.length > 0 ? readCachedPublisherBrands(bucket, domains, nowMs) : new Map();
 

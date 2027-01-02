@@ -116,9 +116,10 @@
       },
       {
         "queue": "readerpod-import-jobs",
-        "max_batch_size": 10,
+        "max_batch_size": 4,
         "max_batch_timeout": 5,
         "max_retries": 5,
+        "max_concurrency": 4,
         "dead_letter_queue": "readerpod-ingestion-dlq"
       }
     ]

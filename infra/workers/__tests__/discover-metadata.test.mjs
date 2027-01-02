@@ -981,3 +981,105 @@ it("metadata retries wait until the recorded instant independent of the feed's u
     }
   }
 });
+
+it("streams discover/catalog_v1.json without full-object json() parse when read-only PG outbox capture runs", async () => {
+  const targetUrl = "https://streamed.example.org/post-1";
+  const otherUrl = "https://streamed.example.org/other-2";
+  const runDate = "2027-01-02";
+  const catalogJson = JSON.stringify({
+    version: 1,
+    daily_run_date: runDate,
+    items: [catalogItem(otherUrl), catalogItem(targetUrl)],
+  });
+  const baseBucket = makeCasMemoryR2Bucket();
+  await baseBucket.put(DISCOVER_CATALOG_R2_KEY, catalogJson);
+
+  // Pre-mark the task as already settled terminal so no updates are staged (`updatesByUrl.size === 0`)
+  const taskKey = await sha256Hex(`discover-metadata-v1:${targetUrl}`);
+  await baseBucket.put(
+    `discover/metadata-tasks/v1/${taskKey}.json`,
+    JSON.stringify({
+      schema_version: 1,
+      task_key: taskKey,
+      canonical_url: targetUrl,
+      source_slug: "test-source",
+      operation: "origin_metadata_cover",
+      status: "succeeded",
+      attempts: 1,
+      lease_token: null,
+      lease_expires_at_ms: 0,
+      next_retry_at_ms: Date.now() + 86_400_000,
+      failure_reason: null,
+      last_run_date: runDate,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    })
+  );
+
+  let fullJsonCalled = 0;
+  let streamUsed = 0;
+  const streamingBucket = {
+    store: baseBucket.store,
+    put: baseBucket.put.bind(baseBucket),
+    async get(key) {
+      const entry = baseBucket.store.get(key);
+      if (!entry) return null;
+      if (key === DISCOVER_CATALOG_R2_KEY) {
+        const bytes = new TextEncoder().encode(entry.raw);
+        return {
+          key,
+          etag: entry.etag,
+          size: bytes.byteLength,
+          body: new ReadableStream({
+            start(controller) {
+              streamUsed += 1;
+              controller.enqueue(bytes.slice(0, Math.floor(bytes.byteLength / 2)));
+              controller.enqueue(bytes.slice(Math.floor(bytes.byteLength / 2)));
+              controller.close();
+            },
+          }),
+          async json() {
+            fullJsonCalled += 1;
+            throw new Error("unexpected full object.json() on read-only catalog capture");
+          },
+          async text() {
+            return entry.raw;
+          },
+        };
+      }
+      return baseBucket.get(key);
+    },
+  };
+
+  const sentOutbox = [];
+  const env = {
+    CONTENT_BUCKET: streamingBucket,
+    WORKER_SHARED_SECRET: "stream-secret",
+    BACKEND_ORIGIN: "https://backend.example.test",
+    IMPORT_QUEUE: {
+      async send(msg) {
+        sentOutbox.push(msg);
+      },
+    },
+  };
+
+  const job = {
+    body: {
+      kind: "discover_metadata_enrich",
+      batch_key: "stream-batch-1",
+      run_date: runDate,
+      queued_at: new Date().toISOString(),
+      items: [{ task_key: taskKey, canonical_url: targetUrl, source_slug: "test-source" }],
+    },
+    attempts: 1,
+    ack() { this.acked = true; },
+    retry() { this.retried = true; },
+  };
+
+  await handleDiscoverMetadataEnrichQueue([job], env);
+  assert.equal(job.acked, true);
+  assert.equal(streamUsed, 1, "Expected streaming reader for discover/catalog_v1.json");
+  assert.equal(fullJsonCalled, 0, "Expected zero full object.json() calls during read-only PG capture");
+  assert.equal(sentOutbox.length, 1);
+  assert.equal(sentOutbox[0].kind, "discover_catalog_pg_sync");
+});

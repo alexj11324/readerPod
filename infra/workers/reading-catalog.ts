@@ -244,12 +244,15 @@ export async function postReadingCatalog(
   });
   if (env.BACKEND_ORIGIN) return fetch(env.BACKEND_ORIGIN.replace(/\/+$/, "") + path, makeInit());
   const { primaryInstance, fallbackInstance } = selectWorkflowDjangoContainerPool(env);
+  const makeContainerRequest = () => new Request(READING_VERIFY_INTERNAL_ORIGIN + path, makeInit());
   const dispatch = () =>
     fetchDjangoWithCapacityFallback({
       primaryInstance,
       fallbackInstance,
-      makeRequest: () => new Request(READING_VERIFY_INTERNAL_ORIGIN + path, makeInit()),
+      makeRequest: makeContainerRequest,
+      makeFallbackRequest: makeContainerRequest,
       getStub: (name) => getDjangoContainerStub(env.DJANGO_BACKEND!, name),
+      allowIdempotentTransientProxyFallback: true,
       isTimeoutError: isUpstreamTimeoutError,
     });
   if (!trace) return dispatch();
